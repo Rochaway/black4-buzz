@@ -402,6 +402,10 @@ class Base(unittest.TestCase):
         self.a.spawn_models_refresh = lambda harness="claude": None
         self.crontab = ""  # never the test computer's own crontab
         self.a.read_crontab = lambda: self.crontab
+        # The Mac's persistence (cron) wherever the tests run; LinuxPersistence
+        # and the Linux doctor test turn the systemd path on themselves.
+        self.a.LINUX = False
+        self.a.systemctl = lambda *args: self.fail(f"systemctl --user {' '.join(args)} on the cron path")
 
     def tearDown(self):
         for d in self.a.agent_dirs():
@@ -2464,6 +2468,7 @@ class Health(DeviceBase):
         self.assertTrue(r["healthy"], r["problems"])
         self.assertEqual(r["problems"], [])
         self.assertEqual((r["connector"], r["cron"]), (True, "not needed"))
+        self.assertEqual(r["persistence"], "systemd" if self.a.LINUX else "cron")
         self.assertGreater(r["diskFreeGB"], 0)
         rows = {h["id"]: h for h in r["harnesses"]}
         self.assertNotIn("problem", rows["claude"])
@@ -2569,6 +2574,35 @@ class Health(DeviceBase):
         self.assertEqual(self.req(op="doctor")["cron"], "present")
         self.a.DISK_MIN_GB = 10 ** 9
         self.assertTrue(self.req(op="doctor")["problems"][-1].endswith("GB of disk is free."))
+
+    def test_machine_wide_problems_on_linux(self):
+        """The same doctor on Linux: the systemd unit instead of the cron lines,
+        and linger, without which the unit runs only while someone is logged in."""
+        self.a.LINUX = True
+        answer = {"value": True}
+        self.a.systemctl = lambda *args: answer["value"]
+        self.a.linger_on = lambda: True
+        self.make_agent()  # activated, and no unit written
+        r = self.req(op="doctor")
+        self.assertEqual((r["persistence"], r["cron"]), ("systemd", "missing"))
+        self.assertEqual(r["problems"], ["The systemd user unit that brings agents back after a reboot (black4-workforce.service) is missing or not enabled; start any agent to restore it."])
+        path = self.a.systemd_unit_path()
+        path.parent.mkdir(parents=True)
+        path.write_text(self.a.systemd_unit())  # what starting the agent does
+        r = self.req(op="doctor")
+        self.assertEqual((r["cron"], r["healthy"], r["problems"]), ("present", True, []))
+        self.a.linger_on = lambda: False  # an SSH session's systemd answers, and dies with the session
+        r = self.req(op="doctor")
+        self.assertEqual((r["cron"], r["healthy"]), ("present", False))
+        self.assertEqual(len(r["problems"]), 1)
+        self.assertIn("linger is off", r["problems"][0])
+        self.assertIn("loginctl enable-linger", r["problems"][0])
+        self.a.linger_on = lambda: None  # no logind to ask: not held against the install
+        self.assertEqual(self.req(op="doctor")["problems"], [])
+        answer["value"] = None  # no user manager answers at all
+        r = self.req(op="doctor")
+        self.assertEqual(r["cron"], "missing")
+        self.assertIn("systemd --user is not answering", r["problems"][0])
 
     def test_agentctl_doctor_prints_and_exits_nonzero_when_unhealthy(self):
         import io, contextlib
@@ -2707,6 +2741,145 @@ class SecondRoot(unittest.TestCase):
         self.assertEqual(self.a.merged_crontab(both, False).splitlines(), dev)
 
 
+class LinuxPersistence(unittest.TestCase):
+    """On Linux a systemd --user service stands in for the cron lines: written
+    under ~/.config/systemd/user, enabled when the user's manager answers, and
+    reported by doctor the same way (present, missing, not needed)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.saved = os.environ.pop("AGENTCTL_NO_CRON", None)
+        self.a = load()
+        self.a.set_root(self.home)
+        self.a.LINUX = True
+        self.calls, self.answer = [], True  # what the fake systemctl --user was asked, and what it answers
+        def systemctl(*args):
+            self.calls.append(args)
+            return self.answer
+        self.a.systemctl = systemctl
+        self.real_linger_on = self.a.linger_on
+        self.a.linger_on = lambda: True  # linger is on unless a test says otherwise
+        self.a.read_crontab = lambda: self.fail("cron is not touched on Linux")
+        self.unit = "black4-workforce.service"
+
+    def tearDown(self):
+        if self.saved is not None: os.environ["AGENTCTL_NO_CRON"] = self.saved
+        self.tmp.cleanup()
+
+    def test_unit_runs_the_supervisor_at_boot_and_leaves_agents_alone(self):
+        unit = self.a.systemd_unit()
+        self.assertEqual(self.a.systemd_unit_path(), self.home / ".config/systemd/user" / self.unit)
+        self.assertIn(f"\nExecStart={self.a.PYTHON} {self.a.BIN / 'agentctl'} supervise\n", unit)
+        for line in ("Restart=always", "RestartSec=5", "KillMode=process", "StartLimitIntervalSec=0", "WantedBy=default.target"):
+            self.assertIn(f"\n{line}\n", unit)
+        self.assertNotIn("Environment=", unit, "the default root needs no BLACK4_WORKFORCE_ROOT")
+        self.assertTrue(unit.startswith("[Unit]\n") and "\n[Service]\n" in unit and "\n[Install]\n" in unit)
+
+    def test_a_second_root_gets_its_own_unit_with_its_root_in_the_environment(self):
+        self.a.set_root(self.home, "workforce-dev")
+        self.assertEqual(self.a.UNIT_NAME, "black4-runner-workforce-dev")
+        self.assertEqual(self.a.systemd_unit_path().name, "black4-runner-workforce-dev.service")
+        self.assertIn(f"\nEnvironment=BLACK4_WORKFORCE_ROOT={self.home}/workforce-dev\n", self.a.systemd_unit())
+        self.assertIn(f"ExecStart={self.a.PYTHON} {self.home}/workforce-dev/bin/agentctl supervise\n", self.a.systemd_unit())
+
+    def test_ensure_writes_the_unit_enables_it_and_then_leaves_it_alone(self):
+        self.a.ensure_persistence()
+        self.assertEqual(self.a.systemd_unit_path().read_text(), self.a.systemd_unit())
+        self.assertEqual(self.calls, [("daemon-reload",), ("enable", "--now", self.unit)])
+        self.calls.clear()
+        self.a.ensure_persistence()
+        self.assertEqual(self.calls, [("is-enabled", "--quiet", self.unit)], "already in place: not rewritten, not re-enabled")
+        self.a.systemd_unit_path().write_text("[Unit]\nDescription=stale\n")
+        self.calls.clear()
+        self.a.ensure_persistence()
+        self.assertEqual(self.a.systemd_unit_path().read_text(), self.a.systemd_unit(), "a stale unit is rewritten")
+        self.assertEqual(self.calls[0], ("daemon-reload",))
+
+    def test_ensure_still_writes_the_unit_when_no_user_manager_answers(self):
+        self.answer = None  # no systemd for this user yet (a container, or a VM before enable-linger)
+        self.a.ensure_persistence()
+        self.assertTrue(self.a.systemd_unit_path().exists(), "written now, enabled once the manager answers")
+
+    def test_drop_disables_stops_and_removes_the_unit(self):
+        self.a.ensure_persistence()
+        self.calls.clear()
+        self.a.drop_persistence()  # no activated agent is left
+        self.assertFalse(self.a.systemd_unit_path().exists())
+        self.assertEqual(self.calls, [("disable", self.unit), ("stop", self.unit), ("daemon-reload",)])
+
+    def test_doctor_reports_the_unit_like_the_cron_lines(self):
+        self.assertEqual(self.a.persistence_state(False), ("not needed", None))
+        state, problem = self.a.persistence_state(True)
+        self.assertEqual(state, "missing")
+        self.assertIn(f"({self.unit}) is missing or not enabled; start any agent to restore it", problem)
+        self.a.ensure_persistence()
+        self.assertEqual(self.a.persistence_state(True), ("present", None))
+        self.assertEqual(self.a.persistence_state(False), ("present", None))
+        self.answer = None
+        state, problem = self.a.persistence_state(True)
+        self.assertEqual(state, "missing")
+        self.assertIn("loginctl enable-linger", problem, "a VM with nobody logged in needs linger for the unit to run at boot")
+        self.answer = False  # the manager answers, and the unit is not enabled
+        self.assertEqual(self.a.persistence_state(True)[0], "missing")
+
+    def test_an_enabled_unit_without_linger_is_a_problem(self):
+        self.a.ensure_persistence()
+        self.a.linger_on = lambda: False
+        state, problem = self.a.persistence_state(True)
+        self.assertEqual(state, "present", "the unit is there; what is missing is linger")
+        self.assertIn("linger is off", problem)
+        self.assertIn(f"loginctl enable-linger {self.a.current_user()}", problem)
+        self.a.linger_on = lambda: None
+        self.assertEqual(self.a.persistence_state(True), ("present", None), "no logind to ask: nothing to report")
+
+    def test_linger_is_read_from_logind(self):
+        self.a.linger_on = self.real_linger_on
+        linger = self.home / "linger"
+        self.a.LINGER_DIR = linger
+        fake = self.home / "loginctl"
+        write_exe(fake, "#!/bin/sh\n[ \"$2\" = \"$(cat " + str(self.home / "linger-user") + ")\" ] && echo \"$(cat " + str(self.home / "linger-answer") + ")\"\n")
+        self.a.LOGINCTL = str(fake)
+        (self.home / "linger-user").write_text(self.a.current_user())
+        # No logind record folder yet (no user has linger): loginctl is asked.
+        (self.home / "linger-answer").write_text("no")
+        self.assertIs(self.a.linger_on(), False)
+        (self.home / "linger-answer").write_text("yes")
+        self.assertIs(self.a.linger_on(), True)
+        write_exe(fake, "#!/bin/sh\nexit 1\n")  # no logind at all
+        self.assertIsNone(self.a.linger_on())
+        # The record folder exists: it is the answer, and loginctl is not run.
+        linger.mkdir()
+        self.assertIs(self.a.linger_on(), False)
+        (linger / self.a.current_user()).write_text("")
+        self.assertIs(self.a.linger_on(), True)
+
+    def test_systemctl_finds_the_bus_without_a_login_environment(self):
+        """The door starts agentctl with a bare environment; systemctl --user
+        then needs XDG_RUNTIME_DIR, which is /run/user/<uid> when it exists."""
+        saved = os.environ.pop("XDG_RUNTIME_DIR", None)
+        try:
+            run = self.home / "run-user"
+            self.assertNotIn("XDG_RUNTIME_DIR", self.a.systemctl_env(str(run)), "no runtime folder: nothing to point at")
+            (run / str(os.getuid())).mkdir(parents=True)
+            self.assertEqual(self.a.systemctl_env(str(run))["XDG_RUNTIME_DIR"], f"{run}/{os.getuid()}")
+            os.environ["XDG_RUNTIME_DIR"] = "/run/user/elsewhere"
+            self.assertEqual(self.a.systemctl_env(str(run))["XDG_RUNTIME_DIR"], "/run/user/elsewhere", "a set one is kept")
+        finally:
+            if saved is None: os.environ.pop("XDG_RUNTIME_DIR", None)
+            else: os.environ["XDG_RUNTIME_DIR"] = saved
+
+    def test_a_mac_keeps_its_cron_lines(self):
+        self.a.LINUX = False
+        crontab = ""
+        self.a.read_crontab = lambda: crontab
+        self.assertEqual(self.a.persistence_state(False), ("not needed", None))
+        self.assertEqual(self.a.persistence_state(True)[1], "The cron lines that bring agents back after a reboot are missing; start any agent to restore them.")
+        crontab = "\n".join(self.a.cron_lines()) + "\n"
+        self.assertEqual(self.a.persistence_state(True), ("present", None))
+        self.assertEqual(self.calls, [], "systemctl is never run on a Mac")
+
+
 class SetupPins(unittest.TestCase):
     """machine/setup.sh must install adapters whose ACP SDK accepts the initialize
     that the vendored buzz-acp (Buzz 0.5.30) sends: protocolVersion 2 with
@@ -2755,6 +2928,29 @@ class SetupPins(unittest.TestCase):
         self.assertRegex(self.pins["GROK_SHA256"], r"^[0-9a-f]{64}$")
         self.assertIn('[ "$got" = "$GROK_SHA256" ]', self.text)
         self.assertIn('"@openai/codex": "$CODEX_CLI_VERSION"', self.text)
+
+    def test_linux_builds_are_pinned_beside_the_mac_ones(self):
+        """setup.sh runs on Linux x86_64 and aarch64 too, every download
+        checked against the hash for that platform; the Mac path is unchanged."""
+        for key in ("NODE_SHA256_LINUX_X64", "NODE_SHA256_LINUX_ARM64", "BUZZ_DEB_SHA256_AMD64", "GROK_SHA256_LINUX_X64", "GROK_SHA256_LINUX_ARM64"):
+            self.assertRegex(self.pins[key], r"^[0-9a-f]{64}$", key)
+        for key in ("ANTIGRAVITY_SHA512_LINUX_X64", "ANTIGRAVITY_SHA512_LINUX_ARM64"):
+            self.assertRegex(self.pins[key], r"^[0-9a-f]{128}$", key)
+        self.assertEqual(self.pins["BUZZ_RELEASE"], "0.5.30")
+        self.assertEqual(self.pins["PLAYWRIGHT_VERSION"], "1.65.1")
+        for arm in ("Darwin-arm64)", "Linux-x86_64)", "Linux-aarch64)"): self.assertIn(arm, self.text)
+        self.assertIn('NODE_DIR="$VENDOR/node-v$NODE_VERSION-$NODE_PLATFORM"', self.text)
+        self.assertIn('claude-agent-sdk-$NODE_PLATFORM/claude', self.text, "the Claude binary of this platform's SDK package")
+        self.assertIn('[ "$got" = "$BUZZ_DEB_SHA256" ]', self.text)
+        self.assertIn('BUZZ_DIR="$VENDOR/buzz-$BUZZ_RELEASE"', self.text, "where agentctl reads buzz-acp's version")
+        self.assertIn("publishes no Linux $(uname -m) build", self.text, "arm64 Linux says so instead of failing")
+        self.assertIn('"playwright": "$PLAYWRIGHT_VERSION"', self.text)
+        self.assertIn("install-deps chromium", self.text)
+        self.assertIn("install chromium", self.text)
+        # The door's own systemd --user unit on Linux, next to its cron lines on a Mac.
+        self.assertIn("ExecStart=$BIN/node $BIN/door.mjs", self.text)
+        self.assertIn("WantedBy=default.target", self.text)
+        self.assertIn("loginctl enable-linger", self.text)
 
     def test_sdk_is_forced_with_overrides(self):
         self.assertIn('"overrides"', self.text)

@@ -249,7 +249,8 @@ it on Windows yet.
 
 ### Set up a new machine
 
-On a Mac with Apple Silicon, signed in as the user agents run under, with
+On a Mac with Apple Silicon or a Linux VM (x86_64 or aarch64, glibc; Ubuntu
+24.04 is what is tested), signed in as the user agents run under, with
 your SSH key in its `authorized_keys` and an SSH alias for it on your computer:
 
 ```sh
@@ -257,12 +258,14 @@ machine/deploy.sh <ssh-host> [machine-name]
 ```
 
 It installs Node, the ACP adapters, the Black 4 connector and `agentctl` under
-`~/workforce`, without sudo, and is safe to run again. It ends with
-`agentctl doctor`, a self-test: each harness at its pinned version
+`~/workforce`, without sudo on a Mac, and is safe to run again. Every download
+is pinned and hash-checked per platform (`machine/setup.sh`, `machine/pins.json`).
+It ends with `agentctl doctor`, a self-test: each harness at its pinned version
 (`machine/pins.json`), buzz-acp's ACP handshake with each adapter, the
-connector, the cron lines and free disk. It fails loudly when the machine cannot
-run agents; Buzz's Create agent form shows the same problem for a harness
-instead of creating an agent that never answers. Then sign the machine in
+connector, the cron lines (the systemd unit on Linux) and free disk. It fails
+loudly when the machine cannot run agents; Buzz's Create agent form shows the
+same problem for a harness instead of creating an agent that never answers.
+Then sign the machine in
 to Claude from Buzz (the Create agent dialog offers it). The plugin reaches a
 machine only through its public HTTPS door (Tailscale Funnel in front of
 `agentctl`, which checks each request's Platform Control pass). A second
@@ -274,6 +277,28 @@ Cron runs `agentctl supervise` at boot and every minute; it restarts an agent
 that stops, waiting 5, 10, 20 … up to 300 seconds while it keeps stopping, and
 `status` then says `keepsStopping` with the end of its log. Each agent's
 `agent.log` is cut over to `agent.log.1` past 5 MB.
+
+On Linux the same supervisor is a systemd user service instead
+(`~/.config/systemd/user/black4-workforce.service`, `Restart=always`, started
+with `default.target`; the door has `black4-door.service` likewise), written
+and enabled by `agentctl` when the first agent starts. A VM has nobody logged
+in, so the user's systemd runs at boot only with linger on: `setup.sh` runs
+`loginctl enable-linger <user>` when it has root or passwordless sudo, and
+otherwise prints that command; `doctor` names it as the problem until it is
+done. What else differs on Linux: `buzz-acp` and the `buzz` CLI come out of
+Buzz's own Linux package for the pinned release (amd64 only; Buzz publishes no
+arm64 Linux build, so on aarch64 `setup.sh` says so and `doctor` stays red until
+one built from `block/buzz` is put in `~/workforce/vendor/buzz-<release>/`); the
+browser is Playwright's Chromium, headless, at the pinned Playwright version
+(`~/workforce/bin/playwright`, Chromium in `~/.cache/ms-playwright`), with its
+system libraries installed through apt when `setup.sh` has root or passwordless
+sudo and otherwise printed as the one command to run; and `setup.sh` asks for
+`curl`, `procps` and `python3` first. The customer-facing runner
+(`machine/platform-user.sh`) is still macOS-only. `machine/tests/linux/run.sh`
+proves the Linux path in Docker (ubuntu:24.04, `linux/arm64` or `linux/amd64`):
+the real `setup.sh` as a non-root user with sudo, the pinned programs, a
+headless page load with a screenshot, and the unit files; systemd itself does
+not run in a container, so enabling the units and a reboot are not exercised there.
 
 Agents run with full access on their own machine: no harness asks permission
 or runs sandboxed (`FULL_ACCESS` in `agentctl`; `doctor` shows each one's mode).
@@ -598,9 +623,10 @@ the processes it starts, so work runs on the subscription sign-in, and it never
 changes a plan or buys credits. Your use of a subscription this way is subject
 to that provider's terms.
 
-Limits today: macOS is the tested platform; a session restarts from Buzz's
-history when the plugin reloads; detailed activity transcripts and protected
-execution are not built.
+Limits today: macOS is the platform agents run on in production, Linux
+(x86_64, aarch64) has been proved in Docker but not yet on a VM across a
+reboot; a session restarts from Buzz's history when the plugin reloads;
+detailed activity transcripts and protected execution are not built.
 
 ## Lifecycle and authority
 

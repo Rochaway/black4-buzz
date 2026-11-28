@@ -197,11 +197,13 @@ export function agentctlRunner({ python = "/usr/bin/python3", agentctl, env = {}
   return (caller, body) => new Promise((resolve, reject) => {
     if (!EMAIL.test(caller)) return reject(new Error("caller is not an email"));
     // The environment cron gives agentctl, so agents started from here match
-    // the ones the supervisor starts.
+    // the ones the supervisor starts. XDG_RUNTIME_DIR goes through when set:
+    // on Linux agentctl reaches the user's systemd through it.
     const me = os.userInfo();
+    const runtime = process.env.XDG_RUNTIME_DIR ? { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR } : {};
     const child = spawn(python, [agentctl, "--caller", caller], {
       stdio: ["pipe", "pipe", "ignore"],
-      env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: os.homedir(), USER: me.username, LOGNAME: me.username, SHELL: me.shell || "/bin/sh", ...env },
+      env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: os.homedir(), USER: me.username, LOGNAME: me.username, SHELL: me.shell || "/bin/sh", ...runtime, ...env },
     });
     let out = "", settled = false;
     const settle = (fn, value) => { if (!settled) { settled = true; clearTimeout(timer); fn(value); } };
