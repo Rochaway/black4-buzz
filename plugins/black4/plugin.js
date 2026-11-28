@@ -1716,7 +1716,9 @@ export function apply(ctx) {
   ctx.effect(() => () => reviews.dispose());
 
   // One prompt, one button. The result stays where the button was.
-  function AgentAccess({ link, connected, hardware }) {
+  // Black 4 hardware is staff's: a customer reads about their agents in Buzz, in plain words.
+  function AgentAccess({ link, connected, hardware, staff = true }) {
+    const whose = staff ? "Agents on Black 4 hardware" : "Your agents in Buzz";
     const busy = ["checking", "linking", "removing"].includes(link.status);
     React.useEffect(() => {
       if (connected && !busy) void checkLink();
@@ -1737,7 +1739,7 @@ export function apply(ctx) {
     else if (link.status === "no-key") text = "Open a community in Buzz first.";
     else if (link.status === "checking" || link.status === "idle") text = "Checking…";
     else if (link.status === "unlinked" || link.status === "linking") {
-      text = "Agents you create on Black 4 hardware need this to use Black 4 as you.";
+      text = staff ? "Agents you create on Black 4 hardware need this to use Black 4 as you." : "Your agents need this to use Black 4 for you, with your access.";
       actions = [action(link.status === "linking" ? "Linking…" : "Link my agents", linkAgents, { primary: true, disabled: link.status === "linking", busy: link.status === "linking" })];
     } else if ((link.status === "linked" || link.status === "removing") && link.link) {
       const used = (link.link.agents ?? []).length;
@@ -1745,7 +1747,7 @@ export function apply(ctx) {
       if (hardware && !used) next = "Next: Agents → New agent → Black 4 hardware.";
       if (link.status === "removing") actions = [action("Removing…", removeLink, { disabled: true, busy: true })];
       else if (link.confirming) {
-        text = "Your agents on Black 4 hardware lose Black 4 access.";
+        text = staff ? "Your agents on Black 4 hardware lose Black 4 access." : "Your agents lose Black 4 access.";
         actions = [action("Remove access", removeLink, { primary: true }), action("Cancel", () => confirmRemove(false))];
       } else actions = [action("Remove…", () => confirmRemove(true))];
     } else if (link.status === "approval") {
@@ -1762,7 +1764,7 @@ export function apply(ctx) {
     return h("section", { "aria-label": "Agent access", "aria-busy": busy || undefined },
       h(ui.SectionTitle, { title: "Agent access" }),
       h(ui.Stack, { gap: 2 },
-        h(ui.Group, null, h(ui.Row, { title: "Agents on Black 4 hardware",
+        h(ui.Group, null, h(ui.Row, { title: whose,
           description: role === "alert" ? ui.Alert(text) : h("span", { role }, text),
           trailing: actions.length ? h(ui.Actions, null, ...actions) : null })),
         approval ? h(SignInPrompt, { key: "approve", renewal: true }) : null,
@@ -1867,13 +1869,14 @@ export function apply(ctx) {
                   trailing: h(ui.Actions, null, ui.Value(STATUS_TEXT[current.status] ?? current.status),
                     current.status === "stopped" ? null : h(ui.Button, { size: "sm", onClick: reconnect }, connected ? "Reconnect" : "Try again")) }),
                 h(ui.Row, { title: "Signed in as",
-                  description: current.account && connected ? `${current.account.email ?? "unknown"}${current.account.kind ? ` (${current.account.kind})` : ""}` : undefined,
+                  // A customer reads their address alone; staff see that they are staff.
+                  description: current.account && connected ? `${current.account.email ?? "unknown"}${current.account.kind === "staff" ? " (staff)" : ""}` : undefined,
                   trailing: current.status === "stopped" ? null : h(ui.Button, { size: "sm", variant: "outline", onClick: () => void signOut() }, "Sign out") }),
-                connected ? h(ui.Row, { title: "Agent tools", trailing: ui.Value(String(current.tools)) }) : null),
+                connected && current.account?.kind === "staff" ? h(ui.Row, { title: "Agent tools", trailing: ui.Value(String(current.tools)) }) : null),
               // Black 4 asked for a recent approval (an agent's call, or hardware):
               // Approve here too. The link step shows its own.
               connected && current.renewal && current.agentLink?.status !== "approval" ? h(SignInPrompt, { renewal: true }) : null)),
-        connected ? h(AgentAccess, { link: current.agentLink, connected: true, hardware: current.hardware === "offered" }) : null,
+        connected ? h(AgentAccess, { link: current.agentLink, connected: true, hardware: current.hardware === "offered", staff: current.account?.kind === "staff" }) : null,
         current.hardwareError ? ui.ErrorLine(current.hardwareError) : null,
         current.reviewsError ? ui.ErrorLine(current.reviewsError) : null,
         current.log.length ? h(ui.Disclosure, { title: "Connection log" }, ui.Pre(current.log.join("\n"))) : null));
