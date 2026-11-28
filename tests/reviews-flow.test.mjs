@@ -338,3 +338,46 @@ test("in a community recorded for one business, Reviews opens on that business; 
   a.page(); await settle();
   assert.equal(scoped().length, before, "no business-scoped read in a shared community");
 });
+
+test("the side panel follows the open community too, and names a business with nothing waiting", async (t) => {
+  let origin = "wss://crumb.communities.example.test";
+  const listeners = new Set();
+  const relay = { snapshot: () => ({ status: "ready", origin }), subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); } };
+  const businesses = { businesses: [
+    { businessId: "business-crumb", name: "Crumb & Co", status: "active", buzzCommunity: { communityId: "relay:wss://crumb.communities.example.test/", name: "Crumb" } },
+    { businessId: "business-quiet", name: "Quiet Bakery", status: "active", buzzCommunity: { communityId: "relay:wss://quiet.communities.example.test/", name: "Quiet" } },
+  ] };
+  const tool = (message) => message.params?.name === "list_businesses" ? { result: { content: [{ type: "text", text: JSON.stringify({ data: businesses }) }] } } : null;
+  const a = await app(t, { relay, tool });
+  await settle(); await settle();
+  const scoped = () => a.reviews.calls.filter((call) => call.name === "review_queue" && call.args?.businessId).map((call) => call.args.businessId);
+  a.panel("https://app.black4.ai/reviews"); await settle();
+  assert.ok(scoped().includes("business-crumb"), "the channel's queue opens on the community's business");
+
+  // A community whose one business has nothing waiting names it, not "this business".
+  origin = "wss://quiet.communities.example.test";
+  for (const fn of listeners) fn();
+  await settle(); await settle();
+  const page = a.page(); await settle();
+  assert.match(a.label(a.page()), /Quiet Bakery/, "named from list_businesses");
+  assert.doesNotMatch(a.label(page), /this business/);
+});
+
+test("a link opened while the community's business is still being looked up keeps what it opened", async (t) => {
+  const relay = { snapshot: () => ({ status: "ready", origin: "wss://crumb.communities.example.test" }), subscribe: () => () => {} };
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const businesses = { businesses: [{ businessId: "business-crumb", name: "Crumb & Co", status: "active", buzzCommunity: { communityId: "relay:wss://crumb.communities.example.test/", name: "Crumb" } }] };
+  const tool = (message) => message.params?.name === "list_businesses"
+    ? gate.then(() => ({ result: { content: [{ type: "text", text: JSON.stringify({ data: businesses }) }] } })) : null;
+  const a = await app(t, { relay, tool });
+  await settle();
+  // A sidebar row opens Reviews on another business before the answer arrives.
+  a.expand({ type: a.registered.page.component, props: { navigation: { entryId: "e1", target: { route: { version: 1, params: { business: "business-other" } } } } }, children: [] });
+  await settle();
+  release(); await settle(); await settle();
+  a.page(); await settle();
+  const scoped = a.reviews.calls.filter((call) => call.name === "review_queue" && call.args?.businessId).map((call) => call.args.businessId);
+  assert.ok(scoped.includes("business-other"), "the link's business is read");
+  assert.ok(!scoped.includes("business-crumb"), "the late answer does not take it over");
+});

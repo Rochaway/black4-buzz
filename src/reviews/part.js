@@ -52,7 +52,10 @@ function reviewsPart(ctx, bridge) {
   const optional = (name) => { try { return ctx.reflect?.get?.(name) ?? undefined; } catch { return undefined; } };
   const pluginId = ctx.pluginOwner?.id ?? "ai.black4";
   const pageTarget = (params) => ({ version: 1, kind: "page", pluginId, pageId: REVIEWS_PAGE, ...(params && Object.keys(params).length ? { route: { version: 1, params } } : {}) });
-  const screens = reviewScreens(React, store, { use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile });
+  // Business names list_businesses gave, for a business with nothing waiting (the queue names only those with work).
+  const businessNames = new Map();
+  const screens = reviewScreens(React, store, { use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
+    businessName: (id) => businessNames.get(id) });
   const { ReviewItem, QueueList, QueueFilters, useStore, useConnection, NotConnected, decideTogether } = screens;
   const disposers = [];
   const own = (dispose) => { if (typeof dispose === "function") disposers.push(dispose); else if (dispose?.dispose) disposers.push(() => dispose.dispose()); };
@@ -244,13 +247,16 @@ function reviewsPart(ctx, bridge) {
   function ReviewPanel({ target }) {
     const locator = reviewLocator(target);
     const [entry, setEntry] = React.useState(locator?.kind === "review" ? locator : null);
-    const [filter, setFilter] = React.useState(locator?.kind === "queue" ? locator.businessId ?? null : null);
+    // The queue opens where Reviews is (the open community's business), unless the link names one.
+    const [filter, setFilter] = React.useState(locator?.kind === "queue" && locator.businessId ? locator.businessId : view.filter);
     React.useEffect(() => {
       const next = reviewLocator(target);
       setEntry(next?.kind === "review" ? next : null);
-      if (next?.kind === "queue") setFilter(next.businessId ?? null);
+      if (next?.kind === "queue") setFilter(next.businessId ?? view.filter);
     }, [target]);
-    useView();
+    const current = useView();
+    // Opening another community moves the panel's queue with it.
+    React.useEffect(() => { if (current.community) setFilter(current.community.filter); }, [current.community?.host]);
     const step = useStepping(entry, setEntry, filter);
     const { link, queue, error, retry } = useQueue();
     const work = useWorked(filter, link.status === "connected");
@@ -434,11 +440,22 @@ function reviewsPart(ctx, bridge) {
     const host = bridge.community?.host?.() ?? "";
     if (lastStatus !== "connected" || host === placed.host) return;
     const ticket = ++placing;
+    // What the person or a link chose while the answer was on its way wins over it.
+    const before = { filter: view.filter, entry: view.entry };
     let business = null;
-    try { business = reviewCommunityBusiness(await bridge.call("list_businesses", {}), host); } catch { return; }
+    if (host) {
+      let answer;
+      try { answer = await bridge.call("list_businesses", {}); } catch { return; }
+      if (answer?.isError) return; // tried again on the next change, as a thrown error is
+      for (const row of readAnswer(answer)?.data?.businesses ?? readAnswer(answer)?.businesses ?? []) {
+        if (typeof row?.businessId === "string" && typeof row.name === "string") businessNames.set(row.businessId, row.name);
+      }
+      business = reviewCommunityBusiness(answer, host);
+    }
     if (ticket !== placing || lastStatus !== "connected") return;
     placed = { host, filter: business?.id ?? null };
-    if (view.filter !== placed.filter) setView({ filter: placed.filter, entry: null });
+    if (view.filter !== before.filter || view.entry !== before.entry) return;
+    setView({ community: { host, filter: placed.filter }, ...(view.filter !== placed.filter ? { filter: placed.filter, entry: null } : {}) });
   };
   own(bridge.community?.subscribe?.(() => { void placeCommunity(); }));
 
