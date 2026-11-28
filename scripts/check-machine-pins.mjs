@@ -47,8 +47,24 @@ for (const [name, cli] of Object.entries(pins.clis ?? {})) {
     problems.push(`machine/setup.sh no longer installs ${name} at $${cli.versionVar} as a dependency of ${cli.dependencyOf}.`);
   }
 }
+// Every `<field>Var` anywhere in pins.json names the setup.sh variable that
+// carries that field (the Linux builds' hashes, Node's, the browser's).
+const walk = (node, label) => {
+  if (!node || typeof node !== "object") return;
+  for (const [key, value] of Object.entries(node)) {
+    if (key.endsWith("Var") && typeof value === "string") {
+      const field = key.slice(0, -3);
+      declared.add(value);
+      if (vars[value] !== node[field]) problems.push(`machine/setup.sh sets ${value}=${vars[value] ?? "(missing)"}, but machine/pins.json pins${label} ${field} ${node[field]}.`);
+    } else walk(value, `${label} ${key}`);
+  }
+};
+walk(pins, "");
+if (pins.browser?.playwright && !setup.includes(`"playwright": "$${pins.browser.playwright.versionVar}"`)) {
+  problems.push(`machine/setup.sh no longer installs playwright at $${pins.browser.playwright.versionVar} as a dependency of ${pins.browser.playwright.dependencyOf}.`);
+}
 for (const variable of Object.keys(vars)) {
-  if (/_ACP_/.test(variable) && !declared.has(variable)) problems.push(`machine/setup.sh has ${variable}, which machine/pins.json does not declare.`);
+  if (/_ACP_|SHA(256|512)|_VERSION$|_BUILD$|BUZZ_RELEASE/.test(variable) && !declared.has(variable)) problems.push(`machine/setup.sh has ${variable}, which machine/pins.json does not declare.`);
 }
 for (const [, release] of setup.matchAll(/Buzz (\d+\.\d+\.\d+)/g)) {
   if (release !== pins.harness.release) problems.push(`machine/setup.sh says the harness is Buzz ${release}, but machine/pins.json pins buzz-acp ${pins.harness.release}.`);
@@ -68,4 +84,4 @@ if (problems.length) {
   for (const problem of problems) console.error(`- ${problem}`);
   process.exit(1);
 }
-console.log(`Machine pins agree: buzz-acp ${pins.harness.release} with ${Object.entries(pins.adapters).map(([name, adapter]) => `${name.split("/")[1]} ${adapter.version} (SDK ${adapter.sdk})`).join(", ")}; ${Object.entries(pins.clis ?? {}).map(([name, cli]) => `${name.split("/").pop()} ${cli.version}`).join(", ")}.`);
+console.log(`Machine pins agree: node ${pins.node?.version}, buzz-acp ${pins.harness.release} with ${Object.entries(pins.adapters).map(([name, adapter]) => `${name.split("/")[1]} ${adapter.version} (SDK ${adapter.sdk})`).join(", ")}; ${Object.entries(pins.clis ?? {}).map(([name, cli]) => `${name.split("/").pop()} ${cli.version}`).join(", ")}; playwright ${pins.browser?.playwright?.version} on Linux.`);

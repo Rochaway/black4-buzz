@@ -106,19 +106,22 @@ HEALTHY_AFTER = 300          # up this long after a restart: the count starts ov
 KEEPS_STOPPING = 3           # restarts in a row before status says "keeps stopping"
 DISK_MIN_GB = 2              # doctor's floor for free disk
 PINNED = ("claude", "codex", "grok", "qwen", "antigravity")  # harnesses setup.sh installs at pins.json versions
+LINUX = sys.platform.startswith("linux")  # agents are kept up by systemd --user units here, by cron on a Mac
 
 
 def set_root(home, root=None):
     """Point every path at the runner's root: <home>/workforce, or `root`
     (BLACK4_WORKFORCE_ROOT) for a second runner beside it, e.g. a dev copy.
     Tests use a temporary home."""
-    global HOME, ROOT, AGENTS, BIN, RUN, VENDOR, BLACK4_MCP, CRON_MARK, PINS, STAFF_FILE, RUNNER_FILE
+    global HOME, ROOT, AGENTS, BIN, RUN, VENDOR, BLACK4_MCP, CRON_MARK, UNIT_NAME, PINS, STAFF_FILE, RUNNER_FILE
     HOME = Path(home)
     ROOT = (HOME / Path(root).expanduser()) if root else HOME / "workforce"
     # Each root has its own cron lines. The default root keeps the released
     # mark; another root's mark must not contain it (released runners drop
     # every line that does).
     CRON_MARK = "# black4-workforce" if ROOT == HOME / "workforce" else f"# black4-runner:{ROOT}"
+    # On Linux, likewise its own systemd --user service (see "persistence").
+    UNIT_NAME = "black4-workforce" if ROOT == HOME / "workforce" else "black4-runner-" + re.sub(r"[^A-Za-z0-9._-]", "-", ROOT.name)
     AGENTS, BIN = ROOT / "agents", ROOT / "bin"
     RUN, VENDOR = ROOT / "run", ROOT / "vendor"
     # buzz-acp names the MCP server after this file's stem, so the agent's
@@ -1582,14 +1585,14 @@ def doctor():
     connector = os.access(BLACK4_MCP, os.X_OK)
     if not connector: problems.append("The Black 4 connector (mcp/black4) is missing; run machine/deploy.sh again.")
     active = [d for d in agent_dirs() if read_settings(d).get("auth")]
-    lines = read_crontab()
-    cron = "present" if all(line in lines for line in cron_lines()) else ("missing" if active else "not needed")
-    if cron == "missing": problems.append("The cron lines that bring agents back after a reboot are missing; start any agent to restore them.")
+    cron, problem = persistence_state(bool(active))
+    if problem: problems.append(problem)
     free = shutil.disk_usage(ROOT if ROOT.exists() else HOME).free / 1e9
     if free < DISK_MIN_GB: problems.append(f"Only {free:.1f} GB of disk is free.")
     agents = [{"pubkey": d.name, "name": read_settings(d).get("name"), "running": bool(running(d)),
                "keepsStopping": keeps_stopping(d)} for d in active]
     return {**status, "healthy": not problems, "problems": problems, "connector": connector, "cron": cron,
+            "persistence": "systemd" if LINUX else "cron",
             "supervisor": bool(supervisor_pid()), "diskFreeGB": round(free, 1), "agents": agents}
 
 
@@ -1609,7 +1612,7 @@ def print_doctor():
                  + ("" if row.get("modelsChecked", True) else " (not checked yet)")) if "model" in row else ""
         print(f"  {row['label']}: {state}; {row['access']}{model}")
         if row.get("modelNote"): print(f"  {row['label']}: {row['modelNote']}")
-    print(f"  Black 4 connector: {'present' if r['connector'] else 'missing'}; cron: {r['cron']}; "
+    print(f"  Black 4 connector: {'present' if r['connector'] else 'missing'}; {r['persistence']}: {r['cron']}; "
           f"supervisor: {'running' if r['supervisor'] else 'not running'}; disk free: {r['diskFreeGB']} GB")
     for a in r["agents"]:
         print(f"  agent {a['pubkey'][:8]}: {'running' if a['running'] else 'stopped'}{', keeps stopping' if a['keepsStopping'] else ''}")
@@ -3176,6 +3179,13 @@ def apply_later(d):
 # to hold a LaunchAgent across a reboot. cron runs without one: an @reboot line
 # and an every-minute line both run `agentctl supervise`, which takes a lock and
 # then loops, restarting any activated agent that is not running.
+# On Linux (a cloud VM has systemd always and cron only sometimes) the same job
+# is a systemd --user service, ~/.config/systemd/user/<UNIT_NAME>.service:
+# Restart=always stands in for the every-minute line, WantedBy=default.target
+# for @reboot, and KillMode=process keeps the agents it started up when it is
+# stopped or restarted, as under cron. A user's manager runs at boot with
+# nobody logged in only once `loginctl enable-linger <user>` is set (setup.sh
+# does that with root, or prints the command); until then doctor says so.
 
 def runner_env():
     """The environment a second runner's own processes need to find their root."""
@@ -3198,6 +3208,56 @@ def read_crontab():
     return done.stdout if done.returncode == 0 else ""
 
 
+def systemd_unit():
+    """The user unit that keeps `agentctl supervise` running on Linux."""
+    env = "".join(f"Environment={k}={v}\n" for k, v in runner_env().items())
+    return (f"[Unit]\nDescription=Black 4 agents: agentctl supervise ({ROOT})\nAfter=network-online.target\nStartLimitIntervalSec=0\n\n"
+            f"[Service]\n{env}ExecStart={PYTHON} {BIN / 'agentctl'} supervise\nRestart=always\nRestartSec=5\nKillMode=process\n\n"
+            "[Install]\nWantedBy=default.target\n")
+
+
+def systemd_unit_path():
+    return HOME / ".config" / "systemd" / "user" / f"{UNIT_NAME}.service"
+
+
+def systemctl(*args):
+    """`systemctl --user <args>`: True when it did it, False when the user's
+    manager refused, None when no manager answers (no systemd, or none running
+    for this user: no login yet and no linger)."""
+    try: done = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired): return None
+    if done.returncode == 0: return True
+    if "connect to bus" in done.stderr or "not been booted" in done.stderr: return None
+    log_line("systemd", f"systemctl --user {' '.join(args)}: {done.stderr.strip()[-300:]}")
+    return False
+
+
+def systemd_written():
+    """Whether the unit file on disk is the one this agentctl would write."""
+    try: return systemd_unit_path().read_text() == systemd_unit()
+    except OSError: return False
+
+
+def persistence_state(active):
+    """doctor's word on what brings agents back after a reboot ("present",
+    "missing" or "not needed") and, when something must be done, one line
+    saying what."""
+    if not LINUX:
+        present = all(line in read_crontab() for line in cron_lines())
+        if present: return "present", None
+        if not active: return "not needed", None
+        return "missing", "The cron lines that bring agents back after a reboot are missing; start any agent to restore them."
+    enabled = systemctl("is-enabled", "--quiet", f"{UNIT_NAME}.service") if systemd_written() else False
+    if enabled: return "present", None
+    if not active: return "not needed", None
+    if enabled is None:
+        try: user = __import__("pwd").getpwuid(os.getuid()).pw_name
+        except (KeyError, OSError): user = os.environ.get("USER") or str(os.getuid())
+        return "missing", (f"systemd --user is not answering for {user}, so nothing brings agents back after a reboot; "
+                           f"as root run `loginctl enable-linger {user}`, log in again, then start any agent.")
+    return "missing", f"The systemd user unit that brings agents back after a reboot ({UNIT_NAME}.service) is missing or not enabled; start any agent to restore it."
+
+
 def write_crontab(text):
     if text.strip():
         subprocess.run(["/usr/bin/crontab", "-"], input=text, text=True, check=True, capture_output=True)
@@ -3213,18 +3273,38 @@ def merged_crontab(current, install):
 
 def ensure_persistence():
     if os.environ.get("AGENTCTL_NO_CRON"): return
+    if LINUX:
+        path, unit = systemd_unit_path(), f"{UNIT_NAME}.service"
+        changed = not systemd_written()
+        if changed:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(systemd_unit())
+            systemctl("daemon-reload")
+        if changed or systemctl("is-enabled", "--quiet", unit) is not True: systemctl("enable", "--now", unit)
+        return
     current = read_crontab()
     wanted = merged_crontab(current, True)
     if current != wanted: write_crontab(wanted)
 
 
 def drop_persistence():
-    """Remove the cron lines and the supervisor once no activated agent is left."""
+    """Remove the cron lines (or the systemd unit) and the supervisor once no
+    activated agent is left."""
     if any(read_settings(d).get("auth") for d in agent_dirs()): return
     if not os.environ.get("AGENTCTL_NO_CRON"):
-        current = read_crontab()
-        wanted = merged_crontab(current, False)
-        if current != wanted: write_crontab(wanted)
+        if LINUX:
+            unit = f"{UNIT_NAME}.service"
+            systemctl("disable", unit)
+            # Restart=always would bring an exited supervisor back: stop the
+            # unit (which ends this process when it is that supervisor; the
+            # agents are outside KillMode=process, and none is left anyway).
+            systemctl("stop", unit)
+            systemd_unit_path().unlink(missing_ok=True)
+            systemctl("daemon-reload")
+        else:
+            current = read_crontab()
+            wanted = merged_crontab(current, False)
+            if current != wanted: write_crontab(wanted)
     pid = read_json(RUN / "supervisor.json", {}).get("pid")
     if pid and pid != os.getpid():
         try: os.kill(pid, signal.SIGTERM)
@@ -3233,8 +3313,8 @@ def drop_persistence():
 
 def supervise(passes=None):
     """Keep activated agents running. Only one supervisor runs at a time; a second
-    one exits at once. Exits when agentctl itself is replaced, so cron picks up
-    the new version within a minute."""
+    one exits at once. Exits when agentctl itself is replaced, so cron (or
+    systemd on Linux) picks up the new version within a minute."""
     private_dir(RUN)
     lock = open(RUN / "supervisor.lock", "a")
     try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -3250,7 +3330,7 @@ def supervise(passes=None):
         if not any(read_settings(d).get("auth") for d in agent_dirs()):
             drop_persistence(); break
         if SELF.exists() and SELF.stat().st_mtime != born:
-            log_line("supervisor", "agentctl changed; exiting for cron to restart"); break
+            log_line("supervisor", "agentctl changed; exiting for cron or systemd to restart"); break
         if passes is None or n < passes: time.sleep(SUPERVISE_EVERY)
 
 
