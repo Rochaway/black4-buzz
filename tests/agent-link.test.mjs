@@ -382,6 +382,10 @@ test("a non-staff account never gets the hardware type, and a switch to one take
   await settle();
   assert.equal(hardwareType(member), undefined);
   assert.ok(member.tools.size > 0, "the MCP tools are there all the same");
+  // A customer's Settings card speaks of their agents in Buzz, never of staff's hardware or tool counts.
+  await until(() => /Agent access/.test(member.text()), { timeoutMs: 6000, what: "the agent access section" });
+  assert.match(member.text(), /Your agents in Buzz/);
+  assert.doesNotMatch(member.text(), /Black 4 hardware|Agent tools|\(customer\)/);
 
   const black4 = server();
   const ui = await harness(t, black4);
