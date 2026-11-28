@@ -1690,6 +1690,11 @@ export function apply(ctx) {
       return result;
     },
     queue: { subscribe: (listener) => { queueListeners.add(listener); return () => queueListeners.delete(listener); }, refresh: () => { clearTimeout(queueTimer); void pollQueue(); } },
+    // The community open in Buzz (its relay's host), and word when it changes.
+    community: {
+      host: () => { try { return communityHost(ctx.relay?.snapshot?.()?.origin); } catch { return ""; } },
+      subscribe: (listener) => (ctx.relay?.subscribe ? ctx.relay.subscribe(() => { try { listener(); } catch {} }) : () => {}),
+    },
     // Every status change: Reviews forgets the last connection's data when it ends.
     status: { subscribe: (listener) => { const each = () => listener(state.status); listeners.add(each); each(); return () => listeners.delete(each); } },
     SignInPrompt,
@@ -3867,6 +3872,24 @@ function reviewLink({ assetId, businessId, itemKey, version } = {}) {
 const reviewItemId = (businessId, assetId, key) => `${businessId}/${assetId}/${key}`;
 const reviewAssetKey = (businessId, assetId) => `${businessId}/${assetId}`;
 
+/** The host of a Buzz community, from a relay URL or Platform Control's
+ * `relay:wss://host/` community id; "" when it is not one. */
+function communityHost(value) {
+  try { return new URL(String(value ?? "").replace(/^relay:/, "")).host.toLowerCase(); } catch { return ""; }
+}
+
+/** The one business recorded for the Buzz community at `host`, from a
+ * `list_businesses` answer: { id, name }, or null when the community holds
+ * none or several (several businesses may share one community). */
+function reviewCommunityBusiness(result, host) {
+  if (!host) return null;
+  const value = readAnswer(result);
+  const rows = (value?.data ?? value)?.businesses;
+  if (!Array.isArray(rows)) return null;
+  const here = rows.filter((row) => typeof row?.businessId === "string" && row.status !== "retired" && communityHost(row.buzzCommunity?.communityId) === host);
+  return here.length === 1 ? { id: here[0].businessId, name: typeof here[0].name === "string" ? here[0].name : here[0].businessId } : null;
+}
+
 /** review_queue's answer as the plugin's own screens read it: its data, and
  * each review's capture (the desktop picture of the page its first listed item
  * opens on) from `_meta["ai.black4/review-card"].captures[assetId]`, which the
@@ -5033,7 +5056,7 @@ function reviewScreens(React, store, bridge) {
   /** The Customer and Goal menus over a queue, and the names of what they chose. */
   function queueMenus({ queue, filter, onFilter, goal = REVIEW_ALL_GOALS, goals, onGoal, attention = [] }) {
     const filterName = filter ? (reviewBusinessCounts(store.queue).find((business) => business.businessId === filter)?.businessName
-      ?? reviewGroups(queue).find((group) => group.businessId === filter)?.businessName ?? attention[0]?.businessName ?? "this business") : "";
+      ?? reviewGroups(queue).find((group) => group.businessId === filter)?.businessName ?? attention[0]?.businessName ?? bridge.businessName?.(filter) ?? "this business") : "";
     // The Goal filter, only when some review here serves a goal.
     const goalPicker = goals?.goals?.length && onGoal ? h(ui.Pill, { key: "goal", label: "Goal", value: goal, onChange: onGoal, title: "Work the decisions behind one goal first",
       options: [{ id: REVIEW_ALL_GOALS, label: "All goals" },
@@ -5174,7 +5197,10 @@ function reviewsPart(ctx, bridge) {
   const optional = (name) => { try { return ctx.reflect?.get?.(name) ?? undefined; } catch { return undefined; } };
   const pluginId = ctx.pluginOwner?.id ?? "ai.black4";
   const pageTarget = (params) => ({ version: 1, kind: "page", pluginId, pageId: REVIEWS_PAGE, ...(params && Object.keys(params).length ? { route: { version: 1, params } } : {}) });
-  const screens = reviewScreens(React, store, { use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile });
+  // Business names list_businesses gave, for a business with nothing waiting (the queue names only those with work).
+  const businessNames = new Map();
+  const screens = reviewScreens(React, store, { use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
+    businessName: (id) => businessNames.get(id) });
   const { ReviewItem, QueueList, QueueFilters, useStore, useConnection, NotConnected, decideTogether } = screens;
   const disposers = [];
   const own = (dispose) => { if (typeof dispose === "function") disposers.push(dispose); else if (dispose?.dispose) disposers.push(() => dispose.dispose()); };
@@ -5366,13 +5392,16 @@ function reviewsPart(ctx, bridge) {
   function ReviewPanel({ target }) {
     const locator = reviewLocator(target);
     const [entry, setEntry] = React.useState(locator?.kind === "review" ? locator : null);
-    const [filter, setFilter] = React.useState(locator?.kind === "queue" ? locator.businessId ?? null : null);
+    // The queue opens where Reviews is (the open community's business), unless the link names one.
+    const [filter, setFilter] = React.useState(locator?.kind === "queue" && locator.businessId ? locator.businessId : view.filter);
     React.useEffect(() => {
       const next = reviewLocator(target);
       setEntry(next?.kind === "review" ? next : null);
-      if (next?.kind === "queue") setFilter(next.businessId ?? null);
+      if (next?.kind === "queue") setFilter(next.businessId ?? view.filter);
     }, [target]);
-    useView();
+    const current = useView();
+    // Opening another community moves the panel's queue with it.
+    React.useEffect(() => { if (current.community) setFilter(current.community.filter); }, [current.community?.host]);
     const step = useStepping(entry, setEntry, filter);
     const { link, queue, error, retry } = useQueue();
     const work = useWorked(filter, link.status === "connected");
@@ -5543,15 +5572,48 @@ function reviewsPart(ctx, bridge) {
     blockedNotes = notifications?.register?.({ id: "decisions-blocked", label: "Black 4 approved work blocked" }) ?? null;
   } catch (error) { bridge.report?.(error); }
   own(bridge.queue.subscribe((queue) => { store.noteQueue(queue); notify(queue); }));
-  // Signed out, reconnecting or another account: nothing of the last one stays.
+  // ---- the open community: its one business is what Reviews shows first ------
+  // The plugin adapts to the community it is used in (Joey, 2026-11-27): in a
+  // community recorded for exactly one business, Reviews opens on that
+  // business; the Customer menu still shows the rest. Elsewhere (Black 4's own
+  // community, or one several businesses share) nothing is narrowed. Opening
+  // another community follows it; within one, the person's choice stays.
   let lastStatus = null;
+  let placed = { host: null, filter: null };
+  let placing = 0;
+  const placeCommunity = async () => {
+    const host = bridge.community?.host?.() ?? "";
+    if (lastStatus !== "connected" || host === placed.host) return;
+    const ticket = ++placing;
+    // What the person or a link chose while the answer was on its way wins over it.
+    const before = { filter: view.filter, entry: view.entry };
+    let business = null;
+    if (host) {
+      let answer;
+      try { answer = await bridge.call("list_businesses", {}); } catch { return; }
+      if (answer?.isError) return; // tried again on the next change, as a thrown error is
+      for (const row of readAnswer(answer)?.data?.businesses ?? readAnswer(answer)?.businesses ?? []) {
+        if (typeof row?.businessId === "string" && typeof row.name === "string") businessNames.set(row.businessId, row.name);
+      }
+      business = reviewCommunityBusiness(answer, host);
+    }
+    if (ticket !== placing || lastStatus !== "connected") return;
+    placed = { host, filter: business?.id ?? null };
+    if (view.filter !== before.filter || view.entry !== before.entry) return;
+    setView({ community: { host, filter: placed.filter }, ...(view.filter !== placed.filter ? { filter: placed.filter, entry: null } : {}) });
+  };
+  own(bridge.community?.subscribe?.(() => { void placeCommunity(); }));
+
+  // Signed out, reconnecting or another account: nothing of the last one stays.
   own(bridge.status?.subscribe?.((status) => {
     if (status !== "connected" && lastStatus === "connected") {
       store.reset();
       seen.started = false; seen.waiting.clear(); seen.blocked.clear();
       setView({ entry: null, filter: null });
+      placed = { host: null, filter: null };
     }
     lastStatus = status;
+    if (status === "connected") void placeCommunity();
   }));
 
   return {
@@ -5603,7 +5665,7 @@ function reviewsSlot(ctx, bridge) {
   };
 }
 // ---- end reviews ----
-export { reviewScreens, reviewReplaces, reviewByline, reviewQueueOf, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS };
+export { reviewScreens, reviewReplaces, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS };
 
 /** buzz-acp's own conversation levers, by the names the machine lists them
  * under (`controls` in its models reply: the bounds or values of each, and

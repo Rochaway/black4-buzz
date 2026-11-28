@@ -52,7 +52,10 @@ function reviewsPart(ctx, bridge) {
   const optional = (name) => { try { return ctx.reflect?.get?.(name) ?? undefined; } catch { return undefined; } };
   const pluginId = ctx.pluginOwner?.id ?? "ai.black4";
   const pageTarget = (params) => ({ version: 1, kind: "page", pluginId, pageId: REVIEWS_PAGE, ...(params && Object.keys(params).length ? { route: { version: 1, params } } : {}) });
-  const screens = reviewScreens(React, store, { use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile });
+  // Business names list_businesses gave, for a business with nothing waiting (the queue names only those with work).
+  const businessNames = new Map();
+  const screens = reviewScreens(React, store, { use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
+    businessName: (id) => businessNames.get(id) });
   const { ReviewItem, QueueList, QueueFilters, useStore, useConnection, NotConnected, decideTogether } = screens;
   const disposers = [];
   const own = (dispose) => { if (typeof dispose === "function") disposers.push(dispose); else if (dispose?.dispose) disposers.push(() => dispose.dispose()); };
@@ -244,13 +247,16 @@ function reviewsPart(ctx, bridge) {
   function ReviewPanel({ target }) {
     const locator = reviewLocator(target);
     const [entry, setEntry] = React.useState(locator?.kind === "review" ? locator : null);
-    const [filter, setFilter] = React.useState(locator?.kind === "queue" ? locator.businessId ?? null : null);
+    // The queue opens where Reviews is (the open community's business), unless the link names one.
+    const [filter, setFilter] = React.useState(locator?.kind === "queue" && locator.businessId ? locator.businessId : view.filter);
     React.useEffect(() => {
       const next = reviewLocator(target);
       setEntry(next?.kind === "review" ? next : null);
-      if (next?.kind === "queue") setFilter(next.businessId ?? null);
+      if (next?.kind === "queue") setFilter(next.businessId ?? view.filter);
     }, [target]);
-    useView();
+    const current = useView();
+    // Opening another community moves the panel's queue with it.
+    React.useEffect(() => { if (current.community) setFilter(current.community.filter); }, [current.community?.host]);
     const step = useStepping(entry, setEntry, filter);
     const { link, queue, error, retry } = useQueue();
     const work = useWorked(filter, link.status === "connected");
@@ -421,15 +427,48 @@ function reviewsPart(ctx, bridge) {
     blockedNotes = notifications?.register?.({ id: "decisions-blocked", label: "Black 4 approved work blocked" }) ?? null;
   } catch (error) { bridge.report?.(error); }
   own(bridge.queue.subscribe((queue) => { store.noteQueue(queue); notify(queue); }));
-  // Signed out, reconnecting or another account: nothing of the last one stays.
+  // ---- the open community: its one business is what Reviews shows first ------
+  // The plugin adapts to the community it is used in (Joey, 2026-11-27): in a
+  // community recorded for exactly one business, Reviews opens on that
+  // business; the Customer menu still shows the rest. Elsewhere (Black 4's own
+  // community, or one several businesses share) nothing is narrowed. Opening
+  // another community follows it; within one, the person's choice stays.
   let lastStatus = null;
+  let placed = { host: null, filter: null };
+  let placing = 0;
+  const placeCommunity = async () => {
+    const host = bridge.community?.host?.() ?? "";
+    if (lastStatus !== "connected" || host === placed.host) return;
+    const ticket = ++placing;
+    // What the person or a link chose while the answer was on its way wins over it.
+    const before = { filter: view.filter, entry: view.entry };
+    let business = null;
+    if (host) {
+      let answer;
+      try { answer = await bridge.call("list_businesses", {}); } catch { return; }
+      if (answer?.isError) return; // tried again on the next change, as a thrown error is
+      for (const row of readAnswer(answer)?.data?.businesses ?? readAnswer(answer)?.businesses ?? []) {
+        if (typeof row?.businessId === "string" && typeof row.name === "string") businessNames.set(row.businessId, row.name);
+      }
+      business = reviewCommunityBusiness(answer, host);
+    }
+    if (ticket !== placing || lastStatus !== "connected") return;
+    placed = { host, filter: business?.id ?? null };
+    if (view.filter !== before.filter || view.entry !== before.entry) return;
+    setView({ community: { host, filter: placed.filter }, ...(view.filter !== placed.filter ? { filter: placed.filter, entry: null } : {}) });
+  };
+  own(bridge.community?.subscribe?.(() => { void placeCommunity(); }));
+
+  // Signed out, reconnecting or another account: nothing of the last one stays.
   own(bridge.status?.subscribe?.((status) => {
     if (status !== "connected" && lastStatus === "connected") {
       store.reset();
       seen.started = false; seen.waiting.clear(); seen.blocked.clear();
       setView({ entry: null, filter: null });
+      placed = { host: null, filter: null };
     }
     lastStatus = status;
+    if (status === "connected") void placeCommunity();
   }));
 
   return {
