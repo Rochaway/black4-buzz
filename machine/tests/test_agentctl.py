@@ -402,6 +402,10 @@ class Base(unittest.TestCase):
         self.a.spawn_models_refresh = lambda harness="claude": None
         self.crontab = ""  # never the test computer's own crontab
         self.a.read_crontab = lambda: self.crontab
+        # The Mac's persistence (cron) wherever the tests run; LinuxPersistence
+        # and the Linux doctor test turn the systemd path on themselves.
+        self.a.LINUX = False
+        self.a.systemctl = lambda *args: self.fail(f"systemctl --user {' '.join(args)} on the cron path")
 
     def tearDown(self):
         for d in self.a.agent_dirs():
@@ -2571,6 +2575,35 @@ class Health(DeviceBase):
         self.a.DISK_MIN_GB = 10 ** 9
         self.assertTrue(self.req(op="doctor")["problems"][-1].endswith("GB of disk is free."))
 
+    def test_machine_wide_problems_on_linux(self):
+        """The same doctor on Linux: the systemd unit instead of the cron lines,
+        and linger, without which the unit runs only while someone is logged in."""
+        self.a.LINUX = True
+        answer = {"value": True}
+        self.a.systemctl = lambda *args: answer["value"]
+        self.a.linger_on = lambda: True
+        self.make_agent()  # activated, and no unit written
+        r = self.req(op="doctor")
+        self.assertEqual((r["persistence"], r["cron"]), ("systemd", "missing"))
+        self.assertEqual(r["problems"], ["The systemd user unit that brings agents back after a reboot (black4-workforce.service) is missing or not enabled; start any agent to restore it."])
+        path = self.a.systemd_unit_path()
+        path.parent.mkdir(parents=True)
+        path.write_text(self.a.systemd_unit())  # what starting the agent does
+        r = self.req(op="doctor")
+        self.assertEqual((r["cron"], r["healthy"], r["problems"]), ("present", True, []))
+        self.a.linger_on = lambda: False  # an SSH session's systemd answers, and dies with the session
+        r = self.req(op="doctor")
+        self.assertEqual((r["cron"], r["healthy"]), ("present", False))
+        self.assertEqual(len(r["problems"]), 1)
+        self.assertIn("linger is off", r["problems"][0])
+        self.assertIn("loginctl enable-linger", r["problems"][0])
+        self.a.linger_on = lambda: None  # no logind to ask: not held against the install
+        self.assertEqual(self.req(op="doctor")["problems"], [])
+        answer["value"] = None  # no user manager answers at all
+        r = self.req(op="doctor")
+        self.assertEqual(r["cron"], "missing")
+        self.assertIn("systemd --user is not answering", r["problems"][0])
+
     def test_agentctl_doctor_prints_and_exits_nonzero_when_unhealthy(self):
         import io, contextlib
         out = io.StringIO()
@@ -2725,6 +2758,8 @@ class LinuxPersistence(unittest.TestCase):
             self.calls.append(args)
             return self.answer
         self.a.systemctl = systemctl
+        self.real_linger_on = self.a.linger_on
+        self.a.linger_on = lambda: True  # linger is on unless a test says otherwise
         self.a.read_crontab = lambda: self.fail("cron is not touched on Linux")
         self.unit = "black4-workforce.service"
 
@@ -2787,6 +2822,52 @@ class LinuxPersistence(unittest.TestCase):
         self.assertIn("loginctl enable-linger", problem, "a VM with nobody logged in needs linger for the unit to run at boot")
         self.answer = False  # the manager answers, and the unit is not enabled
         self.assertEqual(self.a.persistence_state(True)[0], "missing")
+
+    def test_an_enabled_unit_without_linger_is_a_problem(self):
+        self.a.ensure_persistence()
+        self.a.linger_on = lambda: False
+        state, problem = self.a.persistence_state(True)
+        self.assertEqual(state, "present", "the unit is there; what is missing is linger")
+        self.assertIn("linger is off", problem)
+        self.assertIn(f"loginctl enable-linger {self.a.current_user()}", problem)
+        self.a.linger_on = lambda: None
+        self.assertEqual(self.a.persistence_state(True), ("present", None), "no logind to ask: nothing to report")
+
+    def test_linger_is_read_from_logind(self):
+        self.a.linger_on = self.real_linger_on
+        linger = self.home / "linger"
+        self.a.LINGER_DIR = linger
+        fake = self.home / "loginctl"
+        write_exe(fake, "#!/bin/sh\n[ \"$2\" = \"$(cat " + str(self.home / "linger-user") + ")\" ] && echo \"$(cat " + str(self.home / "linger-answer") + ")\"\n")
+        self.a.LOGINCTL = str(fake)
+        (self.home / "linger-user").write_text(self.a.current_user())
+        # No logind record folder yet (no user has linger): loginctl is asked.
+        (self.home / "linger-answer").write_text("no")
+        self.assertIs(self.a.linger_on(), False)
+        (self.home / "linger-answer").write_text("yes")
+        self.assertIs(self.a.linger_on(), True)
+        write_exe(fake, "#!/bin/sh\nexit 1\n")  # no logind at all
+        self.assertIsNone(self.a.linger_on())
+        # The record folder exists: it is the answer, and loginctl is not run.
+        linger.mkdir()
+        self.assertIs(self.a.linger_on(), False)
+        (linger / self.a.current_user()).write_text("")
+        self.assertIs(self.a.linger_on(), True)
+
+    def test_systemctl_finds_the_bus_without_a_login_environment(self):
+        """The door starts agentctl with a bare environment; systemctl --user
+        then needs XDG_RUNTIME_DIR, which is /run/user/<uid> when it exists."""
+        saved = os.environ.pop("XDG_RUNTIME_DIR", None)
+        try:
+            run = self.home / "run-user"
+            self.assertNotIn("XDG_RUNTIME_DIR", self.a.systemctl_env(str(run)), "no runtime folder: nothing to point at")
+            (run / str(os.getuid())).mkdir(parents=True)
+            self.assertEqual(self.a.systemctl_env(str(run))["XDG_RUNTIME_DIR"], f"{run}/{os.getuid()}")
+            os.environ["XDG_RUNTIME_DIR"] = "/run/user/elsewhere"
+            self.assertEqual(self.a.systemctl_env(str(run))["XDG_RUNTIME_DIR"], "/run/user/elsewhere", "a set one is kept")
+        finally:
+            if saved is None: os.environ.pop("XDG_RUNTIME_DIR", None)
+            else: os.environ["XDG_RUNTIME_DIR"] = saved
 
     def test_a_mac_keeps_its_cron_lines(self):
         self.a.LINUX = False

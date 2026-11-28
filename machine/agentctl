@@ -107,6 +107,8 @@ KEEPS_STOPPING = 3           # restarts in a row before status says "keeps stopp
 DISK_MIN_GB = 2              # doctor's floor for free disk
 PINNED = ("claude", "codex", "grok", "qwen", "antigravity")  # harnesses setup.sh installs at pins.json versions
 LINUX = sys.platform.startswith("linux")  # agents are kept up by systemd --user units here, by cron on a Mac
+LINGER_DIR = Path("/var/lib/systemd/linger")  # logind's record of the users whose systemd runs at boot
+LOGINCTL = shutil.which("loginctl") or "loginctl"
 
 
 def set_root(home, root=None):
@@ -3220,16 +3222,51 @@ def systemd_unit_path():
     return HOME / ".config" / "systemd" / "user" / f"{UNIT_NAME}.service"
 
 
+def current_user():
+    try: return __import__("pwd").getpwuid(os.getuid()).pw_name
+    except (KeyError, OSError): return os.environ.get("USER") or str(os.getuid())
+
+
+def systemctl_env(run_dir="/run/user"):
+    """The environment for systemctl --user: this one, plus XDG_RUNTIME_DIR
+    when it is unset and the user's runtime folder is there (the door starts
+    agentctl with a bare environment; systemctl finds the user's bus at
+    $XDG_RUNTIME_DIR/bus)."""
+    env = dict(os.environ)
+    mine = f"{run_dir}/{os.getuid()}"
+    if not env.get("XDG_RUNTIME_DIR") and os.path.isdir(mine): env["XDG_RUNTIME_DIR"] = mine
+    return env
+
+
 def systemctl(*args):
     """`systemctl --user <args>`: True when it did it, False when the user's
     manager refused, None when no manager answers (no systemd, or none running
     for this user: no login yet and no linger)."""
-    try: done = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=60)
+    try: done = subprocess.run(["systemctl", "--user", *args], env=systemctl_env(), capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired): return None
     if done.returncode == 0: return True
     if "connect to bus" in done.stderr or "not been booted" in done.stderr: return None
     log_line("systemd", f"systemctl --user {' '.join(args)}: {done.stderr.strip()[-300:]}")
     return False
+
+
+def linger_on():
+    """Whether logind starts this user's systemd at boot with nobody logged in
+    (`loginctl enable-linger`): True, False, or None when there is no logind to
+    ask. Without it `systemctl --user` answers during an SSH session (PAM starts
+    the manager) and the unit looks enabled, but nothing runs after a reboot."""
+    user = current_user()
+    if LINGER_DIR.is_dir(): return (LINGER_DIR / user).exists()
+    try: done = subprocess.run([LOGINCTL, "show-user", user, "-p", "Linger", "--value"], env=systemctl_env(), capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired): return None
+    if done.returncode != 0: return None
+    return done.stdout.strip() == "yes"
+
+
+def linger_problem():
+    user = current_user()
+    return (f"systemd --user runs for {user} only while someone is logged in (linger is off), so nothing brings agents back "
+            f"after a reboot; as root run `loginctl enable-linger {user}`.")
 
 
 def systemd_written():
@@ -3248,11 +3285,10 @@ def persistence_state(active):
         if not active: return "not needed", None
         return "missing", "The cron lines that bring agents back after a reboot are missing; start any agent to restore them."
     enabled = systemctl("is-enabled", "--quiet", f"{UNIT_NAME}.service") if systemd_written() else False
-    if enabled: return "present", None
+    if enabled: return "present", (linger_problem() if linger_on() is False else None)
     if not active: return "not needed", None
     if enabled is None:
-        try: user = __import__("pwd").getpwuid(os.getuid()).pw_name
-        except (KeyError, OSError): user = os.environ.get("USER") or str(os.getuid())
+        user = current_user()
         return "missing", (f"systemd --user is not answering for {user}, so nothing brings agents back after a reboot; "
                            f"as root run `loginctl enable-linger {user}`, log in again, then start any agent.")
     return "missing", f"The systemd user unit that brings agents back after a reboot ({UNIT_NAME}.service) is missing or not enabled; start any agent to restore it."

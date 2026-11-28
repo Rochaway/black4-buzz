@@ -349,6 +349,23 @@ test("agentctl answers even when a child it leaves running holds its stdout", as
   await assert.rejects(agentctlRunner({ python, agentctl: hung, env: { PATH: process.env.PATH }, timeout: 1 })("a@black4.ai", LIST), /took over 1 s/);
 });
 
+test("agentctl gets XDG_RUNTIME_DIR from the door when the door has it, and nothing else of its environment", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "door-env-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const script = path.join(dir, "agentctl");
+  fs.writeFileSync(script, "import json, os\nprint(json.dumps({'ok': True, 'env': {k: v for k, v in os.environ.items() if k in ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'DOOR_TEST_SECRET')}}))\n");
+  const python = fs.existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
+  const run = agentctlRunner({ python, agentctl: script, env: { PATH: process.env.PATH }, timeout: 10 });
+  const saved = { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS };
+  t.after(() => { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } delete process.env.DOOR_TEST_SECRET; });
+  process.env.XDG_RUNTIME_DIR = "/run/user/4242";
+  process.env.DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/4242/bus";
+  process.env.DOOR_TEST_SECRET = "not for agentctl";
+  assert.deepEqual(JSON.parse(await run("annabelle@black4.ai", LIST)).env, { XDG_RUNTIME_DIR: "/run/user/4242" }, "the runtime folder goes through; the rest of the door's environment does not");
+  delete process.env.XDG_RUNTIME_DIR;
+  assert.deepEqual(JSON.parse(await run("annabelle@black4.ai", LIST)).env, {}, "unset: not invented here (agentctl falls back to /run/user/<uid> itself)");
+});
+
 test("a busy machine answers 503 without spending the pass", async (t) => {
   let release;
   const gate = new Promise((resolve) => { release = resolve; });

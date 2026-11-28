@@ -36,5 +36,9 @@ print("written:", a.systemd_unit_path(), a.systemd_unit_path().exists())
 print("systemctl --user answers:", a.systemctl("is-enabled", "--quiet", "black4-workforce.service"), "(None: no user manager in this container)")
 print("doctor would say, with an agent activated:", a.persistence_state(True))
 PY
-echo "=== done (setup.sh exit $rc)"
-exit $rc
+echo "=== the agentctl test suite, on Linux"
+suite=0
+(cd /tmp && /usr/bin/python3 -B -m unittest discover -s /src/machine/tests) >"$R/run/test-suite.log" 2>&1 || suite=$?
+tail -4 "$R/run/test-suite.log"
+echo "=== done (setup.sh exit $rc, test suite exit $suite)"
+[ "$rc" = 0 ] && [ "$suite" = 0 ]

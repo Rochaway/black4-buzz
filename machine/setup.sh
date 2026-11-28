@@ -363,6 +363,21 @@ if [ "${RUNNER_PROFILE:-}" = platform ]; then
   mv "$ROOT/runner.json.tmp" "$ROOT/runner.json"
 fi
 
+if [ "$OS" = linux ]; then
+  # Agents (and the door below) are kept up by systemd --user units, which run
+  # at boot only for a user with linger on; without it the user's systemd
+  # stops with the last login. Root can set it here; otherwise the command is
+  # printed, and doctor names it as the problem until it is done.
+  if [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)" != yes ]; then
+    if [ "$(id -u)" = 0 ] || /usr/bin/sudo -n true 2>/dev/null; then
+      /usr/bin/sudo -n loginctl enable-linger "$(id -un)" 2>/dev/null || loginctl enable-linger "$(id -un)" 2>/dev/null ||
+        echo "could not set linger for $(id -un) (no systemd logind here?); without it agents start only after a login"
+    else
+      echo "So agents start at boot with nobody logged in, run once as root:  loginctl enable-linger $(id -un)"
+    fi
+  fi
+fi
+
 # The hardware door (machine/door.mjs): agentctl over HTTPS for a Platform
 # Control pass, on 127.0.0.1 (8410 for ~/workforce, 8411 for a dev root) behind
 # Tailscale Funnel. It must run with no agent activated (the first provision
@@ -375,6 +390,7 @@ if [ -f "$SRC/machine/door.mjs" ] && [ "${RUNNER_PROFILE:-}" != platform ]; then
   mv "$BIN/door.mjs.tmp" "$BIN/door.mjs"
   if [ "$ROOT" = "$HOME/workforce" ]; then DOOR_MARK="# black4-door"; DOOR_PORT=8410; DOOR_UNIT=black4-door; else DOOR_MARK="# black4-door:$ROOT"; DOOR_PORT=8411; DOOR_UNIT="black4-door-$(basename "$ROOT")"; fi
   DOOR_CMD="$BIN/node $BIN/door.mjs >/dev/null 2>&1"
+  DOOR_BY_SYSTEMD=  # set when the user's systemd (re)started the door below
   if [ "$OS" = darwin ]; then
     current=$(/usr/bin/crontab -l 2>/dev/null || true)
     wanted=$( {
@@ -404,18 +420,24 @@ RestartSec=5
 WantedBy=default.target
 UNIT
     mv "$UNIT_DIR/$DOOR_UNIT.service.tmp" "$UNIT_DIR/$DOOR_UNIT.service"
-    if systemctl --user daemon-reload >/dev/null 2>&1 && systemctl --user enable "$DOOR_UNIT.service" >/dev/null 2>&1; then
-      systemctl --user start "$DOOR_UNIT.service" >/dev/null 2>&1 || true
+    # restart, not start: a door running the previous file is replaced by one
+    # running the new one, with no second copy started by hand below.
+    if systemctl --user daemon-reload >/dev/null 2>&1 && systemctl --user enable "$DOOR_UNIT.service" >/dev/null 2>&1 &&
+       systemctl --user restart "$DOOR_UNIT.service" >/dev/null 2>&1; then
+      DOOR_BY_SYSTEMD=1
+      sleep 2
     else
       echo "door: systemd --user is not answering for $(id -un), so $DOOR_UNIT.service is written but not enabled; once it answers (after enable-linger and a new login) run setup again"
     fi
   fi
-  # Start it now rather than at the next minute. A door running the previous
-  # file exits within 5 s of the copy above; the second try takes the port.
-  "$BIN/node" "$BIN/door.mjs" </dev/null >/dev/null 2>&1 &
-  sleep 6
-  "$BIN/node" "$BIN/door.mjs" </dev/null >/dev/null 2>&1 &
-  sleep 1
+  if [ -z "$DOOR_BY_SYSTEMD" ]; then
+    # Start it now rather than at the next minute. A door running the previous
+    # file exits within 5 s of the copy above; the second try takes the port.
+    "$BIN/node" "$BIN/door.mjs" </dev/null >/dev/null 2>&1 &
+    sleep 6
+    "$BIN/node" "$BIN/door.mjs" </dev/null >/dev/null 2>&1 &
+    sleep 1
+  fi
   if [ -f "$ROOT/door.json" ]; then echo "door installed (door.json sets its port and keys)"
   elif health=$(/usr/bin/curl -fsS --max-time 3 "http://127.0.0.1:$DOOR_PORT/health" 2>/dev/null); then echo "door up on 127.0.0.1:$DOOR_PORT: $health"
   else echo "door installed; not answering on 127.0.0.1:$DOOR_PORT yet (see $ROOT/run/door.log)"
@@ -423,17 +445,6 @@ UNIT
 fi
 
 if [ "$OS" = linux ]; then
-  # Agents are kept up by systemd --user units (agentctl, "persistence"),
-  # which run at boot only for a user with linger on. Root can set it here;
-  # otherwise the command is printed.
-  if [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)" != yes ]; then
-    if [ "$(id -u)" = 0 ] || /usr/bin/sudo -n true 2>/dev/null; then
-      /usr/bin/sudo -n loginctl enable-linger "$(id -un)" 2>/dev/null || loginctl enable-linger "$(id -un)" 2>/dev/null ||
-        echo "could not set linger for $(id -un) (no systemd logind here?); without it agents start only after a login"
-    else
-      echo "So agents start at boot with nobody logged in, run once as root:  loginctl enable-linger $(id -un)"
-    fi
-  fi
   echo "node $("$BIN/node" --version), buzz-acp $BUZZ_RELEASE, $want, grok $GROK_VERSION, $want_qwen, antigravity $ANTIGRAVITY_VERSION, playwright $PLAYWRIGHT_VERSION"
 else
   echo "node $("$BIN/node" --version), $want, grok $GROK_VERSION, $want_qwen, antigravity $ANTIGRAVITY_VERSION"
