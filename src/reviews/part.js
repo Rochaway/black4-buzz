@@ -256,7 +256,13 @@ function reviewsPart(ctx, bridge) {
     }, [target]);
     const current = useView();
     // Opening another community moves the panel's queue with it.
-    React.useEffect(() => { if (current.community) setFilter(current.community.filter); }, [current.community?.host]);
+    // Only a community the panel saw change: on mount, the link's business or the page's choice stands.
+    const seenHost = React.useRef(current.community?.host);
+    React.useEffect(() => {
+      if (!current.community || current.community.host === seenHost.current) return;
+      seenHost.current = current.community.host;
+      setFilter(current.community.filter);
+    }, [current.community?.host]);
     const step = useStepping(entry, setEntry, filter);
     const { link, queue, error, retry } = useQueue();
     const work = useWorked(filter, link.status === "connected");
@@ -464,8 +470,9 @@ function reviewsPart(ctx, bridge) {
     if (status !== "connected" && lastStatus === "connected") {
       store.reset();
       seen.started = false; seen.waiting.clear(); seen.blocked.clear();
-      setView({ entry: null, filter: null });
+      setView({ entry: null, filter: null, community: null });
       placed = { host: null, filter: null };
+      businessNames.clear();
     }
     lastStatus = status;
     if (status === "connected") void placeCommunity();
