@@ -29,7 +29,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
 import { realpathSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { schnorr } from "@noble/curves/secp256k1.js";
 
 export { schnorr };
@@ -498,7 +498,14 @@ function main() {
 }
 
 function invokedDirectly() {
-  try { return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href; } catch { return false; }
+  try {
+    if (!process.argv[1]) return false;
+    const self = realpathSync(fileURLToPath(import.meta.url));
+    const entry = realpathSync(process.argv[1]);
+    return process.platform === "win32"
+      ? self.toLowerCase() === entry.toLowerCase()
+      : self === entry;
+  } catch { return false; }
 }
 
 if (invokedDirectly()) main();

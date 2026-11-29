@@ -6,14 +6,16 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 const DIR = new URL("../bridge/black4-agent-mcp/", import.meta.url);
 if (!existsSync(new URL("node_modules/@noble/curves/package.json", DIR))) {
   throw new Error("The connector's dependency is missing: run  npm ci --prefix bridge/black4-agent-mcp");
 }
-const CONNECTOR = new URL("black4-agent-mcp.mjs", DIR).pathname;
-const { schnorr, decodeNsec, secretKey, parseAuthTag, signRequest, signedUrl, eventId, STATUS_TOOL, agentLabel, createConnector } = await import(CONNECTOR);
-const { startFakeMcp, verifyRequest, authTagOwner } = await import(new URL("test/fake-black4-mcp.mjs", DIR).pathname);
+const CONNECTOR_URL = new URL("black4-agent-mcp.mjs", DIR);
+const CONNECTOR = fileURLToPath(CONNECTOR_URL);
+const { schnorr, decodeNsec, secretKey, parseAuthTag, signRequest, signedUrl, eventId, STATUS_TOOL, agentLabel, createConnector } = await import(CONNECTOR_URL.href);
+const { startFakeMcp, verifyRequest, authTagOwner } = await import(new URL("test/fake-black4-mcp.mjs", DIR).href);
 
 const hex = (b) => Buffer.from(b).toString("hex");
 const sha256 = (s) => createHash("sha256").update(s).digest();
