@@ -680,6 +680,13 @@ those in the app.
 Customer names never go in this repository: tests use fictional businesses and
 people.
 
+## Contributing and license
+
+Pull requests from users, teams, and their coding agents are welcome — see
+[CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for the local
+build, test, and Buzz reload workflow. Licensed under the
+[Apache License 2.0](LICENSE).
+
 ## Where the rest lives
 
 - The Black 4 MCP, Reviews and every rule: `joeyblack4/black4-retail-edge`.

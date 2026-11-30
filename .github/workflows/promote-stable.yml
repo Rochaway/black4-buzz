@@ -1,0 +1,96 @@
+# Promote a tested commit on `main` to `stable`, which is the branch installed
+# Buzz plugins check for updates (`ref=stable`). Runs the full check suite first
+# and only allows fast-forward promotions from `main`.
+name: promote-stable
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit SHA or ref on main to promote (default: main)"
+        required: true
+        default: "main"
+      create_release:
+        description: "Create a GitHub Release with auto-generated notes"
+        type: boolean
+        required: true
+        default: true
+permissions:
+  contents: write
+concurrency:
+  group: promote-stable
+  cancel-in-progress: false
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve and validate target commit on main
+        id: resolve
+        env:
+          TARGET_REF: ${{ inputs.ref }}
+        run: |
+          git fetch origin main stable
+          target_sha=$(git rev-parse --verify "${TARGET_REF}^{commit}" 2>/dev/null || git rev-parse --verify "origin/${TARGET_REF}^{commit}")
+          main_sha=$(git rev-parse origin/main)
+          stable_sha=$(git rev-parse origin/stable)
+
+          if ! git merge-base --is-ancestor "$target_sha" "$main_sha"; then
+            echo "::error::Target $target_sha is not on origin/main. Merge to main first."
+            exit 1
+          fi
+
+          if ! git merge-base --is-ancestor "$stable_sha" "$target_sha"; then
+            echo "::error::Target $target_sha is not a fast-forward from origin/stable ($stable_sha)."
+            exit 1
+          fi
+
+          if [ "$target_sha" = "$stable_sha" ]; then
+            echo "origin/stable is already at $target_sha; nothing to promote."
+            echo "noop=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "noop=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "target_sha=$target_sha" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${target_sha:0:7}" >> "$GITHUB_OUTPUT"
+          echo "previous_sha=$stable_sha" >> "$GITHUB_OUTPUT"
+          git checkout --detach "$target_sha"
+      - uses: actions/setup-node@v4
+        if: steps.resolve.outputs.noop != 'true'
+        with:
+          node-version: 22
+      - name: Run full check suite on target commit
+        if: steps.resolve.outputs.noop != 'true'
+        run: |
+          npm run setup
+          npm run check
+          npm run test:subscriptions
+      - name: Fast-forward stable branch
+        if: steps.resolve.outputs.noop != 'true'
+        env:
+          TARGET_SHA: ${{ steps.resolve.outputs.target_sha }}
+          PREVIOUS_SHA: ${{ steps.resolve.outputs.previous_sha }}
+        run: |
+          git push origin "${TARGET_SHA}:refs/heads/stable"
+          {
+            echo "### Promoted \`stable\`"
+            echo ""
+            echo "- **Previous:** \`${PREVIOUS_SHA:0:7}\`"
+            echo "- **Now:** \`${TARGET_SHA:0:7}\`"
+            echo ""
+            echo "Installed Buzz plugins on \`ref=stable\` will offer **Update and reload** on their next check."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Create GitHub Release
+        if: steps.resolve.outputs.noop != 'true' && inputs.create_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ steps.resolve.outputs.target_sha }}
+          SHORT_SHA: ${{ steps.resolve.outputs.short_sha }}
+        run: |
+          tag="stable-$(date -u +%Y-%m-%d)-${SHORT_SHA}"
+          gh release create "$tag" \
+            --target "$TARGET_SHA" \
+            --title "Stable ${tag#stable-}" \
+            --generate-notes
