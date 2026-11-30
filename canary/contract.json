@@ -350,6 +350,136 @@
         "host.mcp",
         "host.files"
       ]
+    },
+    "black4.roadmap": {
+      "title": "Roadmap",
+      "dir": "plugins/roadmap",
+      "inject": [
+        "react",
+        "relay",
+        "pages",
+        "panels",
+        "conversation",
+        "navigation",
+        "agents"
+      ],
+      "aliases": {},
+      "manifest": [
+        "id",
+        "name",
+        "apiVersion",
+        "description",
+        "discovery.category",
+        "discovery.tags",
+        "updates.defaultEnabled"
+      ],
+      "uses": [
+        "effect",
+        "react",
+        "reflect.get",
+        "relay.snapshot",
+        "relay.subscribe",
+        "relay.snapshot=>.status",
+        "relay.snapshot=>.scope",
+        "relay.snapshot=>.viewer",
+        "relay.snapshot=>.origin",
+        "relay.snapshot=>.session.scope",
+        "relay.snapshot=>.session.channels.list",
+        "relay.snapshot=>.session.channels.list=>.channels",
+        "relay.snapshot=>.session.channels.get",
+        "relay.snapshot=>.session.channels.subscribeList",
+        "relay.snapshot=>.session.canvas.available",
+        "relay.snapshot=>.session.canvas.read",
+        "relay.snapshot=>.session.canvas.save",
+        "relay.snapshot=>.session.canvas.save(3).preserveApproval",
+        "relay.snapshot=>.session.readRemote",
+        "relay.snapshot=>.session.subscribeLive(0)(0).events",
+        "relay.snapshot=>.session.channelWrites.delivered",
+        "relay.snapshot=>.session.outbox.observeSend",
+        "relay.snapshot=>.session.outbox.sendHeld",
+        "relay.snapshot=>.session.outbox.supports",
+        "relay.snapshot=>.session.outbox.recovery",
+        "relay.snapshot=>.session.outbox.snapshot",
+        "relay.snapshot=>.session.outbox.retry",
+        "relay.snapshot=>.session.outbox.dismiss",
+        "relay.snapshot=>.session.outbox.acknowledge",
+        "pages.register",
+        "panels.register",
+        "panels.register(0).channelLauncher(0).context.channelName",
+        "panels.register(0).channelLauncher(0).available",
+        "panels.register(0).channelLauncher(0).toggle",
+        "panels.register(0).channelLauncher(0).pressed",
+        "conversation.registerMessageAction",
+        "conversation.registerAccessory",
+        "conversation.registerMessageAction(0).component(0).message",
+        "conversation.registerMessageAction(0).component(0).session",
+        "conversation.registerMessageAction(0).component(0).close",
+        "conversation.registerAccessory(0).component(0).message",
+        "conversation.registerAccessory(0).component(0).session",
+        "navigation.open",
+        "navigation.open(0).channelId",
+        "navigation.open(0).messageId",
+        "navigation.open(0).threadRootId",
+        "navigation.open(0).scope.viewer",
+        "navigation.open(0).scope.communityOrigin",
+        "navigation.open=>.status",
+        "agents.snapshot=>.running[].key",
+        "agents.snapshot=>.running[].relay",
+        "agents.addInstructions",
+        "agents.addTool",
+        "agents.addTool(0).call(0).key",
+        "agents.addTool(0).call(0).owner",
+        "agents.addTool(0).call(0).query",
+        "agents.addTool(0).call(0).signal",
+        "agents.addTool(0).call(1).channel"
+      ],
+      "provides": {
+        "pages.register(0)": [
+          "id",
+          "title",
+          "primary",
+          "placement",
+          "layout",
+          "component"
+        ],
+        "panels.register(0)": [
+          "id",
+          "title",
+          "matches",
+          "component",
+          "channelPlacement",
+          "channelLauncher"
+        ],
+        "conversation.registerMessageAction(0)": [
+          "id",
+          "title",
+          "matches",
+          "component"
+        ],
+        "conversation.registerAccessory(0)": [
+          "id",
+          "title",
+          "placement",
+          "component"
+        ],
+        "agents.addInstructions(0)": [
+          "id",
+          "text"
+        ],
+        "agents.addTool(0)": [
+          "name",
+          "description",
+          "inputSchema",
+          "call"
+        ]
+      },
+      "accepts": {
+        "relay.snapshot=>.status": "ready",
+        "pages.register(0).placement": "dock",
+        "pages.register(0).layout": "workspace",
+        "panels.register(0).channelPlacement": "tab",
+        "conversation.registerAccessory(0).placement": "message"
+      }
     }
   }
 }

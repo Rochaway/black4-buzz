@@ -54,7 +54,7 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
   const React = { Fragment: "f", createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children: children.flat() } }),
     useState: (v) => [v, () => {}], useRef: (current) => ({ current }), useId: () => "id", useEffect() {}, useLayoutEffect() {} };
   const ui = loadKit()(React);
-  assert.deepEqual(Object.keys(ui).sort(), ["Actions", "Alert", "Button", "Caption", "Code", "CodeColumn", "Column", "CountBadge", "Disclosure", "Dot", "EmptyState",
+  assert.deepEqual(Object.keys(ui).sort(), ["Actions", "Alert", "Button", "Caption", "Code", "CodeColumn", "Column", "Columns", "CountBadge", "Disclosure", "Dot", "EmptyState",
     "ErrorLine", "Failure", "Fill", "Group", "Header", "Heading", "ICON", "IconButton", "Input", "Line", "Lines", "LinkChip", "Native", "NavItem", "Note", "Notice",
     "OneTimeCode", "Page", "PanelBody", "PanelHeader", "Paragraph", "Pill", "Popup", "Pre", "Row", "SectionTitle", "Spinner", "Stack", "Status", "Strong", "Subview",
     "Switch", "SwitchRow", "Tabs", "TextField", "Title", "Toolbar", "VARIANTS", "Value",
@@ -72,6 +72,7 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
   assert.equal(loadKit()(React, { nativeSelect: true }).Pill.name, "Native");
   assert.deepEqual(ui.Input({ width: "11rem" }).props.style, { width: "11rem" });
   assert.equal(ui.Stack({ as: "form", gap: 2, children: ["a"] }).type, "form");
+  assert.equal(ui.Columns({ label: "Roadmap columns", children: ["a"] }).props["aria-label"], "Roadmap columns");
 });
 
 test("kit: no plugin draws UI of its own; every screen uses the kit", () => {

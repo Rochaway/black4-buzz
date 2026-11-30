@@ -924,6 +924,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
                     ...each(children))))))),
         side ?? null));
 
+  /** Buzz's Agents grid tracks, laid out as independent titled lists. */
+  const Columns = ({ label, children }) =>
+    h("div", { className: copied("card", "grid"), role: "region", "aria-label": label },
+      h(CopiedStyles), ...each(children));
+
   /** The card grid (role grid). */
   const AgentGrid = ({ label, busy = false, children }) =>
     h("div", { className: copied("card", "grid") },
@@ -1067,5 +1072,5 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
-    AgentBrowse, AgentGrid, AgentCard, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, COPIED, COPIED_FROM, AVATARS };
+    AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, COPIED, COPIED_FROM, AVATARS };
 }

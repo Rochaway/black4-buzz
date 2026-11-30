@@ -11,6 +11,7 @@ a plugin in this repository, one folder each under `plugins/`:
 | Plugin | Folder | Who needs it |
 | --- | --- | --- |
 | **Black 4** (`ai.black4`) | `plugins/black4` | Everyone. Black 4 staff also get **Black 4 hardware** agents from it. |
+| **Roadmap** (`black4.roadmap`) | `plugins/roadmap` | Teams keeping a shared roadmap in Buzz. |
 | **Claude Sub Plugin** (`black4.claude-subscription`) | `plugins/claude-subscription` | A person who wants agents on their own Claude subscription. |
 | **Grok Sub Plugin** (`black4.grok-subscription`) | `plugins/grok-subscription` | A person who wants agents on their own Grok subscription. |
 | **Gemini Sub Plugin** (`black4.gemini-subscription`) | `plugins/gemini-subscription` | A person who wants agents on their own Google AI (Gemini) subscription, on Google's Antigravity. |
@@ -425,6 +426,31 @@ yet.
 | `canary/` | The Buzz canary: the Buzz API each plugin uses (`contract.json`), checked against Buzz's source by `check.mjs` and by starting the plugins in Buzz's real services (`load.mjs`)., and the Buzz design the UI kit draws with (`design.mjs`). |
 | `kit/` | The Buzz UI kit: Buzz's own design-system primitives, which every plugin screen is drawn with. `npm run kit` stamps it into each plugin. Rules in [kit/README.md](kit/README.md). |
 | `machine/pins.json`, `scripts/check-machine-pins.mjs` | The buzz-acp harness and ACP adapter versions an agent machine runs together, and the check that `machine/setup.sh` agrees. |
+
+## Roadmap
+
+Install the standalone **Roadmap** plugin in Buzz desktop and join the
+community's `#roadmap` channel. The board uses that channel's Canvas, with
+four columns: **Now**, **Next**, **Later**, and **Done**. A second channel with
+the same name must be renamed before Roadmap can pick a destination.
+
+- Say **Add that to the roadmap** in a Buzz chat. The desktop plugin captures
+  your accepted send, links the preceding message or reply, and adds it to
+  **Later**. Use **Save to roadmap** in a message's menu to pick a specific
+  message and edit its title, context, and column.
+- From a private channel, DM, or Solo chat, the command adds a private-source
+  card with a generic title. The link to the private conversation stays on the
+  Buzz desktop where the command was handled. To share a title immediately,
+  say **Add that to the roadmap: your shareable title**. Add shareable context
+  in the card before starting a shared work chat.
+- Open a card and choose **Start work chat**. Buzz posts the card's shared
+  context in a dedicated `#roadmap` thread. Reopen the card to return to that
+  thread. If a send is pending, retry from the Buzz device that started it.
+
+The original Canvas stays readable without the plugin. Use the board to edit
+its Roadmap section and Canvas for the surrounding notes. Capture runs on a
+desktop with Roadmap enabled and the community connected. Agent hosts with
+the plugin can also capture a directed request.
 
 ## Reviews
 
