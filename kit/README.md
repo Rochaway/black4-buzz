@@ -57,6 +57,7 @@ is.
 | `Button` | `Button` | `variant` prominent, subtle, outline, destructive, ghost or link; `size` sm, md or text; `shape` capsule or control; `loading`; `href` for links. |
 | `Input` | `Input` | Short text; `controlSize`, `width`. |
 | `TextField` | `Field` + `Textarea` | Long text with a label, description and error. |
+| `Columns` | Agents page card grid tracks | Responsive columns for titled groups. |
 | `Stack`, `Actions` | Buzz's Settings layout | Space between sections (`gap` 4) or fields (`gap` 2), and a row of buttons. |
 | `Note`, `ErrorLine`, `Status`, `Spinner`, `Value`, `Alert`, `Code` | Buzz's own lines | A muted note, an error, progress, a read-only value, a broken state and a code. |
 | `Header` | `Header` | A settings card's or page's title, with eyebrow, subtitle and actions (GitHub's, Claude's cards). |

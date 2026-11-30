@@ -194,6 +194,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     back: ["M5 12l14 0", "M5 12l6 6", "M5 12l6 -6"],
     refresh: ["M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4", "M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4"],
     decisions: ["M3.5 5.5l1.5 1.5l2.5 -2.5", "M3.5 11.5l1.5 1.5l2.5 -2.5", "M3.5 17.5l1.5 1.5l2.5 -2.5", "M11 6l9 0", "M11 12l9 0", "M11 18l9 0"],
+    route: ["M3 19a2 2 0 1 0 4 0a2 2 0 0 0 -4 0", "M19 7a2 2 0 1 0 0 -4a2 2 0 0 0 0 4", "M11 19h5.5a3.5 3.5 0 0 0 0 -7h-8a3.5 3.5 0 0 1 0 -7h4.5"],
     inbox: ["M4 6a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2z", "M4 13h3l3 3h4l3 -3h3"],
     dots: ["M4 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0", "M11 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0", "M18 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0"],
     x: ["M18 6l-12 12", "M6 6l12 12"],
@@ -1096,6 +1097,12 @@ function buzzUi(React, { nativeSelect = false } = {}) {
                     ...each(children))))))),
         side ?? null));
 
+  /** Agents grid gap and the design system's auto-fit component tracks. */
+  const Columns = ({ label, children }) =>
+    h("div", { className: copied("card", "grid"), role: "region", "aria-label": label,
+      style: { gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 14rem), 1fr))" } },
+      h(CopiedStyles), ...each(children));
+
   /** The card grid (role grid). */
   const AgentGrid = ({ label, busy = false, children }) =>
     h("div", { className: copied("card", "grid") },
@@ -1124,6 +1131,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const Picture = ({ src, size = 16 }) => h("img", { src, alt: "", width: size, height: size, style: { display: "block" } });
   /** One of the kit's ICONs at Buzz's glyph size. */
   const Glyph = ({ name, size = 16 }) => icon(ICON[name] ?? ICON.check, size);
+  /** The same glyph as a data URL for Buzz's dock and page search. */
+  const glyphImage = (name) => {
+    const paths = [].concat(ICON[name] ?? ICON.check).map((d) => `<path d="${d}"/>`).join("");
+    return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${paths}</svg>`)}`;
+  };
 
   /** A mark on a card, drawn as Buzz draws its Bestie mark (a glass-clear
    * button shape): `art` (16px) and a word, in `color`. */
@@ -1239,7 +1251,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
-    AgentBrowse, AgentGrid, AgentCard, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, COPIED, COPIED_FROM, AVATARS };
+    AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, glyphImage, COPIED, COPIED_FROM, AVATARS };
 }
 // ---- end buzz-ui kit ----
 const {SectionTitle,Group,Row,Button,Input,Pill,TextField,Stack,Actions,Note,ErrorLine,Status,Value}=buzzUi(R);
