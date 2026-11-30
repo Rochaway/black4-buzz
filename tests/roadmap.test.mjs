@@ -737,3 +737,32 @@ test("Staff board shows unpublished indicator, customer demand counts, Feedback 
     rawCardId: localCard.id,
   }]);
 });
+
+test("Roadmap defers Send to Black 4 message action and agent instructions when ai.black4 handles feedback", () => {
+  const f = fixture();
+  const actions = [];
+  const instructions = [];
+  let bridge = { handlesFeedback: true, snapshot: () => ({ generation: 1, staff: false }), subscribe: () => () => {} };
+  let stop;
+  const ctx = {
+    react: {},
+    effect(setup) { stop = setup(); },
+    reflect: { get: (name) => (name === "black4Roadmap" ? bridge : undefined) },
+    relay: { snapshot: () => ({ origin, viewer, session: f.session, status: "ready" }), subscribe: () => () => {} },
+    pages: { register() {} },
+    panels: { register() {} },
+    conversation: { registerMessageAction: (entry) => actions.push(entry), registerAccessory() {} },
+    agents: { addTool() {}, addInstructions: (entry) => instructions.push(entry), snapshot: () => ({ running: [] }) },
+  };
+  apply(ctx);
+  const sendAction = actions.find((entry) => entry.id === "send-product-feedback");
+  const feedbackInstr = instructions.find((entry) => entry.id === "product-feedback");
+  assert.ok(sendAction && feedbackInstr);
+  assert.equal(sendAction.matches({ content: "Need a feature", delivery: "seen" }, f.session), false);
+  assert.equal(feedbackInstr.when({ relay: origin }), false);
+  // Older ai.black4 without handlesFeedback falls back cleanly to Roadmap.
+  bridge = { snapshot: () => ({ generation: 1, staff: false }), subscribe: () => () => {} };
+  assert.equal(sendAction.matches({ content: "Need a feature", delivery: "seen" }, f.session), true);
+  assert.equal(feedbackInstr.when({ relay: origin }), true);
+  stop?.();
+});

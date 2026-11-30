@@ -19,10 +19,12 @@ a plugin in this repository, one folder each under `plugins/`:
 ## Set up your Buzz
 
 **What you get:** one plugin, **Black 4**. Every agent in your Buzz can use
-Black 4 (goals, context, metrics, skills, Reviews) as you, and Reviews shows up
-in Buzz's dock. Black 4 staff also get **Black 4 hardware** in Buzz's New agent
-dialog, for agents that run on a Black 4 machine and keep working while your
-computer is off.
+Black 4 (goals, context, metrics, skills, Reviews) as you, Reviews shows up
+in Buzz's dock, and **Send to Black 4** (in message menus, Reviews, and
+Settings → Black 4) lets anyone send roadmap requests or product feedback
+straight to Black 4 without installing Roadmap. Black 4 staff also get
+**Black 4 hardware** in Buzz's New agent dialog, for agents that run on a
+Black 4 machine and keep working while your computer is off.
 
 **What you need:** the Buzz desktop app with the Black 4 community open, and
 your Black 4 account (the one you use at app.black4.ai). You don't need

@@ -3521,13 +3521,13 @@ export function apply(ctx) {
   });
   ctx.conversation.registerMessageAction({
     id: "send-product-feedback", title: "Send to Black 4",
-    matches: (message, session) => runtime?.session === session && !!connection()?.snapshot()
+    matches: (message, session) => !connection()?.handlesFeedback && runtime?.session === session && !!connection()?.snapshot()
       && !!message.content.trim() && (!message.delivery || ["accepted", "seen"].includes(message.delivery)),
     component: FeedbackFromMessage,
   });
   ctx.agents.addInstructions({
     id: "product-feedback",
-    when: (agent) => runtime?.active() && originKey(agent.relay) === originKey(runtime.origin)
+    when: (agent) => !connection()?.handlesFeedback && runtime?.active() && originKey(agent.relay) === originKey(runtime.origin)
       && originKey(runtime.origin) !== BLACK4_ORIGIN && connection()?.snapshot()?.staff === false,
     text: "When a person runs into a concrete Black 4 product problem or feature gap, first call roadmap_search_product with their message's Buzz event ID to see if Black 4 already tracks or shipped it. If it is already on the roadmap, tell them its current stage (Now, Next, Later, or Done) and offer to let them +1 or add their context. Otherwise offer a reviewed draft in a separate reply, starting with the plain line Black 4 feedback draft, then a short title on the next line, optional Category: bug|feature|connector and Impact: blocking|annoying|idea lines, a blank line, and a concise description with expected and observed behavior. Omit credentials, private conversation links and unrelated business information. Tell the person they can click Review & send to Black 4 right below the draft (or choose Send to Black 4 from the draft message’s menu). Never send feedback on their behalf.",
   });

@@ -580,6 +580,30 @@ export function reviewUrl(target) {
   } catch { return null; }
 }
 
+const BLACK4_COMMUNITY_HOST = "black4.communities.buzz.xyz";
+const FEEDBACK_DRAFT_PATTERN = /^Black 4 feedback draft\r?\n([^\r\n]+)\r?\n([\s\S]+)$/;
+const cleanFeedbackTitle = (value) => String(value ?? "").replace(/\s+/g, " ").trim().slice(0, 160);
+const cleanFeedbackDetails = (value) => String(value ?? "").replace(/\r\n?/g, "\n").trim().slice(0, 1600);
+/** Only a deliberately formatted agent draft pre-fills the Send to Black 4 form. */
+export function parseFeedbackDraft(content) {
+  const match = String(content ?? "").slice(0, 4096).trim().match(FEEDBACK_DRAFT_PATTERN);
+  if (!match) return undefined;
+  const title = cleanFeedbackTitle(match[1]);
+  let rest = match[2].replace(/^\r?\n/, "");
+  let kind;
+  let impact;
+  for (let i = 0; i < 2; i++) {
+    const kindMatch = rest.match(/^(?:Category|Kind|Type)\s*:\s*(bug|feature|connector)\r?\n+/i);
+    if (kindMatch) { kind = kindMatch[1].toLowerCase(); rest = rest.slice(kindMatch[0].length); continue; }
+    const impactMatch = rest.match(/^(?:Impact|Severity|Priority)\s*:\s*(blocking|annoying|idea)\r?\n+/i);
+    if (impactMatch) { impact = impactMatch[1].toLowerCase(); rest = rest.slice(impactMatch[0].length); continue; }
+    break;
+  }
+  const details = cleanFeedbackDetails(rest);
+  if (!title && !details) return undefined;
+  return { title, details, ...(kind ? { kind } : {}), ...(impact ? { impact } : {}) };
+}
+
 // ---- updates: stamped from src/updates/ by `npm run build`; edit it there ----
 // ---- Updates nobody can miss ---------------------------------------------------
 // Everyone works on the released plugin (Joey, 2026-11-28: "We can't have
@@ -1680,6 +1704,83 @@ export function apply(ctx) {
 
   // Every Black 4 screen draws in Buzz's own parts.
   const ui = buzzUi(React);
+  const canSendFeedback = () => state.status === "connected" && listedNames.has("submit_product_feedback");
+
+  function FeedbackModal({ title, close, children }) {
+    let HostDialog;
+    try { HostDialog = ctx.reflect?.get?.("ui")?.Dialog; } catch {}
+    if (HostDialog) return h(HostDialog, {
+      open: true, title, onOpenChange: (open) => { if (!open) close(); }, dismissOnOutsideClick: false,
+    }, children);
+    return h(ui.Notice, { title }, children, h(ui.Button, { onClick: close }, "Close"));
+  }
+
+  function FeedbackDialog({ close, initial = { title: "", details: "" } }) {
+    const current = useBridgeState();
+    const available = current.status === "connected" && listedNames.has("submit_product_feedback");
+    const [title, setTitle] = React.useState(initial.title);
+    const [details, setDetails] = React.useState(initial.details);
+    const [sending, setSending] = React.useState(false);
+    const [error, setError] = React.useState("");
+    const [sent, setSent] = React.useState(null);
+    const pending = React.useRef(null);
+    const busy = React.useRef(false);
+    if (!available && !sent) {
+      return h(FeedbackModal, { title: "Send to Black 4", close },
+        h(ui.Stack, null,
+          ui.Note(current.status === "connected" ? "Sending feedback is unavailable for this account." : "Sign in to Black 4 to send feedback."),
+          current.status !== "connected" ? h(SignInPrompt) : null));
+    }
+    async function send(event) {
+      event.preventDefault();
+      if (busy.current || sent) return;
+      const fields = { title: cleanFeedbackTitle(title), details: cleanFeedbackDetails(details) };
+      if (!fields.title || !fields.details) { setError("Enter a title and details."); return; }
+      if (!canSendFeedback()) { setError("Reconnect to Black 4 and try again."); return; }
+      busy.current = true;
+      setSending(true);
+      setError("");
+      pending.current ??= {
+        id: crypto.randomUUID(),
+        ...fields,
+        ...(listedNames.has("vote_product_roadmap_card") && initial?.kind ? { kind: initial.kind } : {}),
+        ...(listedNames.has("vote_product_roadmap_card") && initial?.impact ? { impact: initial.impact } : {}),
+      };
+      try {
+        const receipt = readAnswer(await request("tools/call", { name: "submit_product_feedback", arguments: pending.current }, { timeoutMs: CALL_TIMEOUT_MS }));
+        setSent(receipt);
+      } catch (reason) {
+        setError(String(reason?.message ?? reason));
+      } finally {
+        busy.current = false;
+        setSending(false);
+      }
+    }
+    return h(FeedbackModal, { title: "Send to Black 4", close: () => { if (!busy.current) close(); } },
+      sent ? h(ui.Stack, null,
+        ui.Line("Black 4 received your feedback.", { role: "status" }),
+        sent?.id ? ui.Caption(`Report ${sent.id}`) : null,
+        h(ui.Actions, null, h(ui.Button, { variant: "prominent", onClick: close }, "Done")))
+        : h(ui.Stack, { as: "form", gap: 4, onSubmit: send },
+          ui.Note("Share a roadmap request or product issue. Black 4 staff will receive the title and details shown here."),
+          h(ui.Input, {
+            "aria-label": "Title", placeholder: "Title", value: title, maxLength: 160,
+            disabled: !!pending.current, onChange: (event) => setTitle(event.target.value), autoFocus: true,
+          }),
+          h(ui.TextField, {
+            label: "Details", value: details, maxLength: 1600, rows: 4,
+            disabled: !!pending.current, onChange: setDetails,
+          }),
+          error ? ui.ErrorLine(error) : null,
+          h(ui.Actions, null,
+            h(ui.Button, { variant: "prominent", type: "submit", loading: sending }, pending.current && error ? "Retry send" : "Send to Black 4"),
+            h(ui.Button, { variant: "outline", onClick: close, disabled: sending }, "Close"))));
+  }
+
+  function FeedbackFromMessage({ message, close }) {
+    const initial = parseFeedbackDraft(message?.content);
+    return h(FeedbackDialog, { key: generation, close, initial });
+  }
 
   // ---- Reviews: its own scope, so a fault there never stops the MCP --------
   // The bridge is all Reviews gets: the connection, raw reads and the one
@@ -1712,6 +1813,7 @@ export function apply(ctx) {
     // Every status change: Reviews forgets the last connection's data when it ends.
     status: { subscribe: (listener) => { const each = () => listener(state.status); listeners.add(each); each(); return () => listeners.delete(each); } },
     SignInPrompt,
+    feedback: { available: canSendFeedback, Dialog: FeedbackDialog },
     browser: ctx.browser?.available ? ctx.browser.View : null,
     // A maker's name and picture from the community's profiles, as Buzz shows a member.
     profile: (pubkey) => {
@@ -1737,6 +1839,7 @@ export function apply(ctx) {
   ]);
   let roadmapIdentity = null;
   if (ctx.pluginOwner?.id === "ai.black4") ctx.provide?.("black4Roadmap", Object.freeze({
+    handlesFeedback: true,
     snapshot() {
       if (state.status !== "connected" || !listedNames.has("read_product_roadmap")) return null;
       const staff = state.account?.kind === "staff";
@@ -1897,8 +2000,10 @@ export function apply(ctx) {
   // then sections of cards.
   function Black4Settings() {
     const current = useBridgeState();
+    const [feedbackOpen, setFeedbackOpen] = React.useState(false);
     const out = ["signed-out", "signing-in", "idle"].includes(current.status);
     const connected = current.status === "connected";
+    const feedbackReady = connected && canSendFeedback();
     return h("section", { "aria-labelledby": "b4-settings-title" },
       h(ui.Header, { id: "b4-settings-title", title: "Black 4", subtitle: "Gives every agent in Buzz the Black 4 tools, as you." }),
       h(ui.Stack, { gap: "section" },
@@ -1924,12 +2029,36 @@ export function apply(ctx) {
               // Approve here too. The link step shows its own.
               connected && current.renewal && current.agentLink?.status !== "approval" ? h(SignInPrompt, { renewal: true }) : null)),
         connected ? h(AgentAccess, { link: current.agentLink, connected: true, hardware: current.hardware === "offered", staff: current.account?.kind === "staff" }) : null,
+        feedbackReady ? h("section", { "aria-label": "Product feedback" },
+          h(ui.SectionTitle, { title: "Product feedback" }),
+          h(ui.Group, null, h(ui.Row, {
+            title: "Send to Black 4",
+            description: "Request a roadmap item or report a Black 4 product issue.",
+            trailing: h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setFeedbackOpen(true) }, "Send to Black 4"),
+          }))) : null,
         current.hardwareError ? ui.ErrorLine(current.hardwareError) : null,
         current.reviewsError ? ui.ErrorLine(current.reviewsError) : null,
-        current.log.length ? h(ui.Disclosure, { title: "Connection log" }, ui.Pre(current.log.join("\n"))) : null));
+        current.log.length ? h(ui.Disclosure, { title: "Connection log" }, ui.Pre(current.log.join("\n"))) : null),
+      feedbackOpen ? h(FeedbackDialog, { key: "feedback", close: () => setFeedbackOpen(false) }) : null);
   }
 
   ctx.settingsCards.register({ id: "connection", title: "Black 4", component: Black4Settings });
+  ctx.conversation?.registerMessageAction?.({
+    id: "send-product-feedback",
+    title: "Send to Black 4",
+    matches: (message) => canSendFeedback() && !!message?.content?.trim()
+      && (!message.delivery || ["accepted", "seen"].includes(message.delivery)),
+    component: FeedbackFromMessage,
+  });
+  ctx.agents?.addInstructions?.({
+    id: "product-feedback",
+    when: (agent) => {
+      const host = communityHost(agent?.relay);
+      return canSendFeedback() && !!state.account && state.account.kind !== "staff"
+        && !!host && host !== BLACK4_COMMUNITY_HOST;
+    },
+    text: "When a person asks to add something to the Black 4 roadmap, requests a Black 4 feature, or runs into a concrete Black 4 product problem, offer a reviewed draft in a separate reply starting with the plain line Black 4 feedback draft, then a short title on the next line, a blank line, and a concise description (for bugs, expected and observed behavior; for feature requests, the goal and context). Omit credentials, private conversation links and unrelated business information. Tell the person they can choose Send to Black 4 from the draft message’s menu to edit and send it. Never send feedback on their behalf.",
+  });
   if (ctx.relay) relayMemberMentions(ctx);
 }
 
@@ -5555,6 +5684,7 @@ function reviewsPart(ctx, bridge) {
     const [bulk, setBulk] = React.useState(null);
     // Reject N asks why first: one reason, sent with each.
     const [bulkReject, setBulkReject] = React.useState(null); // null, or the reason typed so far
+    const [feedbackOpen, setFeedbackOpen] = React.useState(false);
     const setEntry = (entry) => setView({ entry });
     // The first waiting item is open from the start: one less click per session.
     const work = useWorked(current.filter, link.status === "connected");
@@ -5633,9 +5763,15 @@ function reviewsPart(ctx, bridge) {
     const detail = current.entry
       ? h(ReviewItem, { key: "item", entry: current.entry, step, onCommand, bar: bulkBar })
       : link.status === "connected" && queue ? (bulkBar ? h(ui.Subview, { header: null, footer: bulkBar }, h(ui.PanelBody, null, empty)) : empty) : null;
-    return h(ui.Page, { label: "Reviews", fill: true, header: h(ui.PanelHeader, { title: "Reviews", glyph: "decisions", actions: [...accountActions(link, true), h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() })] }),
+    const feedbackAvailable = Boolean(bridge.feedback?.available?.() && link.status === "connected");
+    return h(ui.Page, { label: "Reviews", fill: true, header: h(ui.PanelHeader, { title: "Reviews", glyph: "decisions", actions: [
+      ...(feedbackAvailable ? [h(ui.Button, { key: "feedback", size: "sm", variant: "subtle", onClick: () => setFeedbackOpen(true) }, "Send to Black 4")] : []),
+      ...accountActions(link, true),
+      h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() }),
+    ] }),
       onFocus: focusIn, onBlur: focusOut },
-      h(ui.Split, { key: "split", label: "Decisions waiting", list, listHeader, detail }));
+      h(ui.Split, { key: "split", label: "Decisions waiting", list, listHeader, detail }),
+      feedbackOpen && bridge.feedback?.Dialog ? h(bridge.feedback.Dialog, { key: "feedback-dialog", close: () => setFeedbackOpen(false) }) : null);
   }
 
   // ---- the side panel: one item, stepping through the queue -------------------
