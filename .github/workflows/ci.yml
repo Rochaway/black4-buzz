@@ -3,6 +3,8 @@ on:
   pull_request:
   push:
     branches: [main, stable]
+permissions:
+  contents: read
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -25,3 +27,46 @@ jobs:
       - run: npm run setup
       - run: npm run check:windows
       - run: npm run test:subscriptions
+  manifest-guard:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Surface manifest and workflow diffs for review
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          changed=$(git diff --name-only "$BASE_SHA" HEAD)
+          manifests=$(printf '%s\n' "$changed" | grep -E '^plugins/[^/]+/manifest\.json$' || true)
+          workflows=$(printf '%s\n' "$changed" | grep -E '^\.github/workflows/' || true)
+
+          if [ -z "$manifests" ] && [ -z "$workflows" ]; then
+            echo "No plugin manifest or workflow changes detected." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ -n "$manifests" ]; then
+            echo "::warning::Plugin manifest.json changed — review host permissions carefully (changes to manifest.host force every user to re-approve in Buzz)."
+            {
+              echo "### Plugin manifest changes"
+              echo ""
+              echo "> **Reviewer check:** verify \`host\` permissions (\`networkOrigins\`, \`processes\`, \`commands\`, \`mcp\`, \`files\`). Changes to \`manifest.host\` require every installed user to re-approve in Buzz."
+              echo ""
+              echo '```diff'
+              while IFS= read -r f; do
+                [ -n "$f" ] && git diff "$BASE_SHA" HEAD -- "$f"
+              done <<< "$manifests"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [ -n "$workflows" ]; then
+            echo "::warning::GitHub workflow files changed — review carefully before merging."
+            {
+              echo "### Workflow changes"
+              echo ""
+              printf '%s\n' "$workflows" | sed 's/^/- `/' | sed 's/$/`/'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
