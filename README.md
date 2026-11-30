@@ -623,6 +623,22 @@ the processes it starts, so work runs on the subscription sign-in, and it never
 changes a plan or buys credits. Your use of a subscription this way is subject
 to that provider's terms.
 
+**Identity** holds Harness, Model, Thinking and Instructions. **Settings**
+holds **Machine** (the CLI and subscription on this computer, Sign-in and
+Reset sessions) and **Conversations**. Use **Attention** for local schedules
+and watches. Black 4 hardware agents use **Heartbeat** for standing work.
+
+**Parallel work** defaults to two active conversations per agent in the
+community, including Attention. Buzz queues direct mentions in order.
+**Session per** defaults to Thread. DMs and Solo chats always have one
+session. **Fresh session after** counts completed turns and defaults to
+Never. **Reset sessions** starts fresh on the next turn and keeps the Buzz
+chat. **Context for replies** caps the earlier messages Buzz adds to a
+prompt, independently of the history in a resumed CLI session.
+**Max turn length** defaults to 29 minutes of active work, inside Buzz's
+30-minute deadline for a delivery. Gemini and Grok also time out after
+10 minutes without ACP or Buzz tool activity.
+
 Limits today: macOS is the platform agents run on in production, Linux
 (x86_64, aarch64) has been proved in Docker but not yet on a VM across a
 reboot; a session restarts from Buzz's history when the plugin reloads;

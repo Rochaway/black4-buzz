@@ -1,10 +1,11 @@
-register(async(delivery,conversation,key)=>{
+register(async(delivery,conversation,runtime,settings)=>{
  if(disposed||delivery.signal.aborted||!delivery.current())return;
  let c,client,consumed=false,stopped=false,text='';
  const stop=async()=>{stopped=true;await client?.close();};
  delivery.signal.addEventListener('abort',stop,{once:true});delivery.interruptible?.(stop);
  try{
-  c=await context(delivery,conversation,key);
+  c=await context(delivery,conversation,runtime,settings);
+  if(stopped||disposed||delivery.signal.aborted||!delivery.current())return;
   // No model of its own: the agent runs the one Antigravity picks for this
   // account (plans list different models), so nothing is set or confirmed.
   const model=delivery.model||delivery.config?.model||'',effort=delivery.effort||delivery.config?.effort;
@@ -28,8 +29,8 @@ register(async(delivery,conversation,key)=>{
   const result=await client.request('session/prompt',{sessionId:id,prompt:[{type:'text',text:c.system+'\n\n'+c.prompt.text}]},PROMPT_TIMEOUT);
   if(stopped||delivery.signal.aborted||!delivery.current())return;
   if(result.stopReason!=='end_turn')throw new Error('Antigravity stopped: '+result.stopReason);
-  sessions.set(key,{id,cursor:c.prompt.cursor});
+  c.remember(id);
   if(!c.finalSent()&&text.trim())await kit.reply(delivery.agent,conversation,text);
- }catch(error){sessions.delete(key);if(!stopped)throw error;}
- finally{delivery.signal.removeEventListener('abort',stop);if(stopped)sessions.delete(key);if(c&&!consumed)c.prompt.restore();await client?.close();await c?.server.close();}
+ }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}
+ finally{delivery.signal.removeEventListener('abort',stop);if(stopped)runtime.sessions.delete(conversation.key);if(c&&!consumed)c.prompt.restore();try{await client?.close();}finally{await c?.server.close();}}
 });
