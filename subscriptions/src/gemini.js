@@ -9,6 +9,7 @@ register(async(delivery,conversation,key)=>{
   // account (plans list different models), so nothing is set or confirmed.
   const model=delivery.model||delivery.config?.model||'',effort=delivery.effort||delivery.config?.effort;
   client=await rpc([],{cwd:c.cwd,allowTools:true,onUpdate:u=>{if(u?.sessionUpdate==='agent_message_chunk'&&u.content?.text){text+=u.content.text;if(text.length>8000000)void stop();}}});
+  c.onActivity(()=>client.touch());
   if(stopped||disposed||delivery.signal.aborted){await stop();return;}
   await client.request('initialize',{protocolVersion:1,clientCapabilities:{}});
   const params={cwd:c.cwd,mcpServers:[{type:'http',name:'buzz',url:c.server.url,headers:c.server.headers}]};
@@ -24,7 +25,7 @@ register(async(delivery,conversation,key)=>{
   if(effort){const thought=await client.request('session/set_config_option',{sessionId:id,configId:'thought_level',value:effort});
    if(!thought.configOptions?.some(o=>o.id==='thought_level'&&o.currentValue===effort))throw new Error('Antigravity did not confirm the Thinking level '+effort+'.');}
   delivery.acknowledged?.();consumed=true;
-  const result=await client.request('session/prompt',{sessionId:id,prompt:[{type:'text',text:c.system+'\n\n'+c.prompt.text}]},570000);
+  const result=await client.request('session/prompt',{sessionId:id,prompt:[{type:'text',text:c.system+'\n\n'+c.prompt.text}]},PROMPT_TIMEOUT);
   if(stopped||delivery.signal.aborted||!delivery.current())return;
   if(result.stopReason!=='end_turn')throw new Error('Antigravity stopped: '+result.stopReason);
   sessions.set(key,{id,cursor:c.prompt.cursor});

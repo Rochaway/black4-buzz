@@ -32,26 +32,42 @@ async function command(args, timeout=30000) {
  const timer=setTimeout(()=>void p.kill(),timeout);
  try {await p.end();const code=await p.exited;if(code!==0)throw new Error('Account check failed. Sign in or retry.');return out;}finally{clearTimeout(timer);await p.kill();}
 }
+// Buzz caps registered agent type timeoutMs at 1,800,000 ms (30 min).
+const TURN_TIMEOUT_MS = 1800000;
+const PROMPT_TIMEOUT = {idleTimeoutMs: 600000, maxTimeoutMs: 1740000};
 async function rpc(args=[], options={}) {
  let proc, buffer='', sequence=0, closed=false; const pending=new Map();
- function fail(error){for(const {reject,timer} of pending.values()){clearTimeout(timer);reject(error);}pending.clear();}
+ function fail(error){for(const p of [...pending.values()])p.reject(error);pending.clear();}
+ function touch(){for(const p of pending.values())p.touch?.();}
  async function message(m){
   if(m.method && m.id!==undefined){
+   if(m.method==='session/request_permission')touch();
    let result;
    if(m.method==='session/request_permission' && options.allowTools){const option=m.params.options.find(o=>o.kind==='allow_once');result={outcome:option?{outcome:'selected',optionId:option.optionId}:{outcome:'cancelled'}};}
    if(result)await proc.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result})+'\n');
    else await proc.write(JSON.stringify({jsonrpc:'2.0',id:m.id,error:{code:-32601,message:'Unsupported client method'}})+'\n');
-  }else if(m.method==='session/update'){options.onUpdate?.(m.params?.update);}
-  else if(pending.has(m.id)){const p=pending.get(m.id);pending.delete(m.id);clearTimeout(p.timer);m.error?p.reject(new Error(m.error.message)):p.resolve(m.result);}
+  }else if(m.method==='session/update'){touch();options.onUpdate?.(m.params?.update);}
+  else if(pending.has(m.id)){const p=pending.get(m.id);m.error?p.reject(new Error(m.error.message)):p.resolve(m.result);}
  }
  proc=await spawn(acpArgs(args),{cwd:options.cwd,onStdout:s=>{
   buffer+=s; if(buffer.length>8000000){fail(new Error(providerName+' output exceeded limit'));void proc?.kill();return;}
   let i;while((i=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,i);buffer=buffer.slice(i+1);if(line.trim())try{void message(JSON.parse(line)).catch(fail);}catch{fail(new Error('Invalid '+providerName+' protocol response'));}}
  }});
  proc.exited.then(()=>{closed=true;fail(new Error(providerName+' process ended'));},fail);
- return {process:proc, async request(method,params,timeout=30000){
+ return {process:proc, touch, async request(method,params,timeout=30000){
   if(closed)throw new Error(providerName+' process ended');const id=++sequence;
-  return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{pending.delete(id);reject(new Error(method+' timed out'));},timeout);pending.set(id,{resolve,reject,timer});proc.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n').catch(error=>{clearTimeout(timer);pending.delete(id);reject(error);});});
+  const timed=typeof timeout==='object'&&timeout!==null;
+  const idleTimeoutMs=timed?Number(timeout.idleTimeoutMs||0):0;
+  const maxTimeoutMs=timed?Number(timeout.maxTimeoutMs||0):Number(timeout||0);
+  return new Promise((resolve,reject)=>{
+   let idleTimer,maxTimer,settled=false;
+   const finish=(fn,value)=>{if(settled)return;settled=true;clearTimeout(idleTimer);clearTimeout(maxTimer);pending.delete(id);fn(value);};
+   const armIdle=()=>{clearTimeout(idleTimer);if(!settled&&idleTimeoutMs>0)idleTimer=setTimeout(()=>finish(reject,new Error(method+' timed out (idle)')),idleTimeoutMs);};
+   if(maxTimeoutMs>0)maxTimer=setTimeout(()=>finish(reject,new Error(method+(timed?' timed out (max)':' timed out'))),maxTimeoutMs);
+   armIdle();
+   pending.set(id,{resolve:v=>finish(resolve,v),reject:e=>finish(reject,e),touch:idleTimeoutMs>0?armIdle:undefined});
+   proc.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n').catch(error=>finish(reject,error));
+  });
  },async close(){closed=true;fail(new Error(providerName+' connection closed'));await proc.kill();}};
 }
 /** The models Antigravity offers this account, from a session it opened:
@@ -1307,18 +1323,18 @@ function register(run){agents.register({id:spec.provider,title:spec.title,descri
  tabs:[{id:'settings',title:'Settings',role:'settings',splitSettings:true,component:Settings}],
  defaults:()=>({config:{instructions:'',model:unnamedModel(),effort:''}}),
  models:agent=>({current:modelOf(agent.config),models:choices.map(m=>({id:m.id,label:m.label,efforts:m.efforts.map(id=>({id,label:id}))}))}),
- summary:agent=>[agent.config?.model||accountModel||choices[0]?.id||unnamedModel()||'Default model',agent.config?.effort].filter(Boolean).join(' · '),timeoutMs:600000,
+ summary:agent=>[agent.config?.model||accountModel||choices[0]?.id||unnamedModel()||'Default model',agent.config?.effort].filter(Boolean).join(' · '),timeoutMs:TURN_TIMEOUT_MS,
  protectionUnavailable:'This plugin does not implement protected execution.',
  async run(delivery){const conversation=await kit.conversation(delivery,'thread');if(!conversation){delivery.ignored?.();return;}const key=delivery.agent.key+':'+conversation.key;const next=(queues.get(key)||Promise.resolve()).catch(()=>{}).then(()=>run(delivery,conversation,key));queues.set(key,next);try{await next;}finally{if(queues.get(key)===next)queues.delete(key);}}
 });}
-async function context(delivery,conversation,key){
+async function context(delivery,conversation,key,options={}){
  const previous=sessions.get(key),cwd=await host.resolveDirectory('~/.buzz/SUB_AGENTS/'+spec.provider+'/'+delivery.agent.key);
  const prompt=await kit.turnPrompt(delivery,conversation,{cursor:previous?.cursor});
  try {
  const system=await kit.systemPrompt(delivery,{scope:'thread',cwd,tools:true,instructions:delivery.config?.instructions||''});
- let finalSent=false;const handler=kit.tools(delivery.agent,conversation,{read:path=>host.readFile(path,{cwd})});
- const server=await host.serveMcp(async message=>{const response=await handler(message);if(message?.method==='tools/call'&&['send','reply_in_subthread'].includes(message.params?.name)&&message.params?.arguments?.final===true&&response?.result&&!response.result.isError&&!response.error)finalSent=true;return response;});
- return {previous,cwd,prompt,system,server,finalSent:()=>finalSent};
+ let finalSent=false,onActivity=options.onActivity;const handler=kit.tools(delivery.agent,conversation,{read:path=>host.readFile(path,{cwd})});
+ const server=await host.serveMcp(async message=>{onActivity?.();try{const response=await handler(message);if(message?.method==='tools/call'&&['send','reply_in_subthread'].includes(message.params?.name)&&message.params?.arguments?.final===true&&response?.result&&!response.result.isError&&!response.error)finalSent=true;return response;}finally{onActivity?.();}});
+ return {previous,cwd,prompt,system,server,finalSent:()=>finalSent,onActivity:fn=>{onActivity=fn;}};
  } catch(error) {prompt.restore();throw error;}
 }
 
@@ -1333,6 +1349,7 @@ register(async(delivery,conversation,key)=>{
   // account (plans list different models), so nothing is set or confirmed.
   const model=delivery.model||delivery.config?.model||'',effort=delivery.effort||delivery.config?.effort;
   client=await rpc([],{cwd:c.cwd,allowTools:true,onUpdate:u=>{if(u?.sessionUpdate==='agent_message_chunk'&&u.content?.text){text+=u.content.text;if(text.length>8000000)void stop();}}});
+  c.onActivity(()=>client.touch());
   if(stopped||disposed||delivery.signal.aborted){await stop();return;}
   await client.request('initialize',{protocolVersion:1,clientCapabilities:{}});
   const params={cwd:c.cwd,mcpServers:[{type:'http',name:'buzz',url:c.server.url,headers:c.server.headers}]};
@@ -1348,7 +1365,7 @@ register(async(delivery,conversation,key)=>{
   if(effort){const thought=await client.request('session/set_config_option',{sessionId:id,configId:'thought_level',value:effort});
    if(!thought.configOptions?.some(o=>o.id==='thought_level'&&o.currentValue===effort))throw new Error('Antigravity did not confirm the Thinking level '+effort+'.');}
   delivery.acknowledged?.();consumed=true;
-  const result=await client.request('session/prompt',{sessionId:id,prompt:[{type:'text',text:c.system+'\n\n'+c.prompt.text}]},570000);
+  const result=await client.request('session/prompt',{sessionId:id,prompt:[{type:'text',text:c.system+'\n\n'+c.prompt.text}]},PROMPT_TIMEOUT);
   if(stopped||delivery.signal.aborted||!delivery.current())return;
   if(result.stopReason!=='end_turn')throw new Error('Antigravity stopped: '+result.stopReason);
   sessions.set(key,{id,cursor:c.prompt.cursor});
