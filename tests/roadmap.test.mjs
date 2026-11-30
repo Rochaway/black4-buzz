@@ -276,3 +276,179 @@ test("unnamed private cards can both be created", async () => {
   assert.equal(cards.length, 2);
   assert.ok(cards.every((card) => !card.source));
 });
+
+function createMiniReact() {
+  const states = new Map();
+  const refs = new Map();
+  const cleanups = [];
+  let currentPath = "";
+  let hookIndex = 0;
+  const h = (type, props, ...children) => {
+    const kids = children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false);
+    return { type, props: { ...(props ?? {}), children: kids }, children: kids };
+  };
+  const keyFor = () => `${currentPath}#${hookIndex++}`;
+  const React = {
+    Fragment: "fragment",
+    createElement: h,
+    useState(init) {
+      const k = keyFor();
+      if (!states.has(k)) states.set(k, typeof init === "function" ? init() : init);
+      const set = (next) => {
+        const prev = states.get(k);
+        states.set(k, typeof next === "function" ? next(prev) : next);
+      };
+      return [states.get(k), set];
+    },
+    useRef(init) {
+      const k = keyFor();
+      if (!refs.has(k)) refs.set(k, { current: init });
+      return refs.get(k);
+    },
+    useCallback(fn) { return fn; },
+    useId: () => "id",
+    useSyncExternalStore(_sub, getSnapshot) { return getSnapshot(); },
+    useLayoutEffect() {},
+    useEffect(fn, deps) {
+      const k = keyFor();
+      const prev = refs.get(k);
+      const changed = !prev || !deps || deps.length !== prev.deps?.length || deps.some((d, i) => !Object.is(d, prev.deps[i]));
+      if (changed) {
+        prev?.cleanup?.();
+        const cleanup = fn();
+        refs.set(k, { deps, cleanup: typeof cleanup === "function" ? cleanup : undefined });
+        if (typeof cleanup === "function") cleanups.push(cleanup);
+      }
+    },
+  };
+  const expand = (node, path = "root") => {
+    if (!node || typeof node !== "object") return node;
+    if (typeof node.type === "function") {
+      const prevPath = currentPath;
+      const prevIdx = hookIndex;
+      currentPath = `${path}/${node.type.name || "fn"}:${node.props?.key ?? ""}`;
+      hookIndex = 0;
+      const rendered = node.type(node.props ?? {});
+      currentPath = prevPath;
+      hookIndex = prevIdx;
+      return expand(rendered, `${path}/${node.type.name || "fn"}:${node.props?.key ?? ""}`);
+    }
+    return { ...node, children: (node.children ?? []).map((child, i) => expand(child, `${path}.${i}`)) };
+  };
+  const text = (node) => typeof node === "string" ? node : typeof node === "number" ? String(node) : !node || typeof node !== "object" ? "" : (node.children ?? []).map(text).join(" ");
+  const findAll = (node, pred, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (pred(node)) out.push(node);
+    for (const child of node.children ?? []) findAll(child, pred, out);
+    return out;
+  };
+  const cleanup = () => { for (const fn of cleanups.splice(0)) { try { fn(); } catch {} } };
+  return { React, expand, text, findAll, cleanup };
+}
+
+test("Board UI renders native Buzz board cards, search, list split, and inline card inspector with Markdown and Thread", async (t) => {
+  const { settle } = await import("./fakes.mjs");
+  const f = fixture();
+  const ui = createMiniReact();
+  t.after(() => { ui.cleanup(); f._stopUi?.(); });
+  const markdownCalls = [];
+  const threadCalls = [];
+  const registeredPages = [];
+  const registeredPanels = [];
+  const card = await f.store.add({
+    title: "Ship native Buzz Roadmap UI",
+    details: "Use **Buzz** components and [source](buzz://message?channel=product-channel&id=" + hex("1") + ").",
+    column: "now",
+    source: { channel: product.id, id: hex("1") },
+  });
+  await f.store.update(card.id, (item) => ({ ...item, work: { channel: roadmap.id, id: hex("2"), root: hex("2") } }));
+  await f.store.add({ title: "Verify Windows enrollment", details: "Check clean Windows install flow.", column: "next" });
+  f.session.channels.subscribeList = () => () => {};
+  const ctx = {
+    react: ui.React,
+    effect(setup) { f._stopUi = setup(); },
+    reflect: { get: () => undefined },
+    relay: { snapshot: () => ({ origin, viewer, scope: `${origin}:${viewer}`, session: f.session, status: "ready" }), subscribe: () => () => {} },
+    pages: { register: (entry) => registeredPages.push(entry) },
+    panels: { register: (entry) => registeredPanels.push(entry) },
+    conversation: {
+      registerMessageAction() {},
+      registerAccessory() {},
+      ui: {
+        Markdown: (props) => { markdownCalls.push(props); return ui.React.createElement("div", { "data-test-markdown": "" }, props.content); },
+        Thread: (props) => { threadCalls.push(props); return ui.React.createElement("div", { "data-test-thread": "" }, `Thread ${props.messageId}`); },
+      },
+    },
+    navigation: { open: async () => ({ status: "opened" }) },
+    agents: { addTool() {}, addInstructions() {}, snapshot: () => ({ running: [] }) },
+  };
+  apply(ctx);
+  const Board = registeredPages[0].component;
+  const draw = () => ui.expand(ui.React.createElement(Board, {}));
+
+  draw();
+  await settle();
+  let tree = draw();
+
+  // Board view: 4 columns with rich card summaries, Work chat badge, and resolved #product source chip.
+  assert.match(ui.text(tree), /Ship native Buzz Roadmap UI/);
+  assert.match(ui.text(tree), /Use Buzz components and source\./);
+  assert.match(ui.text(tree), /Work chat/);
+  assert.match(ui.text(tree), /#product/);
+  assert.match(ui.text(tree), /Verify Windows enrollment/);
+
+  // Clicking a card opens the inline inspector with Buzz's native Markdown + Work chat tab.
+  const cardBtn = ui.findAll(tree, (node) => node.type === "button" && ui.text(node).includes("Ship native Buzz Roadmap UI"))[0];
+  assert.ok(cardBtn, "board card button should render");
+  cardBtn.props.onClick();
+  tree = draw();
+  assert.ok(markdownCalls.length >= 1, "should render details via host Markdown");
+  assert.equal(markdownCalls[0].scale, "document");
+  assert.match(ui.text(tree), /Open work chat/);
+
+  // Switching to the Work chat tab embeds Buzz's live Thread component.
+  const workTab = ui.findAll(tree, (node) => node.type === "button" && node.props?.role === "tab" && ui.text(node).trim() === "Work chat")[0];
+  assert.ok(workTab, "Work chat tab should render when card has work thread");
+  workTab.props.onClick();
+  tree = draw();
+  assert.ok(threadCalls.length >= 1, "should render live embedded Thread");
+  assert.equal(threadCalls[0].channelId, roadmap.id);
+  assert.equal(threadCalls[0].messageId, hex("2"));
+
+  // Search filters cards live across columns.
+  const search = ui.findAll(tree, (node) => node.type === "input" && node.props?.type === "search")[0];
+  assert.ok(search, "SearchField should render");
+  search.props.onChange({ target: { value: "windows" } });
+  tree = draw();
+  assert.match(ui.text(tree), /Verify Windows enrollment/);
+  assert.doesNotMatch(ui.text(tree), /Ship native Buzz Roadmap UI/);
+
+  // Switching to List layout renders Buzz's Split workspace with stage filter tabs.
+  search.props.onChange({ target: { value: "" } });
+  tree = draw();
+  const listTab = ui.findAll(tree, (node) => node.type === "button" && node.props?.role === "tab" && ui.text(node).trim() === "List")[0];
+  assert.ok(listTab, "List view tab should render");
+  listTab.props.onClick();
+  tree = draw();
+  assert.match(ui.text(tree), /All · 2/);
+  assert.match(ui.text(tree), /Now · 1/);
+  assert.match(ui.text(tree), /Next · 1/);
+
+  // Narrow channel panel renders drill-in list with Full board button.
+  const Panel = registeredPanels[0].component;
+  const panelUi = createMiniReact();
+  t.after(() => panelUi.cleanup());
+  const drawPanel = () => panelUi.expand(panelUi.React.createElement(Panel, {}));
+  // Re-apply with panelUi React to render Panel cleanly.
+  const panelCtx = { ...ctx, react: panelUi.React, pages: { register() {} }, panels: { register: (entry) => registeredPanels.push(entry) } };
+  let stopPanel;
+  panelCtx.effect = (setup) => { stopPanel = setup(); };
+  t.after(() => stopPanel?.());
+  apply(panelCtx);
+  const Panel2 = registeredPanels.at(-1).component;
+  panelUi.expand(panelUi.React.createElement(Panel2, {}));
+  await settle();
+  const panelTree = panelUi.expand(panelUi.React.createElement(Panel2, {}));
+  assert.match(panelUi.text(panelTree), /Full board/);
+  assert.match(panelUi.text(panelTree), /Ship native Buzz Roadmap UI/);
+});
