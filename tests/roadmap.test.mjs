@@ -701,6 +701,11 @@ test("Staff board shows unpublished indicator, customer demand counts, Feedback 
   draw();
   await settle();
   let tree = draw();
+  // Wait for the async WebCrypto SHA-256 demand-count mapping effect to settle on slower CI threadpools.
+  for (let i = 0; i < 50 && !/4 customers/.test(ui.text(tree)); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    tree = draw();
+  }
 
   // Unpublished indicator + customer demand count + Feedback badge count.
   assert.match(ui.text(tree), /Publish · Unsaved/);
