@@ -20,9 +20,10 @@
 // Environment: BUZZ_PRIVATE_KEY (hex or nsec) and BUZZ_AUTH_TAG (JSON) from
 // buzz-acp, and BUZZ_ACP_DISPLAY_NAME (the agent's name, sent as
 // X-Black4-Agent); BLACK4_MCP_URL (default https://api.black4.ai/mcp),
-// BLACK4_MCP_TOOLS (default: every tool, as for any agent), BLACK4_MCP_TIMEOUT_MS
-// (default 15 minutes). Nothing is read from disk. The key, the attestation
-// and the signed header are never logged.
+// BLACK4_MCP_TOOLS (default: core, so machine agents start compact and reach
+// unlisted tools via find_tools/call_tool; set "all" or "" to override),
+// BLACK4_MCP_TIMEOUT_MS (default 15 minutes). Nothing is read from disk. The
+// key, the attestation and the signed header are never logged.
 //
 // `black4-agent-mcp --call <tool>` makes one call as the agent instead and
 // prints one JSON line (agentctl asks get_buzz_audience this way).
@@ -166,9 +167,10 @@ export function agentLabel(name) {
 
 export function createConnector({ env = process.env, write, fetchFn = fetch, log = () => {}, now = Date.now } = {}) {
   const base = env.BLACK4_MCP_URL || DEFAULT_URL;
-  // Every tool, as every other agent sees the Black 4 MCP (Joey, 2026-11-16: no
-  // different behavior for Buzz agents). BLACK4_MCP_TOOLS still narrows the list.
-  const tools = env.BLACK4_MCP_TOOLS ?? "";
+  // Default to the compact core toolset (matching the server default and
+  // machine/agentctl) so machine agents never hit harness tool caps; explicit
+  // BLACK4_MCP_TOOLS or a ?tools= query param on BLACK4_MCP_URL still wins.
+  const tools = env.BLACK4_MCP_TOOLS === undefined ? "core" : env.BLACK4_MCP_TOOLS;
   const endpoint = new URL(base);
   if (tools && !endpoint.searchParams.has("tools")) endpoint.searchParams.set("tools", tools);
   const timeoutMs = Number(env.BLACK4_MCP_TIMEOUT_MS) > 0 ? Number(env.BLACK4_MCP_TIMEOUT_MS) : 15 * 60_000;

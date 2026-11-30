@@ -124,7 +124,9 @@ export async function startFakeMcp({ linked = new Set(), audience, unseated = ne
         return reply({ tools: [...ALL_TOOLS, ...(audience ? [{ name: "get_buzz_audience", core: false, description: "audience", inputSchema: { type: "object" } }] : [])]
           .filter((t) => !core || t.core).map(({ core: _, ...t }) => t) });
       case "tools/call": {
-        const { name, arguments: args = {} } = msg.params;
+        const raw = msg.params;
+        const name = raw.name === "call_tool" ? raw.arguments?.name : raw.name;
+        const args = raw.name === "call_tool" ? (raw.arguments?.arguments ?? {}) : (raw.arguments ?? {});
         if (name === "whoami") return reply({ content: [{ type: "text", text: JSON.stringify(verdict) }] });
         if (name === "echo") return reply({ content: [{ type: "text", text: JSON.stringify(args) }] });
         if (name === "slow") { setTimeout(() => reply({ content: [{ type: "text", text: "done" }] }), args.ms ?? 100); return; }

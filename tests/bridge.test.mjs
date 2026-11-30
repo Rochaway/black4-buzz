@@ -437,3 +437,84 @@ test("tool disposers clear registered tools on reconnect/account switch, idle, a
   await settle();
   assert.equal(registered.size, 0, "sign-out disposes all registered tools");
 });
+
+test("black4_find_tools merges locally deferred tools with server find_tools and enforces guardrails", async (t) => {
+  const { apply, signInStore } = await freshPlugin();
+  const registered = new Map();
+  const authkit = fakeAuthKit();
+  const serverCatalog = [
+    { name: "whoami", description: "Identity", inputSchema: { type: "object" } },
+    { name: "list_businesses", description: "Businesses", inputSchema: { type: "object" } },
+    { name: "find_tools", description: "Server finder", inputSchema: { type: "object" } },
+    { name: "call_tool", description: "Server caller", inputSchema: { type: "object" } },
+    { name: "query_metric", description: "Query semantic metrics", inputSchema: { type: "object", required: ["businessId"] }, annotations: { readOnlyHint: true } },
+    ...Array.from({ length: 16 }, (_, i) => ({ name: `core_tool_${i}`, description: `Core tool ${i}`, inputSchema: { type: "object" } })),
+  ];
+  const remoteFindCalls = [];
+  const mcp = fakeMcp(authkit, {
+    answer: (message) => {
+      if (message.method === "tools/list") return { result: { tools: serverCatalog } };
+      if (message.params?.name === "whoami") return { result: { content: [{ type: "text", text: '{"kind":"staff","email":"operator@example.test"}' }] } };
+      if (message.params?.name === "find_tools") {
+        remoteFindCalls.push(message.params.arguments);
+        const allRemote = [
+          { name: "list_personal_connections", description: "Find personal email accounts", readOnly: true, inputSchema: { type: "object" } },
+          { name: "call_personal_provider", description: "Read personal email", readOnly: false, inputSchema: { type: "object", required: ["provider"] } },
+          { name: "sign_hardware_request", description: "Should be filtered out", readOnly: false, inputSchema: { type: "object" } },
+          { name: "decide_review_item", description: "Should be filtered out", readOnly: false, inputSchema: { type: "object" } },
+        ];
+        const namesFilter = Array.isArray(message.params.arguments?.names) ? new Set(message.params.arguments.names) : null;
+        const tools = namesFilter ? allRemote.filter((tool) => namesFilter.has(tool.name)) : allRemote;
+        return {
+          result: {
+            content: [{
+              type: "text",
+              text: JSON.stringify({ data: { tools, total: tools.length } }),
+            }],
+          },
+        };
+      }
+      return { result: { content: [{ type: "text", text: "ok" }] } };
+    },
+  });
+  await signInStore.save(authkit.issue().refresh_token);
+  const net = https({ authkit, mcp });
+  const el = (type, props, ...children) => { const kids = children.flat(); return { type, props: { ...(props ?? {}), children: kids }, children: kids }; };
+  const cleanup = apply({
+    host: { request: net.request },
+    agents: {
+      snapshot: () => ({ running: [] }),
+      addTool: (spec) => {
+        registered.set(spec.name, spec);
+        return () => registered.delete(spec.name);
+      },
+      register: () => {},
+    },
+    settingsCards: { register: () => {} },
+    panels: { register: () => {} },
+    pages: { register: () => {} },
+    browser: { available: false },
+    conversation: { registerLink: () => {}, registerLinkPreview: () => {}, registerMessageAction: () => () => {} },
+    relay: { snapshot: () => ({ viewer: null }), subscribe: () => () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === "function") t.after(d); },
+    react: { createElement: el, useState: (v) => [typeof v === "function" ? v() : v, () => {}], useEffect: () => {}, useLayoutEffect: () => {}, useRef: (v) => ({ current: v }), useId: () => "id", Component: class {} },
+    pluginOwner: { id: "ai.black4", revision: "test" },
+  });
+  t.after(() => cleanup?.());
+  await settle();
+
+  const found = JSON.parse(await registered.get("black4_find_tools").call({}, {}, { query: "email", limit: 10 }));
+  assert.deepEqual(
+    found.tools.map((tool) => tool.name),
+    ["list_personal_connections", "call_personal_provider"],
+    "merges server find_tools results and filters out pass/decide tools",
+  );
+  assert.deepEqual(remoteFindCalls.at(-1), { query: "email", limit: 10 });
+
+  // Compact + names mode resolves local deferred tools and queries server only for missing names.
+  const byNames = JSON.parse(await registered.get("black4_find_tools").call({}, {}, { names: ["query_metric", "list_personal_connections"], compact: true }));
+  assert.deepEqual(byNames.tools.map((tool) => tool.name), ["query_metric", "list_personal_connections"]);
+  assert.equal("inputSchema" in byNames.tools[0], false);
+  assert.deepEqual(byNames.tools[0].required, ["businessId"]);
+  assert.deepEqual(remoteFindCalls.at(-1), { names: ["list_personal_connections"], compact: true });
+});

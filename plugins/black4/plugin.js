@@ -1037,37 +1037,101 @@ export function apply(ctx) {
       try {
         const handle = ctx.agents.addTool({
           name: findName,
-          description: "Black 4: Search the rest of Black 4's tools by keyword (query) and return their descriptions and input schemas, then invoke any of them with black4_call_tool.",
+          description: "Black 4: Search the rest of Black 4's tools by keyword (query), module, or exact names and return their descriptions and input schemas, then invoke any of them with black4_call_tool.",
           inputSchema: {
             type: "object",
             properties: {
               query: { type: "string", description: "Keywords to search tool names and descriptions (omit to list tools)." },
+              module: { type: "string", description: "Optional toolset/module filter, e.g. billing or personal." },
               limit: { type: "integer", description: "Maximum tools to return (default 15, max 50)." },
+              compact: { type: "boolean", description: "Omit inputSchema; return summary + required keys." },
+              names: { type: "array", items: { type: "string" }, description: "Exact tool names (max 10) to fetch schemas." },
             },
           },
           call: async (client, context, args) => {
-            const rawQuery = String(args?.query ?? "").toLowerCase();
-            const words = rawQuery.split(/\W+/).filter((word) => word.length > 1);
             const limit = Math.max(1, Math.min(50, Math.trunc(Number(args?.limit) || 15)));
-            const scoreTool = (tool) => {
-              if (!words.length) return 1;
-              const n = String(tool.name ?? "").replace(/_/g, " ").toLowerCase();
-              const t = `${tool.title ?? ""} ${tool.description ?? ""}`.toLowerCase();
-              return words.reduce((sum, word) => sum + (n.includes(word) ? 3 : 0) + (t.includes(word) ? 1 : 0), 0);
+            const compactMode = args?.compact === true;
+            const rawModule = typeof args?.module === "string" && args.module.trim() ? args.module.trim() : undefined;
+            const rawNames = Array.isArray(args?.names)
+              ? [...new Set(args.names.map((n) => String(n ?? "").trim().replace(/^black4_/i, "")).filter(Boolean))].slice(0, 10)
+              : undefined;
+            const blocked = (name) => mintsPass(name) || renews(name) || decides(name, {}, appOnlyNames);
+            const formatLocal = (tool) => {
+              const schema = tool.inputSchema && tool.inputSchema.type === "object" ? tool.inputSchema : { type: "object", properties: {} };
+              return {
+                name: tool.name,
+                description: tool.description ?? tool.title ?? tool.name,
+                readOnly: tool.annotations?.readOnlyHint === true,
+                ...(compactMode
+                  ? { required: Array.isArray(schema.required) ? schema.required : [] }
+                  : { inputSchema: schema }),
+              };
             };
-            const matched = [...deferredTools.values()]
-              .map((tool) => ({ tool, score: scoreTool(tool) }))
-              .filter((entry) => entry.score > 0)
-              .sort((a, b) => b.score - a.score || a.tool.name.localeCompare(b.tool.name));
-            const out = matched.slice(0, limit).map(({ tool }) => ({
-              name: tool.name,
-              description: tool.description ?? tool.title ?? tool.name,
-              readOnly: tool.annotations?.readOnlyHint === true,
-              inputSchema: tool.inputSchema && tool.inputSchema.type === "object" ? tool.inputSchema : { type: "object", properties: {} },
-            }));
+
+            let localMatched = [];
+            let missingNames = rawNames;
+            if (rawNames && rawNames.length > 0) {
+              const foundLocal = [];
+              const missing = [];
+              for (const name of rawNames) {
+                if (blocked(name)) continue;
+                const tool = deferredTools.get(name);
+                if (tool) foundLocal.push(formatLocal(tool));
+                else missing.push(name);
+              }
+              localMatched = foundLocal;
+              missingNames = missing;
+            } else if (!rawModule) {
+              const rawQuery = String(args?.query ?? "").toLowerCase();
+              const words = rawQuery.split(/\W+/).filter((word) => word.length > 1);
+              const scoreTool = (tool) => {
+                if (!words.length) return 1;
+                const n = String(tool.name ?? "").replace(/_/g, " ").toLowerCase();
+                const t = `${tool.title ?? ""} ${tool.description ?? ""}`.toLowerCase();
+                return words.reduce((sum, word) => sum + (n.includes(word) ? 3 : 0) + (t.includes(word) ? 1 : 0), 0);
+              };
+              localMatched = [...deferredTools.values()]
+                .map((tool) => ({ tool, score: scoreTool(tool) }))
+                .filter((entry) => entry.score > 0 && !blocked(entry.tool.name))
+                .sort((a, b) => b.score - a.score || a.tool.name.localeCompare(b.tool.name))
+                .map(({ tool }) => formatLocal(tool));
+            }
+
+            let remoteTools = [];
+            let remoteTotal = 0;
+            if (listedNames.has("find_tools") && (!rawNames || (missingNames && missingNames.length > 0))) {
+              const remoteArgs = {
+                ...(rawNames ? { names: missingNames } : {
+                  ...(typeof args?.query === "string" && args.query.trim() ? { query: args.query.trim() } : {}),
+                  ...(rawModule ? { module: rawModule } : {}),
+                  limit,
+                }),
+                ...(compactMode ? { compact: true } : {}),
+              };
+              try {
+                const rawText = await toolCall("find_tools")(client, context, remoteArgs);
+                const parsed = JSON.parse(rawText);
+                const payload = parsed?.data && typeof parsed.data === "object" ? parsed.data : parsed;
+                const list = Array.isArray(payload?.tools) ? payload.tools : [];
+                remoteTools = list.filter((tool) => tool && typeof tool.name === "string" && !blocked(tool.name));
+                remoteTotal = typeof payload?.total === "number" ? payload.total : remoteTools.length;
+              } catch {
+                // Fall back to locally deferred tools if server find_tools fails.
+              }
+            }
+
+            const seen = new Set();
+            const merged = [];
+            for (const tool of [...localMatched, ...remoteTools]) {
+              if (seen.has(tool.name)) continue;
+              seen.add(tool.name);
+              merged.push(tool);
+            }
+            const overlap = localMatched.length + remoteTools.length - merged.length;
+            const total = Math.max(merged.length, localMatched.length + Math.max(0, remoteTotal - overlap));
             return JSON.stringify({
-              tools: out,
-              total: matched.length,
+              tools: merged.slice(0, limit),
+              total,
               hint: "Run any tool with black4_call_tool({ name, arguments }).",
             });
           },

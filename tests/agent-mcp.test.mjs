@@ -188,7 +188,7 @@ test("linked owner: forwards initialize, every tool, calls, SSE and notification
   assert.match(boom.result.content[0].text, /HTTP 500: kaboom/);
   await settle();
   assert.ok(fake.requests.every((r) => !r.verdict.error), "every request verified");
-  assert.ok(fake.requests.every((r) => r.url.endsWith("/mcp")), "no toolset: every tool, as any agent sees it");
+  assert.ok(fake.requests.every((r) => new URL(r.url).searchParams.get("tools") === "core"), "defaults to core toolset");
   assert.equal(new Set(fake.requests.map((r) => r.headers.authorization)).size, fake.requests.length, "a fresh event per request");
   assert.equal(fake.requests.find((r) => r.body.includes("notifications/initialized")).verdict.owner, id.owner);
   assert.ok(fake.requests.slice(1).every((r) => r.headers["mcp-protocol-version"] === "2025-06-18"));
@@ -309,7 +309,7 @@ test("never writes the key, the attestation signature or the header", async (t) 
   assert.ok(!out.includes(hex(id.agentSecret)));
   assert.ok(!out.includes(id.authTag[3]));
   assert.ok(!out.includes("Nostr "));
-  assert.match(c.stderr(), /forwarding to \S*\/mcp for owner/);
+  assert.match(c.stderr(), /forwarding to \S*\/mcp(\?tools=core)? for owner/);
 });
 
 // ---------------------------------------------------------------- one call (agentctl)
@@ -450,4 +450,31 @@ test("HTTP 404 stale session: clears sessionId, silently re-runs initialize + in
     { method: "tools/call", sid: "sess-2" },
   ]);
   assert.ok(fake.requests.every((r) => !r.verdict.error), "every request (including reopen and retry) passes real Nostr verification");
+});
+
+test("defaults BLACK4_MCP_TOOLS to core when unset while respecting explicit overrides", async (t) => {
+  const id = identity();
+  const fake = await startFakeMcp({ linked: new Set([id.owner]) });
+  t.after(fake.close);
+
+  const seenUrls = [];
+  const captureFetch = (url, init) => {
+    seenUrls.push(String(url));
+    return fetch(url, init);
+  };
+
+  // Unset BLACK4_MCP_TOOLS defaults to ?tools=core.
+  const defaultConn = createConnector({ env: envFor(id, fake.url), write: () => {}, fetchFn: captureFetch });
+  await defaultConn.handle({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } } });
+  assert.equal(new URL(seenUrls.at(-1)).searchParams.get("tools"), "core");
+
+  // Explicit BLACK4_MCP_TOOLS=all overrides the default.
+  const allConn = createConnector({ env: envFor(id, fake.url, { BLACK4_MCP_TOOLS: "all" }), write: () => {}, fetchFn: captureFetch });
+  await allConn.handle({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } } });
+  assert.equal(new URL(seenUrls.at(-1)).searchParams.get("tools"), "all");
+
+  // Explicit ?tools=starter in BLACK4_MCP_URL wins over the default.
+  const urlConn = createConnector({ env: envFor(id, `${fake.url}?tools=starter`), write: () => {}, fetchFn: captureFetch });
+  await urlConn.handle({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } } });
+  assert.equal(new URL(seenUrls.at(-1)).searchParams.get("tools"), "starter");
 });
