@@ -525,8 +525,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   /** SearchField.tsx (default InputGroup variant): search icon, native search
    * input, and clear IconButton when non-empty. */
-  const SearchField = ({ value, onChange, label = "Search", placeholder = "Search", disabled = false, width }) => {
-    const ref = React.useRef(null);
+  const SearchField = ({ value, onChange, label = "Search", placeholder = "Search", disabled = false, width, inputRef }) => {
+    const localRef = React.useRef(null);
+    const ref = inputRef ?? localRef;
     return h("div", { "data-buzz-ui": "", "data-surface": "inset", className: "buzz-input-group",
         style: { width: width ?? "15rem", maxWidth: "100%", minWidth: width ? undefined : "11rem" } },
       h("span", { className: "buzz-input-leading", "aria-hidden": true }, icon(ICON.search, 16)),
@@ -590,7 +591,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           return h("span", { key: item.value, className: "buzz-tabs-item" },
             h("button", { type: "button", role: "tab", className: "buzz-tabs-tab", title: item.label, "aria-selected": selected, tabIndex: selected ? 0 : -1,
                 "data-selected": selected ? "" : undefined, "data-orientation": "horizontal", "data-tab-value": item.value, onClick: () => onChange(item.value) },
-              h("span", null, item.label)));
+              h("span", null, item.label),
+              item.count > 0 ? h(CountBadge, { count: item.count, label: `${item.count} ${item.label}` }) : null,
+              !item.count && item.dot ? h(Dot, { label: `${item.label} updated` }) : null));
         })));
   };
 
@@ -862,8 +865,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** A message's card (Diffs' DiffMessage card): a quiet frame around rows. */
   const MessageCard = ({ label, children }) =>
     h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, style: { ...card, display: "grid" } }, ...each(children));
-  /** One row in a message's card: the question, its live state, Open. */
-  const MessageRow = ({ title, subtitle, avatar, thumbnail, loading = false, onOpen, openLabel = "Open" }) =>
+  /** One row in a message's card: the question, its live state, Open or custom actions. */
+  const MessageRow = ({ title, subtitle, avatar, thumbnail, loading = false, onOpen, openLabel = "Open", actions }) =>
     h("div", { style: { display: "flex", alignItems: "center", gap: "var(--space-3)", padding: "var(--space-2) var(--space-3)", minWidth: 0 } },
       thumbnail ? h("img", { src: thumbnail, alt: "", style: { width: "4.5rem", height: "3.25rem", objectFit: "cover", objectPosition: "top", flex: "none", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)" } })
         : avatar ? h("span", { style: { flex: "none", display: "grid" } }, avatar) : null,
@@ -871,7 +874,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("span", { className: "text-label-sm text-standard", style: { overflowWrap: "anywhere" } }, title),
         loading ? h("span", { style: { display: "block", width: "40%", height: "var(--space-3)", borderRadius: "var(--space-1)", background: "var(--surface-inset)" } })
           : subtitle ? h("span", { className: "text-caption text-subtle" }, subtitle) : null),
-      onOpen ? h(Button, { size: "sm", variant: "outline", onClick: onOpen }, openLabel) : null);
+      actions ? h("span", { className: "flex flex-wrap items-center gap-2", style: { flex: "none" } }, ...each(actions))
+        : onOpen ? h(Button, { size: "sm", variant: "outline", onClick: onOpen }, openLabel) : null);
 
   // Text, in the roles Buzz's pages write.
   const Title = (text, props = {}) => h("h2", { ...props, className: "text-heading" }, text);
@@ -1174,12 +1178,14 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       ...each(children));
 
   /** One Kanban column on Buzz's inset surface, with a glyph, title, CountBadge,
-   * and optional quick-add action. */
-  const BoardColumn = ({ label, glyph, count = 0, action, empty = "No cards", children }) => {
+   * optional quick-add action, and drag-drop target state. */
+  const BoardColumn = ({ label, glyph, count = 0, action, empty = "No cards", dropActive = false, onDragOver, onDragLeave, onDrop, children }) => {
     const items = each(children).filter(Boolean);
     return h("section", { "data-buzz-ui": "", "aria-label": `${label} (${count})`,
+        onDragOver, onDragLeave, onDrop,
         style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", minWidth: 0,
-          padding: "var(--space-2)", borderRadius: "var(--radius-container)", border: "1px solid var(--border-standard)",
+          padding: "var(--space-2)", borderRadius: "var(--radius-container)",
+          border: dropActive ? "1px solid var(--border-prominent)" : "1px solid var(--border-standard)",
           background: "var(--surface-inset)" } },
       h("header", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)",
           padding: "var(--space-1) var(--space-1) var(--space-1) var(--space-2)" } },
@@ -1194,9 +1200,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   /** One Kanban card on Buzz's panel surface inside a NavigationCard so hover,
-   * selection and keyboard focus follow Buzz's stylesheet. */
-  const BoardCard = ({ title, summary, meta, selected = false, onOpen }) =>
-    h("li", { style: { minWidth: 0, listStyle: "none" } },
+   * selection and keyboard focus follow Buzz's stylesheet. Supports drag-and-drop
+   * reordering and a sibling trailing control without nesting buttons. */
+  const BoardCard = ({ title, summary, meta, trailing, selected = false, onOpen, draggable = false, dropBefore = false, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop }) =>
+    h("li", { style: { minWidth: 0, listStyle: "none", borderTop: dropBefore ? "2px solid var(--border-prominent)" : undefined, paddingTop: dropBefore ? "var(--space-1)" : undefined },
+        draggable: draggable || undefined, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop },
       h("div", { "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
           style: { background: "var(--surface-panel)", borderRadius: "var(--radius-control)",
             border: selected ? "1px solid var(--border-prominent)" : "1px solid var(--border-standard)",
@@ -1209,7 +1217,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
                 h("strong", { className: "text-label-sm text-standard", style: { minWidth: 0, overflowWrap: "anywhere" } }, title),
                 summary ? h("span", { className: "text-body-sm text-subtle",
                   style: { overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, summary) : null,
-                meta ? h("span", { className: "flex flex-wrap items-center gap-2", style: { marginBlockStart: "var(--space-1)" } }, ...each(meta)) : null))))));
+                meta ? h("span", { className: "flex flex-wrap items-center gap-2", style: { marginBlockStart: "var(--space-1)" } }, ...each(meta)) : null))),
+          trailing ? h("span", { style: { flex: "none", display: "flex", alignItems: "flex-start", gap: "var(--space-1)", paddingBlock: "var(--space-2)", paddingInlineEnd: "var(--space-2)" } }, ...each(trailing)) : null)));
 
   /** The card grid (role grid). */
   const AgentGrid = ({ label, busy = false, children }) =>
