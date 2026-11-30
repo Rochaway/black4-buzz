@@ -60,6 +60,11 @@ function data(script = {}) {
   };
   return { store, calls, advance, timers, setClock: (value) => { clock = value; } };
 }
+const throttle = (retryAfter) => Object.assign(new Error("Black 4 answered HTTP 429."), { code: "http", status: 429, retryAfter });
+const thumbnail = (n) => ({ businessId: "business-crumb", assetId: `asset_${n}`, version: 1,
+  capture: { url: `https://content.example.test/v/grant/${n}.jpg` } });
+const imagePart = { content: [{ type: "image", data: "aGk=", mimeType: "image/jpeg" }] };
+
 const decideCalls = (calls) => calls.filter((entry) => entry.name === "decide_review_item");
 
 test("review links are locators: business, item and version, and nothing else", () => {
@@ -278,6 +283,69 @@ test("captures: the page's picture (and its before) from _meta, through get_revi
   await settle();
   assert.equal(store.queuePicture(entry), CAPTURE);
   assert.equal(store.queuePicture({ businessId: "b", assetId: "a" }), null, "an older queue sends none");
+});
+
+test("a 25-row queue uses one thumbnail slot and foreground reads go before the next row", async () => {
+  const firstImage = Promise.withResolvers();
+  const open = Promise.withResolvers();
+  const queue = Promise.withResolvers();
+  const { store, calls } = data({
+    get_review_file: ({ path }) => path === "0.jpg" ? firstImage.promise : imagePart,
+    open_review: () => open.promise,
+    review_queue: () => queue.promise,
+  });
+  const rows = Array.from({ length: 25 }, (_, n) => thumbnail(n));
+  rows.forEach(store.queuePicture);
+  rows.forEach(store.queuePicture);
+  assert.deepEqual(calls.map(({ name }) => name), ["get_review_file"]);
+
+  const opened = store.open({ assetId: "rv_bakery", businessId: "business-crumb" });
+  const listed = store.readQueue();
+  firstImage.resolve(imagePart);
+  await settle();
+  assert.deepEqual(calls.map(({ name }) => name), ["get_review_file", "open_review", "review_queue"]);
+
+  open.resolve(tool(bakery()));
+  queue.resolve(tool(QUEUE));
+  await Promise.all([opened, listed]);
+  await settle();
+  assert.deepEqual(calls.filter(({ name }) => name === "get_review_file").map(({ args }) => args.path), rows.map((_, n) => `${n}.jpg`));
+  assert.equal(store.queuePicture(rows[24]), "data:image/jpeg;base64,aGk=");
+});
+
+test("foreground and thumbnail reads honor Retry-After and stop after two retries", async () => {
+  let queueAttempts = 0;
+  const { store, calls, advance } = data({
+    review_queue: () => { if (queueAttempts++ === 0) throw throttle("3"); return tool(QUEUE); },
+    get_review_file: () => { throw throttle(); },
+  });
+  const queued = store.readScoped({ businessId: "business-crumb" });
+  store.queuePicture(thumbnail(0));
+  await settle();
+  await advance(2999);
+  assert.deepEqual(calls.map(({ name }) => name), ["review_queue"]);
+  await advance(1);
+  await queued;
+  assert.deepEqual(calls.map(({ name }) => name), ["review_queue", "review_queue", "get_review_file"]);
+  await advance(1000);
+  await advance(1999);
+  assert.equal(calls.length, 4);
+  await advance(1);
+  await advance(10_000);
+  assert.equal(calls.length, 5);
+  assert.equal(store.queuePicture(thumbnail(0)), thumbnail(0).capture.url, "the exact-file fallback still works");
+});
+
+test("reset drops queued thumbnails and cancels retries from the old sign-in", async () => {
+  const { store, calls, advance } = data({ get_review_file: () => { throw throttle("3"); } });
+  store.queuePicture(thumbnail(0));
+  store.queuePicture(thumbnail(1));
+  await settle();
+  store.reset();
+  await advance(3000);
+  assert.deepEqual(calls.map(({ args }) => args.path), ["0.jpg"]);
+  assert.equal(store.queuePicture(thumbnail(0)), null, "the old attempt did not repopulate the cache");
+  assert.deepEqual(calls.map(({ args }) => args.path), ["0.jpg", "0.jpg"]);
 });
 
 test("the queue's captures come from _meta by assetId, onto the review they picture, for the plugin's own screens", async () => {
