@@ -1096,9 +1096,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
                     ...each(children))))))),
         side ?? null));
 
-  /** Buzz's Agents grid tracks, laid out as independent titled lists. */
+  /** Agents grid gap and the design system's auto-fit component tracks. */
   const Columns = ({ label, children }) =>
-    h("div", { className: copied("card", "grid"), role: "region", "aria-label": label },
+    h("div", { className: copied("card", "grid"), role: "region", "aria-label": label,
+      style: { gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 14rem), 1fr))" } },
       h(CopiedStyles), ...each(children));
 
   /** The card grid (role grid). */
