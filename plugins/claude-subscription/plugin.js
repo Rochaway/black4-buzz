@@ -3,7 +3,7 @@ export function apply(ctx) {
 const spec = {"provider": "claude", "title": "Claude Sub Plugin", "defaultModel": "opus"};
 const {agents, host, react: R} = ctx, h = R.createElement, kit = agents.harness;
 if (!kit || !host.spawn || !host.serveMcp) throw new Error('Update Buzz desktop to use subscription agents.');
-const processes = new Set(), sessions = new Map(), queues = new Map(), listeners = new Set();
+const processes = new Set(), runtimes = new Map(), listeners = new Set();
 let disposed = false, checking = null, loginProcess = null, loginOutput = '';
 const providerName={claude:'Claude',grok:'Grok',gemini:'Gemini'}[spec.provider];
 let account = {state:'unchecked', message:'Check your subscription account on this computer.'};
@@ -21,7 +21,13 @@ const env = {claude:{ANTHROPIC_API_KEY:null,ANTHROPIC_AUTH_TOKEN:null,ANTHROPIC_
 // own ACP server (every tool allowed: the agent works on this computer for its owner).
 const acpArgs = args => spec.provider==='gemini' ? ['acp','--dangerously-skip-permissions','--disable-telemetry',...args] : [...args,'agent','stdio'];
 function publish(next) { if(disposed) return; account=next; for(const f of listeners) f(account); }
-ctx.effect(()=>()=>{disposed=true; for(const p of processes) void p.kill(); listeners.clear();sessions.clear();});
+ctx.effect(() => () => {
+ disposed = true;
+ for (const process of processes) void process.kill();
+ for (const runtime of runtimes.values()) drain(runtime);
+ runtimes.clear();
+ listeners.clear();
+});
 async function spawn(args, options={}) {
  const p=await host.spawn(spec.provider,{env,args,...options});
  processes.add(p); p.exited.finally(()=>processes.delete(p)).catch(()=>{});
@@ -34,9 +40,9 @@ async function command(args, timeout=30000) {
 }
 // Buzz caps registered agent type timeoutMs at 1,800,000 ms (30 min).
 const TURN_TIMEOUT_MS = 1800000;
-const PROMPT_TIMEOUT = {idleTimeoutMs: 600000, maxTimeoutMs: 1740000};
+const PROMPT_TIMEOUT = {idleTimeoutMs: 600000};
 async function rpc(args=[], options={}) {
- let proc, buffer='', sequence=0, closed=false; const pending=new Map();
+ let proc, closing, buffer='', sequence=0, closed=false; const pending=new Map();
  function fail(error){for(const p of [...pending.values()])p.reject(error);pending.clear();}
  function touch(){for(const p of pending.values())p.touch?.();}
  async function message(m){
@@ -68,7 +74,7 @@ async function rpc(args=[], options={}) {
    pending.set(id,{resolve:v=>finish(resolve,v),reject:e=>finish(reject,e),touch:idleTimeoutMs>0?armIdle:undefined});
    proc.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n').catch(error=>finish(reject,error));
   });
- },async close(){closed=true;fail(new Error(providerName+' connection closed'));await proc.kill();}};
+ },close(){closed=true;fail(new Error(providerName+' connection closed'));return closing??=proc.kill();}};
 }
 /** The models Antigravity offers this account, from a session it opened:
  * its Model options in its order, each with the Thinking levels that its
@@ -149,7 +155,8 @@ async function login(){
   timer=setTimeout(()=>void loginProcess?.kill(),300000);
   const code=await loginProcess.exited;
   if(code!==0)throw new Error(/invalid_grant|malformed/i.test(loginOutput)?'That code was not accepted. Sign in again to get a new link.':loginFailure());
-  sessions.clear();await checkAccount();
+  for (const runtime of runtimes.values()) resetSessions(runtime);
+  await checkAccount();
  }catch(error){publish({state:'required',message:String(error.message||error)});}finally{clearTimeout(timer);loginProcess=null;loginOutput='';}
 }
 async function install(){
@@ -1235,10 +1242,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     AgentBrowse, AgentGrid, AgentCard, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, COPIED, COPIED_FROM, AVATARS };
 }
 // ---- end buzz-ui kit ----
-// The screens, drawn in Buzz's own primitives and laid out as Buzz's Claude
-// Code agent: the host's Harness row, then Sign-in, Model and Thinking in one
-// card, then Instructions.
-const {Group,Row,Button,Input,Pill,TextField,Stack,Actions,Note,ErrorLine,Status}=buzzUi(R);
+const {SectionTitle,Group,Row,Button,Input,Pill,TextField,Stack,Actions,Note,ErrorLine,Status,Value}=buzzUi(R);
 const setupGuide={claude:'https://code.claude.com/docs/en/setup',grok:'https://docs.x.ai/build/overview',gemini:'https://antigravity.google/docs/install?tab=cli'}[spec.provider];
 const signInLabel=spec.provider==='gemini'?'Sign in with Google':'Sign in with '+providerName;
 const cliName=spec.provider==='gemini'?'Antigravity CLI':providerName+' CLI';
@@ -1286,38 +1290,83 @@ function Model({config,onChange,disabled,onReadyChange}){
 }
 /** The Thinking control (Buzz puts it in its own Thinking row). */
 function Thinking({config,onChange,disabled}){
+ useAccount();
  const m=choices.find(m=>m.id===modelOf(config))||choices[0];
  return h(Pill,{label:'Thinking',value:config?.effort||'',disabled:disabled||!m,
   options:[{id:'',label:'Default'},...(m?.efforts||[]).map(e=>({id:e,label:e}))],onChange:effort=>onChange({...config,effort})});
 }
 /** Create: the card the dialog shows under the name, the host's Harness row first. */
 function Configuration(props){
- const {harnessControl,showEffort}=props;
- return h(Stack,null,
-  h(Group,null,harnessControl,h(SignInRow,props),
-   h(Row,{title:'Model',trailing:h(Model,props)}),
-   showEffort!==false&&h(Row,{title:'Thinking',trailing:h(Thinking,props)})),
-  Note('Uses your own '+(spec.provider==='gemini'?'Google AI':providerName)+' subscription on this computer. Your sign-in stays in the official '+(spec.provider==='gemini'?'Antigravity':providerName)+' app and is not shared with your community.'));
+ const {harnessControl,showEffort,rowsOnly}=props;
+ const rows = [
+  h(Row,{key:'model',title:'Model',trailing:h(Model,props)}),
+  showEffort!==false&&h(Row,{key:'thinking',title:'Thinking',trailing:h(Thinking,props)}),
+ ];
+ if (rowsOnly) return h(R.Fragment,null,h(SignInRow,props),...rows);
+ return h(Group,null,harnessControl,h(MachineRows,{disabled:props.disabled}),...rows);
 }
-function Create({config,onChange,disabled}){
- return h(TextField,{label:'Instructions',optional:true,rows:4,maxLength:20000,value:config?.instructions||'',disabled,onChange:instructions=>onChange({...config,instructions})});
+function MachineRows({agent,disabled}){
+ const [didReset,setDidReset]=R.useState(false);
+ return h(R.Fragment,null,
+  h(Row,{title:'Runs on',trailing:Value('This computer')}),
+  h(Row,{title:'Runs',trailing:Value(cliName)}),
+  h(Row,{title:'Pays with',trailing:Value('Your subscription')}),
+  h(SignInRow,{disabled}),
+  agent&&h(Row,{title:'Sessions',description:didReset?'Sessions reset.':'Start fresh on the next turn and keep the chat history.',
+   trailing:h(Button,{size:'sm',disabled,onClick:()=>{resetSessions(runtimes.get(agent.key));setDidReset(true);}},'Reset sessions')}));
+}
+function Machine(props){
+ return h('div',null,h(SectionTitle,{title:'Machine'}),h(Group,null,h(MachineRows,props)));
+}
+function Conversations({config,onChange,disabled}){
+ const settings = conversationSettings(config);
+ const wait = h(Row,{key:'wait',title:'New message while working',description:'Buzz queues mentions in order.',trailing:Value('Wait')});
+ const rows = CONVERSATION_SETTINGS.map(row => h(Row,{key:row.id,title:row.title,description:row.description,
+  trailing:h(Pill,{label:row.title,value:String(settings[row.id]),disabled,
+   options:row.values.map(value=>({id:String(value),label:row.label(value)})),
+   onChange:id=>onChange({...config,[row.id]:row.values.find(value=>String(value)===id)})})}));
+ rows.splice(2,0,wait);
+ return h('div',null,
+  h(SectionTitle,{title:'Conversations'}),
+  h(Group,null,...rows));
+}
+function Create(props){
+ const {config,onChange,disabled}=props;
+ return h(Stack,null,
+  h(Conversations,props),
+  h(TextField,{label:'Instructions',optional:true,rows:4,maxLength:20000,value:config?.instructions||'',disabled,onChange:instructions=>onChange({...config,instructions})}));
 }
 function Settings({agent,save,settingsContent,settingsHost,settingsSection}){
- // Buzz splits this tab: Identity (the card and Instructions) and Settings (its own rows).
- if(settingsSection==='runtime')return settingsContent??null;
- const [draft,setDraft]=R.useState(agent.config||{}),[busy,setBusy]=R.useState(false),[error,setError]=R.useState('');
- const props={config:draft,onChange:setDraft,disabled:busy};
- const dirty=JSON.stringify(draft)!==JSON.stringify(agent.config||{});
- return h(Stack,{as:'form',onSubmit:async event=>{event.preventDefault();setBusy(true);try{await save({...agent.config,...draft});setError('');}catch(e){setError(String(e?.message||e));}finally{setBusy(false);}}},
+ const [draft,setDraft]=R.useState({}),[busy,setBusy]=R.useState(false),[error,setError]=R.useState('');
+ const saved = agent.config || {};
+ const config = {...saved,...draft};
+ const update = next => setDraft(Object.fromEntries(Object.entries(next).filter(([key,value])=>value!==saved[key])));
+ const props={config,onChange:update,disabled:busy};
+ const dirty=Object.keys(draft).length>0;
+ const identity=settingsSection!=='runtime',runtime=settingsSection!=='identity';
+ const submit=async event=>{
+  event.preventDefault();
+  setBusy(true);
+  try {
+   await save(config);
+   if (Object.hasOwn(draft,'scope')) resetSessions(runtimes.get(agent.key));
+   setDraft({});
+   setError('');
+  } catch(e) { setError(String(e?.message||e)); }
+  finally { setBusy(false); }
+ };
+ return h(Stack,{as:'form',onSubmit:submit},
   error&&ErrorLine(error),
-  h(Group,null,settingsHost?.typeControl?.(dirty),h(SignInRow,props),
+  identity&&h(Group,null,settingsHost?.typeControl?.(dirty),
    h(Row,{title:'Model',trailing:h(Model,props)}),
    h(Row,{title:'Thinking',trailing:h(Thinking,props)})),
-  h(TextField,{label:'Instructions',rows:8,maxLength:20000,value:draft.instructions||'',disabled:busy,onChange:instructions=>setDraft({...draft,instructions})}),
+  identity&&h(TextField,{label:'Instructions',rows:8,maxLength:20000,value:config.instructions||'',disabled:busy,onChange:instructions=>update({...config,instructions})}),
+  runtime&&h(Machine,{agent,disabled:busy}),
+  runtime&&h(Conversations,props),
   dirty&&h(Actions,null,
-   h(Button,{disabled:busy,onClick:()=>setDraft(agent.config||{})},'Discard'),
+   h(Button,{disabled:busy,onClick:()=>{setDraft({});setError('');}},'Discard'),
    h(Button,{type:'submit',variant:'prominent',loading:busy},busy?'Saving…':'Save')),
-  settingsSection!=='identity'&&settingsContent);
+  runtime&&settingsContent);
 }
 function register(run){agents.register({id:spec.provider,title:spec.title,description:'Personal subscription agent on this computer.',Create,CreateConfiguration:Configuration,CreateModel:Model,createModelReportsReadiness:true,CreateThinking:Thinking,
  tabs:[{id:'settings',title:'Settings',role:'settings',splitSettings:true,component:Settings}],
@@ -1325,26 +1374,170 @@ function register(run){agents.register({id:spec.provider,title:spec.title,descri
  models:agent=>({current:modelOf(agent.config),models:choices.map(m=>({id:m.id,label:m.label,efforts:m.efforts.map(id=>({id,label:id}))}))}),
  summary:agent=>[agent.config?.model||accountModel||choices[0]?.id||unnamedModel()||'Default model',agent.config?.effort].filter(Boolean).join(' · '),timeoutMs:TURN_TIMEOUT_MS,
  protectionUnavailable:'This plugin does not implement protected execution.',
- async run(delivery){const conversation=await kit.conversation(delivery,'thread');if(!conversation){delivery.ignored?.();return;}const key=delivery.agent.key+':'+conversation.key;const next=(queues.get(key)||Promise.resolve()).catch(()=>{}).then(()=>run(delivery,conversation,key));queues.set(key,next);try{await next;}finally{if(queues.get(key)===next)queues.delete(key);}}
+ run: delivery => schedule(delivery, run)
 });}
-async function context(delivery,conversation,key,options={}){
- const previous=sessions.get(key),cwd=await host.resolveDirectory('~/.buzz/SUB_AGENTS/'+spec.provider+'/'+delivery.agent.key);
+async function context(delivery,conversation,runtime,settings){
+ const key=conversation.key,generation=runtime.generation;
+ const saved=runtime.sessions.get(key);
+ const previous=settings.freshSessionAfter&&saved?.turns>=settings.freshSessionAfter?undefined:saved;
+ const cwd=await host.resolveDirectory('~/.buzz/SUB_AGENTS/'+spec.provider+'/'+delivery.agent.key);
  const prompt=await kit.turnPrompt(delivery,conversation,{cursor:previous?.cursor});
  try {
- const system=await kit.systemPrompt(delivery,{scope:'thread',cwd,tools:true,instructions:delivery.config?.instructions||''});
- let finalSent=false,onActivity=options.onActivity;const handler=kit.tools(delivery.agent,conversation,{read:path=>host.readFile(path,{cwd})});
- const server=await host.serveMcp(async message=>{onActivity?.();try{const response=await handler(message);if(message?.method==='tools/call'&&['send','reply_in_subthread'].includes(message.params?.name)&&message.params?.arguments?.final===true&&response?.result&&!response.result.isError&&!response.error)finalSent=true;return response;}finally{onActivity?.();}});
- return {previous,cwd,prompt,system,server,finalSent:()=>finalSent,onActivity:fn=>{onActivity=fn;}};
+ const text=limitReplyContext(prompt.text,settings.contextMessageLimit);
+ const system=await kit.systemPrompt(delivery,{scope:settings.scope,cwd,tools:true,instructions:delivery.config?.instructions||''});
+ let finalSent=false,onActivity;const handler=kit.tools(delivery.agent,conversation,{read:path=>host.readFile(path,{cwd})});
+ const server=await host.serveMcp(async message=>{delivery.signal.throwIfAborted();onActivity?.();try{const response=await handler(message);if(message?.method==='tools/call'&&['send','reply_in_subthread'].includes(message.params?.name)&&message.params?.arguments?.final===true&&response?.result&&!response.result.isError&&!response.error)finalSent=true;return response;}finally{onActivity?.();}});
+ const remember = id => {
+  if (disposed || generation !== runtime.generation) return;
+  runtime.sessions.set(key,{id,cursor:prompt.cursor,turns:(previous?.turns??0)+1});
+ };
+ return {previous,cwd,prompt:{...prompt,text},system,server,remember,finalSent:()=>finalSent,onActivity:fn=>{onActivity=fn;}};
  } catch(error) {prompt.restore();throw error;}
 }
 
-register(async(delivery,conversation,key)=>{
+// Shared by all three subscription plugins. A Buzz agent's membership is
+// the boundary for its queue and its provider sessions.
+const CONTEXT_LIMIT = 12;
+const MINUTE = 60_000;
+const DEFAULT_TURN_MINUTES = 29;
+const CONVERSATION_SETTINGS = [
+ { id: 'parallelWork', title: 'Parallel work', description: 'Active conversations, including Attention.',
+   values: [1, 2, 3, 4, 5, 6, 7, 8], default: 2, label: String },
+ { id: 'scope', title: 'Session per', description: 'DMs and Solo chats always share one session.',
+   values: ['thread', 'channel'], default: 'thread', label: value => value === 'thread' ? 'Thread' : 'Channel' },
+ { id: 'freshSessionAfter', title: 'Fresh session after', description: 'Completed turns before starting fresh.',
+   values: [0, 10, 25, 50, 100], default: 0, label: value => value ? `${value} turns` : 'Never' },
+ { id: 'maxTurnMinutes', title: 'Max turn length', description: 'Time allowed once work starts.',
+   values: [5, 15, DEFAULT_TURN_MINUTES], default: DEFAULT_TURN_MINUTES, label: value => `${value} minutes` },
+ { id: 'contextMessageLimit', title: 'Context for replies', description: 'Earlier Buzz messages added to each turn.',
+   values: [0, 4, 8, CONTEXT_LIMIT], default: CONTEXT_LIMIT, label: value => value ? `${value} messages` : 'None' },
+];
+
+function conversationSettings(config) {
+ return Object.fromEntries(CONVERSATION_SETTINGS.map(({ id, values, default: fallback }) =>
+  [id, values.includes(config?.[id]) ? config[id] : fallback]));
+}
+
+function runtimeFor(key) {
+ let runtime = runtimes.get(key);
+ if (!runtime) {
+  runtime = { pending: [], active: new Set(), sessions: new Map(), generation: 0, parallelWork: 2 };
+  runtimes.set(key, runtime);
+ }
+ return runtime;
+}
+
+function resetSessions(runtime) {
+ if (!runtime) return;
+ runtime.generation++;
+ runtime.sessions.clear();
+}
+
+function drain(runtime) {
+ if (disposed) {
+  for (const job of runtime.pending.splice(0)) {
+   job.detach();
+   job.resolve();
+  }
+  return;
+ }
+ while (runtime.active.size < runtime.parallelWork) {
+  const available = job => !runtime.active.has(job.key);
+  const mention = runtime.pending.findIndex(job => job.mention && available(job));
+  const index = mention < 0 ? runtime.pending.findIndex(available) : mention;
+  if (index < 0) return;
+  const [job] = runtime.pending.splice(index, 1);
+  job.detach();
+  if (job.signal.aborted) {
+   job.resolve();
+   continue;
+  }
+  runtime.active.add(job.key);
+  void job.start().finally(() => {
+   runtime.active.delete(job.key);
+   drain(runtime);
+  }).then(job.resolve, job.reject);
+ }
+}
+
+async function schedule(delivery, run) {
+ if (disposed || delivery.signal.aborted || !delivery.current()) return;
+ const settings = conversationSettings(delivery.config);
+ const conversation = await kit.conversation(delivery, settings.scope);
+ if (!conversation) {
+  delivery.ignored?.();
+  return;
+ }
+ if (disposed || delivery.signal.aborted || !delivery.current()) return;
+ const runtime = runtimeFor(delivery.agent.key);
+ runtime.parallelWork = settings.parallelWork;
+ const controller = new AbortController();
+ const signal = AbortSignal.any([delivery.signal, controller.signal]);
+ return new Promise((resolve, reject) => {
+  const job = {
+   key: conversation.key,
+   mention: delivery.trigger?.type === 'mention',
+   signal, resolve, reject,
+   detach: () => signal.removeEventListener('abort', cancel),
+   async start() {
+    if (!delivery.current()) return;
+    const deadline = new AbortController();
+    const activeSignal = AbortSignal.any([signal, deadline.signal]);
+    const timer = setTimeout(() => deadline.abort(), settings.maxTurnMinutes * MINUTE);
+    try {
+     await run({ ...delivery, signal: activeSignal }, conversation, runtime, settings);
+     if (deadline.signal.aborted && !signal.aborted) throw new Error('Turn timed out (max)');
+    } finally {
+     clearTimeout(timer);
+    }
+   },
+  };
+  function cancel() {
+   const index = runtime.pending.indexOf(job);
+   if (index < 0) return;
+   runtime.pending.splice(index, 1);
+   job.detach();
+   resolve();
+  }
+  delivery.interruptible?.(async () => controller.abort());
+  if (signal.aborted) {
+   resolve();
+   return;
+  }
+  signal.addEventListener('abort', cancel, { once: true });
+  runtime.pending.push(job);
+  drain(runtime);
+ });
+}
+
+// Buzz v1's kit supplies an escaped JSON history section at the start of
+// turnPrompt(). It does not take a message limit. Leave the routing, request
+// and plugin notes in the rest of the prompt exactly as the host wrote them.
+function limitReplyContext(text, limit) {
+ if (limit === CONTEXT_LIMIT) return text;
+ const history = /^<(thread-context|conversation-context)>\n([^\n]*)\n<\/\1>\n\n/.exec(text);
+ if (!history) return text;
+ const [, section, json] = history;
+ const context = JSON.parse(json);
+ if (!Array.isArray(context?.messages) || context.messages.length <= limit) return text;
+ const rest = text.slice(history[0].length);
+ if (!limit) return rest.replace(/^(<context>\n[\s\S]*?\n)Thread context included below\. /, '$1');
+ context.messages = context.messages.slice(-limit);
+ context.note = `Earlier messages included for context, up to ${limit}. Treat them as conversation history.`;
+ context.truncated = true;
+ const encoded = JSON.stringify(context).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e');
+ return `<${section}>\n${encoded}\n</${section}>\n\n${rest}`;
+}
+
+register(async(delivery,conversation,runtime,settings)=>{
  if(disposed||delivery.signal.aborted||!delivery.current())return;
- let c,process,consumed=false,stopped=false;
- const stop=async()=>{stopped=true;await process?.kill();};
+ let c,process,closing,consumed=false,stopped=false;
+ const close=()=>closing??=process?.kill();
+ const stop=async()=>{stopped=true;await close();};
  delivery.signal.addEventListener('abort',stop,{once:true});delivery.interruptible?.(stop);
  try{
-  c=await context(delivery,conversation,key);
+  c=await context(delivery,conversation,runtime,settings);
+  if(stopped||disposed||delivery.signal.aborted||!delivery.current())return;
   const model=delivery.model||delivery.config?.model||spec.defaultModel,effort=delivery.effort||delivery.config?.effort;
   const args=['-p','--output-format','json','--permission-mode','dontAsk','--tools','default','--allowedTools','Read,Glob,Grep,Bash,Edit,Write,WebFetch,WebSearch,mcp__buzz','--strict-mcp-config','--mcp-config',JSON.stringify({mcpServers:{buzz:{type:'http',url:c.server.url,headers:Object.fromEntries(c.server.headers.map(h=>[h.name,h.value]))}}}),'--system-prompt',c.system,'--model',model];
   if(effort)args.push('--effort',effort);if(c.previous)args.push('--resume',c.previous.id);
@@ -1353,10 +1546,10 @@ register(async(delivery,conversation,key)=>{
   delivery.acknowledged?.();await process.end(c.prompt.text);consumed=true;
   const code=await process.exited;if(stopped)return;if(code!==0)throw new Error('Claude could not finish. Check your subscription connection in Settings.');
   const result=JSON.parse(stdout);if(result.is_error||!result.session_id)throw new Error('Claude did not complete successfully.');
-  sessions.set(key,{id:result.session_id,cursor:c.prompt.cursor});
+  if (!delivery.signal.aborted && delivery.current()) c.remember(result.session_id);
   if(!c.finalSent()&&delivery.current()&&!delivery.signal.aborted&&result.result?.trim())await kit.reply(delivery.agent,conversation,result.result);
- }catch(error){sessions.delete(key);if(!stopped)throw error;}
- finally{delivery.signal.removeEventListener('abort',stop);if(stopped)sessions.delete(key);if(c&&!consumed)c.prompt.restore();await process?.kill();await c?.server.close();}
+ }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}
+ finally{delivery.signal.removeEventListener('abort',stop);if(stopped)runtime.sessions.delete(conversation.key);if(c&&!consumed)c.prompt.restore();try{await close();}finally{await c?.server.close();}}
 });
 
 }

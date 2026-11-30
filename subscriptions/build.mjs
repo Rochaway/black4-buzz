@@ -21,11 +21,12 @@ const PROVIDERS = [
 ];
 const check = process.argv.includes("--check");
 const common = read("src/common.js");
+const conversations = read("src/conversations.js");
 let stale = false;
 for (const { provider, title, defaultModel, cli, program = provider, install, description } of PROVIDERS) {
   const name = provider[0].toUpperCase() + provider.slice(1);
   const spec = JSON.stringify({ provider, title, defaultModel }).replace(/":/g, '": ').replace(/,"/g, ', "');
-  const plugin = `export const inject = ["agents", "host", "react"];\nexport function apply(ctx) {\nconst spec = ${spec};\n${common}\n${read(`src/${provider}.js`)}\n}\n`;
+  const plugin = `export const inject = ["agents", "host", "react"];\nexport function apply(ctx) {\nconst spec = ${spec};\n${common}\n${conversations}\n${read(`src/${provider}.js`)}\n}\n`;
   const manifest = `${JSON.stringify({
     id: `black4.${provider}-subscription`,
     name: title,

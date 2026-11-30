@@ -164,10 +164,10 @@ for (const [name, applyFn] of [['gemini', applyGemini], ['grok', applyGrok]]) {
   h.cleanup();
  });
 
- test(`${name} session/prompt enforces the hard maxTimeoutMs ceiling despite continuous activity`, async (t) => {
+ test(`${name} enforces the hard turn ceiling despite continuous activity`, async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const h = setupAcp(applyFn, name);
-  const settled = assert.rejects(h.start(), /session\/prompt timed out \(max\)/);
+  const settled = assert.rejects(h.start(), /Turn timed out \(max\)/);
   await h.promptSent;
 
   // Keep sending activity every 5 minutes up to 25 minutes (1,500,000 ms).
