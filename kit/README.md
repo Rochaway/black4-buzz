@@ -64,7 +64,9 @@ is.
 | `Column` | Builderlab's sign-in | Lines and one button, left-aligned. |
 | `PanelHeader`, `IconButton` | `PanelHeader`, `IconButton` (ghost) | A page's or drill-in's bar: back, title, actions. Also a channel launcher. |
 | `Page`, `Subview`, `PanelBody`, `Toolbar`, `Fill` | `Panel` and Shared notes' page; `PanelSubview` | A dock page's surface; a drill-in whose bar stays put; a panel's inset body; a bar above a body; an embedded browser's space. |
-| `NavItem`, `CountBadge`, `Dot` | `NavigationItem`, `CountBadge`, Activity's unread dot | A row that opens something; a count; something waiting without a count. |
+| `NavItem`, `CountBadge`, `Dot`, `Badge` | `NavigationItem`, `CountBadge`, Activity's unread dot, `Badge` | A row that opens something; a count; something waiting without a count; a metadata pill (`neutral` or `success`). |
+| `SearchField` | `SearchField` (`InputGroup`) | Search icon, native search input and clear button. |
+| `BoardWorkspace`, `BoardColumns`, `BoardColumn`, `BoardCard` | Buzz's inset/panel surfaces and `NavigationCard` | A four-column Kanban board beside a card inspector, with raised cards and column counts. |
 | `EmptyState`, `Failure`, `Notice` | `EmptyState`, relay-staff's failure, `.notice` | Nothing here; something broke (with Retry); something needs a person. |
 | `Tabs`, `Disclosure` | `Tabs` (panel), `Accordion` (form) | Pick one of a few items; a section that opens. |
 | `OneTimeCode`, `CodeColumn` | Pairing's code | A code to confirm elsewhere, with its Copy button. |

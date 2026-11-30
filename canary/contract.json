@@ -413,6 +413,8 @@
         "panels.register(0).channelLauncher(0).pressed",
         "conversation.registerMessageAction",
         "conversation.registerAccessory",
+        "conversation.ui.Markdown",
+        "conversation.ui.Thread",
         "conversation.registerMessageAction(0).component(0).message",
         "conversation.registerMessageAction(0).component(0).session",
         "conversation.registerMessageAction(0).component(0).close",

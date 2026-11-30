@@ -38,7 +38,17 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     // clock (a scheduled job), message (asked in a conversation), sparkles (on its own)
     clock: ["M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0", "M12 7v5l3 3"],
     message: ["M8 9h8", "M8 13h6", "M18 4a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-5l-5 3v-3h-2a3 3 0 0 1 -3 -3v-8a3 3 0 0 1 3 -3h12z"],
-    sparkles: ["M16 18a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2zm0 -12a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2zm-7 12a6 6 0 0 1 6 -6a6 6 0 0 1 -6 -6a6 6 0 0 1 -6 6a6 6 0 0 1 6 6z"] };
+    sparkles: ["M16 18a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2zm0 -12a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2zm-7 12a6 6 0 0 1 6 -6a6 6 0 0 1 -6 -6a6 6 0 0 1 -6 6a6 6 0 0 1 6 6z"],
+    // search, plus, columns, list, edit, lock, circle-dot, arrow-right, circle-check
+    search: ["M10 10m-7 0a7 7 0 1 0 14 0a7 7 0 1 0 -14 0", "M21 21l-6 -6"],
+    plus: ["M12 5l0 14", "M5 12l14 0"],
+    columns: ["M4 4m0 2a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2z", "M9 4l0 16", "M15 4l0 16"],
+    list: ["M9 6l11 0", "M9 12l11 0", "M9 18l11 0", "M5 6l0 .01", "M5 12l0 .01", "M5 18l0 .01"],
+    edit: ["M7 7h-1a2 2 0 0 0 -2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2 -2v-1", "M20.385 6.585a2.1 2.1 0 0 0 -2.97 -2.97l-8.415 8.385v3h3l8.385 -8.415z", "M16 5l3 3"],
+    lock: ["M5 13a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v6a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-6z", "M11 16a1 1 0 1 0 2 0a1 1 0 1 0 -2 0", "M8 11v-4a4 4 0 1 1 8 0v4"],
+    circleDot: ["M12 12m-1 0a1 1 0 1 0 2 0a1 1 0 1 0 -2 0", "M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0"],
+    arrowRight: ["M5 12l14 0", "M13 18l6 -6", "M13 6l6 6"],
+    circleCheck: ["M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0", "M9 12l2 2l4 -4"] };
   const h = React.createElement;
   const Fragment = React.Fragment;
   /** The variants each part takes, all ones Buzz styles (kit/uses.json
@@ -52,6 +62,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     Column: { gap: [4, 2] },
     Tabs: { variant: ["panel", "segmented"] },
     Avatar: { size: ["small", "compact", "tiny"] },
+    Badge: { tone: ["neutral", "success"] },
   };
   const one = (list, value) => (list.includes(value) ? value : list[0]);
   const icon = (path, size, props = {}) => h("svg", { xmlns: "http://www.w3.org/2000/svg", width: `${size / 16}rem`, height: `${size / 16}rem`,
@@ -329,10 +340,31 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   /** A child that fills the rest of a `fill` page (an embedded browser). */
   const Fill = ({ children }) => h("div", { style: { flex: 1, minHeight: 0, display: "flex" } }, ...each(children));
-  /** A bar above a page's body (Activity's toolbar). */
-  const Toolbar = ({ children }) =>
+  /** A bar above a page's body (Activity's toolbar). `trailing` sits right-aligned. */
+  const Toolbar = ({ trailing, children }) =>
     h("div", { "data-buzz-ui": "", style: { display: "flex", flex: "0 0 auto", minHeight: "var(--size-panel-header)", flexWrap: "wrap", alignItems: "center",
-      gap: "var(--space-2)", padding: "var(--space-2) calc(var(--space-1) + var(--space-2))", borderBottom: "1px solid var(--border-standard)" } }, ...each(children));
+      justifyContent: trailing ? "space-between" : undefined,
+      gap: "var(--space-2)", padding: "var(--space-2) calc(var(--space-1) + var(--space-2))", borderBottom: "1px solid var(--border-standard)" } },
+      trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } }, ...each(children)) : each(children),
+      trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } }, ...each(trailing)) : null);
+
+  /** Badge.tsx: non-interactive metadata pill (neutral | success). */
+  const Badge = ({ children, tone }) =>
+    h("span", { "data-buzz-ui": "", className: "buzz-badge", "data-size": "xs", "data-tone": one(VARIANTS.Badge.tone, tone) }, children);
+
+  /** SearchField.tsx (default InputGroup variant): search icon, native search
+   * input, and clear IconButton when non-empty. */
+  const SearchField = ({ value, onChange, label = "Search", placeholder = "Search", disabled = false, width }) => {
+    const ref = React.useRef(null);
+    return h("div", { "data-buzz-ui": "", "data-surface": "inset", className: "buzz-input-group",
+        style: { width: width ?? "15rem", maxWidth: "100%", minWidth: width ? undefined : "11rem" } },
+      h("span", { className: "buzz-input-leading", "aria-hidden": true }, icon(ICON.search, 16)),
+      h("input", { ref, type: "search", "data-buzz-ui": "", className: "buzz-input", "aria-label": label,
+        placeholder, value, disabled, autoCorrect: "off", autoCapitalize: "none", spellCheck: false,
+        onChange: (event) => onChange(event.target.value) }),
+      value ? h("span", { className: "buzz-input-trailing" },
+        h(IconButton, { label: `Clear ${label.toLowerCase()}`, glyph: "x", disabled, onClick: () => { onChange(""); ref.current?.focus?.(); } })) : null);
+  };
 
   /** EmptyState.tsx. `frame` "none" drops the card border. */
   const EmptyState = ({ glyph, title, description, action, frame }) =>
@@ -513,9 +545,18 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         : h("div", { key: "actions", className: "flex flex-wrap items-center gap-2" }, ...each(children))]));
 
   /** A placeholder in the real layout while it loads (Buzz has no skeleton:
-   * inset bars in the place of the lines). `layout`: item | list. */
+   * inset bars in the place of the lines). `layout`: item | list | board. */
   const Skeleton = ({ layout = "item" }) => {
     const bar = (width, height = "var(--space-3)", key) => h("span", { key, style: { display: "block", width, height, borderRadius: "var(--space-1)", background: "var(--surface-inset)" } });
+    if (layout === "board") {
+      return h("div", { "data-buzz-ui": "", "aria-busy": true, style: { display: "grid", gridTemplateColumns: "repeat(4, minmax(14rem, 1fr))", gap: "var(--space-3)", padding: "var(--space-4)", overflow: "auto" } },
+        h("span", { className: "sr-only", role: "status" }, "Loading"),
+        ...[0, 1, 2, 3].map((col) => h("div", { key: col, style: { display: "grid", gap: "var(--space-2)", alignContent: "start", padding: "var(--space-3)", borderRadius: "var(--radius-container)", border: "1px solid var(--border-standard)", background: "var(--surface-inset)" } },
+          bar("45%", "var(--space-4)", "h"),
+          ...[0, 1, 2].map((row) => h("span", { key: row, style: { display: "grid", gap: "var(--space-2)", padding: "var(--space-3)", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)", background: "var(--surface-panel)" } },
+            bar(row % 2 ? "75%" : "90%", "var(--space-3)", "t"),
+            bar("60%", "var(--space-3)", "s"))))));
+    }
     const rows = layout === "list"
       ? [0, 1, 2, 3].map((n) => h("span", { key: n, style: { display: "grid", gap: "var(--space-2)", padding: "var(--space-2) var(--space-control-inset)" } }, bar("40%", "var(--space-3)", "a"), bar(n % 2 ? "70%" : "85%", "var(--space-4)", "b")))
       : [bar("30%", "var(--space-3)", "a"), bar("80%", "var(--space-6)", "b"), h("span", { key: "c", className: "flex flex-wrap items-center gap-2" }, bar("6rem", "var(--space-5)", "c1"), bar("4rem", "var(--space-5)", "c2"), bar("5rem", "var(--space-5)", "c3")), bar("100%", "8rem", "d")];
@@ -578,7 +619,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         // `listHeader` (the list's filters) stays put while the list scrolls under it.
         listHeader ? h("div", { style: { flex: "0 0 auto", padding: "var(--space-3) var(--space-row-gap) var(--space-2)", borderBottom: "1px solid var(--border-standard)" } }, listHeader) : null,
         h("div", { style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-3) var(--space-row-gap) var(--space-panel-inset)" } }, list)),
-      narrow && !showing ? null : h("div", { style: { ...pane, flex: 1 } }, detail));
+      narrow && !showing ? null : h("div", { style: { ...pane, flex: 1 } }, typeof detail === "function" ? detail(narrow) : detail));
   };
 
   /** Avatar.tsx at a row's size: a picture, or its name's first letter.
@@ -932,6 +973,73 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       style: { gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 14rem), 1fr))" } },
       h(CopiedStyles), ...each(children));
 
+  /** Board workspace: scrolling Kanban columns on the left with an optional
+   * right-hand Buzz detail inspector (collapsing cleanly on narrow windows). */
+  const BoardWorkspace = ({ label, board, detail, showing = false }) => {
+    const box = React.useRef(null);
+    const [narrow, setNarrow] = React.useState(false);
+    React.useLayoutEffect(() => {
+      const node = box.current;
+      if (!node || typeof ResizeObserver !== "function") return undefined;
+      const watch = new ResizeObserver(() => setNarrow(node.clientWidth < 840));
+      watch.observe(node);
+      return () => watch.disconnect();
+    }, []);
+    const pane = { display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 };
+    const renderedDetail = typeof detail === "function" ? detail(narrow) : detail;
+    return h("div", { ref: box, "data-buzz-ui": "", style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },
+      narrow && showing ? null : h("div", { role: "region", "aria-label": label,
+          style: { ...pane, flex: 1, overflow: "auto", padding: "var(--space-4)" } }, board),
+      renderedDetail ? h("div", { style: { ...pane, flex: narrow ? 1 : "0 0 min(28rem, 42%)",
+          borderLeft: narrow ? undefined : "1px solid var(--border-standard)", background: "var(--surface-panel)" } }, renderedDetail) : null);
+  };
+
+  /** Four-column Kanban track: each column keeps a readable width and stretches
+   * cleanly on wide windows. */
+  const BoardColumns = ({ label, children }) =>
+    h("div", { "data-buzz-ui": "", role: "region", "aria-label": label,
+        style: { display: "grid", gridTemplateColumns: "repeat(4, minmax(15.5rem, 1fr))", gap: "var(--space-3)",
+          alignItems: "start", minHeight: "100%", width: "100%" } },
+      ...each(children));
+
+  /** One Kanban column on Buzz's inset surface, with a glyph, title, CountBadge,
+   * and optional quick-add action. */
+  const BoardColumn = ({ label, glyph, count = 0, action, empty = "No cards", children }) => {
+    const items = each(children).filter(Boolean);
+    return h("section", { "data-buzz-ui": "", "aria-label": `${label} (${count})`,
+        style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", minWidth: 0,
+          padding: "var(--space-2)", borderRadius: "var(--radius-container)", border: "1px solid var(--border-standard)",
+          background: "var(--surface-inset)" } },
+      h("header", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)",
+          padding: "var(--space-1) var(--space-1) var(--space-1) var(--space-2)" } },
+        h("div", { className: "flex items-center gap-2", style: { minWidth: 0 } },
+          glyph && ICON[glyph] ? h("span", { className: "text-subtle", style: { display: "flex", flex: "none" }, "aria-hidden": true }, icon(ICON[glyph], 14)) : null,
+          h("h3", { className: "m-0 text-label-sm text-standard" }, label),
+          h("span", { "data-buzz-ui": "", className: "buzz-count-badge", "aria-label": `${count} cards` }, String(count))),
+        action ?? null),
+      items.length
+        ? h("ul", { role: "list", style: { margin: 0, padding: 0, listStyle: "none", display: "grid", gap: "var(--space-2)" } }, ...items)
+        : h("p", { className: "m-0 text-caption text-subtle", style: { padding: "var(--space-3) var(--space-2)", textAlign: "center" } }, empty));
+  };
+
+  /** One Kanban card on Buzz's panel surface inside a NavigationCard so hover,
+   * selection and keyboard focus follow Buzz's stylesheet. */
+  const BoardCard = ({ title, summary, meta, selected = false, onOpen }) =>
+    h("li", { style: { minWidth: 0, listStyle: "none" } },
+      h("div", { "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
+          style: { background: "var(--surface-panel)", borderRadius: "var(--radius-control)",
+            border: selected ? "1px solid var(--border-prominent)" : "1px solid var(--border-standard)",
+            boxShadow: selected ? "var(--shadow-sm)" : undefined } },
+        h("div", { className: "navigation-card-row" },
+          h("button", { type: "button", "data-variant": "row", "data-multiline": "", "data-buzz-ui": "", className: "navigation-item",
+              "data-selected": selected ? "" : undefined, "aria-current": selected ? "true" : undefined, onClick: onOpen },
+            h("span", { className: "navigation-item-label" },
+              h("span", { style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: 0, whiteSpace: "normal", paddingBlock: "var(--space-2)" } },
+                h("strong", { className: "text-label-sm text-standard", style: { minWidth: 0, overflowWrap: "anywhere" } }, title),
+                summary ? h("span", { className: "text-body-sm text-subtle",
+                  style: { overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, summary) : null,
+                meta ? h("span", { className: "flex flex-wrap items-center gap-2", style: { marginBlockStart: "var(--space-1)" } }, ...each(meta)) : null))))));
+
   /** The card grid (role grid). */
   const AgentGrid = ({ label, busy = false, children }) =>
     h("div", { className: copied("card", "grid") },
@@ -1077,8 +1185,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const Code = (text) => h("code", { className: "text-body tabular-nums", style: { letterSpacing: "0.08em" } }, text);
 
   return { VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
-    Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
+    Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    BoardWorkspace, BoardColumns, BoardColumn, BoardCard,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
     AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, glyphImage, COPIED, COPIED_FROM, AVATARS };
 }
@@ -1090,7 +1199,12 @@ const PLUGIN = "black4.roadmap";
 const PANEL = "black4-roadmap";
 const BLACK4_ORIGIN = "https://black4.communities.buzz.xyz";
 const BLACK4_ROADMAP = "3fb2f992-82af-471b-9326-8c3500648b3e";
-const COLUMNS = ["Now", "Next", "Later", "Done"].map((label) => ({ id: label.toLowerCase(), label }));
+const COLUMNS = [
+  { id: "now", label: "Now", glyph: "circleDot" },
+  { id: "next", label: "Next", glyph: "arrowRight" },
+  { id: "later", label: "Later", glyph: "clock" },
+  { id: "done", label: "Done", glyph: "circleCheck" },
+];
 const BEGIN = "<!-- black4.roadmap v1 -->";
 const END = "<!-- /black4.roadmap -->";
 const ENTRY = "<!-- roadmap-card ";
@@ -1568,8 +1682,32 @@ export function apply(ctx) {
   const { useEffect, useState, useSyncExternalStore } = React;
   const ui = buzzUi(React, { nativeSelect: true });
   const HostDialog = ctx.reflect.get("ui")?.Dialog;
+  const HostMarkdown = ctx.conversation?.ui?.Markdown;
+  const HostThread = ctx.conversation?.ui?.Thread;
   const idleSubscribe = () => () => {};
   let runtime;
+
+  const previewText = (details) => {
+    if (!details) return "";
+    return details
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/^\s*(?:#{1,6}|>|[-*+])\s+/gm, "")
+      .replace(/[`*_~]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  };
+
+  const channelLabel = (session, channelId) => {
+    const raw = session?.channels?.get?.(channelId)?.name;
+    if (!raw) return "";
+    return raw.startsWith("#") ? raw : `#${raw}`;
+  };
+
+  function CardMarkdown({ content, session }) {
+    if (!content) return null;
+    if (HostMarkdown) return h(HostMarkdown, { content, session, scale: "document" });
+    return ui.Paragraph(content);
+  }
 
   ctx.effect(() => {
     const connect = () => {
@@ -1658,11 +1796,371 @@ export function apply(ctx) {
         bridge && h(bridge.SignInPrompt));
   }
 
-  function ProductBoard({ bridge, identity, openLocal }) {
+  function cardMeta(card, session) {
+    const items = [];
+    if (card.work) items.push(h(ui.Badge, { key: "work", tone: "success" }, "Work chat"));
+    if (card.source) items.push(h(ui.Chip, { key: "source", glyph: "link", label: channelLabel(session, card.source.channel) || "Source" }));
+    else if (card.privateSource) items.push(h(ui.Badge, { key: "private" }, "Private"));
+    return items.length ? items : undefined;
+  }
+
+  function cardRowMeta(card, session) {
+    if (card.work) return "Work chat";
+    if (card.source) return channelLabel(session, card.source.channel) || "Source";
+    if (card.privateSource) return "Private";
+    return undefined;
+  }
+
+  function stepFor(ordered, selectedId, onSelect) {
+    if (!selectedId || !ordered.length) return undefined;
+    const index = ordered.findIndex((item) => item.id === selectedId);
+    if (index < 0) return undefined;
+    return {
+      position: index + 1,
+      total: ordered.length,
+      previous: index > 0 ? () => onSelect(ordered[index - 1].id) : undefined,
+      next: index < ordered.length - 1 ? () => onSelect(ordered[index + 1].id) : undefined,
+    };
+  }
+
+  function CardInspector({ card, target, roadmapName, canWrite, step, onBack, onClose, refresh, onFeedback }) {
+    const [section, setSection] = useState("overview");
+    const [editing, setEditing] = useState(false);
+    const [editTitle, setEditTitle] = useState(card.title);
+    const [editDetails, setEditDetails] = useState(card.details);
+    const [editColumn, setEditColumn] = useState(card.column);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState("");
+    const inFlight = React.useRef(false);
+
+    useEffect(() => {
+      setEditTitle(card.title);
+      setEditDetails(card.details);
+      setEditColumn(card.column);
+    }, [card.id, card.title, card.details, card.column]);
+
+    async function perform(run) {
+      if (inFlight.current) return;
+      inFlight.current = true;
+      setBusy(true);
+      setError("");
+      try { await run(); }
+      catch (reason) { setError(errorText(reason)); }
+      finally { inFlight.current = false; setBusy(false); }
+    }
+
+    function saveEdit(event) {
+      event?.preventDefault?.();
+      if (!cleanTitle(editTitle)) { setError("Enter a title."); return; }
+      void perform(async () => {
+        await target.store.update(card.id, (latest) => {
+          if (latest.title !== card.title || latest.details !== card.details || latest.column !== card.column)
+            throw new Error("A teammate changed this card. Refresh to edit the latest version.");
+          return { ...latest, title: cleanTitle(editTitle), details: cleanDetails(editDetails), column: editColumn };
+        });
+        await refresh();
+        setEditing(false);
+      });
+    }
+
+    const privateLink = target && card.privateSource ? target.origins.read(card.id) : undefined;
+    const source = card.source ?? privateLink;
+    const sourceName = source && target ? channelLabel(target.session, source.channel) : "";
+    const needsTitle = !!target && card.privateSource && card.title === PRIVATE_TITLE;
+    const canEmbedThread = !!(target?.session && card.work && HostThread);
+
+    const header = h(ui.PanelHeader, {
+      title: editing ? "Edit card" : columnName(card.column),
+      navigation: onBack ? h(ui.IconButton, { label: "Back to roadmap", glyph: "back", large: true, onClick: onBack }) : null,
+      actions: [
+        !editing && step ? ui.Caption(`${step.position} of ${step.total}`) : null,
+        !editing && step ? h(ui.IconButton, { key: "prev", label: "Previous card", glyph: "up", disabled: !step.previous, onClick: step.previous }) : null,
+        !editing && step ? h(ui.IconButton, { key: "next", label: "Next card", glyph: "down", disabled: !step.next, onClick: step.next }) : null,
+        canWrite && !editing ? h(ui.Button, { key: "edit", size: "sm", variant: "outline", disabled: busy, onClick: () => { setSection("overview"); setEditing(true); } }, "Edit") : null,
+        onClose ? h(ui.IconButton, { key: "close", label: "Close card", glyph: "x", onClick: onClose }) : null,
+      ].filter(Boolean),
+    });
+
+    const subbar = !editing && canEmbedThread
+      ? h(ui.Toolbar, null, h(ui.Tabs, {
+          label: "Card view", value: section,
+          items: [{ value: "overview", label: "Overview" }, { value: "work", label: "Work chat" }],
+          onChange: setSection,
+        }))
+      : null;
+
+    if (editing) {
+      const formBody = h(ui.PanelBody, null,
+        h(ui.Stack, { as: "form", gap: 4, onSubmit: saveEdit },
+          h(ui.Input, {
+            "aria-label": "Title", placeholder: "Title", value: editTitle, maxLength: 160, autoFocus: true,
+            onChange: (event) => setEditTitle(event.target.value),
+          }),
+          h(ui.TextField, {
+            label: "Context", optional: true, rows: 6, maxLength: 1600,
+            value: editDetails, onChange: setEditDetails,
+          }),
+          h(ui.Tabs, {
+            variant: "segmented", label: "Roadmap column", value: editColumn,
+            items: COLUMNS.map(({ id, label }) => ({ value: id, label })),
+            onChange: setEditColumn,
+          }),
+          error && ui.ErrorLine(error)));
+      const editFooter = h(ui.DecisionBar, { status: busy ? ui.Status("Saving changes") : ui.Caption("Saved to #roadmap Canvas") },
+        h(ui.Button, { key: "save", variant: "prominent", loading: busy, onClick: saveEdit }, "Save changes"),
+        h(ui.Button, { key: "cancel", variant: "outline", disabled: busy, onClick: () => { setError(""); setEditing(false); } }, "Cancel"));
+      return h(ui.Subview, { header, footer: editFooter }, formBody);
+    }
+
+    const workFooter = target
+      ? h(ui.DecisionBar, {
+          status: error
+            ? ui.Line(error, { role: "alert", danger: true })
+            : busy
+              ? ui.Status("Updating card")
+              : ui.Caption(card.work ? `Active in ${roadmapName || "#roadmap"}` : needsTitle ? "Add a shareable title first" : "Ready to start work"),
+        },
+        h(ui.Button, {
+          key: "work", variant: "prominent", loading: busy, disabled: (!canWrite || needsTitle) && !card.work,
+          onClick: () => perform(async () => {
+            const destination = canWrite ? await target.startWork(card) : card.work;
+            await refresh();
+            await target.open(destination);
+          }),
+        }, card.work ? "Open work chat" : "Start work chat"))
+      : onFeedback
+        ? h(ui.DecisionBar, { status: ui.Caption("Published Black 4 roadmap") },
+            h(ui.Button, { key: "feedback", variant: "prominent", onClick: () => onFeedback(card) }, "Send feedback"))
+        : null;
+
+    if (section === "work" && canEmbedThread) {
+      return h(ui.Subview, { header, footer: workFooter },
+        subbar,
+        h(ui.Fill, null, h(HostThread, {
+          key: card.work.id,
+          session: target.session,
+          scope: target.session.scope,
+          channelId: card.work.channel,
+          channelName: (roadmapName || "roadmap").replace(/^#/, ""),
+          messageId: card.work.id,
+        })));
+    }
+
+    const overviewBody = h(ui.PanelBody, null,
+      h(ui.Stack, { gap: 4 },
+        ui.Title(card.title),
+        canWrite && target
+          ? h(ui.Tabs, {
+              variant: "segmented", label: "Roadmap column", value: card.column,
+              items: COLUMNS.map(({ id, label }) => ({ value: id, label })),
+              onChange: (column) => perform(async () => {
+                if (card.column === column) return;
+                await target.store.update(card.id, (current) => current.column === column ? current : { ...current, column });
+                await refresh();
+              }),
+            })
+          : h(ui.ChipRow, null, h(ui.Badge, { tone: card.column === "done" ? "success" : "neutral" }, columnName(card.column))),
+        needsTitle && h(ui.Notice, { title: "Private capture" },
+          ui.Note("Edit the card with a title you can share before starting a work chat.")),
+        card.details
+          ? h(CardMarkdown, { content: card.details, session: target?.session })
+          : ui.Note(canWrite ? "No context added yet. Select Edit to add details or links." : "No additional context."),
+        (target || source) && h(ui.Group, null,
+          source && h(ui.Row, {
+            title: privateLink ? "Private source" : "Source conversation",
+            description: privateLink ? "Stored only on this device" : (sourceName || "Buzz conversation"),
+            trailing: h(ui.Button, {
+              size: "sm", variant: "outline", disabled: busy,
+              onClick: () => perform(() => target.open(source)),
+            }, "Open"),
+          }),
+          target && h(ui.Row, {
+            title: "Work chat",
+            description: card.work ? `Active thread in ${roadmapName || "#roadmap"}` : "No work thread started yet",
+          }))));
+
+    return h(ui.Subview, { header, footer: workFooter }, subbar, overviewBody);
+  }
+
+  function CardsWorkspace({
+    label, cards, session, canWrite, layout, query, columnFilter, onColumnFilter,
+    selected, onSelect, onAddInColumn, detail,
+  }) {
+    const matched = searchCards(cards, query);
+    const counts = Object.fromEntries(COLUMNS.map(({ id }) => [id, 0]));
+    for (const card of matched) counts[card.column] = (counts[card.column] ?? 0) + 1;
+
+    if (layout === "list") {
+      const visibleColumns = columnFilter === "all" ? COLUMNS : COLUMNS.filter(({ id }) => id === columnFilter);
+      const listHeader = h(ui.Tabs, {
+        label: "Filter by stage", value: columnFilter,
+        items: [
+          { value: "all", label: `All · ${matched.length}` },
+          ...COLUMNS.map((col) => ({ value: col.id, label: `${col.label} · ${counts[col.id]}` })),
+        ],
+        onChange: onColumnFilter,
+      });
+      const groups = visibleColumns
+        .map((col) => ({ ...col, items: matched.filter((card) => card.column === col.id) }))
+        .filter((group) => group.items.length > 0);
+      const list = groups.length
+        ? h(ui.Stack, { gap: 4 }, ...groups.map((group) =>
+            h(ui.ListGroup, { key: group.id, label: group.label, count: group.items.length },
+              ...group.items.map((card) => h(ui.SelectRow, {
+                key: card.id,
+                title: card.title,
+                subtitle: previewText(card.details) || (card.privateSource ? "Private capture — edit to add shareable context" : undefined),
+                meta: cardRowMeta(card, session),
+                selected: selected === card.id,
+                onOpen: () => onSelect(card.id),
+              })))))
+        : h(ui.EmptyState, {
+            glyph: "route",
+            title: query ? "No matching cards" : "No cards in this stage",
+            description: query ? "Try another keyword or clear the search filter." : "Add a card or pick another stage.",
+            frame: "none",
+          });
+      const fallbackDetail = h(ui.EmptyState, {
+        glyph: "route",
+        title: matched.length ? "Choose a card" : "No cards yet",
+        description: matched.length ? "Select any roadmap item to read its full context and work chat." : undefined,
+        frame: "none",
+      });
+      return h(ui.Split, {
+        label, listHeader, list, showing: !!detail,
+        detail: (narrow) => (typeof detail === "function" ? detail(narrow) : detail) ?? fallbackDetail,
+      });
+    }
+
+    const board = query && !matched.length
+      ? h(ui.EmptyState, {
+          glyph: "route",
+          title: "No matching cards",
+          description: "Try a different keyword or clear the search filter.",
+          frame: "none",
+        })
+      : h(ui.BoardColumns, { label }, COLUMNS.map((column) => {
+          const items = matched.filter((card) => card.column === column.id);
+          return h(ui.BoardColumn, {
+            key: column.id,
+            label: column.label,
+            glyph: column.glyph,
+            count: items.length,
+            action: canWrite && onAddInColumn
+              ? h(ui.IconButton, { label: `Add card to ${column.label}`, glyph: "plus", onClick: () => onAddInColumn(column.id) })
+              : null,
+          }, items.map((card) => h(ui.BoardCard, {
+            key: card.id,
+            title: card.title,
+            summary: previewText(card.details),
+            meta: cardMeta(card, session),
+            selected: selected === card.id,
+            onOpen: () => onSelect(card.id),
+          })));
+        }));
+
+    return h(ui.BoardWorkspace, { label, board, detail, showing: !!detail });
+  }
+
+  function StaffFeedbackWorkspace({ bridge, identity, target, onAdded }) {
     const [data, setData] = useState(null);
     const [error, setError] = useState("");
     const [selected, setSelected] = useState(null);
-    const [reporting, setReporting] = useState(false);
+    const [adding, setAdding] = useState(false);
+    const [dismissing, setDismissing] = useState(false);
+    const alive = React.useRef(true);
+    const refresh = React.useCallback(async () => {
+      try {
+        const inbox = await bridge.call(identity, "read_product_feedback");
+        if (alive.current) { setData(inbox); setError(""); }
+      } catch (reason) {
+        if (alive.current) setError(errorText(reason));
+      }
+    }, [bridge, identity]);
+    useEffect(() => { alive.current = true; void refresh(); return () => { alive.current = false; }; }, [refresh]);
+
+    const reports = data?.reports ?? [];
+    const activeId = selected && reports.some((item) => item.id === selected) ? selected : reports[0]?.id ?? null;
+    const report = reports.find((item) => item.id === activeId);
+
+    async function dismiss() {
+      if (!report) return;
+      setDismissing(true);
+      try {
+        await bridge.call(identity, "triage_product_feedback", { id: report.id, outcome: "dismissed" });
+        setSelected(null);
+        await refresh();
+      } catch (reason) { setError(errorText(reason)); }
+      finally { setDismissing(false); }
+    }
+
+    let list;
+    if (error && !data) list = h(ui.Failure, { message: error, retry: refresh });
+    else if (!data) list = h(ui.Skeleton, { layout: "list" });
+    else if (!reports.length) list = h(ui.EmptyState, {
+      glyph: "inbox", title: "No customer reports",
+      description: "Reports customers send from their Buzz communities will appear here for triage.",
+      frame: "none",
+    });
+    else list = h(ui.Stack, { gap: 4 },
+      h(ui.ListGroup, { label: "Customer reports", count: reports.length },
+        ...reports.map((item) => h(ui.SelectRow, {
+          key: item.id,
+          title: item.title,
+          subtitle: previewText(item.details),
+          meta: item.reporter,
+          selected: item.id === activeId,
+          onOpen: () => setSelected(item.id),
+        }))),
+      data.more && ui.Note("More reports will appear as you triage these."));
+
+    const detail = (narrow) => report
+      ? h(ui.Subview, {
+          header: h(ui.PanelHeader, {
+            title: "Customer report",
+            navigation: narrow && selected ? h(ui.IconButton, { label: "Back to reports", glyph: "back", large: true, onClick: () => setSelected(null) }) : null,
+            actions: [h(ui.IconButton, { key: "refresh", label: "Refresh feedback", glyph: "refresh", onClick: refresh })],
+          }),
+          footer: h(ui.DecisionBar, {
+            status: error ? ui.Line(error, { role: "alert", danger: true }) : ui.Caption(`Reported by ${report.reporter}`),
+          },
+          h(ui.Button, { key: "add", variant: "prominent", disabled: dismissing, onClick: () => setAdding(true) }, "Add to roadmap"),
+          report.state === "new" && h(ui.Button, { key: "dismiss", variant: "outline", loading: dismissing, onClick: dismiss }, "Dismiss")),
+        },
+        h(ui.PanelBody, null,
+          h(ui.Stack, { gap: 4 },
+            ui.Title(report.title),
+            h(ui.ChipRow, null, h(ui.Chip, { glyph: "people", label: report.reporter })),
+            h(CardMarkdown, { content: report.details, session: target?.session }))))
+      : h(ui.EmptyState, { glyph: "inbox", title: reports.length ? "Choose a report" : "Inbox clear", frame: "none" });
+
+    return [
+      h(ui.Split, { key: "split", label: "Customer feedback", list, detail, showing: !!selected }),
+      adding && report && h(CardForm, {
+        key: "add-form",
+        title: "Add feedback to roadmap", initial: { title: "", details: "" },
+        note: "Write the title and context customers can see when the board is published.",
+        submitLabel: "Add card", close: () => setAdding(false),
+        save: async (fields) => {
+          if (!staffBoard(target, identity)) throw new Error("Open the Black 4 roadmap again.");
+          const held = await bridge.call(identity, "triage_product_feedback", { id: report.id, outcome: "adding" });
+          if (held.outcome === "added") return;
+          await target.store.add({ ...fields, feedbackId: report.id });
+          await bridge.call(identity, "triage_product_feedback", { id: report.id, outcome: "added" });
+        },
+        onDone: async () => { setAdding(false); setSelected(null); await refresh(); await onAdded?.(); },
+      }),
+    ];
+  }
+
+  function ProductBoard({ bridge, identity, navTabs, tab, onTab }) {
+    const [data, setData] = useState(null);
+    const [error, setError] = useState("");
+    const [layout, setLayout] = useState("board");
+    const [query, setQuery] = useState("");
+    const [columnFilter, setColumnFilter] = useState("all");
+    const [selected, setSelected] = useState(null);
+    const [reporting, setReporting] = useState(null);
     const sequence = React.useRef(0);
     const refresh = React.useCallback(async () => {
       if (!identity) return;
@@ -1675,85 +2173,75 @@ export function apply(ctx) {
       }
     }, [bridge, identity]);
     useEffect(() => { void refresh(); return () => { ++sequence.current; }; }, [refresh]);
-    const current = data?.cards?.find((card) => card.id === selected);
-    const header = h(ui.PanelHeader, { title: "Black 4 Roadmap", glyph: "route", actions: [
-      h(ui.Button, { key: "local", size: "sm", onClick: openLocal }, "Community roadmap"),
-      identity && h(ui.IconButton, { key: "refresh", label: "Refresh Black 4 Roadmap", glyph: "refresh", onClick: refresh }),
-      identity && h(ui.Button, { key: "feedback", size: "sm", variant: "prominent", onClick: () => setReporting(true) }, "Send to Black 4"),
-    ] });
-    let body;
-    if (!identity) body = h(ui.EmptyState, { title: "Black 4 Roadmap", description: "The product board is available through your Black 4 account.",
-      frame: "none", action: h(bridge.SignInPrompt) });
-    else if (error) body = h(ui.Failure, { message: error, retry: refresh });
-    else if (!data) body = ui.Status("Loading roadmap");
-    else if (!data.publication) body = h(ui.EmptyState, { title: "Black 4 has yet to publish the roadmap", frame: "none" });
-    else body = h(ui.Columns, { label: "Black 4 Roadmap columns" }, COLUMNS.map(({ id, label }) => {
-      const items = data.cards.filter((card) => card.column === id);
-      return h(ui.ListGroup, { key: id, label, count: items.length }, items.length
-        ? items.map((card) => h("li", { key: card.id }, h(ui.NavItem, {
-          label: card.title, multiline: true, onClick: () => setSelected(card.id),
-        }))) : h("li", null, ui.Caption("No cards")));
-    }));
-    return h(ui.Page, { label: "Black 4 Roadmap", header },
-      body,
-      current && h(Dialog, { title: current.title, close: () => setSelected(null) },
-        h(ui.Stack, null, ui.Caption(columnName(current.column)), current.details && ui.Paragraph(current.details))),
-      identity && reporting && h(FeedbackForm, { bridge, identity, close: () => setReporting(false) }));
-  }
 
-  function StaffFeedback({ bridge, identity, target, close, onAdded }) {
-    const [data, setData] = useState(null);
-    const [error, setError] = useState("");
-    const [selected, setSelected] = useState(null);
-    const [adding, setAdding] = useState(false);
-    const [dismissing, setDismissing] = useState(false);
-    const alive = React.useRef(true);
-    const report = data?.reports.find((item) => item.id === selected);
-    const refresh = React.useCallback(async () => {
-      try {
-        const inbox = await bridge.call(identity, "read_product_feedback");
-        if (alive.current) { setData(inbox); setError(""); }
-      } catch (reason) {
-        if (alive.current) setError(errorText(reason));
-      }
-    }, [bridge, identity]);
-    useEffect(() => { alive.current = true; void refresh(); return () => { alive.current = false; }; }, [refresh]);
-    async function dismiss() {
-      setDismissing(true);
-      try {
-        await bridge.call(identity, "triage_product_feedback", { id: selected, outcome: "dismissed" });
-        setSelected(null);
-        await refresh();
-      } catch (reason) { setError(errorText(reason)); }
-      finally { setDismissing(false); }
-    }
-    if (adding && report) return h(CardForm, {
-      title: "Add feedback to roadmap", initial: { title: "", details: "" },
-      note: "Write the title and context customers can see when the board is published.",
-      submitLabel: "Add card", close: () => setAdding(false),
-      save: async (fields) => {
-        if (!staffBoard(target, identity)) throw new Error("Open the Black 4 roadmap again.");
-        const held = await bridge.call(identity, "triage_product_feedback", { id: report.id, outcome: "adding" });
-        if (held.outcome === "added") return;
-        await target.store.add({ ...fields, feedbackId: report.id });
-        await bridge.call(identity, "triage_product_feedback", { id: report.id, outcome: "added" });
-      },
-      onDone: async () => { setAdding(false); setSelected(null); await refresh(); await onAdded(); },
+    const cards = data?.cards ?? [];
+    const matched = searchCards(cards, query, layout === "list" && columnFilter !== "all" ? columnFilter : undefined);
+    const ordered = COLUMNS.flatMap((col) => matched.filter((card) => card.column === col.id));
+    const effectiveSelected = layout === "list"
+      ? (selected && ordered.some((card) => card.id === selected) ? selected : ordered[0]?.id ?? null)
+      : selected;
+    const current = cards.find((card) => card.id === effectiveSelected);
+    const step = stepFor(ordered, effectiveSelected, setSelected);
+
+    const header = h(ui.PanelHeader, {
+      title: "Black 4 Roadmap", glyph: "route",
+      actions: [
+        identity && data?.publication && h(ui.Tabs, {
+          key: "layout", variant: "segmented", label: "View layout", value: layout,
+          items: [{ value: "board", label: "Board" }, { value: "list", label: "List" }],
+          onChange: setLayout,
+        }),
+        identity && h(ui.IconButton, { key: "refresh", label: "Refresh Black 4 Roadmap", glyph: "refresh", onClick: refresh }),
+        identity && h(ui.Button, { key: "feedback", size: "sm", variant: "prominent", onClick: () => setReporting({ title: "", details: "" }) }, "Send to Black 4"),
+      ].filter(Boolean),
     });
-    return h(Dialog, { title: "Feedback inbox", close },
-      h(ui.Stack, null,
-        error && h(ui.Failure, { message: error, retry: refresh }),
-        !data && !error && ui.Status("Loading feedback"),
-        data && !report && h(ui.ListGroup, { label: "Reports", count: data.reports.length },
-          data.reports.length ? data.reports.map((item) => h("li", { key: item.id },
-            h(ui.NavItem, { label: item.title, multiline: true, onClick: () => setSelected(item.id) })))
-          : h("li", null, ui.Caption("No reports"))),
-        data?.more && !report && ui.Note("More reports will appear as you triage these."),
-        report && h(ui.Stack, null, ui.Heading(report.title), ui.Caption(report.reporter), ui.Paragraph(report.details),
-          h(ui.Actions, null,
-            h(ui.Button, { variant: "prominent", disabled: dismissing, onClick: () => setAdding(true) }, "Add to roadmap"),
-            report.state === "new" && h(ui.Button, { loading: dismissing, onClick: dismiss }, "Dismiss report"),
-            h(ui.Button, { disabled: dismissing, onClick: () => setSelected(null) }, "All reports")))));
+
+    const toolbar = (navTabs || (identity && data?.publication))
+      ? h(ui.Toolbar, {
+          trailing: identity && data?.publication ? [
+            query && ui.Caption(`${matched.length} of ${cards.length}`),
+            h(ui.SearchField, { key: "search", label: "Search Black 4 Roadmap", placeholder: "Search roadmap…", value: query, onChange: setQuery }),
+          ].filter(Boolean) : undefined,
+        },
+        navTabs ? h(ui.Tabs, { label: "Roadmap view", value: tab, items: navTabs, onChange: onTab }) : null)
+      : null;
+
+    let body;
+    if (!identity) body = h(ui.PanelBody, null, h(ui.EmptyState, {
+      glyph: "route", title: "Black 4 Roadmap",
+      description: "The product board is available through your Black 4 account.",
+      frame: "none", action: h(bridge.SignInPrompt),
+    }));
+    else if (error) body = h(ui.PanelBody, null, h(ui.Failure, { message: error, retry: refresh }));
+    else if (!data) body = h(ui.Skeleton, { layout: layout === "list" ? "list" : "board" });
+    else if (!data.publication) body = h(ui.PanelBody, null, h(ui.EmptyState, {
+      glyph: "route", title: "Black 4 has yet to publish the roadmap", frame: "none",
+    }));
+    else body = h(CardsWorkspace, {
+      label: "Black 4 Roadmap",
+      cards,
+      canWrite: false,
+      layout,
+      query,
+      columnFilter,
+      onColumnFilter: setColumnFilter,
+      selected: effectiveSelected,
+      onSelect: setSelected,
+      detail: current ? (narrow) => h(CardInspector, {
+        key: current.id,
+        card: current,
+        canWrite: false,
+        step,
+        onBack: narrow ? () => setSelected(null) : undefined,
+        onClose: !narrow && layout === "board" ? () => setSelected(null) : undefined,
+        onFeedback: (item) => setReporting({ title: cleanTitle(`Feedback: ${item.title}`), details: "" }),
+      }) : null,
+    });
+
+    return h(ui.Page, { label: "Black 4 Roadmap", fill: true, header },
+      toolbar,
+      body,
+      identity && reporting && h(FeedbackForm, { bridge, identity, initial: reporting, close: () => setReporting(null) }));
   }
 
   function PublishBoard({ bridge, identity, target, close }) {
@@ -1816,7 +2304,11 @@ export function apply(ctx) {
           onChange: (event) => setTitle(event.target.value),
         }),
         h(ui.TextField, { label: "Context", optional: true, rows: 4, maxLength: 1600, value: details, onChange: setDetails }),
-        h(ui.Pill, { label: "Roadmap column", value: column, options: COLUMNS, onChange: setColumn }),
+        h(ui.Tabs, {
+          variant: "segmented", label: "Roadmap column", value: column,
+          items: COLUMNS.map(({ id, label }) => ({ value: id, label })),
+          onChange: setColumn,
+        }),
         error && ui.Line(error, { role: "alert", danger: true }),
         h(ui.Actions, null, h(ui.Button, { variant: "prominent", type: "submit", loading: saving }, submitLabel),
           h(ui.Button, { disabled: saving, onClick: close }, "Cancel"))));
@@ -1869,74 +2361,24 @@ export function apply(ctx) {
       editing && h(CaptureForm, { message, session, command: true, close: () => setEditing(false) }));
   }
 
-  function CardDetails({ card, target, close, refresh, canWrite }) {
-    const [editing, setEditing] = useState(false);
-    const [busy, setBusy] = useState(false);
-    const [error, setError] = useState("");
-    const inFlight = React.useRef(false);
-    async function perform(run) {
-      if (inFlight.current) return;
-      inFlight.current = true;
-      setBusy(true);
-      setError("");
-      try { await run(); }
-      catch (reason) { setError(errorText(reason)); }
-      finally { inFlight.current = false; setBusy(false); }
-    }
-    if (editing) return h(CardForm, {
-      title: "Edit roadmap card", initial: card, close: () => setEditing(false),
-      save: (fields) => target.store.update(card.id, (latest) => {
-        if (latest.title !== card.title || latest.details !== card.details || latest.column !== card.column)
-          throw new Error("A teammate changed this card. Close it and reopen to edit the latest version.");
-        return { ...latest, title: cleanTitle(fields.title), details: cleanDetails(fields.details), column: fields.column };
-      }),
-      async onDone() { await refresh(); setEditing(false); },
-    });
-    const privateLink = card.privateSource ? target.origins.read(card.id) : undefined;
-    const source = card.source ?? privateLink;
-    const needsTitle = card.privateSource && card.title === PRIVATE_TITLE;
-    return h(Dialog, { title: card.title, close },
-      h(ui.Stack, { gap: 4 },
-        needsTitle && ui.Line("Edit the card with a title you can share before starting a work chat."),
-        card.details && ui.Paragraph(card.details),
-        h(ui.Pill, {
-          label: "Roadmap column", value: card.column, options: COLUMNS, disabled: busy || !canWrite,
-          onChange: (column) => perform(async () => {
-            await target.store.update(card.id, (current) => current.column === column ? current : { ...current, column });
-            await refresh();
-          }),
-        }),
-        error && ui.Line(error, { role: "alert", danger: true }),
-        h(ui.Actions, null,
-          h(ui.Button, {
-            variant: "prominent", loading: busy, disabled: (!canWrite || needsTitle) && !card.work,
-            onClick: () => perform(async () => {
-              const destination = canWrite ? await target.startWork(card) : card.work;
-              await refresh();
-              await target.open(destination);
-              close();
-            }),
-          }, card.work ? "Open work chat" : "Start work chat"),
-          source && h(ui.Button, {
-            variant: "subtle", disabled: busy, onClick: () => perform(() => target.open(source)),
-          }, privateLink ? "Open private source" : "Open source"),
-          canWrite && h(ui.Button, { disabled: busy, onClick: () => setEditing(true) }, "Edit"))));
-  }
-
-  function ConnectedBoard({ target, panel, bridge, identity, openProduct }) {
+  function ConnectedBoard({ target, panel, bridge, identity, navTabs, tab, onTab }) {
     const list = useSyncExternalStore(
       target.session.channels.subscribeList, target.session.channels.list, target.session.channels.list,
     );
     const [data, setData] = useState(undefined);
     const [error, setError] = useState("");
+    const [layout, setLayout] = useState("board");
+    const [query, setQuery] = useState("");
+    const [columnFilter, setColumnFilter] = useState("all");
     const [selected, setSelected] = useState(undefined);
-    const [adding, setAdding] = useState(false);
-    const [staffAction, setStaffAction] = useState(null);
+    const [addingColumn, setAddingColumn] = useState(null);
+    const [publishing, setPublishing] = useState(false);
     const generation = React.useRef(0);
     let roadmap, channelError;
     try { roadmap = readRoadmap(target.session); }
     catch (reason) { channelError = errorText(reason); }
     const channelId = roadmap?.id;
+    const roadmapName = roadmap ? `#${roadmap.name.replace(/^#/, "")}` : "#roadmap";
     const canWrite = writable(target.session, roadmap);
     const canTriage = canWrite && channelId === BLACK4_ROADMAP && staffBoard(target, identity);
     const refresh = React.useCallback(async () => {
@@ -1960,48 +2402,152 @@ export function apply(ctx) {
       const timer = setInterval(() => { if (document.visibilityState !== "hidden") void refresh(); }, 15000);
       return () => { ++generation.current; stop(); stopReceipts(); clearInterval(timer); };
     }, [channelId, refresh, target]);
+
     const cards = data?.channelId === channelId ? data.cards : undefined;
-    const current = cards?.find((card) => card.id === selected);
+    const matched = cards ? searchCards(cards, query, (panel || layout === "list") && columnFilter !== "all" ? columnFilter : undefined) : [];
+    const ordered = COLUMNS.flatMap((col) => matched.filter((card) => card.column === col.id));
+    const effectiveSelected = !panel && layout === "list"
+      ? (selected && ordered.some((card) => card.id === selected) ? selected : ordered[0]?.id)
+      : selected;
+    const current = cards?.find((card) => card.id === effectiveSelected);
+    const step = stepFor(ordered, effectiveSelected, setSelected);
+
+    // Channel drawer/tab panel: narrow drill-in list (like Buzz's ReviewPanel).
+    if (panel) {
+      if (current) {
+        return h(ui.Surface, { label: "Roadmap" },
+          h(CardInspector, {
+            key: current.id, card: current, target, roadmapName, canWrite, step, refresh,
+            onBack: () => setSelected(undefined),
+          }));
+      }
+      const panelHeader = h(ui.PanelHeader, {
+        title: "Roadmap",
+        actions: [
+          h(ui.Button, { key: "full", size: "sm", variant: "outline", onClick: openBoard }, "Full board"),
+          channelId && h(ui.IconButton, { key: "refresh", label: "Refresh roadmap", glyph: "refresh", onClick: refresh }),
+          canWrite && h(ui.IconButton, { key: "add", label: "Add roadmap card", glyph: "plus", onClick: () => setAddingColumn("later") }),
+        ].filter(Boolean),
+      });
+      const panelToolbar = cards ? h(ui.Toolbar, null,
+        h(ui.SearchField, { label: "Search roadmap", placeholder: "Search roadmap…", value: query, onChange: setQuery, width: "100%" }),
+        h(ui.Tabs, {
+          label: "Filter by stage", value: columnFilter,
+          items: [
+            { value: "all", label: "All" },
+            ...COLUMNS.map((col) => ({ value: col.id, label: col.label })),
+          ],
+          onChange: setColumnFilter,
+        })) : null;
+      let panelContent;
+      if (channelError || error) panelContent = h(ui.Failure, { message: channelError || error, retry: channelError ? undefined : refresh });
+      else if (!channelId) panelContent = list.status === "ready"
+        ? h(ui.EmptyState, { glyph: "route", title: "Join #roadmap", description: "Roadmap uses the shared Canvas in a channel named #roadmap.", frame: "none" })
+        : h(ui.Skeleton, { layout: "list" });
+      else if (!cards) panelContent = h(ui.Skeleton, { layout: "list" });
+      else {
+        const visibleColumns = columnFilter === "all" ? COLUMNS : COLUMNS.filter(({ id }) => id === columnFilter);
+        const groups = visibleColumns
+          .map((col) => ({ ...col, items: matched.filter((card) => card.column === col.id) }))
+          .filter((group) => group.items.length > 0);
+        panelContent = groups.length
+          ? h(ui.Stack, { gap: 4 }, ...groups.map((group) =>
+              h(ui.ListGroup, { key: group.id, label: group.label, count: group.items.length },
+                ...group.items.map((card) => h(ui.SelectRow, {
+                  key: card.id,
+                  title: card.title,
+                  subtitle: previewText(card.details),
+                  meta: cardRowMeta(card, target.session),
+                  onOpen: () => setSelected(card.id),
+                })))))
+          : h(ui.EmptyState, { glyph: "route", title: query ? "No matching cards" : "No cards yet", frame: "none" });
+      }
+      return h(ui.Surface, { label: "Roadmap" },
+        h(ui.Subview, { header: panelHeader },
+          panelToolbar,
+          h(ui.PanelBody, null, panelContent)),
+        addingColumn && canWrite && h(CardForm, {
+          title: "Add roadmap card", initial: { title: "", details: "", column: addingColumn }, save: target.store.add,
+          close: () => setAddingColumn(null), async onDone(card) { setAddingColumn(null); setSelected(card.id); await refresh(); },
+        }));
+    }
+
+    const showingFeedback = canTriage && tab === "feedback";
     const header = h(ui.PanelHeader, {
-      title: "Roadmap", glyph: "route", actions: [
-        !panel && bridge && h(ui.Button, { key: "product", size: "sm", onClick: openProduct }, "Black 4 Roadmap"),
-        !panel && canTriage && h(ui.Button, { key: "inbox", size: "sm", onClick: () => setStaffAction("inbox") }, "Feedback inbox"),
-        !panel && canTriage && h(ui.Button, { key: "publish", size: "sm", onClick: () => setStaffAction("publish") }, "Publish board"),
-        panel && h(ui.Button, { key: "full", size: "sm", onClick: openBoard }, "Full board"),
-        channelId && h(ui.IconButton, { key: "refresh", label: "Refresh roadmap", glyph: "refresh", onClick: refresh }),
-        canWrite && h(ui.Button, { key: "add", size: "sm", variant: "prominent", onClick: () => setAdding(true) }, "Add card"),
-      ],
+      title: "Roadmap", glyph: "route",
+      actions: [
+        !showingFeedback && cards && h(ui.Tabs, {
+          key: "layout", variant: "segmented", label: "View layout", value: layout,
+          items: [{ value: "board", label: "Board" }, { value: "list", label: "List" }],
+          onChange: setLayout,
+        }),
+        !showingFeedback && canTriage && h(ui.Button, { key: "publish", size: "sm", variant: "outline", onClick: () => setPublishing(true) }, "Publish"),
+        !showingFeedback && channelId && h(ui.IconButton, { key: "refresh", label: "Refresh roadmap", glyph: "refresh", onClick: refresh }),
+        !showingFeedback && canWrite && h(ui.Button, { key: "add", size: "sm", variant: "prominent", onClick: () => setAddingColumn("later") }, "New card"),
+      ].filter(Boolean),
     });
+
+    const toolbar = (navTabs || (!showingFeedback && cards))
+      ? h(ui.Toolbar, {
+          trailing: !showingFeedback && cards ? [
+            query && ui.Caption(`${matched.length} of ${cards.length}`),
+            h(ui.SearchField, { key: "search", label: "Search roadmap", placeholder: "Search roadmap…", value: query, onChange: setQuery }),
+          ].filter(Boolean) : undefined,
+        },
+        navTabs ? h(ui.Tabs, { label: "Roadmap view", value: tab, items: navTabs, onChange: onTab })
+          : ui.Caption(`${cards?.length ?? 0} ${cards?.length === 1 ? "card" : "cards"} in ${roadmapName}`))
+      : null;
+
     let body;
-    if (channelError || error) body = h(ui.Failure, { message: channelError || error, retry: channelError ? undefined : refresh });
-    else if (!channelId) body = list.status === "ready"
-      ? h(ui.EmptyState, { title: "Join #roadmap", description: "Roadmap uses the shared Canvas in a channel named #roadmap.", frame: "none" })
-      : ui.Status("Finding #roadmap");
-    else if (!cards) body = ui.Status("Loading roadmap");
-    else body = h(ui.Columns, { label: "Roadmap columns" }, COLUMNS.map((column) => {
-      const items = cards.filter((card) => card.column === column.id);
-      return h(ui.ListGroup, { key: column.id, label: column.label, count: items.length },
-        items.length ? items.map((card) => h("li", { key: card.id },
-          h(ui.NavItem, {
-            label: card.title, multiline: true,
-            trailing: card.work ? ui.Caption("Work chat") : undefined,
-            onClick: () => setSelected(card.id),
-          }))) : h("li", null, ui.Caption("No cards")));
-    }));
-    const content = [
+    if (showingFeedback) {
+      body = h(StaffFeedbackWorkspace, { bridge, identity, target, onAdded: refresh });
+    } else if (channelError || error) {
+      body = h(ui.PanelBody, null, h(ui.Failure, { message: channelError || error, retry: channelError ? undefined : refresh }));
+    } else if (!channelId) {
+      body = list.status === "ready"
+        ? h(ui.PanelBody, null, h(ui.EmptyState, {
+            glyph: "route", title: "Join #roadmap",
+            description: "Roadmap uses the shared Canvas in a channel named #roadmap.",
+            frame: "none",
+          }))
+        : h(ui.Skeleton, { layout: "board" });
+    } else if (!cards) {
+      body = h(ui.Skeleton, { layout: layout === "list" ? "list" : "board" });
+    } else {
+      body = h(CardsWorkspace, {
+        label: "Roadmap",
+        cards,
+        session: target.session,
+        canWrite,
+        layout,
+        query,
+        columnFilter,
+        onColumnFilter: setColumnFilter,
+        selected: effectiveSelected,
+        onSelect: setSelected,
+        onAddInColumn: canWrite ? (colId) => setAddingColumn(colId) : undefined,
+        detail: current ? (narrow) => h(CardInspector, {
+          key: current.id,
+          card: current,
+          target,
+          roadmapName,
+          canWrite,
+          step,
+          refresh,
+          onBack: narrow ? () => setSelected(undefined) : undefined,
+          onClose: !narrow && layout === "board" ? () => setSelected(undefined) : undefined,
+        }) : null,
+      });
+    }
+
+    return h(ui.Page, { label: "Roadmap", fill: true, header },
+      toolbar,
       body,
-      canTriage && staffAction === "inbox" && h(StaffFeedback, { bridge, identity, target, close: () => setStaffAction(null), onAdded: refresh }),
-      canTriage && staffAction === "publish" && h(PublishBoard, { bridge, identity, target, close: () => setStaffAction(null) }),
-      adding && canWrite && h(CardForm, {
-        title: "Add roadmap card", initial: { title: "", details: "" }, save: target.store.add,
-        close: () => setAdding(false), async onDone() { setAdding(false); await refresh(); },
-      }),
-      current && h(CardDetails, {
-        key: current.id, card: current, target, canWrite, refresh, close: () => setSelected(undefined),
-      }),
-    ];
-    return panel ? h(ui.Subview, { header }, h(ui.PanelBody, null, content))
-      : h(ui.Page, { label: "Roadmap", header }, content);
+      canTriage && publishing && h(PublishBoard, { bridge, identity, target, close: () => setPublishing(false) }),
+      addingColumn && canWrite && h(CardForm, {
+        title: "Add roadmap card", initial: { title: "", details: "", column: addingColumn }, save: target.store.add,
+        close: () => setAddingColumn(null), async onDone(card) { setAddingColumn(null); setSelected(card.id); await refresh(); },
+      }));
   }
 
   function Board({ panel = false }) {
@@ -2010,16 +2556,31 @@ export function apply(ctx) {
     const identity = useSyncExternalStore(bridge?.subscribe ?? idleSubscribe, bridge?.snapshot ?? noIdentity, noIdentity);
     const [view, setView] = useState(null);
     const select = (tab) => setView({ scope: snapshot.scope, tab });
-    const tab = view && view.scope === snapshot.scope ? view.tab
-      : originKey(snapshot.origin) === BLACK4_ORIGIN ? "local" : "product";
+    const isBlack4Community = originKey(snapshot.origin) === BLACK4_ORIGIN;
+    const defaultTab = isBlack4Community ? "local" : "product";
+    const tab = view && view.scope === snapshot.scope ? view.tab : defaultTab;
     const target = runtime;
+    const connected = snapshot.status === "ready" && snapshot.session === target?.session;
+    const canTriage = connected && !!bridge && staffBoard(target, identity);
+    const navTabs = !panel && bridge
+      ? (isBlack4Community
+          ? [
+              { value: "local", label: "Team roadmap" },
+              { value: "product", label: "Customer view" },
+              ...(canTriage ? [{ value: "feedback", label: "Feedback" }] : []),
+            ]
+          : [
+              { value: "product", label: "Black 4 Roadmap" },
+              ...(connected ? [{ value: "local", label: "Community roadmap" }] : []),
+            ])
+      : null;
     const viewKey = `${snapshot.scope ?? ""}:${identity?.generation ?? "signed-out"}`;
     if (!panel && bridge && tab === "product")
-      return h(ProductBoard, { key: viewKey, bridge, identity, openLocal: () => select("local") });
-    if (snapshot.status === "ready" && snapshot.session === target?.session)
-      return h(ConnectedBoard, { key: viewKey, target, panel, bridge, identity, openProduct: () => select("product") });
+      return h(ProductBoard, { key: viewKey, bridge, identity, navTabs, tab, onTab: select });
+    if (connected)
+      return h(ConnectedBoard, { key: viewKey, target, panel, bridge, identity, navTabs, tab: tab === "feedback" && !canTriage ? "local" : tab, onTab: select });
     return h(ui.Page, { label: "Roadmap", header: h(ui.PanelHeader, { title: "Roadmap", glyph: "route" }) },
-      h(ui.EmptyState, { title: "Open a Buzz community", frame: "none" }));
+      h(ui.EmptyState, { glyph: "route", title: "Open a Buzz community", frame: "none" }));
   }
 
   ctx.pages.register({
