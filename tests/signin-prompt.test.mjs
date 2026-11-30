@@ -654,6 +654,7 @@ test("idle (HTTP 403 signin_idle): signed in still, every surface offers Approve
   const device = deviceStorage(t);
   const app = await harness(t, { signedIn: true, browser: false });
   await app.connected();
+  const whoamiTool = app.tools.get("black4_whoami");
   const kept = device.get(KEY);
   app.mcp.idle = true;
   app.click("Reconnect");
@@ -667,7 +668,8 @@ test("idle (HTTP 403 signin_idle): signed in still, every surface offers Approve
   assert.match(app.badge().props["aria-label"], /Approve your Black 4 sign-in/);
   assert.equal(device.get(KEY), kept, "kept");
   assert.deepEqual(app.opened, []);
-  await assert.rejects(app.tools.get("black4_whoami").call({}, {}, {}), /Approve in browser/, "agents are told what the person does");
+  assert.equal(app.tools.size, 0, "idle disposes registered tools");
+  await assert.rejects(whoamiTool.call({}, {}, {}), /Approve in browser/, "agents are told what the person does");
 
   app.click("Approve in browser", app.preview());
   await until(() => /RNEW-CODE/.test(text(app.preview())), { timeoutMs: 6000, what: "the code in the preview" });

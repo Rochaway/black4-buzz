@@ -2858,7 +2858,12 @@ def _start(d):
     # buzz-acp declares one MCP server per session and hands it the agent's key
     # (nsec) and BUZZ_AUTH_TAG. Buzz's own tools are the agent's shell and the
     # buzz CLI, so the slot is free for Black 4. Missing connector: no MCP.
-    if os.access(BLACK4_MCP, os.X_OK): env["BUZZ_ACP_MCP_COMMAND"] = str(BLACK4_MCP)
+    if os.access(BLACK4_MCP, os.X_OK):
+        env["BUZZ_ACP_MCP_COMMAND"] = str(BLACK4_MCP)
+        # Default to the compact core toolset (find_tools + call_tool reach the
+        # rest) so machine agents do not load the full catalog into every turn
+        # or hit harness tool caps. An explicit caller/config value still wins.
+        env.setdefault("BLACK4_MCP_TOOLS", os.environ["BLACK4_MCP_TOOLS"] if "BLACK4_MCP_TOOLS" in os.environ else "core")
     # Whom it answers (see "whom an agent answers"): a staff or business agent
     # asks for its list now unless it just did, and starts owner-only when
     # it has never had one. `allow` is not used: no key outside the list.

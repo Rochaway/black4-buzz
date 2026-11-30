@@ -3569,6 +3569,7 @@ class Platform(Base):
         self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(d / "claude"), "its own Claude home, not its creator's")
         self.assertEqual(env["BUZZ_ACP_RESPOND_TO_ALLOWLIST"].split(","), sorted(STAFF + [CUSTOMER_A]))
         self.assertEqual(env["BUZZ_ACP_MCP_COMMAND"], str(self.a.BLACK4_MCP))
+        self.assertEqual(env["BLACK4_MCP_TOOLS"], "core", "machine agents default to the core MCP toolset")
         settings = json.loads((d / "claude" / "settings.json").read_text())
         self.assertEqual(settings["permissions"]["allow"], ["mcp__black4", "WebFetch", "ToolSearch"])
         self.assertEqual(settings["permissions"]["defaultMode"], "default")

@@ -45,8 +45,10 @@ async function harness(t, { tools, answer, kind = "staff" } = {}) {
 const listed = (name, extra = {}) => ({ name, description: name, inputSchema: { type: "object" }, ...extra });
 
 test("app-only tools are recognised by visibility and by name", () => {
-  assert.deepEqual([...APP_ONLY_TOOLS], ["decide_review_item", "void_review", "restore_review"]);
+  assert.deepEqual([...APP_ONLY_TOOLS], ["decide_review_item", "void_review", "restore_review", "shelve_review", "unshelve_review"]);
   assert.equal(appOnly(listed("decide_review_item")), true, "by name, even without the mark");
+  assert.equal(appOnly(listed("shelve_review")), true, "by name, even without the mark");
+  assert.equal(appOnly(listed("unshelve_review")), true, "by name, even without the mark");
   assert.equal(appOnly(listed("approve_things", { _meta: { ui: { visibility: ["app"] } } })), true);
   assert.equal(appOnly(listed("approve_things", { _meta: { ui: { visibility: "app" } } })), true);
   assert.equal(appOnly(listed("open_review", { _meta: { ui: { visibility: ["model", "app"] } } })), false);
@@ -54,7 +56,11 @@ test("app-only tools are recognised by visibility and by name", () => {
   for (const [name, args] of [
     ["decide_review_item", {}],
     [" Decide_Review_Item ", {}],
+    ["shelve_review", {}],
+    ["unshelve_review", {}],
     ["call_tool", { name: "decide_review_item", arguments: {} }],
+    ["call_tool", { name: "shelve_review", arguments: {} }],
+    ["call_tool", { name: "unshelve_review", arguments: {} }],
     ["call_tool", { name: "call_tool", arguments: { name: "void_review" } }],
     ["call_tool", JSON.stringify({ name: "restore_review" })],
     ["call_tool", { name: "call_tool", arguments: JSON.stringify({ name: "decide_review_item" }) }],

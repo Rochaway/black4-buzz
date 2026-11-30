@@ -401,3 +401,53 @@ test("retries transient 503 on idempotent protocol reads (initialize / tools/lis
   assert.equal(callHits, 1, "tools/call must never retry on 503");
   assert.ok(hits >= 4, `expected retried initialize + tools/list + single tools/call, saw ${hits}`);
 });
+
+test("HTTP 404 stale session: clears sessionId, silently re-runs initialize + initialized, and retries once", async (t) => {
+  const id = identity();
+  const fake = await startFakeMcp({ linked: new Set([id.owner]) });
+  t.after(fake.close);
+  let activeSession = "sess-1";
+  let sessionCount = 0;
+  const seenCalls = [];
+  const fetchFn = async (url, init) => {
+    const body = JSON.parse(Buffer.from(init.body).toString("utf8"));
+    const sentSid = init.headers["mcp-session-id"];
+    seenCalls.push({ method: body.method, sid: sentSid });
+    if (body.method === "initialize") {
+      sessionCount += 1;
+      activeSession = `sess-${sessionCount}`;
+      const res = await fetch(url, init);
+      const headers = new Headers(res.headers);
+      headers.set("mcp-session-id", activeSession);
+      return new Response(res.body, { status: res.status, headers });
+    }
+    if (sentSid && sentSid !== activeSession) {
+      return new Response(JSON.stringify({ error: "session_not_found", message: "Session expired" }), {
+        status: 404,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return fetch(url, init);
+  };
+  const out = [];
+  const conn = createConnector({ env: envFor(id, fake.url), write: (m) => out.push(m), fetchFn });
+  await conn.handle({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } } });
+  await conn.handle({ jsonrpc: "2.0", method: "notifications/initialized" });
+  // Simulate a server restart/deploy that forgets sess-1.
+  activeSession = "rotated-away";
+  await conn.handle({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "whoami", arguments: {} } });
+  const reply = out.find((m) => m.id === 2);
+  assert.ok(reply, "original request receives its answer after reopen");
+  assert.equal(reply.result?.isError, undefined);
+  assert.deepEqual(JSON.parse(reply.result.content[0].text), { agent: id.agent, owner: id.owner });
+  assert.equal(out.filter((m) => m.id !== 1 && m.id !== 2).length, 0, "silent reopen writes no extra JSON-RPC replies to stdout");
+  assert.deepEqual(seenCalls, [
+    { method: "initialize", sid: undefined },
+    { method: "notifications/initialized", sid: "sess-1" },
+    { method: "tools/call", sid: "sess-1" },
+    { method: "initialize", sid: undefined },
+    { method: "notifications/initialized", sid: "sess-2" },
+    { method: "tools/call", sid: "sess-2" },
+  ]);
+  assert.ok(fake.requests.every((r) => !r.verdict.error), "every request (including reopen and retry) passes real Nostr verification");
+});

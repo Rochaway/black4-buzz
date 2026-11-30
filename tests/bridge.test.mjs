@@ -359,3 +359,81 @@ test("large catalogs register only direct entry tools plus black4_find_tools and
     /Agents cannot decide/,
   );
 });
+
+test("tool disposers clear registered tools on reconnect/account switch, idle, and sign-out", async (t) => {
+  let catalog = [
+    { name: "whoami", description: "whoami", inputSchema: { type: "object" } },
+    { name: "staff_only_tool", description: "staff tool", inputSchema: { type: "object" } },
+  ];
+  const h = await harness(t, { tools: [] });
+  // Override tools/list by re-running with a dynamic catalog harness
+  h.stop();
+  const { apply, signInStore } = await freshPlugin();
+  const registered = new Map();
+  const disposed = [];
+  const authkit = fakeAuthKit();
+  const mcp = fakeMcp(authkit, {
+    answer: (message) => {
+      if (message.method === "tools/list") return { result: { tools: catalog } };
+      if (message.params?.name === "whoami") return { result: { content: [{ type: "text", text: '{"kind":"staff","email":"operator@example.test"}' }] } };
+      return { result: { content: [{ type: "text", text: "ok" }] } };
+    },
+  });
+  const net = https({ authkit, mcp });
+  await signInStore.save(authkit.issue().refresh_token);
+  let cleanup;
+  let card;
+  const el = (type, props, ...children) => { const kids = children.flat(); return { type, props: { ...(props ?? {}), children: kids }, children: kids }; };
+  apply({
+    react: { createElement: el, useState: (v) => [typeof v === "function" ? v() : v, () => {}], useEffect: () => {}, useLayoutEffect: () => {}, useRef: (v) => ({ current: v }), useId: () => "id", Component: class {} },
+    agents: {
+      snapshot: () => ({ running: [] }),
+      addTool: (tool) => {
+        registered.set(tool.name, tool);
+        return () => { disposed.push(tool.name); registered.delete(tool.name); };
+      },
+      register: () => {},
+    },
+    settingsCards: { register: (value) => { card = value; } },
+    pages: { register: () => {} },
+    panels: { register: () => {} },
+    conversation: { registerLink: () => {}, registerLinkPreview: () => {} },
+    browser: { available: false },
+    effect: (fn) => { const off = fn(); if (off) cleanup = cleanup ? ((a, b) => () => { b(); a(); })(cleanup, off) : off; },
+    host: { request: net.request },
+  });
+  t.after(() => cleanup?.());
+  const settings = () => expandAll(card.component());
+  await settle();
+  assert.deepEqual([...registered.keys()].sort(), ["black4_staff_only_tool", "black4_whoami"]);
+
+  // Reconnect with a different catalog (e.g. account switch): old tools are disposed before registering new ones
+  catalog = [
+    { name: "whoami", description: "whoami", inputSchema: { type: "object" } },
+    { name: "customer_tool", description: "customer tool", inputSchema: { type: "object" } },
+  ];
+  button(settings(), "Reconnect").props.onClick();
+  await settle();
+  assert.deepEqual([...registered.keys()].sort(), ["black4_customer_tool", "black4_whoami"]);
+  assert.ok(disposed.includes("black4_staff_only_tool"), "previous account's tool was disposed");
+
+  // Idle (HTTP 403 signin_idle): tools are disposed
+  mcp.idle = true;
+  await assert.rejects(registered.get("black4_customer_tool").call({}, {}, {}), /Approve|14 days|idle/i);
+  assert.equal(registered.size, 0, "idle disposes all registered tools");
+
+  // Recover from idle and verify sign-out disposes all registered tools
+  mcp.idle = false;
+  button(settings(), "Sign out").props.onClick();
+  await settle();
+  assert.equal(registered.size, 0);
+
+  // Re-sign-in via stored token + Reconnect, then Sign out while connected
+  await signInStore.save(authkit.issue().refresh_token);
+  button(settings(), "Sign in to Black 4").props.onClick();
+  await settle();
+  assert.deepEqual([...registered.keys()].sort(), ["black4_customer_tool", "black4_whoami"]);
+  button(settings(), "Sign out").props.onClick();
+  await settle();
+  assert.equal(registered.size, 0, "sign-out disposes all registered tools");
+});

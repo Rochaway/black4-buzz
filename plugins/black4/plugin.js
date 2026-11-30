@@ -38,7 +38,8 @@ export const AGENT_DIRECT_TOOLS = Object.freeze([
   "list_skills",
   "get_skill",
 ]);
-const CALL_TIMEOUT_MS = 5 * 60 * 1000;
+const HOST_TIMEOUT_MAX_MS = 180 * 1000; // ctx.host.request's own 3-minute ceiling
+const CALL_TIMEOUT_MS = HOST_TIMEOUT_MAX_MS;
 const START_TIMEOUT_MS = 10 * 60 * 1000; // a first browser sign-in can take a while
 const RETRY_DELAYS_MS = [5000, 15000, 60000, 300000];
 const QUEUE_POLL_MS = 60 * 1000; // the Reviews badge refreshes this often while connected
@@ -85,7 +86,7 @@ export function mintsPass(name, args, depth = 0) {
  * decisions and voids. Platform Control marks them app-only (MCP Apps
  * `_meta.ui.visibility: ["app"]`); these names are refused even if a server
  * ever forgot the mark. People decide; agents never do. */
-export const APP_ONLY_TOOLS = Object.freeze(["decide_review_item", "void_review", "restore_review"]);
+export const APP_ONLY_TOOLS = Object.freeze(["decide_review_item", "void_review", "restore_review", "shelve_review", "unshelve_review"]);
 const DECIDE_REFUSED = "Agents cannot decide, void or restore Black 4 reviews. The person decides each item in Buzz (Reviews) or in Black 4 Reviews.";
 /** Whether a listed tool is for the app only, never the model (MCP Apps
  * visibility without "model"), or is one of APP_ONLY_TOOLS. */
@@ -147,7 +148,6 @@ export const AUTHKIT = Object.freeze({
 // connection of its own (Joey, 2026-11-16).
 export const MCP_URL = "https://api.black4.ai/mcp";
 const MCP_PROTOCOL = "2025-06-18";
-const HOST_TIMEOUT_MAX_MS = 180 * 1000; // ctx.host.request's own ceiling
 const REFRESH_EARLY_MS = 2 * 60 * 1000; // refresh this long before an access token ends
 const DEVICE_INTERVAL_S = 5; // RFC 8628's default poll interval
 const ROTATION_LOOKS = 3; // a refused refresh reads the shared store this many more times…
@@ -819,6 +819,17 @@ export function apply(ctx) {
   let generation = 0;
   let linkOnConnect = false; // set by an interactive sign-in: link this Buzz's key once connected
   const registered = new Map(); // tool name -> disposer (if the host returns one)
+  const clearTools = () => {
+    for (const dispose of registered.values()) {
+      try {
+        dispose?.();
+      } catch {}
+    }
+    registered.clear();
+    deferredTools = new Map();
+    appOnlyNames = new Set();
+    listedNames = new Set();
+  };
 
   /** One MCP request. A reply that lands after a reconnect, sign-out or stop
    * (the generation moved on) is refused; `signal` stops waiting for it. */
@@ -1346,6 +1357,7 @@ export function apply(ctx) {
       if (attempt !== generation || stopped) return;
       const listed = await request("tools/list", {});
       if (attempt !== generation || stopped) return;
+      clearTools();
       listedNames = new Set((listed?.tools ?? []).map((tool) => tool.name));
       register(listed?.tools ?? [], init?.instructions ?? "");
       let account = null;
@@ -1369,7 +1381,8 @@ export function apply(ctx) {
       // Signed out only when the sign-in server refused the grant (the session
       // says so); anything else, a dropped network included, is retried.
       if (error?.code !== "offline" && session.snapshot().status === "signed-out") {
-        update({ status: "signed-out", detail: session.snapshot().detail ?? error?.message ?? "" });
+        clearTools();
+        update({ status: "signed-out", tools: 0, detail: session.snapshot().detail ?? error?.message ?? "" });
         if (session.snapshot().ended) promptSignIn(signedOutWhy());
       }
       else scheduleRetry(error?.message ?? String(error));
@@ -1440,7 +1453,8 @@ export function apply(ctx) {
     starting = false;
     clearTimeout(retryTimer);
     stopQueuePolling();
-    update({ status: "idle", detail: plain(message, 300), renewal: { reason: "idle", status: "needed" } });
+    clearTools();
+    update({ status: "idle", tools: 0, detail: plain(message, 300), renewal: { reason: "idle", status: "needed" } });
   };
 
   let renewTicket = 0;
@@ -1593,10 +1607,11 @@ export function apply(ctx) {
     starting = false;
     clearTimeout(retryTimer);
     stopQueuePolling();
+    clearTools();
     signingOut = true;
     try { await session.signOut(); } finally { signingOut = false; }
     hardware.withdraw();
-    update({ status: "signed-out", detail: "", account: null, hardware: "hidden" });
+    update({ status: "signed-out", tools: 0, detail: "", account: null, hardware: "hidden" });
   };
 
   // A refresh the sign-in server refused ends the session: say so in place.
@@ -1606,7 +1621,8 @@ export function apply(ctx) {
     if (view.status === "signed-out" && (state.status === "connected" || state.status === "idle") && !signingOut) {
       generation += 1;
       stopQueuePolling();
-      update({ status: "signed-out", detail: view.detail ?? "" });
+      clearTools();
+      update({ status: "signed-out", tools: 0, detail: view.detail ?? "" });
       if (view.ended) promptSignIn("ended"); // signed out in another window: no prompt
     }
   }));
@@ -1621,12 +1637,7 @@ export function apply(ctx) {
       clearTimeout(retryTimer);
       stopQueuePolling();
       session.cancel();
-      for (const dispose of registered.values()) {
-        try {
-          dispose?.();
-        } catch {}
-      }
-      registered.clear();
+      clearTools();
       hardware.withdraw();
       update({ status: "stopped", tools: 0, hardware: "hidden" });
     };

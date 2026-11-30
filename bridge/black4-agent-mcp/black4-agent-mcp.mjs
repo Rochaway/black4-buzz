@@ -194,6 +194,8 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
 
   let protocolVersion;
   let sessionId;
+  let initParams;
+  let reopening = null;
   let unavailable = setupProblem; // the sentence a Black 4 call answers with, while it cannot work
   let lastCheck = 0;
   const inflight = new Map(); // request id -> AbortController
@@ -224,13 +226,53 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
     });
   }
 
+  /** Re-open a forgotten MCP session (e.g. after a Platform Control restart or
+   * deploy): clear sessionId, silently run initialize + notifications/initialized,
+   * and coalesce concurrent reopens. */
+  async function reopen() {
+    if (reopening) return reopening;
+    reopening = (async () => {
+      try {
+        sessionId = undefined;
+        const nonce = randomBytes(6).toString("hex");
+        const initId = `reopen-init-${nonce}`;
+        const params = initParams ?? {
+          protocolVersion: protocolVersion || "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "black4-agent-mcp", version: VERSION },
+        };
+        const init = await post(
+          { jsonrpc: "2.0", id: initId, method: "initialize", params },
+          { passThrough: false, reopened: true },
+        );
+        if (init.kind !== "ok") return init;
+        const reply = init.messages.find((m) => m?.id === initId);
+        if (reply?.result?.protocolVersion) protocolVersion = reply.result.protocolVersion;
+        await post(
+          { jsonrpc: "2.0", method: "notifications/initialized" },
+          { passThrough: false, reopened: true },
+        );
+        return init;
+      } finally {
+        reopening = null;
+      }
+    })();
+    return reopening;
+  }
+
   /** POST one message. Messages in the reply are written straight through as
    * they arrive (SSE progress included); failures come back as a result.
    * Idempotent protocol reads retry up to twice on transient 502/503/504 or
-   * socket reset so API revision cutovers do not derail active agent turns. */
-  async function post(message, { passThrough = true } = {}) {
+   * socket reset so API revision cutovers do not derail active agent turns.
+   * A 404 on a stateful session silently re-opens the session and retries once. */
+  async function post(message, { passThrough = true, reopened = false } = {}) {
     if (setupProblem) return { kind: "setup" };
-    const body = Buffer.from(JSON.stringify(message));
+    if (message?.method === "initialize" && !reopened && message.params && typeof message.params === "object") {
+      initParams = message.params;
+    }
+    // A trailing newline on reopen/retry keeps valid JSON while giving a
+    // distinct SHA-256 payload so same-second retries never trip replay checks.
+    const body = Buffer.from(JSON.stringify(message) + (reopened ? "\n" : ""));
     const canRetry = RETRYABLE_METHODS.has(message?.method);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error("timeout")), timeoutMs);
@@ -240,7 +282,9 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
     const emit = (m) => { if (passThrough) write(m); collected.push(m); };
     try {
       let res;
+      let sentSessionId;
       for (let attempt = 0; ; attempt++) {
+        sentSessionId = message?.method !== "initialize" ? sessionId : undefined;
         const headers = {
           "content-type": "application/json",
           accept: "application/json, text/event-stream",
@@ -248,7 +292,7 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
         };
         if (agentName) headers["x-black4-agent"] = agentName;
         if (protocolVersion) headers["mcp-protocol-version"] = protocolVersion;
-        if (sessionId) headers["mcp-session-id"] = sessionId;
+        if (sentSessionId) headers["mcp-session-id"] = sentSessionId;
         try {
           res = await fetchFn(endpoint.href, { method: "POST", headers, body, signal: controller.signal });
         } catch (error) {
@@ -269,6 +313,15 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
       }
       const sid = res.headers.get("mcp-session-id");
       if (sid) sessionId = sid;
+      if (res.status === 404 && sentSessionId && message.id !== undefined && message.method !== "initialize" && !reopened) {
+        await res.arrayBuffer().catch(() => {});
+        log("MCP session expired (HTTP 404); reopening");
+        const opened = await reopen();
+        if (controller.signal.aborted) return { kind: controller.signal.reason?.message === "timeout" ? "timeout" : "cancelled" };
+        if (opened.kind !== "ok") return opened;
+        clearTimeout(timer);
+        return await post(message, { passThrough, reopened: true });
+      }
       if (res.status === 401 || res.status === 403) {
         const { message: detail, code } = await serverReply(res);
         log(`Black 4 answered HTTP ${res.status}`);
