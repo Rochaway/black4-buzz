@@ -25,6 +25,7 @@
       "uses": [
         "effect",
         "react",
+        "provide",
         "host.request",
         "host.request(0).url",
         "host.request(0).method",
@@ -377,6 +378,7 @@
         "effect",
         "react",
         "reflect.get",
+        "on",
         "relay.snapshot",
         "relay.subscribe",
         "relay.snapshot=>.status",

@@ -1729,6 +1729,36 @@ export function apply(ctx) {
   });
   ctx.effect(() => () => reviews.dispose());
 
+  // Roadmap reuses this person's sign-in. Only the Roadmap app operations
+  // cross this bridge. The OAuth session and generic MCP client stay here.
+  const roadmapNames = new Set([
+    "read_product_roadmap", "publish_product_roadmap", "submit_product_feedback",
+    "read_product_feedback", "triage_product_feedback",
+  ]);
+  let roadmapIdentity = null;
+  if (ctx.pluginOwner?.id === "ai.black4") ctx.provide?.("black4Roadmap", Object.freeze({
+    snapshot() {
+      if (state.status !== "connected" || !listedNames.has("read_product_roadmap")) return null;
+      const staff = state.account?.kind === "staff";
+      if (roadmapIdentity?.generation !== generation || roadmapIdentity.staff !== staff)
+        roadmapIdentity = Object.freeze({ generation, staff });
+      return roadmapIdentity;
+    },
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    SignInPrompt: function RoadmapSignIn() {
+      const { status } = useBridgeState();
+      return status === "connected" ? ui.Note("The roadmap service is unavailable for this account.")
+        : status === "starting" ? ui.Status("Connecting to Black 4") : h(SignInPrompt);
+    },
+    async call(identity, name, args = {}) {
+      if (!roadmapNames.has(name) || !listedNames.has(name) || !identity ||
+        identity !== roadmapIdentity || identity.generation !== generation || state.status !== "connected")
+        throw new Error("Reconnect to Black 4 and try again.");
+      return readAnswer(await request("tools/call", { name, arguments: args }, { timeoutMs: CALL_TIMEOUT_MS }));
+    },
+  }));
+
+
   // One prompt, one button. The result stays where the button was.
   // Black 4 hardware is staff's: a customer reads about their agents in Buzz, in plain words.
   function AgentAccess({ link, connected, hardware, staff = true }) {

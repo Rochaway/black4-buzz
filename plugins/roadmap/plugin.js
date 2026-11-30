@@ -1088,6 +1088,8 @@ export const inject = ["react", "relay", "pages", "panels", "conversation", "nav
 
 const PLUGIN = "black4.roadmap";
 const PANEL = "black4-roadmap";
+const BLACK4_ORIGIN = "https://black4.communities.buzz.xyz";
+const BLACK4_ROADMAP = "3fb2f992-82af-471b-9326-8c3500648b3e";
 const COLUMNS = ["Now", "Next", "Later", "Done"].map((label) => ({ id: label.toLowerCase(), label }));
 const BEGIN = "<!-- black4.roadmap v1 -->";
 const END = "<!-- /black4.roadmap -->";
@@ -1283,12 +1285,13 @@ export function createStore(session, active, lifetime) {
     if (getChannel().id !== channel || !writable(session, session.channels.get?.(channel)))
       throw new Error("You need write access to #roadmap.");
   };
-  const read = async () => {
+  const readBoard = async () => {
     const channel = getChannel();
     const head = await session.canvas.read(channel.id);
     if (getChannel().id !== channel.id) throw new Error("The roadmap channel changed.");
-    return parseBoard(head?.content ?? "").cards;
+    return { head, cards: parseBoard(head?.content ?? "").cards };
   };
+  const read = async () => (await readBoard()).cards;
   const change = (update, signal = lifetime, preflight) => {
     const channel = getChannel().id;
     const work = queue.then(async () => {
@@ -1320,8 +1323,8 @@ export function createStore(session, active, lifetime) {
     queue = work.catch(() => {});
     return work;
   };
-  const add = ({ title, details, column = "later", source, command, privateSource }, signal, preflight) => {
-    const card = { id: command ?? source?.id ?? crypto.randomUUID(), title: cleanTitle(title),
+  const add = ({ title, details, column = "later", source, command, privateSource, feedbackId }, signal, preflight) => {
+    const card = { id: feedbackId ?? command ?? source?.id ?? crypto.randomUUID(), title: cleanTitle(title),
       details: cleanDetails(details), column, ...(source && { source }), ...(command && { command }),
       ...(privateSource && { privateSource: true }) };
     if (!card.title || !columnName(card.column)) throw new Error("Enter a title and choose a column.");
@@ -1337,7 +1340,8 @@ export function createStore(session, active, lifetime) {
     const next = changeCard(current);
     return { cards: next === current ? cards : cards.map((card) => card.id === id ? next : card), value: next };
   }, signal);
-  return { getChannel, assertWrite, read, add, update };
+  const initialize = () => change((cards) => ({ cards: [...cards] }));
+  return { getChannel, assertWrite, read, readBoard, initialize, add, update };
 }
 
 function privateSources(scope) {
@@ -1561,7 +1565,200 @@ export function apply(ctx) {
     return h(ui.Notice, { title }, children, h(ui.Button, { onClick: close }, "Close"));
   }
 
-  function CardForm({ title: heading, initial, save, onDone, close, note }) {
+  const connection = () => {
+    try { return ctx.reflect.get("black4Roadmap") ?? null; }
+    catch { return null; }
+  };
+  const observeBridge = (listener) => ctx.on?.("internal/service", (name) => {
+    if (name === "black4Roadmap") listener();
+  }) ?? idleSubscribe();
+  const noIdentity = () => null;
+  const staffBoard = (target, identity) => !!identity?.staff && target?.active()
+    && originKey(target.origin) === BLACK4_ORIGIN && target.store.getChannel().id === BLACK4_ROADMAP
+    && writable(target.session, target.session.channels.get?.(BLACK4_ROADMAP));
+
+  function FeedbackForm({ bridge, identity, close, initial = { title: "", details: "" } }) {
+    const [title, setTitle] = useState(initial.title);
+    const [details, setDetails] = useState(initial.details);
+    const [sending, setSending] = useState(false);
+    const [error, setError] = useState("");
+    const [sent, setSent] = useState(null);
+    const request = React.useRef(null);
+    const busy = React.useRef(false);
+    async function send(event) {
+      event.preventDefault();
+      if (busy.current || sent) return;
+      const fields = { title: cleanTitle(title), details: cleanDetails(details) };
+      if (!fields.title || !fields.details) { setError("Enter a title and describe the issue."); return; }
+      busy.current = true;
+      setSending(true);
+      setError("");
+      request.current ??= { id: crypto.randomUUID(), ...fields };
+      try {
+        const receipt = await bridge.call(identity, "submit_product_feedback", request.current);
+        setSent(receipt);
+      } catch (reason) { setError(errorText(reason)); }
+      finally { busy.current = false; setSending(false); }
+    }
+    return h(Dialog, { title: "Send to Black 4", close: () => { if (!busy.current) close(); } },
+      sent ? h(ui.Stack, null, h("p", { role: "status" }, "Black 4 received your feedback."),
+        ui.Caption(`Report ${sent.id}`), h(ui.Button, { onClick: close }, "Done"))
+        : h(ui.Stack, { as: "form", onSubmit: send },
+          ui.Note("Black 4 staff will receive the title and details shown here."),
+          h(ui.Input, { "aria-label": "Title", placeholder: "Title", value: title, maxLength: 160,
+            disabled: !!request.current, onChange: (event) => setTitle(event.target.value), autoFocus: true }),
+          h(ui.TextField, { label: "What happened?", value: details, maxLength: 1600, rows: 4,
+            disabled: !!request.current, onChange: setDetails }),
+          error && ui.ErrorLine(error),
+          h(ui.Actions, null, h(ui.Button, { variant: "prominent", type: "submit", loading: sending },
+            request.current && error ? "Retry send" : "Send to Black 4"),
+          h(ui.Button, { onClick: close, disabled: sending }, "Close"))));
+  }
+
+  function FeedbackFromMessage({ message, close }) {
+    const bridge = useSyncExternalStore(observeBridge, connection, connection);
+    const identity = useSyncExternalStore(bridge?.subscribe ?? idleSubscribe, bridge?.snapshot ?? noIdentity, noIdentity);
+    // Only a deliberately formatted draft supplies the form. It still takes a click to send.
+    const draft = message.content.slice(0, 4096).trim().match(/^Black 4 feedback draft\r?\n([^\r\n]+)\r?\n\r?\n([\s\S]+)$/);
+    const initial = draft ? { title: cleanTitle(draft[1]), details: cleanDetails(draft[2]) } : undefined;
+    return identity ? h(FeedbackForm, { key: identity.generation, bridge, identity, close, initial })
+      : h(Dialog, { title: "Send to Black 4", close }, ui.Note("Sign in to Black 4 to send feedback."),
+        bridge && h(bridge.SignInPrompt));
+  }
+
+  function ProductBoard({ bridge, identity, openLocal }) {
+    const [data, setData] = useState(null);
+    const [error, setError] = useState("");
+    const [selected, setSelected] = useState(null);
+    const [reporting, setReporting] = useState(false);
+    const sequence = React.useRef(0);
+    const refresh = React.useCallback(async () => {
+      if (!identity) return;
+      const attempt = ++sequence.current;
+      try {
+        const board = await bridge.call(identity, "read_product_roadmap");
+        if (attempt === sequence.current) { setData(board); setError(""); }
+      } catch (reason) {
+        if (attempt === sequence.current) setError(errorText(reason));
+      }
+    }, [bridge, identity]);
+    useEffect(() => { void refresh(); return () => { ++sequence.current; }; }, [refresh]);
+    const current = data?.cards?.find((card) => card.id === selected);
+    const header = h(ui.PanelHeader, { title: "Black 4 Roadmap", glyph: "route", actions: [
+      h(ui.Button, { key: "local", size: "sm", onClick: openLocal }, "Community roadmap"),
+      identity && h(ui.IconButton, { key: "refresh", label: "Refresh Black 4 Roadmap", glyph: "refresh", onClick: refresh }),
+      identity && h(ui.Button, { key: "feedback", size: "sm", variant: "prominent", onClick: () => setReporting(true) }, "Send to Black 4"),
+    ] });
+    let body;
+    if (!identity) body = h(ui.EmptyState, { title: "Black 4 Roadmap", description: "The product board is available through your Black 4 account.",
+      frame: "none", action: h(bridge.SignInPrompt) });
+    else if (error) body = h(ui.Failure, { message: error, retry: refresh });
+    else if (!data) body = ui.Status("Loading roadmap");
+    else if (!data.publication) body = h(ui.EmptyState, { title: "Black 4 has yet to publish the roadmap", frame: "none" });
+    else body = h(ui.Columns, { label: "Black 4 Roadmap columns" }, COLUMNS.map(({ id, label }) => {
+      const items = data.cards.filter((card) => card.column === id);
+      return h(ui.ListGroup, { key: id, label, count: items.length }, items.length
+        ? items.map((card) => h("li", { key: card.id }, h(ui.NavItem, {
+          label: card.title, multiline: true, onClick: () => setSelected(card.id),
+        }))) : h("li", null, ui.Caption("No cards")));
+    }));
+    return h(ui.Page, { label: "Black 4 Roadmap", header },
+      body,
+      current && h(Dialog, { title: current.title, close: () => setSelected(null) },
+        h(ui.Stack, null, ui.Caption(columnName(current.column)), current.details && ui.Paragraph(current.details))),
+      identity && reporting && h(FeedbackForm, { bridge, identity, close: () => setReporting(false) }));
+  }
+
+  function StaffFeedback({ bridge, identity, target, close, onAdded }) {
+    const [data, setData] = useState(null);
+    const [error, setError] = useState("");
+    const [selected, setSelected] = useState(null);
+    const [adding, setAdding] = useState(false);
+    const [dismissing, setDismissing] = useState(false);
+    const alive = React.useRef(true);
+    const report = data?.reports.find((item) => item.id === selected);
+    const refresh = React.useCallback(async () => {
+      try {
+        const inbox = await bridge.call(identity, "read_product_feedback");
+        if (alive.current) { setData(inbox); setError(""); }
+      } catch (reason) {
+        if (alive.current) setError(errorText(reason));
+      }
+    }, [bridge, identity]);
+    useEffect(() => { alive.current = true; void refresh(); return () => { alive.current = false; }; }, [refresh]);
+    async function dismiss() {
+      setDismissing(true);
+      try {
+        await bridge.call(identity, "triage_product_feedback", { id: selected, outcome: "dismissed" });
+        setSelected(null);
+        await refresh();
+      } catch (reason) { setError(errorText(reason)); }
+      finally { setDismissing(false); }
+    }
+    if (adding && report) return h(CardForm, {
+      title: "Add feedback to roadmap", initial: { title: "", details: "" },
+      note: "Write the title and context customers can see when the board is published.",
+      submitLabel: "Add card", close: () => setAdding(false),
+      save: async (fields) => {
+        if (!staffBoard(target, identity)) throw new Error("Open the Black 4 roadmap again.");
+        const held = await bridge.call(identity, "triage_product_feedback", { id: report.id, outcome: "adding" });
+        if (held.outcome === "added") return;
+        await target.store.add({ ...fields, feedbackId: report.id });
+        await bridge.call(identity, "triage_product_feedback", { id: report.id, outcome: "added" });
+      },
+      onDone: async () => { setAdding(false); setSelected(null); await refresh(); await onAdded(); },
+    });
+    return h(Dialog, { title: "Feedback inbox", close },
+      h(ui.Stack, null,
+        error && h(ui.Failure, { message: error, retry: refresh }),
+        !data && !error && ui.Status("Loading feedback"),
+        data && !report && h(ui.ListGroup, { label: "Reports", count: data.reports.length },
+          data.reports.length ? data.reports.map((item) => h("li", { key: item.id },
+            h(ui.NavItem, { label: item.title, multiline: true, onClick: () => setSelected(item.id) })))
+          : h("li", null, ui.Caption("No reports"))),
+        data?.more && !report && ui.Note("More reports will appear as you triage these."),
+        report && h(ui.Stack, null, ui.Heading(report.title), ui.Caption(report.reporter), ui.Paragraph(report.details),
+          h(ui.Actions, null,
+            h(ui.Button, { variant: "prominent", disabled: dismissing, onClick: () => setAdding(true) }, "Add to roadmap"),
+            report.state === "new" && h(ui.Button, { loading: dismissing, onClick: dismiss }, "Dismiss report"),
+            h(ui.Button, { disabled: dismissing, onClick: () => setSelected(null) }, "All reports")))));
+  }
+
+  function PublishBoard({ bridge, identity, target, close }) {
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState("");
+    const [receipt, setReceipt] = useState(null);
+    const publishing = React.useRef(false);
+    async function publish() {
+      if (publishing.current) return;
+      publishing.current = true;
+      setBusy(true);
+      setError("");
+      try {
+        if (!staffBoard(target, identity)) throw new Error("Open the Black 4 roadmap again.");
+        let board = await target.store.readBoard();
+        if (!board.head) {
+          await target.store.initialize();
+          board = await target.store.readBoard();
+        }
+        if (!staffBoard(target, identity) || !board.head) throw new Error("Refresh the Black 4 roadmap and try again.");
+        const { head, cards } = board;
+        setReceipt(await bridge.call(identity, "publish_product_roadmap", {
+          revision: head.id, createdAt: head.created_at,
+          cards: cards.map(({ id, title, details, column }) => ({ id, title, details, column })),
+        }));
+      } catch (reason) { setError(errorText(reason)); }
+      finally { publishing.current = false; setBusy(false); }
+    }
+    return h(Dialog, { title: "Publish the Black 4 roadmap", close: () => { if (!publishing.current) close(); } },
+      h(ui.Stack, null, receipt ? h("p", { role: "status" }, "The whole board is visible to signed-in Black 4 customers.")
+        : ui.Note("Customers will see every card’s title, context, and column. Publish again after making changes."),
+        error && ui.ErrorLine(error),
+        h(ui.Actions, null, !receipt && h(ui.Button, { loading: busy, variant: "prominent", onClick: publish }, "Publish to customers"),
+          h(ui.Button, { disabled: busy, onClick: close }, receipt ? "Done" : "Cancel"))));
+  }
+
+  function CardForm({ title: heading, initial, save, onDone, close, note, submitLabel = "Save" }) {
     const [title, setTitle] = useState(initial.title);
     const [details, setDetails] = useState(initial.details);
     const [column, setColumn] = useState(initial.column ?? "later");
@@ -1589,7 +1786,7 @@ export function apply(ctx) {
         h(ui.TextField, { label: "Context", optional: true, rows: 4, maxLength: 1600, value: details, onChange: setDetails }),
         h(ui.Pill, { label: "Roadmap column", value: column, options: COLUMNS, onChange: setColumn }),
         error && ui.Line(error, { role: "alert", danger: true }),
-        h(ui.Actions, null, h(ui.Button, { variant: "prominent", type: "submit", loading: saving }, "Save"),
+        h(ui.Actions, null, h(ui.Button, { variant: "prominent", type: "submit", loading: saving }, submitLabel),
           h(ui.Button, { disabled: saving, onClick: close }, "Cancel"))));
   }
 
@@ -1694,7 +1891,7 @@ export function apply(ctx) {
           canWrite && h(ui.Button, { disabled: busy, onClick: () => setEditing(true) }, "Edit"))));
   }
 
-  function ConnectedBoard({ target, panel }) {
+  function ConnectedBoard({ target, panel, bridge, identity, openProduct }) {
     const list = useSyncExternalStore(
       target.session.channels.subscribeList, target.session.channels.list, target.session.channels.list,
     );
@@ -1702,12 +1899,14 @@ export function apply(ctx) {
     const [error, setError] = useState("");
     const [selected, setSelected] = useState(undefined);
     const [adding, setAdding] = useState(false);
+    const [staffAction, setStaffAction] = useState(null);
     const generation = React.useRef(0);
     let roadmap, channelError;
     try { roadmap = readRoadmap(target.session); }
     catch (reason) { channelError = errorText(reason); }
     const channelId = roadmap?.id;
     const canWrite = writable(target.session, roadmap);
+    const canTriage = canWrite && channelId === BLACK4_ROADMAP && staffBoard(target, identity);
     const refresh = React.useCallback(async () => {
       if (!channelId) return;
       const stamp = ++generation.current;
@@ -1733,6 +1932,9 @@ export function apply(ctx) {
     const current = cards?.find((card) => card.id === selected);
     const header = h(ui.PanelHeader, {
       title: "Roadmap", glyph: "route", actions: [
+        !panel && bridge && h(ui.Button, { key: "product", size: "sm", onClick: openProduct }, "Black 4 Roadmap"),
+        !panel && canTriage && h(ui.Button, { key: "inbox", size: "sm", onClick: () => setStaffAction("inbox") }, "Feedback inbox"),
+        !panel && canTriage && h(ui.Button, { key: "publish", size: "sm", onClick: () => setStaffAction("publish") }, "Publish board"),
         panel && h(ui.Button, { key: "full", size: "sm", onClick: openBoard }, "Full board"),
         channelId && h(ui.IconButton, { key: "refresh", label: "Refresh roadmap", glyph: "refresh", onClick: refresh }),
         canWrite && h(ui.Button, { key: "add", size: "sm", variant: "prominent", onClick: () => setAdding(true) }, "Add card"),
@@ -1756,6 +1958,8 @@ export function apply(ctx) {
     }));
     const content = [
       body,
+      canTriage && staffAction === "inbox" && h(StaffFeedback, { bridge, identity, target, close: () => setStaffAction(null), onAdded: refresh }),
+      canTriage && staffAction === "publish" && h(PublishBoard, { bridge, identity, target, close: () => setStaffAction(null) }),
       adding && canWrite && h(CardForm, {
         title: "Add roadmap card", initial: { title: "", details: "" }, save: target.store.add,
         close: () => setAdding(false), async onDone() { setAdding(false); await refresh(); },
@@ -1770,9 +1974,18 @@ export function apply(ctx) {
 
   function Board({ panel = false }) {
     const snapshot = useSyncExternalStore(ctx.relay.subscribe, ctx.relay.snapshot, ctx.relay.snapshot);
+    const bridge = useSyncExternalStore(observeBridge, connection, connection);
+    const identity = useSyncExternalStore(bridge?.subscribe ?? idleSubscribe, bridge?.snapshot ?? noIdentity, noIdentity);
+    const [view, setView] = useState(null);
+    const select = (tab) => setView({ scope: snapshot.scope, tab });
+    const tab = view && view.scope === snapshot.scope ? view.tab
+      : originKey(snapshot.origin) === BLACK4_ORIGIN ? "local" : "product";
     const target = runtime;
+    const viewKey = `${snapshot.scope ?? ""}:${identity?.generation ?? "signed-out"}`;
+    if (!panel && bridge && tab === "product")
+      return h(ProductBoard, { key: viewKey, bridge, identity, openLocal: () => select("local") });
     if (snapshot.status === "ready" && snapshot.session === target?.session)
-      return h(ConnectedBoard, { key: snapshot.scope, target, panel });
+      return h(ConnectedBoard, { key: viewKey, target, panel, bridge, identity, openProduct: () => select("product") });
     return h(ui.Page, { label: "Roadmap", header: h(ui.PanelHeader, { title: "Roadmap", glyph: "route" }) },
       h(ui.EmptyState, { title: "Open a Buzz community", frame: "none" }));
   }
@@ -1795,6 +2008,18 @@ export function apply(ctx) {
     matches: (message, session) => runtime?.session === session && !!message.content.trim()
       && (!message.delivery || ["accepted", "seen"].includes(message.delivery)) && message.audience !== "agents",
     component: CaptureForm,
+  });
+  ctx.conversation.registerMessageAction({
+    id: "send-product-feedback", title: "Send to Black 4",
+    matches: (message, session) => runtime?.session === session && !!connection()?.snapshot()
+      && !!message.content.trim() && (!message.delivery || ["accepted", "seen"].includes(message.delivery)),
+    component: FeedbackFromMessage,
+  });
+  ctx.agents.addInstructions({
+    id: "product-feedback",
+    when: (agent) => runtime?.active() && originKey(agent.relay) === originKey(runtime.origin)
+      && originKey(runtime.origin) !== BLACK4_ORIGIN && connection()?.snapshot()?.staff === false,
+    text: "When a person runs into a concrete Black 4 product problem, suggest sending it to Black 4. Offer a reviewed draft in a separate reply, starting with the plain line Black 4 feedback draft, then a short title on the next line, a blank line, and a concise description with expected and observed behavior. Omit credentials, private conversation links and unrelated business information. Tell the person they can choose Send to Black 4 from the draft message’s menu to edit and send it. Never send feedback on their behalf.",
   });
   ctx.conversation.registerAccessory({ id: "roadmap-receipt", title: "Roadmap receipt", placement: "message", component: CommandReceipt });
   ctx.agents.addTool({

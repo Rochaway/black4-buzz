@@ -452,6 +452,18 @@ its Roadmap section and Canvas for the surrounding notes. Capture runs on a
 desktop with Roadmap enabled and the community connected. Agent hosts with
 the plugin can also capture a directed request.
 
+With both **Black 4** and **Roadmap** installed, signed-in customers can open
+the **Black 4 Roadmap** from their own community, or switch to **Community
+roadmap** to work on their own board. A customer can choose **Send to Black 4**
+from the board or a message. An agent's feedback draft can fill the form for
+the customer to edit and send.
+
+In Black 4's source community, staff with write access to `#roadmap` use
+**Publish board** to share every card's title, context and column with signed-in
+customers. Publish again after board changes. The **Feedback inbox** is visible
+to staff and keeps reports out of the customer board until staff add a
+shareable card and publish it.
+
 ## Reviews
 
 Reviews is native in Buzz: the dock page, the side panel, a card under each
