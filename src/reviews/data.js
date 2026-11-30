@@ -21,7 +21,7 @@ const REVIEW_FRESH_MS = 60 * 1000;
 /** Refusals after which the review is read again for its new state. */
 const REVIEW_CONFLICTS = Object.freeze(["stale_review", "decision_exists"]);
 const REVIEW_TOKEN_CODES = Object.freeze(["decision_token_expired", "decision_token_used", "decision_token_invalid", "decision_token_required"]);
-/** Decisions sent at once at most (Platform Control answers 429 past 4 for a customer). */
+/** Decisions sent at once at most, leaving room for interactive reads. */
 const REVIEW_PARALLEL = 3;
 const REVIEW_VERDICTS = Object.freeze(["approved", "changes_requested", "rejected"]);
 const REVIEWS_HOME = "https://app.black4.ai/reviews";
@@ -358,6 +358,22 @@ function reviewState(item, receipt) {
   return { tone: decision.executionStatus === "completed" ? "done" : "approved", text: `Approved${by} · ${run}` };
 }
 
+/** Retry reads refused at admission. Keep interactive waits bounded and
+ * stop retrying when the connection that started the read ends. */
+async function retryReviewRead(run, current, { now = Date.now, setTimer = setTimeout } = {}) {
+  for (let retry = 0; ; retry += 1) {
+    if (!current()) throw Object.assign(new Error("The Black 4 connection changed."), { code: "cancelled" });
+    try { return await run(); } catch (error) {
+      if (error?.status !== 429 || retry >= 2 || !current()) throw error;
+      const header = String(error.retryAfter ?? "").trim();
+      const hint = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - now();
+      const delay = Math.max(1000 * 2 ** retry, Number.isNaN(hint) ? 0 : hint);
+      if (delay > 5000) throw error;
+      await new Promise((resolve) => setTimer(resolve, delay));
+    }
+  }
+}
+
 /** The Reviews data: reads, the decision tokens and every decision's receipt.
  * `call(name, args, { timeoutMs })` answers the raw MCP tools/call result. */
 function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id),
@@ -370,7 +386,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const businesses = new Map(); // assetId -> businessId (locators only)
   const receipts = new Map(); // item id -> receipt
   const timers = new Map(); // item id -> undo timer
-  const images = new Map(); // `${id}/${which}` -> Promise<data URL | null>
+  const imageFlights = new Map(); // image key -> read in progress or queued
+  const images = new Map(); // image key -> completed read (including missing images)
   const pictures = new Map(); // `${id}/${which}` -> data URL, once read
   const listeners = new Set();
   let queue = null;
@@ -382,6 +399,43 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   let revision = 0;
   let epoch = 0; // moves on at reset: answers to an older connection go nowhere
   let disposed = false;
+  const thumbnails = [];
+  let thumbnailInFlight = false;
+  let foregroundReads = 0;
+
+  const isCurrent = (at) => !disposed && at === epoch;
+  // Queue pictures share one slot. A foreground read can start immediately
+  // and holds off the next thumbnail until the person has their answer.
+  const nextThumbnail = () => {
+    if (thumbnailInFlight || foregroundReads || !thumbnails.length || disposed) return;
+    thumbnailInFlight = true;
+    const { run, resolve, reject } = thumbnails.shift();
+    run().then(resolve, reject).finally(() => {
+      thumbnailInFlight = false;
+      nextThumbnail();
+    });
+  };
+  const read = async (name, args, thumbnail = false) => {
+    const at = epoch;
+    const current = () => isCurrent(at);
+    const run = () => retryReviewRead(() => call(name, args), current, { now, setTimer });
+    if (thumbnail) {
+      if (!current()) return null;
+      return new Promise((resolve, reject) => {
+        thumbnails.push({ run, resolve, reject });
+        nextThumbnail();
+      });
+    }
+    foregroundReads += 1;
+    try {
+      const result = await run();
+      if (!current()) throw Object.assign(new Error("The Black 4 connection changed."), { code: "cancelled" });
+      return result;
+    } finally {
+      if (at === epoch) foregroundReads -= 1;
+      nextThumbnail();
+    }
+  };
 
   const changed = () => { revision += 1; for (const listener of [...listeners]) { try { listener(); } catch {} } };
   const remember = (assetId, businessId) => {
@@ -455,7 +509,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     const at = epoch;
     known.flight = (async () => {
       try {
-        const data = reviewQueueOf(await call("review_queue", { ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}) }));
+        const data = reviewQueueOf(await read("review_queue", { ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}) }));
         if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
         if (at === epoch) { known.queue = squared(data); known.error = null; }
         return data;
@@ -470,12 +524,13 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const scopedQueue = (scope) => (scopeKey(scope) === "|" ? queue : scoped.get(scopeKey(scope))?.queue ?? null);
   const scopedError = (scope) => scoped.get(scopeKey(scope))?.error ?? null;
   const readQueue = () => queueFlight ??= (async () => {
+    const at = epoch;
     try {
-      const data = reviewQueueOf(await call("review_queue", {}));
+      const data = reviewQueueOf(await read("review_queue", {}));
       if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
       noteQueue(data);
       return data;
-    } finally { queueFlight = null; }
+    } finally { if (at === epoch) queueFlight = null; }
   })();
 
   /** Keeps a review's tokens and previews here and returns its data. */
@@ -515,7 +570,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       && (review.items ?? []).some((item) => Number.isInteger(item.version)
         && !(data.items ?? []).some((known) => known.key === item.key && known.version >= item.version))));
   const ask = async (args, again = true) => {
-    const { data, meta } = answer(await call("open_review", args));
+    const { data, meta } = answer(await read("open_review", args));
     if (data?.kind !== "black4_review" || data.assetId !== args.assetId || (args.businessId && data.businessId !== args.businessId)) {
       throw new Error("The review Black 4 sent does not match this link.");
     }
@@ -545,6 +600,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     }
     const flightKey = `${businessId ?? "?"}/${locator.assetId}`;
     if (flights.has(flightKey)) return flights.get(flightKey);
+    const at = epoch;
     const flight = (async () => {
       if (!businessId && !serverNeedsBusiness) {
         try { return await ask({ assetId: locator.assetId, ...(locator.itemKey ? { itemKey: locator.itemKey } : {}) }); } catch (error) {
@@ -557,7 +613,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       if (!businessId) businessId = businessOf(locator) ?? (await readQueue(), businessOf(locator));
       if (!businessId) throw Object.assign(new Error("This review isn't waiting in your queue."), { code: "elsewhere" });
       return ask({ businessId, assetId: locator.assetId });
-    })().finally(() => flights.delete(flightKey));
+    })().finally(() => { if (at === epoch) flights.delete(flightKey); });
     flights.set(flightKey, flight);
     return flight;
   };
@@ -573,25 +629,36 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   /** A picture behind a link the server shared: read through get_review_file
    * (the MCP origin; an image part) when its path is a review file; a capture,
    * which may not be, is shown from its own exact-file link if that read fails. */
-  const pictureFrom = (businessId, assetId, version, link, cacheKey, { direct = false } = {}) => {
+  const pictureFrom = (businessId, assetId, version, link, cacheKey, { direct = false, thumbnail = false } = {}) => {
     if (images.has(cacheKey)) return images.get(cacheKey);
-    const read = (async () => {
-      if (!link?.url || !/^image\//.test(String(link.contentType ?? ""))) return null;
+    if (imageFlights.has(cacheKey)) return imageFlights.get(cacheKey);
+    const at = epoch;
+    const pending = (async () => {
+      if (!isCurrent(at) || !link?.url || !/^image\//.test(String(link.contentType ?? ""))) return null;
       const match = String(link.url).match(/^https:\/\/[^/]+\/v\/[^/]+\/(.+)$/);
       if (match) {
         const path = match[1].split(/[?#]/)[0].split("/").map((part) => { try { return decodeURIComponent(part); } catch { return part; } }).join("/");
         try {
-          const result = await call("get_review_file", { businessId, assetId, path, ...(version ? { version } : {}) });
+          const result = await read("get_review_file", { businessId, assetId, path, ...(version ? { version } : {}) }, thumbnail);
+          if (!isCurrent(at)) return null;
           const part = !result?.isError && (result?.content ?? []).find((entry) => entry?.type === "image" && typeof entry.data === "string");
           if (part && /^image\/(png|jpeg|gif|webp|avif)$/.test(String(part.mimeType))) return `data:${part.mimeType};base64,${part.data}`;
         } catch {}
       }
-      return direct && /^https:\/\//.test(link.url) ? link.url : null;
+      return isCurrent(at) && direct && /^https:\/\//.test(link.url) ? link.url : null;
     })().catch(() => null);
-    if (images.size >= 80) images.delete(images.keys().next().value);
-    images.set(cacheKey, read);
-    read.then((src) => { if (src) { if (pictures.size >= 80) pictures.delete(pictures.keys().next().value); pictures.set(cacheKey, src); changed(); } });
-    return read;
+    imageFlights.set(cacheKey, pending);
+    pending.then((src) => {
+      if (!isCurrent(at)) return;
+      imageFlights.delete(cacheKey);
+      if (images.size >= 80) images.delete(images.keys().next().value);
+      images.set(cacheKey, pending);
+      if (!src) return;
+      if (pictures.size >= 80) pictures.delete(pictures.keys().next().value);
+      pictures.set(cacheKey, src);
+      changed();
+    });
+    return pending;
   };
   /** An image of the item's work as a data URL (or a capture's own link):
    * `which` is "after" (the preview), "before", "capture" or "beforeCapture". */
@@ -616,7 +683,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     if (typeof link?.url !== "string") return null;
     const cacheKey = `${entry.businessId}/${entry.assetId}/queue-capture/${link.url}`;
     const ready = pictures.get(cacheKey);
-    if (!ready) void pictureFrom(entry.businessId, entry.assetId, entry.version, { url: link.url, contentType: link.contentType ?? "image/jpeg" }, cacheKey, { direct: true });
+    if (!ready) void pictureFrom(entry.businessId, entry.assetId, entry.version, { url: link.url, contentType: link.contentType ?? "image/jpeg" }, cacheKey, { direct: true, thumbnail: true });
     return ready ?? null;
   };
 
@@ -832,7 +899,9 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       for (const timer of timers.values()) clearTimer(timer);
       timers.clear();
       waiting.length = 0;
-      for (const map of [tokens, previews, captures, reviews, flights, businesses, receipts, images, pictures, scoped]) map.clear();
+      for (const thumbnail of thumbnails.splice(0)) thumbnail.resolve(null);
+      foregroundReads = 0;
+      for (const map of [tokens, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, scoped]) map.clear();
       queue = null;
       queueFlight = null;
       serverNeedsBusiness = false;
@@ -843,6 +912,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     propose, undo, retry, recheck, clear,
     dispose() {
       disposed = true;
+      for (const thumbnail of thumbnails.splice(0)) thumbnail.resolve(null);
       for (const timer of timers.values()) clearTimer(timer);
       timers.clear();
       tokens.clear();
