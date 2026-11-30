@@ -440,6 +440,7 @@
           "primary",
           "placement",
           "layout",
+          "icon",
           "component"
         ],
         "panels.register(0)": [
