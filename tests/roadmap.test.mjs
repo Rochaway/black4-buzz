@@ -29,7 +29,8 @@ function fixture() {
     waiters: new Map(),
   };
   const channels = new Map([roadmap, product, dm].map((channel) => [channel.id, channel]));
-  let observer, live, tool, cleanup;
+  let observer, live, cleanup;
+  const tools = new Map();
   const recovery = new Map();
   const writes = [];
   const published = new Map();
@@ -99,7 +100,7 @@ function fixture() {
     panels: { register() {} },
     conversation: { registerMessageAction() {}, registerAccessory() {} },
     agents: {
-      addTool: (value) => { tool = value; },
+      addTool: (value) => tools.set(value.name, value),
       addInstructions() {},
       snapshot: () => ({ running: [{ key: agent, relay: origin }] }),
     },
@@ -114,7 +115,8 @@ function fixture() {
     stop: () => cleanup(),
     intercept: (event) => observer(event, lifetime.signal),
     seen: (event) => live({ events: [event] }),
-    call: (command, channel) => tool.call(client, { channel: channel.id }, { command_id: command.id }),
+    call: (command, channel) => tools.get("roadmap_capture").call(client, { channel: channel.id }, { command_id: command.id }),
+    search: (args, channel = roadmap, who = client) => tools.get("roadmap_search").call(who, { channel: channel.id }, args),
   };
 }
 
@@ -226,4 +228,51 @@ test("refuses to overwrite a manually changed Roadmap section", async () => {
   f.relay.head.content = f.relay.head.content.replace("- Onboarding", "- Manual edit");
   await assert.rejects(f.store.update(card.id, (item) => ({ ...item, column: "next" })), /changed manually/);
   assert.match(f.relay.head.content, /Manual edit/);
+});
+
+test("concurrent same-title additions reuse one card across source threads and columns", async () => {
+  const f = fixture();
+  const other = createStore(f.session, () => true, new AbortController().signal);
+  const first = { title: "Make status visible", details: "First report", column: "done", source: { channel: product.id, id: hex("1") } };
+  const second = { title: " Ｍake STATUS visible ", details: "A repeat", source: { channel: roadmap.id, id: hex("2") } };
+  const [one, two] = await Promise.all([f.store.add(first), other.add(second)]);
+  assert.equal(one.id, two.id);
+  assert.equal(f.writes.length, 1);
+  assert.deepEqual(await f.store.read(), [one]);
+  const separate = await f.store.add({ title: "Separate work", details: "" });
+  await assert.rejects(f.store.update(separate.id, (current) => ({ ...current, title: one.title })), /already has that title/);
+});
+
+test("Roadmap search includes Done, fetches full details by ID, and checks conversation and agent scope", async () => {
+  const f = fixture();
+  f.activate();
+  const details = "Full context about enrollment. ".repeat(30).trim();
+  const card = await f.store.add({ title: "Restore Windows sign-in", details, column: "done" });
+  const request = message("5", roadmap, "Find this on the roadmap.");
+  const unrelated = message("6", roadmap, "How is enrollment going?");
+  const otherAuthor = message("7", roadmap, "Read the roadmap.", [], hex("c"));
+  f.relay.events.push(request, unrelated, otherAuthor);
+  const scope = { request_id: request.id };
+  const results = JSON.parse(await f.search({ ...scope, query: "windows enrollment" }));
+  assert.equal(results.total, 1);
+  assert.equal(results.cards[0].column, "done");
+  assert.equal(results.cards[0].detailsTruncated, true);
+  assert.equal(JSON.parse(await f.search({ ...scope, query: card.id })).cards[0].details, details);
+  assert.equal(JSON.parse(await f.search({ ...scope, column: "next" })).total, 0);
+  await assert.rejects(f.search(scope, product), /roadmap channel/);
+  await assert.rejects(f.search(scope, roadmap, { key: agent, owner: hex("c") }), /current Buzz community/);
+  await assert.rejects(f.search({}), /owner's recent, signed Roadmap request/);
+  await assert.rejects(f.search({ request_id: unrelated.id }), /owner's recent, signed Roadmap request/);
+  await assert.rejects(f.search({ request_id: otherAuthor.id }), /owner's recent, signed Roadmap request/);
+  f.stop();
+});
+
+test("unnamed private cards can both be created", async () => {
+  const f = fixture();
+  for (const id of ["1", "2"]) {
+    await f.store.add({ title: "Idea from a private chat", details: "", command: hex(id), privateSource: true });
+  }
+  const cards = await f.store.read();
+  assert.equal(cards.length, 2);
+  assert.ok(cards.every((card) => !card.source));
 });

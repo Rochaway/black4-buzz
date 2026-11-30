@@ -450,7 +450,13 @@ the same name must be renamed before Roadmap can pick a destination.
 The original Canvas stays readable without the plugin. Use the board to edit
 its Roadmap section and Canvas for the surrounding notes. Capture runs on a
 desktop with Roadmap enabled and the community connected. Agent hosts with
-the plugin can also capture a directed request.
+the plugin can also capture a directed request. When the owner asks about the
+roadmap in its channel, agents can call `roadmap_search` with the request's
+message ID to find work by title, keywords, card ID, or column, including
+Done. Search before suggesting new work and reuse a card
+if it already covers the request. Saves return an existing card for a
+repeated request, source message, or matching title, including concurrent
+captures. Separately worded requests can still describe the same work.
 
 With both **Black 4** and **Roadmap** installed, signed-in customers can open
 the **Black 4 Roadmap** from their own community, or switch to **Community

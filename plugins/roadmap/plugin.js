@@ -1112,6 +1112,34 @@ const messageLink = ({ channel, id, root }) => `buzz://message?${new URLSearchPa
   channel, id, ...(root && { thread: root }),
 })}`;
 const cleanTitle = (value) => value.trim().replace(/\s+/g, " ").slice(0, 160).trimEnd().toWellFormed();
+const lookupText = (value) => value.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
+
+function hasNamedTitle(card) {
+  return !card.privateSource || card.title !== PRIVATE_TITLE;
+}
+
+function sameTitle(first, second) {
+  return hasNamedTitle(first) && hasNamedTitle(second) && lookupText(first.title) === lookupText(second.title);
+}
+
+function searchCards(cards, query, column) {
+  const normalized = lookupText(query);
+  if (CARD_ID.test(normalized)) {
+    const exact = cards.find((card) => card.id === normalized && (!column || card.column === column));
+    return exact ? [exact] : [];
+  }
+  const terms = normalized.split(" ").filter(Boolean);
+  return cards.flatMap((card) => {
+    if (column && card.column !== column) return [];
+    if (!normalized) return [{ card, rank: 0 }];
+    const title = lookupText(card.title);
+    if (title === normalized) return [{ card, rank: 0 }];
+    if (terms.every((term) => title.includes(term))) return [{ card, rank: 1 }];
+    const text = `${title} ${lookupText(card.details)}`;
+    return terms.every((term) => text.includes(term)) ? [{ card, rank: 2 }] : [];
+  }).sort((a, b) => a.rank - b.rank).map(({ card }) => card);
+}
+
 const cleanDetails = (value) => value.replace(/\r\n?/g, "\n").trim().slice(0, 1600).trimEnd().toWellFormed();
 const escape = (value) => value.replace(/[\\`*_{}[\]<>#!|~]/g, "\\$&");
 const formatDetails = (details) => details.split(/\r?\n/).map((line) => `> ${escape(line)}`).join("\n");
@@ -1330,7 +1358,8 @@ export function createStore(session, active, lifetime) {
     if (!card.title || !columnName(card.column)) throw new Error("Enter a title and choose a column.");
     return change((cards) => {
       const existing = cards.find((item) => item.id === card.id
-        || (card.source && item.source?.id === card.source.id && item.source.channel === card.source.channel));
+        || (card.source && item.source?.id === card.source.id && item.source.channel === card.source.channel))
+        ?? cards.find((item) => sameTitle(item, card));
       return existing ? { cards, value: existing } : { cards: [...cards, card], value: card };
     }, signal, preflight);
   };
@@ -1338,6 +1367,9 @@ export function createStore(session, active, lifetime) {
     const current = cards.find((card) => card.id === id);
     if (!current) throw new Error("This card is no longer on the roadmap.");
     const next = changeCard(current);
+    if (lookupText(current.title) !== lookupText(next.title)
+      && cards.some((card) => card.id !== id && sameTitle(card, next)))
+      throw new Error("A roadmap card already has that title.");
     return { cards: next === current ? cards : cards.map((card) => card.id === id ? next : card), value: next };
   }, signal);
   const initialize = () => change((cards) => ({ cards: [...cards] }));
@@ -1814,7 +1846,7 @@ export function apply(ctx) {
           } : undefined);
       },
       onDone(card) {
-        if (!shareable) target.origins.save(card.id, {
+        if (!shareable && card.id === message.id) target.origins.save(card.id, {
           channel: message.channelId, id: message.id, root: message.threadRootId,
         });
         if (command) target.emit(message.id, { card });
@@ -1831,7 +1863,7 @@ export function apply(ctx) {
     if (!message || target?.session !== session || !state) return null;
     if (state.pending) return ui.Status("Saving to Roadmap");
     if (state.card) return h(ui.Button, { variant: "link", size: "text", onClick: openBoard },
-      `Saved to Roadmap · ${columnName(state.card.column)}`);
+      `${state.card.command === message.id ? "Saved to Roadmap" : "Already on Roadmap"} · ${columnName(state.card.column)}`);
     return h(ui.Actions, null, ui.Line(state.error, { role: "status" }),
       h(ui.Button, { size: "sm", onClick: () => setEditing(true) }, "Finish saving"),
       editing && h(CaptureForm, { message, session, command: true, close: () => setEditing(false) }));
@@ -2022,6 +2054,58 @@ export function apply(ctx) {
     text: "When a person runs into a concrete Black 4 product problem, suggest sending it to Black 4. Offer a reviewed draft in a separate reply, starting with the plain line Black 4 feedback draft, then a short title on the next line, a blank line, and a concise description with expected and observed behavior. Omit credentials, private conversation links and unrelated business information. Tell the person they can choose Send to Black 4 from the draft message’s menu to edit and send it. Never send feedback on their behalf.",
   });
   ctx.conversation.registerAccessory({ id: "roadmap-receipt", title: "Roadmap receipt", placement: "message", component: CommandReceipt });
+  const currentAgentTarget = (client, context) => {
+    const target = runtime;
+    const agent = ctx.agents.snapshot().running.find((item) => item.key === client.key);
+    if (!target?.active() || !agent || client.owner !== target.viewer
+      || originKey(agent.relay) !== originKey(target.origin) || typeof context.channel !== "string" || !CHANNEL.test(context.channel))
+      throw new Error("Use Roadmap in the owner's current Buzz community.");
+    client.signal?.throwIfAborted();
+    return target;
+  };
+  const ownerRequestError = "Use the owner's recent, signed Roadmap request in this conversation.";
+  const readOwnerRequest = async (target, client, context, id) => {
+    if (typeof id !== "string" || !HEX.test(id)) throw new Error(ownerRequestError);
+    const request = (await client.query([{ kinds: [9], ids: [id], "#h": [context.channel], limit: 1 }])).find((event) =>
+      event.id === id && event.kind === 9 && event.pubkey === target.viewer && messageChannel(event) === context.channel);
+    client.signal?.throwIfAborted();
+    if (!request || Math.abs(Date.now() / 1000 - request.created_at) > 900) throw new Error(ownerRequestError);
+    return request;
+  };
+
+  ctx.agents.addTool({
+    name: "roadmap_search",
+    description: "Search the current community roadmap by keywords or exact card ID, including Done. Omit the query to list cards. Pass the ID of the owner's request about the roadmap in its channel.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        request_id: { type: "string", pattern: "^[0-9a-f]{64}$" },
+        query: { type: "string", maxLength: 200 },
+        column: { type: "string", enum: COLUMNS.map(({ id }) => id) },
+      },
+      required: ["request_id"],
+      additionalProperties: false,
+    },
+    async call(client, context, args) {
+      const target = currentAgentTarget(client, context);
+      if (target.store.getChannel().id !== context.channel)
+        throw new Error("Open the roadmap channel to search its cards.");
+      const request = await readOwnerRequest(target, client, context, args.request_id);
+      if (!/\broadmap\b/i.test(request.content)) throw new Error(ownerRequestError);
+      const cards = await target.store.read();
+      client.signal?.throwIfAborted();
+      const matches = searchCards(cards, args.query ?? "", args.column);
+      const results = matches.slice(0, 15).map(({ id, title, details, column, source, work }) => {
+        const summary = lookupText(args.query ?? "") === id ? details : details.slice(0, 480).toWellFormed();
+        return {
+          id, title, column, details: summary, ...(summary.length < details.length && { detailsTruncated: true }),
+          ...(source && { source: messageLink(source) }), ...(work && { work: messageLink(work) }),
+        };
+      });
+      return JSON.stringify({ total: matches.length, cards: results, truncated: results.length < matches.length });
+    },
+  });
+
   ctx.agents.addTool({
     name: "roadmap_capture",
     description: "Save an idea from the owner's explicit “Add that to the roadmap” request in this conversation. Use the request message ID. Returns the saved card or what the owner needs to confirm.",
@@ -2030,24 +2114,16 @@ export function apply(ctx) {
       required: ["command_id"], additionalProperties: false,
     },
     async call(client, context, args) {
-      const target = runtime;
-      const agent = ctx.agents.snapshot().running.find((item) => item.key === client.key);
-      if (!target?.active() || !agent || client.owner !== target.viewer
-        || originKey(agent.relay) !== originKey(target.origin) || typeof context.channel !== "string" || !CHANNEL.test(context.channel)
-        || !HEX.test(args.command_id)) throw new Error("Use Roadmap in the owner's current Buzz community.");
-      client.signal?.throwIfAborted();
-      const command = (await client.query([{ kinds: [9], ids: [args.command_id], "#h": [context.channel], limit: 1 }])).find((event) =>
-        event.id === args.command_id && event.pubkey === target.viewer && messageChannel(event) === context.channel);
-      client.signal?.throwIfAborted();
-      if (!command || Math.abs(Date.now() / 1000 - command.created_at) > 900 || !commandOf(command))
-        throw new Error("Use the owner's recent, signed Roadmap request in this conversation.");
+      const target = currentAgentTarget(client, context);
+      const command = await readOwnerRequest(target, client, context, args.command_id);
+      if (!commandOf(command)) throw new Error(ownerRequestError);
       const card = await target.capture(command);
       if (!card) throw new Error("Roadmap is unavailable in this community.");
-      return `Saved to Roadmap · ${columnName(card.column)}: ${card.title}`;
+      return `${card.command === command.id ? "Saved to Roadmap" : "Already on Roadmap"} · ${columnName(card.column)}: ${card.title}`;
     },
   });
   ctx.agents.addInstructions({
     id: "roadmap-capture",
-    text: "If your owner directly asks “Add that to the roadmap” (optionally followed by a colon and a title), call roadmap_capture with that request's Buzz event ID. The plugin handles duplicate capture if the sender also saved it. Report the result briefly. Private conversations are saved as a private-source card. A title supplied after a colon is shared on the roadmap. Never copy private conversation text into a shared roadmap yourself.",
+    text: "When your owner asks about the roadmap in its channel, call roadmap_search with their request's Buzz event ID before recommending a new card. Search Done as well. Refer to the existing card when it covers the same work. If your owner directly asks “Add that to the roadmap” (optionally followed by a colon and a title), call roadmap_capture with that request's Buzz event ID. The plugin handles duplicate capture if the sender also saved it. Report the result briefly. Private conversations are saved as a private-source card. A title supplied after a colon is shared on the roadmap. Never copy private conversation text into a shared roadmap yourself.",
   });
 }
