@@ -1,0 +1,43 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import React from 'react';
+import {create,act} from 'react-test-renderer';
+import {apply} from '../../plugins/claude-subscription/plugin.js';
+globalThis.IS_REACT_ACT_ENVIRONMENT=true;
+const text=node=>typeof node==='string'?node:(node.children||[]).map(text).join('');
+const manifest=JSON.parse(readFileSync(new URL('../../plugins/claude-subscription/manifest.json',import.meta.url),'utf8'));
+
+test('Claude Code installs with Anthropic\'s native installer, never npm, on macOS and Windows',()=>{
+ const processes=Object.fromEntries(manifest.host.processes.map(p=>[p.id,p]));
+ assert.deepEqual(processes.install,{id:'install',program:'bash',args:['-c','curl -fsSL https://claude.ai/install.sh | bash']});
+ assert.equal(processes['install-windows'].program,'powershell');
+ const script=processes['install-windows'].args.at(-1);
+ assert.match(script,/^irm https:\/\/claude\.ai\/install\.ps1 \| iex;/);
+ // The Windows installer leaves PATH alone: the command adds %USERPROFILE%\.local\bin for this user, once.
+ assert(script.includes(String.raw`.local\bin`));assert.match(script,/'User'\)/);
+ assert(!manifest.host.processes.some(p=>p.program==='npm'));
+});
+
+for (const [platform,id,after] of [['MacIntel','install',/Connected to your Claude subscription/],['Win32','install-windows',/Quit Buzz and open it again/]]) {
+ test(`Install on ${platform} runs ${id}`,async()=>{
+  const previous=Object.getOwnPropertyDescriptor(globalThis,'navigator');
+  Object.defineProperty(globalThis,'navigator',{value:{platform,userAgent:''},configurable:true});
+  try{
+   let type,installed=false;const spawned=[];
+   apply({react:React,effect:f=>f(),agents:{harness:{},register:t=>type=t},host:{serveMcp(){},spawn:async(process,o)=>{
+    spawned.push(process);let resolve;const exited=new Promise(r=>resolve=r);
+    if(process!=='claude'){installed=true;queueMicrotask(()=>resolve(0));return{end:async()=>{},kill:async()=>resolve(1),exited};}
+    return{end:async()=>{if(!installed){resolve(1);return;}o.onStdout(JSON.stringify({loggedIn:true,authMethod:'claude.ai',email:'person@example.test'}));resolve(0);},kill:async()=>resolve(1),exited};
+   }}});
+   let ui;
+   await act(async()=>{ui=create(React.createElement(type.CreateConfiguration,{config:{model:'opus'},onChange(){},onReadyChange(){}}));});
+   const install=ui.root.findAllByType('button').find(x=>text(x)==='Install');
+   assert(install,'an Install button while Claude Code is missing');
+   await act(async()=>{install.props.onClick();});
+   assert(spawned.includes(id));
+   assert.match(text(ui.toJSON()?.children?ui.toJSON():{children:[JSON.stringify(ui.toJSON())]}),after);
+   await act(async()=>ui.unmount());
+  }finally{if(previous)Object.defineProperty(globalThis,'navigator',previous);else delete globalThis.navigator;}
+ });
+}

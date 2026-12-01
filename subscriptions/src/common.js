@@ -160,9 +160,11 @@ async function install(){
  if(['installing','checking','signing-in'].includes(account.state))return;
  publish({state:'installing',message:'Installing the official CLI…'});
  let p,timer;try{
-  p=await host.spawn('install',{});processes.add(p);
+  // Windows runs its own installer (claude.exe and this user's PATH); Buzz sees the new PATH once it is reopened.
+  p=await host.spawn(windows&&spec.provider==='claude'?'install-windows':'install',{});processes.add(p);
   timer=setTimeout(()=>void p.kill(),180000);
   if(await p.exited!==0)throw new Error('Installation failed. Use the official setup guide below, then check connection.');
+  if(windows&&spec.provider==='claude'){publish({state:'required',message:'Claude Code is installed. Quit Buzz and open it again to finish, then sign in.'});return;}
   await checkAccount();
  }catch(e){publish({state:'required',message:String(e.message||e)});}finally{clearTimeout(timer);if(p){processes.delete(p);await p.kill();}}
 }
@@ -1373,7 +1375,10 @@ const {SectionTitle,Group,Row,Button,Input,Pill,TextField,Stack,Actions,Note,Err
 const setupGuide={claude:'https://code.claude.com/docs/en/setup',grok:'https://docs.x.ai/build/overview',gemini:'https://antigravity.google/docs/install?tab=cli'}[spec.provider];
 const signInLabel=spec.provider==='gemini'?'Sign in with Google':'Sign in with '+providerName;
 const cliName=spec.provider==='gemini'?'Antigravity CLI':providerName+' CLI';
-const installNeeds=spec.provider==='gemini'?'Installs Google\u2019s official Antigravity CLI (agy).':'Installing needs Node.js and npm on this computer.';
+const windows=typeof navigator!=='undefined'&&/^Win/.test(navigator.platform??'');
+const installNeeds=spec.provider==='gemini'?'Installs Google\u2019s official Antigravity CLI (agy).'
+ :spec.provider==='claude'?'Installs Anthropic\u2019s official Claude Code. No Node.js needed.'
+ :'Installing needs Node.js and npm on this computer.';
 function useAccount(){
  const [state,setState]=R.useState(account);
  R.useEffect(()=>{listeners.add(setState);setState(account);if(account.state==='unchecked')void checkAccount();return()=>listeners.delete(setState);},[]);
