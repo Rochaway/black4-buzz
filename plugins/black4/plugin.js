@@ -1998,6 +1998,60 @@ export function apply(ctx) {
 
   // The Settings card, as Buzz's own (GitHub, Claude): a title and subtitle,
   // then sections of cards.
+  function FirstAgent() {
+    const [, setTick] = React.useState(0);
+    const [busy, setBusy] = React.useState("");
+    const [error, setError] = React.useState("");
+    let types = [];
+    try { types = ctx.agents?.types?.() ?? []; } catch {}
+    const choices = harnessChoices(types);
+    const keys = choices.map((choice) => choice.key).join(",");
+    React.useEffect(() => {
+      const bump = () => setTick((tick) => tick + 1);
+      const offs = choices.map((choice) => { try { return choice.type.provider?.subscribe?.(bump); } catch { return undefined; } });
+      // Harnesses and agents appear as plugins load and setups finish.
+      const timer = setInterval(bump, 5000);
+      return () => { clearInterval(timer); for (const off of offs) { try { if (typeof off === "function") off(); } catch {} } };
+    }, [keys]);
+    let mine = [];
+    try {
+      const viewer = ctx.relay?.snapshot?.()?.viewer;
+      mine = (ctx.agents?.snapshot?.()?.agents ?? []).filter((agent) => !viewer || agent.owner === viewer);
+    } catch {}
+    const open = (target) => { try { void navigation()?.open?.({ version: 1, ...target }); } catch {} };
+    const openAgents = (params = {}) => open({ kind: "page", pluginId: "buzz.agents", pageId: "agents", route: { version: 1, params } });
+    const create = async (choice) => {
+      setBusy(choice.key); setError("");
+      try {
+        const agent = await createFirstAgent(ctx.agents, choice);
+        openAgents(agent?.pubkey ? { agent: agent.pubkey } : {});
+      } catch (failure) {
+        setError(`Couldn't create the agent: ${failure?.message ?? failure}`);
+      } finally { setBusy(""); }
+    };
+    const rows = choices.map((choice) => {
+      const ready = choice.readiness === "ready";
+      const description = ready ? "Ready on this computer."
+        : choice.readiness === "checking" ? "Checking…"
+        : choice.readiness === "attention" ? (choice.why ?? "Needs setup on this computer.")
+        : "Checks its sign-in when you create the agent.";
+      const action = ready || choice.readiness === "unknown"
+        ? h(ui.Button, { size: "sm", variant: mine.length ? "outline" : "prominent", disabled: Boolean(busy), onClick: () => void create(choice) }, busy === choice.key ? "Creating…" : "Create")
+        : choice.fix ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => open({ kind: "settings", ...choice.fix }) }, "Set up") : null;
+      return h(ui.Row, { key: choice.key, title: choice.label, description, trailing: action });
+    });
+    return h("div", null,
+      h(ui.SectionTitle, { title: "Your first agent" }),
+      h(ui.Stack, { gap: 2 },
+        h(ui.Group, null,
+          mine.length
+            ? h(ui.Row, { title: "Your agents", description: mine.map((agent) => agent.name).join(", "), trailing: h(ui.Button, { size: "sm", onClick: () => openAgents() }, "Open Agents") })
+            : h(ui.Row, { title: "Make an agent that works with you", description: "It runs on this computer, answers only you, and uses Black 4 as you. Mention it in any conversation to give it work." }),
+          ...(rows.length ? rows : [h(ui.Row, { key: "none", title: "No agent harness on this computer yet",
+            description: "Run the one-line setup command from Black 4 (Settings → Buzz), then quit and reopen Buzz." })])),
+        error ? ui.ErrorLine(error) : null));
+  }
+
   function Black4Settings() {
     const current = useBridgeState();
     const [feedbackOpen, setFeedbackOpen] = React.useState(false);
@@ -2029,6 +2083,7 @@ export function apply(ctx) {
               // Approve here too. The link step shows its own.
               connected && current.renewal && current.agentLink?.status !== "approval" ? h(SignInPrompt, { renewal: true }) : null)),
         connected ? h(AgentAccess, { link: current.agentLink, connected: true, hardware: current.hardware === "offered", staff: current.account?.kind === "staff" }) : null,
+        connected && typeof ctx.agents?.create === "function" ? h(FirstAgent) : null,
         feedbackReady ? h("section", { "aria-label": "Product feedback" },
           h(ui.SectionTitle, { title: "Product feedback" }),
           h(ui.Group, null, h(ui.Row, {
@@ -2060,6 +2115,51 @@ export function apply(ctx) {
     text: "When a person asks to add something to the Black 4 roadmap, requests a Black 4 feature, or runs into a concrete Black 4 product problem, offer a reviewed draft in a separate reply starting with the plain line Black 4 feedback draft, then a short title on the next line, a blank line, and a concise description (for bugs, expected and observed behavior; for feature requests, the goal and context). Omit credentials, private conversation links and unrelated business information. Tell the person they can choose Send to Black 4 from the draft message’s menu to edit and send it. Never send feedback on their behalf.",
   });
   if (ctx.relay) relayMemberMentions(ctx);
+}
+
+// ---- the first agent ---------------------------------------------------------
+// After sign-in, Settings → Black 4 (which Buzz opens by itself on install) ends
+// with "Your first agent": which local harnesses this computer has and whether
+// each is ready, a Set up that opens its setup, and one Create (Joey, 2026-12-01:
+// a new customer must see what is happening every step of the way, and at the
+// kickoff nobody found a local harness). The Create button is the owner's own
+// confirmation; agents.create skips the type's admitsCreation, so it is asked first.
+
+/** The local harnesses, best first: Buzz's own, then Black 4's subscription
+ * plugins (the only ones on Windows, where Buzz turns its own off). */
+export const LOCAL_HARNESSES = [
+  { key: "buzz.claude-code/claude-code", label: "Claude", fix: { section: "buzz.claude-code/credentials" } },
+  { key: "buzz.codex/codex", label: "Codex", fix: { section: "agents", provider: "buzz.codex/codex" } },
+  { key: "black4.claude-subscription/claude", label: "Claude (your Claude plan)" },
+  { key: "black4.codex-subscription/codex", label: "Codex (your ChatGPT plan)" },
+];
+export const FIRST_AGENT_NAME = "Black 4 agent";
+export const FIRST_AGENT_INSTRUCTIONS = "You work with me on our business through the Black 4 tools. Start from our business context in Black 4, say what you are doing as you go, and ask before you change anything.";
+
+/** Each harness this Buzz offers, with its readiness: "ready", "attention"
+ * (with Buzz's own label for what is wrong), "checking", or "unknown" for a
+ * type that reports none (the subscription plugins check inside the agent). */
+export function harnessChoices(types) {
+  return LOCAL_HARNESSES.flatMap((harness) => {
+    const type = (types ?? []).find((entry) => entry?.key === harness.key);
+    if (!type) return [];
+    let readiness = "unknown";
+    let why;
+    try {
+      const snapshot = type.provider?.snapshot?.();
+      if (snapshot?.readiness) { readiness = snapshot.readiness; why = snapshot.attentionLabel; }
+    } catch {}
+    return [{ ...harness, type, readiness, why }];
+  });
+}
+
+/** Makes the first agent on `choice`, with the type's own defaults and Black 4's instructions. */
+export async function createFirstAgent(agents, choice) {
+  const held = await choice.type.admitsCreation?.check?.();
+  if (typeof held === "string" && held) throw new Error(held);
+  const defaults = choice.type.defaults?.()?.config;
+  const config = defaults && typeof defaults === "object" ? { ...defaults, instructions: FIRST_AGENT_INSTRUCTIONS } : { instructions: FIRST_AGENT_INSTRUCTIONS };
+  return agents.create({ type: choice.key, name: FIRST_AGENT_NAME, config });
 }
 
 // ---- member mentions ---------------------------------------------------------
