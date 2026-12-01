@@ -72,7 +72,8 @@ desktop app. Every pull request is reviewed against these rules:
 
 1. Open a PR against `main` using the PR template.
 2. Maintainers review the diff and approve CI on first-time fork PRs.
-3. Once merged into `main` with green CI, a maintainer promotes the tested commit
-   to `stable` via the **Promote to stable** workflow.
-4. Everyone installed from `ref=stable` receives **Update and reload** in Buzz
-   automatically on the next hourly check (or immediately via Settings → Plugins).
+3. Once the change reaches `main` with green CI, promote the exact commit to
+   `staging` with **promote-stable** and test it in the Black 4 community.
+4. Promote that same commit to `stable` for customers. The
+   [managed release guide](docs/managed-plugin-releases.md) covers signing the
+   policies that carry each release to managed desktop installations.

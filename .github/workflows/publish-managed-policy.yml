@@ -1,0 +1,103 @@
+name: Publish managed plugin policy
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Policy to publish
+        type: choice
+        options: [staging, stable]
+        default: staging
+        required: true
+      commit:
+        description: Exact commit already promoted to the selected channel
+        type: string
+        required: true
+permissions:
+  contents: write
+concurrency:
+  group: plugin-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    environment: ${{ inputs.channel == 'staging' && 'managed-staging' || 'managed-production' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CHANNEL: ${{ inputs.channel }}
+      PLUGIN_COMMIT: ${{ inputs.commit }}
+      POLICY_BRANCH: ${{ inputs.channel == 'staging' && 'managed-staging' || 'managed-production' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify the release pin
+        run: |
+          [[ "$PLUGIN_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse "origin/$CHANNEL")" = "$PLUGIN_COMMIT"
+      - uses: actions/checkout@v4
+        with:
+          repository: block/buzz-app
+          ref: 142816e6e13647060f54836903824d2a7d9f8d1d # v1.0.11
+          path: buzz-app
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the upstream Buzz policy tools
+        working-directory: buzz-app
+        run: cargo build --locked -p buzzodz-plugins --bin buzzodz
+      - name: Pack the exact release
+        run: |
+          BUZZODZ="$PWD/buzz-app/target/debug/buzzodz"
+          git worktree add --detach "$RUNNER_TEMP/plugin-source" "$PLUGIN_COMMIT"
+          mkdir "$RUNNER_TEMP/managed-policy"
+          script="$PWD/scripts/package-managed-policy.mjs"
+          cd "$RUNNER_TEMP/plugin-source"
+          node "$script" "$CHANNEL" "$PLUGIN_COMMIT" "$RUNNER_TEMP/managed-policy" "$BUZZODZ"
+      - name: Match production bundle to the staged bytes
+        if: inputs.channel == 'stable'
+        run: |
+          bundles="$RUNNER_TEMP/managed-policy/artifacts/$PLUGIN_COMMIT"
+          for artifact in "$bundles"/*.json; do
+            git show "origin/managed-staging:artifacts/$PLUGIN_COMMIT/${artifact##*/}" | cmp - "$artifact"
+          done
+          staged_policy=$(git show origin/managed-staging:managed-plugins.json | jq -cS '
+            .plugins | map(.url |= sub("/managed-staging/"; "/managed-production/"))
+          ')
+          production_policy=$(jq -cS '.plugins' "$RUNNER_TEMP/managed-policy/managed-plugins.json")
+          test "$staged_policy" = "$production_policy"
+      - name: Sign and verify the policy publisher
+        env:
+          BUZZ_MANAGED_PLUGINS_SIGNING_KEY: ${{ secrets.BUZZ_MANAGED_PLUGINS_SIGNING_KEY }}
+          EXPECTED_SIGNER: ${{ vars.BUZZ_MANAGED_PLUGINS_SIGNER }}
+        run: |
+          [[ "$EXPECTED_SIGNER" =~ ^[0-9a-f]{64}$ ]]
+          test -n "$BUZZ_MANAGED_PLUGINS_SIGNING_KEY"
+          policy="$RUNNER_TEMP/managed-policy/managed-plugins.json"
+          signer=$(buzz-app/target/debug/buzzodz plugin sign-policy "$policy" | jq -er '.signer')
+          test "$signer" = "$EXPECTED_SIGNER"
+      - name: Publish policy, signature and bundles together
+        run: |
+          git fetch origin
+          test "$(git rev-parse "origin/$CHANNEL")" = "$PLUGIN_COMMIT"
+          if git show-ref --verify --quiet "refs/remotes/origin/$POLICY_BRANCH"; then
+            git worktree add --detach "$RUNNER_TEMP/publish-policy" "origin/$POLICY_BRANCH"
+          else
+            git worktree add --detach "$RUNNER_TEMP/publish-policy" HEAD
+            git -C "$RUNNER_TEMP/publish-policy" switch --orphan "$POLICY_BRANCH"
+          fi
+          cd "$RUNNER_TEMP/publish-policy"
+          cp -R "$RUNNER_TEMP/managed-policy/." .
+          git add managed-plugins.json managed-plugins.json.sig artifacts
+          if ! git diff --cached --quiet; then
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "Publish $CHANNEL policy for $PLUGIN_COMMIT"
+            git push origin "HEAD:refs/heads/$POLICY_BRANCH"
+          fi
+          {
+            printf '### Managed policy published\n\n'
+            printf -- '- Plugin commit: %s\n' "$PLUGIN_COMMIT"
+            printf -- '- Policy commit: %s\n' "$(git rev-parse HEAD)"
+            printf -- '- [Policy](https://raw.githubusercontent.com/joeyblack4/black4-buzz/%s/managed-plugins.json)\n' "$POLICY_BRANCH"
+          } >> "$GITHUB_STEP_SUMMARY"
