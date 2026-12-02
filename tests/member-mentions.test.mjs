@@ -111,41 +111,52 @@ function fakeCtx(t, options = {}) {
     },
     effect: (fn) => { cleanup = fn(); },
   };
-  relayMemberMentions(ctx);
+  relayMemberMentions(ctx, options.admits);
   t.after(() => cleanup?.());
   return {
     wakes,
     filters: () => filters,
-    deliver: (list) => { events = list; viewListener?.(); },
+    deliver: async (list) => { events = list; viewListener?.(); await new Promise((resolve) => setImmediate(resolve)); },
     now,
   };
 }
 
-test("the relay watches new mentions of the owner's agents and wakes each once", (t) => {
+test("the relay watches new mentions of the owner's agents and wakes each once", async (t) => {
   const run = fakeCtx(t);
   assert.deepEqual(run.filters()[0].kinds, [9]);
   assert.deepEqual(run.filters()[0]["#p"], [AGENT, OTHER_AGENT]);
   const fresh = message({ created_at: run.now + 5 });
-  run.deliver([fresh]);
-  run.deliver([fresh]);
+  await run.deliver([fresh]);
+  await run.deliver([fresh]);
   assert.equal(run.wakes.length, 1);
   assert.equal(run.wakes[0].key, AGENT);
   assert.equal(run.wakes[0].root, fresh.id);
   assert.match(run.wakes[0].text, /^Sam /);
 });
 
-test("messages from before the plugin started are not replayed", (t) => {
+test("messages from before the plugin started are not replayed", async (t) => {
   const run = fakeCtx(t);
-  run.deliver([message({ created_at: run.now - 60 })]);
+  await run.deliver([message({ created_at: run.now - 60 })]);
   assert.equal(run.wakes.length, 0);
 });
 
-test("a wake that Buzz refuses does not stop the relay", (t) => {
+test("a wake that Buzz refuses does not stop the relay", async (t) => {
   const run = fakeCtx(t, { throws: true });
   const warn = console.warn;
   console.warn = () => {};
   t.after(() => { console.warn = warn; });
-  assert.doesNotThrow(() => run.deliver([message({ created_at: run.now + 5 })]));
+  await assert.doesNotReject(run.deliver([message({ created_at: run.now + 5 })]));
+});
+
+test("only someone Black 4 lists for the owner wakes the owner's agent: joining the community is not enough", async (t) => {
+  const asked = [];
+  const run = fakeCtx(t, { admits: async (pubkey) => { asked.push(pubkey); return false; } });
+  await run.deliver([message({ created_at: run.now + 5 })]);
+  assert.deepEqual(asked, [MEMBER]);
+  assert.equal(run.wakes.length, 0, "an unlisted member wakes nothing");
+  const listed = fakeCtx(t, { admits: async () => true });
+  await listed.deliver([message({ created_at: listed.now + 5 })]);
+  assert.equal(listed.wakes.length, 1);
 });
 
 test("with no agents of the owner running here, nothing is watched", (t) => {
