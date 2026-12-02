@@ -2,7 +2,7 @@
   "id": "black4.claude-subscription",
   "name": "Claude Sub Plugin",
   "apiVersion": 1,
-  "description": "Claude subscription agents with personal sign-in, models, reasoning effort, coding and Buzz tools. Runs on your computer.",
+  "description": "Claude subscription agents with personal sign-in, models, reasoning effort, coding and Buzz tools. Runs on your computer, Windows included.",
   "updates": {
     "defaultEnabled": true
   },
@@ -14,11 +14,21 @@
       },
       {
         "id": "install",
-        "program": "npm",
+        "program": "bash",
         "args": [
-          "install",
-          "-g",
-          "@anthropic-ai/claude-code"
+          "-c",
+          "curl -fsSL https://claude.ai/install.sh | bash"
+        ]
+      },
+      {
+        "id": "install-windows",
+        "program": "powershell",
+        "args": [
+          "-NoProfile",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-Command",
+          "irm https://claude.ai/install.ps1 | iex"
         ]
       }
     ],

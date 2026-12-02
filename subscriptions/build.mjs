@@ -7,7 +7,13 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 const here = new URL(".", import.meta.url);
 const read = (path) => readFileSync(new URL(path, here), "utf8");
 const PROVIDERS = [
-  { provider: "claude", title: "Claude Sub Plugin", defaultModel: "opus", cli: "@anthropic-ai/claude-code" },
+  // Anthropic's native installer needs no Node.js. On Windows it is
+  // PowerShell's: it puts claude.exe in ~/.local/bin and on the user's PATH,
+  // which Buzz reads when it next starts (npm's .cmd shims never run there).
+  { provider: "claude", title: "Claude Sub Plugin", defaultModel: "opus", windowsInstall: true,
+    install: { program: "bash", args: ["-c", "curl -fsSL https://claude.ai/install.sh | bash"] },
+    installWindows: { program: "powershell", args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm https://claude.ai/install.ps1 | iex"] },
+    description: "Claude subscription agents with personal sign-in, models, reasoning effort, coding and Buzz tools. Runs on your computer, Windows included." },
   { provider: "grok", title: "Grok Sub Plugin", defaultModel: "grok-4.6", cli: "@xai-official/grok" },
   // Google's Antigravity CLI is not on npm: Google's own installer fetches it
   // and checks its SHA-512 (into ~/.local/bin/agy, on Buzz's PATH). Plans
