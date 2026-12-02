@@ -6,6 +6,7 @@
 
 - [ ] `plugins/black4`
 - [ ] `plugins/claude-subscription`
+- [ ] `plugins/codex-subscription`
 - [ ] `plugins/gemini-subscription`
 - [ ] `plugins/grok-subscription`
 - [ ] Other (docs / CI / tooling)

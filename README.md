@@ -15,6 +15,7 @@ a plugin in this repository, one folder each under `plugins/`:
 | **Claude Sub Plugin** (`black4.claude-subscription`) | `plugins/claude-subscription` | A person who wants agents on their own Claude subscription. |
 | **Grok Sub Plugin** (`black4.grok-subscription`) | `plugins/grok-subscription` | A person who wants agents on their own Grok subscription. |
 | **Gemini Sub Plugin** (`black4.gemini-subscription`) | `plugins/gemini-subscription` | A person who wants agents on their own Google AI (Gemini) subscription, on Google's Antigravity. |
+| **Codex Sub Plugin** (`black4.codex-subscription`) | `plugins/codex-subscription` | A person who wants Codex agents on their own ChatGPT subscription, including on Windows, where Buzz's own Codex harness doesn't run. |
 
 ## Set up your Buzz
 
@@ -647,7 +648,18 @@ Grok Build for Grok, Antigravity (`agy`) for Gemini. Install any from its folder
 buzz://plugin-install?repository=joeyblack4%2Fblack4-buzz&ref=stable&path=plugins%2Fclaude-subscription
 buzz://plugin-install?repository=joeyblack4%2Fblack4-buzz&ref=stable&path=plugins%2Fgrok-subscription
 buzz://plugin-install?repository=joeyblack4%2Fblack4-buzz&ref=stable&path=plugins%2Fgemini-subscription
+buzz://plugin-install?repository=joeyblack4%2Fblack4-buzz&ref=stable&path=plugins%2Fcodex-subscription
 ```
+
+Codex: each turn is one `codex exec --json` (resuming the conversation's
+thread), with Buzz's tools as Codex's `buzz` MCP server and Buzz's
+instructions on stdin. **Install** runs OpenAI's standalone installer
+(`chatgpt.com/codex/install.sh`, or `install.ps1` with PowerShell on Windows; no
+Node.js); on Windows, quit and reopen Buzz afterwards so it finds `codex.exe`.
+**Sign in with ChatGPT** runs `codex login`. The model list is the sign-in's
+own catalog (`codex debug models`). Buzz's built-in Codex harness is the better
+choice on macOS and Linux; this one exists because Buzz turns that one off on
+Windows.
 
 Gemini: **Install** runs Google's own installer (`antigravity.google/cli/install.sh`,
 which checks the download's SHA-512) into `~/.local/bin/agy`. **Sign in with
