@@ -5,18 +5,21 @@ const {agents, host, react: R} = ctx, h = R.createElement, kit = agents.harness;
 if (!kit || !host.spawn || !host.serveMcp) throw new Error('Update Buzz desktop to use subscription agents.');
 const processes = new Set(), runtimes = new Map(), listeners = new Set();
 let disposed = false, checking = null, loginProcess = null, loginOutput = '';
-const providerName={claude:'Claude',grok:'Grok',gemini:'Gemini'}[spec.provider];
+const providerName={claude:'Claude',grok:'Grok',gemini:'Gemini',codex:'Codex'}[spec.provider];
+// Windows has neither bash nor npm's shims for Buzz to start, so a provider may install there with PowerShell instead.
+const windows=typeof navigator!=='undefined'&&/^Win/.test(navigator.platform??'');
 let account = {state:'unchecked', message:'Check your subscription account on this computer.'};
 let choices = spec.provider === 'claude' ? ['opus','sonnet','fable'].map(id=>({id,label:id,efforts:['low','medium','high','xhigh','max']})) : [];
 // The model the account runs when an agent names none: Antigravity's own pick
 // for it (its session's current model), known once the account is checked.
 // Plans list different models, so a new Gemini agent names none.
 let accountModel = '';
-const unnamedModel = () => spec.provider === 'gemini' ? '' : spec.defaultModel;
+const unnamedModel = () => ['gemini','codex'].includes(spec.provider) ? '' : spec.defaultModel;
 // The subscription pays, never a key or a cloud project that happens to be in the environment.
 const env = {claude:{ANTHROPIC_API_KEY:null,ANTHROPIC_AUTH_TOKEN:null,ANTHROPIC_BASE_URL:null,CLAUDE_CODE_OAUTH_TOKEN:null,CLAUDE_CODE_USE_BEDROCK:null,CLAUDE_CODE_USE_VERTEX:null,CLAUDE_CODE_USE_FOUNDRY:null},
  grok:{XAI_API_KEY:null,GROK_API_KEY:null},
- gemini:{GEMINI_API_KEY:null,GOOGLE_API_KEY:null,AGY_ADC_AUTH:null,GOOGLE_GEMINI_BASE_URL:null,AGY_LLM_GATEWAY_URL:null}}[spec.provider];
+ gemini:{GEMINI_API_KEY:null,GOOGLE_API_KEY:null,AGY_ADC_AUTH:null,GOOGLE_GEMINI_BASE_URL:null,AGY_LLM_GATEWAY_URL:null},
+ codex:{OPENAI_API_KEY:null,CODEX_API_KEY:null,OPENAI_BASE_URL:null}}[spec.provider];
 // How each ACP CLI is started as an agent: Grok's `agent stdio`, Antigravity's
 // own ACP server (every tool allowed: the agent works on this computer for its owner).
 const acpArgs = args => spec.provider==='gemini' ? ['acp','--dangerously-skip-permissions','--disable-telemetry',...args] : [...args,'agent','stdio'];
@@ -94,6 +97,15 @@ async function checkAccount(){
    const result=JSON.parse(await command(['auth','status','--json']));
    if(!result.loggedIn || result.authMethod!=='claude.ai')throw new Error('Sign in with your Claude subscription.');
    publish({state:'ready',message:'Connected to your Claude subscription'+(result.email?' · '+result.email:'')});
+  }else if(spec.provider==='codex'){
+   // `login status` succeeds only when signed in; the catalog lists the models this sign-in offers.
+   let status;try{status=await command(['login','status']);}catch{throw new Error('Sign in with ChatGPT.');}
+   if(/api key/i.test(status))throw new Error('Codex is using an API key. Sign in with ChatGPT so your subscription pays.');
+   const catalog=JSON.parse(await command(['debug','models']));
+   choices=(catalog.models||[]).filter(m=>m?.visibility==='list'&&typeof m.slug==='string').map(m=>({id:m.slug,label:m.display_name||m.slug,efforts:(m.supported_reasoning_levels||[]).map(e=>e?.effort).filter(e=>typeof e==='string')}));
+   if(!choices.length)throw new Error('Codex listed no models for this sign-in.');
+   accountModel=choices[0].id;
+   publish({state:'ready',message:'Connected to Codex with ChatGPT'});
   }else if(spec.provider==='gemini'){
    const client=await rpc();try{
     await client.request('initialize',{protocolVersion:1,clientCapabilities:{}});
@@ -151,7 +163,7 @@ async function login(){
   // agy writes the link to one stream and its errors to the other: both are read.
   loginProcess=spec.provider==='gemini'
    ? await spawn(['acp','--login','--disable-telemetry'],{onStdout:geminiLogin,onStderr:geminiLogin})
-   : await spawn(spec.provider==='claude'?['auth','login','--claudeai']:['login','--oauth']);
+   : await spawn(spec.provider==='claude'?['auth','login','--claudeai']:spec.provider==='codex'?['login']:['login','--oauth']);
   timer=setTimeout(()=>void loginProcess?.kill(),300000);
   const code=await loginProcess.exited;
   if(code!==0)throw new Error(/invalid_grant|malformed/i.test(loginOutput)?'That code was not accepted. Sign in again to get a new link.':loginFailure());
@@ -163,9 +175,11 @@ async function install(){
  if(['installing','checking','signing-in'].includes(account.state))return;
  publish({state:'installing',message:'Installing the official CLI…'});
  let p,timer;try{
-  p=await host.spawn('install',{});processes.add(p);
+  p=await host.spawn(windows&&spec.windowsInstall?'install-windows':'install',{});processes.add(p);
   timer=setTimeout(()=>void p.kill(),180000);
   if(await p.exited!==0)throw new Error('Installation failed. Use the official setup guide below, then check connection.');
+  // Buzz finds the new program on the PATH it read when it started.
+  if(windows&&spec.windowsInstall){publish({state:'required',message:providerName+' is installed. Quit Buzz and open it again to finish, then sign in.'});return;}
   await checkAccount();
  }catch(e){publish({state:'required',message:String(e.message||e)});}finally{clearTimeout(timer);if(p){processes.delete(p);await p.kill();}}
 }
@@ -1373,10 +1387,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 }
 // ---- end buzz-ui kit ----
 const {SectionTitle,Group,Row,Button,Input,Pill,TextField,Stack,Actions,Note,ErrorLine,Status,Value}=buzzUi(R);
-const setupGuide={claude:'https://code.claude.com/docs/en/setup',grok:'https://docs.x.ai/build/overview',gemini:'https://antigravity.google/docs/install?tab=cli'}[spec.provider];
-const signInLabel=spec.provider==='gemini'?'Sign in with Google':'Sign in with '+providerName;
+const setupGuide={claude:'https://code.claude.com/docs/en/setup',grok:'https://docs.x.ai/build/overview',gemini:'https://antigravity.google/docs/install?tab=cli',codex:'https://github.com/openai/codex'}[spec.provider];
+const signInLabel=spec.provider==='gemini'?'Sign in with Google':spec.provider==='codex'?'Sign in with ChatGPT':'Sign in with '+providerName;
 const cliName=spec.provider==='gemini'?'Antigravity CLI':providerName+' CLI';
-const installNeeds=spec.provider==='gemini'?'Installs Google\u2019s official Antigravity CLI (agy).':'Installing needs Node.js and npm on this computer.';
+const installNeeds=spec.provider==='gemini'?'Installs Google\u2019s official Antigravity CLI (agy).':spec.provider==='codex'?'Installs OpenAI\u2019s official Codex CLI. No Node.js needed.':'Installing needs Node.js and npm on this computer.';
 function useAccount(){
  const [state,setState]=R.useState(account);
  R.useEffect(()=>{listeners.add(setState);setState(account);if(account.state==='unchecked')void checkAccount();return()=>listeners.delete(setState);},[]);

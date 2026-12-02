@@ -19,6 +19,7 @@ function reviewScreens(React, store, bridge) {
     "signed-out": "Not signed in to Black 4.",
     stopped: "Black 4 is stopped.",
     failed: "Black 4 is not connected.",
+    "no-access": "Your account has no Black 4 access yet. Open Settings → Black 4 to ask for it.",
   };
   const VERDICT_WORDS = { approved: "Approve", changes_requested: "Ask for changes", rejected: "Reject" };
   const COMPOSE = {

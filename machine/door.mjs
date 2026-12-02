@@ -298,6 +298,21 @@ export function createDoor({ machine, keys, replay, run, now = () => Date.now() 
   return Object.assign(handler, { inFlight: () => inFlight });
 }
 
+/** Validates an optional bind host from door.json: loopback by default, or a
+ * private RFC1918 IPv4 address for cloud VMs reached over Platform Control's
+ * private VPC. Refuses wildcards (0.0.0.0) and public addresses. */
+export function allowedBindHost(raw) {
+  if (raw === undefined || raw === null || raw === "") return "127.0.0.1";
+  if (typeof raw !== "string") return null;
+  const host = raw.trim();
+  if (host === "127.0.0.1" || host === "::1" || host === "localhost") return host;
+  const parts = host.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  const [a, b] = parts;
+  if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) return host;
+  return null;
+}
+
 /** Tightened server timeouts: a public port should not hold slow clients. */
 export function listen(handler, { port, host = "127.0.0.1" }) {
   const server = http.createServer(handler);
@@ -339,6 +354,8 @@ export async function main() {
   const jwksUrl = config.jwksUrl || JWKS_URL;
   if (!/^(https:|file:|http:\/\/(127\.0\.0\.1|localhost)[:/])/.test(jwksUrl)) fail(`jwksUrl must be https, file, or local http: ${jwksUrl}`);
   const port = Number.isInteger(config.port) ? config.port : released ? 8410 : 8411;
+  const host = allowedBindHost(config.host);
+  if (!host) fail(`door.json host must be loopback or a private RFC1918 IPv4 address: ${config.host}`);
 
   const handler = createDoor({
     machine,
@@ -348,11 +365,11 @@ export async function main() {
     log,
   });
   let server;
-  try { server = await listen(handler, { port }); } catch (e) {
+  try { server = await listen(handler, { port, host }); } catch (e) {
     if (e.code === "EADDRINUSE") process.exit(0); // another copy holds the port
-    fail(`cannot listen on 127.0.0.1:${port}: ${e.message}`);
+    fail(`cannot listen on ${host}:${port}: ${e.message}`);
   }
-  log(`door ${process.pid} up on 127.0.0.1:${port} for ${machine}, keys ${jwksUrl === JWKS_URL ? "Platform Control" : jwksUrl}`);
+  log(`door ${process.pid} up on ${host}:${port} for ${machine}, keys ${jwksUrl === JWKS_URL ? "Platform Control" : jwksUrl}`);
   const born = fs.statSync(self).mtimeMs;
   const watch = setInterval(() => {
     let changed = true;

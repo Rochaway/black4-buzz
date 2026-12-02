@@ -1,0 +1,40 @@
+# Black 4 Cloud — Customer Agent Host Fleet Operations
+
+Status: current  
+Owner: Black 4 platform  
+Updated: 2026-12-01
+
+Each customer on Black 4 Cloud runs on its own isolated GCP Linux VM inside Platform Control's private VPC (`pc-production`). Buzz reaches the host exclusively through `https://api.black4.ai/v1/agent-hosts/:hostId/agentctl` — no public Tailscale Funnel, no SSH keys on customer computers, and no `manifest.host` edits when adding customers.
+
+## Network & Isolation Boundary
+
+- **One VM per business:** Never co-locate two customers on one OS user or VM.
+- **VPC subnet:** `pc-production-agents-us-west1` (`10.30.16.0/20`) inside `pc-production`.
+- **Private ingress only:**
+  - TCP `8410` allowed only from Platform Control's Cloud Run subnet (`10.30.0.0/24`) to tag `black4-agent-host`.
+  - TCP `22` allowed only from Google IAP (`35.235.240.0/20`) to tag `black4-agent-host`.
+  - `door.mjs` binds strictly to the VM's private VPC IP (`~/workforce/door.json`: `{"host": "<internal-ip>", "port": 8410}`) and still verifies single-use 60-second ES256 passes signed by `api.black4.ai` with body SHA-256 and `jti` replay protection.
+
+## Provisioning a New Customer Host
+
+```sh
+chmod +x machine/provision-gcp-cloud-host.sh
+machine/provision-gcp-cloud-host.sh <slug> --static-ip
+```
+
+The script is idempotent and reconciles:
+1. Subnet `pc-production-agents-us-west1`, VPC firewall rules, and the 7-day daily snapshot schedule.
+2. Ubuntu 24.04 LTS `e2-standard-2` (or `--machine-type e2-medium`) VM with shielded boot and optional dedicated static outbound IP for customer ERP/firewall allowlists.
+3. `~/workforce/door.json` pinned to the VM's private VPC IP.
+4. Full `machine/setup.sh` install over IAP SSH (Node, `buzz-acp`, pinned CLIs/adapters, Playwright Chromium, `systemd --user` + linger, `door.mjs`, `agentctl doctor`).
+5. Live `/health` verification on `http://<internal-ip>:8410/health`.
+
+Then register the host in Platform Control (`POST /api/v1/agent-hosts`) with `label: "<Business> Cloud"`. Authorized people in that business immediately see **`<Business> Cloud`** under **Installed in the Community** in Buzz.
+
+## Day-2 Fleet Management
+
+- **Runtime upgrades:** Re-run `machine/provision-gcp-cloud-host.sh <slug>` (or pipe `machine/deploy.sh` over IAP SSH). Roll to a staging/canary host first, confirm `/health` and `agentctl doctor`, then roll to production customer VMs.
+- **OS patching:** Ubuntu `unattended-upgrades` applies security patches automatically without unscheduled reboots. Kernel reboots run in a maintenance window; `loginctl enable-linger` and `@reboot` cron restore `door.mjs` and all activated agents within 60 seconds.
+- **Health checks & capacity:** Probe `POST /api/v1/agent-hosts/:hostId/health` from Platform Control; resize disks online (`gcloud compute disks resize`) above 80% usage and step up machine type (`e2-medium` → `e2-standard-2` → `e2-standard-4`) above 85% sustained RAM.
+- **API keys & spend caps:** Shared customer agents run on metered API keys (`pays: "key"`) with hard monthly provider caps (managed by Black 4 or customer BYOK).
+- **Backup & offboarding:** Daily 7-day snapshots support <5-minute disk recovery. To offboard or emergency-stop a customer host, set `status: "paused"` or `"retired"` via `PATCH /api/v1/agent-hosts/:hostId` (blocks proxy immediately and removes the host from Buzz), revoke provider keys, stop the VM, and delete disks after the retention window.

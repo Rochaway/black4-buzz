@@ -1785,7 +1785,7 @@ def audience_keys(s, entries):
     return sorted(set(keys))
 
 
-def ask_black4(d, s, tool):
+def ask_black4(d, s, tool, args=None):
     """One Black 4 tool call signed as this agent, through its connector
     (`mcp/black4 --call`): ("ok", result), ("missing", why) when the server
     has no such tool for it, or ("failed", why)."""
@@ -1794,8 +1794,9 @@ def ask_black4(d, s, tool):
     env = {**base_env(), "BUZZ_PRIVATE_KEY": (d / "key").read_text().strip(), "BUZZ_AUTH_TAG": json.dumps(s["auth"]),
            "BLACK4_MCP_TIMEOUT_MS": str(AUDIENCE_TIMEOUT * 1000)}
     if (s.get("name") or "").strip(): env["BUZZ_ACP_DISPLAY_NAME"] = s["name"].strip()
+    payload = json.dumps(args) if isinstance(args, dict) else "{}"
     try:
-        done = subprocess.run([str(BLACK4_MCP), "--call", tool], env=env, input="{}", capture_output=True,
+        done = subprocess.run([str(BLACK4_MCP), "--call", tool], env=env, input=payload, capture_output=True,
                               text=True, timeout=AUDIENCE_TIMEOUT + 10, cwd=str(d))
     except (OSError, subprocess.TimeoutExpired) as e:
         return "failed", f"the Black 4 connector did not answer ({type(e).__name__})"
@@ -1818,7 +1819,8 @@ def ask_audience(d, s):
     tool yet, ("unseated", None, why) when its business seat ended, or
     ("failed", None, why). Staff entries may come without an email; only the
     public key counts."""
-    status, value = ask_black4(d, s, AUDIENCE_TOOL)
+    args = {"businessId": s["businessId"]} if respond_to(s) == "business" and s.get("businessId") else {}
+    status, value = ask_black4(d, s, AUDIENCE_TOOL, args)
     if status != "ok": return status, None, value
     parsed = audience_entries(value)
     if parsed is None: return "failed", None, "Platform Control's audience was not a list of keys"
@@ -4206,6 +4208,14 @@ def platform_runner():
     return runner().get("profile") == "platform"
 
 
+def customer_vm_runner():
+    """Whether this runner is a dedicated single-customer cloud VM
+    (`runner.json {"profile": "customer-vm"}`). It holds zero Black 4 staff
+    secrets, so agents run with full harness capability (`access: "full"`)
+    while answering only that customer's business or their creator."""
+    return runner().get("profile") == "customer-vm"
+
+
 def platform_target():
     """The customer-facing runner the main runner forwards to, or None."""
     target = runner().get("platform")
@@ -4465,7 +4475,13 @@ def handle(req):
         audience, business = checked_audience(config.get("respondTo"), config.get("businessId"), explicit_anyone=False)
         access = config.get("access") or "full"
         if access not in ACCESS_PROFILES: fail("access is full or platform")
-        if access == "platform":
+        if customer_vm_runner():
+            if audience not in ("business", "owner-only"):
+                fail("A customer cloud VM agent answers its business or only its owner (respondTo business or owner-only).")
+            # Dedicated single-customer VMs run full-capability agents across all
+            # harnesses and billing modes (normalizing legacy "platform" requests).
+            access = "full"
+        elif access == "platform":
             if not platform_runner(): fail("This machine has no customer-facing runner yet. A Black 4 admin sets one up (machine/platform-user.sh).")
             if harness != "claude": fail("A customer-facing agent runs Claude Code: it is the harness whose tools Black 4 locks down.")
             if pays != "subscription": fail("A customer-facing agent pays with its creator's Claude subscription.")
@@ -4542,7 +4558,10 @@ def handle(req):
         if config.get("respondTo") is not None:
             # As at provision: "anyone" from the Create form is an older plugin's default.
             s["respondTo"], business = checked_audience(config["respondTo"], config.get("businessId", s.get("businessId")), explicit_anyone=False)
-            if (s["respondTo"] == "business") != (access_of(s) == "platform"):
+            if customer_vm_runner():
+                if s["respondTo"] not in ("business", "owner-only"):
+                    fail("A customer cloud VM agent answers its business or only its owner (respondTo business or owner-only).")
+            elif (s["respondTo"] == "business") != (access_of(s) == "platform"):
                 fail(BUSINESS_NEEDS_PLATFORM if s["respondTo"] == "business" else "A customer-facing agent answers one business.")
             if business: s["businessId"] = business
             else: s.pop("businessId", None)
@@ -4619,8 +4638,12 @@ def handle(req):
         current = read_settings(d)
         if "respondTo" in req or "businessId" in req:
             audience, business = checked_audience(req.get("respondTo", respond_to(current)), req.get("businessId", current.get("businessId")))
-            if access_of(current) == "platform" and audience != "business": fail("A customer-facing agent answers one business.")
-            if access_of(current) != "platform" and audience == "business": fail(BUSINESS_NEEDS_PLATFORM)
+            if customer_vm_runner():
+                if audience not in ("business", "owner-only"):
+                    fail("A customer cloud VM agent answers its business or only its owner (respondTo business or owner-only).")
+            else:
+                if access_of(current) == "platform" and audience != "business": fail("A customer-facing agent answers one business.")
+                if access_of(current) != "platform" and audience == "business": fail(BUSINESS_NEEDS_PLATFORM)
         if access_of(current) == "platform" and req.get("pays") not in (None, "", "subscription"):
             fail("A customer-facing agent pays with its creator's Claude subscription.")
         with agent_lock(d):

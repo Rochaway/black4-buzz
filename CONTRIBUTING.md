@@ -14,6 +14,7 @@ and the rebuilt plugin file.
 | **Black 4** (`ai.black4`) | `plugins/black4/` | `src/`, `kit/`, `plugins/black4/plugin.js` | `npm run build` |
 | **Claude Sub Plugin** (`black4.claude-subscription`) | `plugins/claude-subscription/` | `subscriptions/src/claude.js`, `subscriptions/src/common.js`, `subscriptions/src/conversations.js` | `npm run build --prefix subscriptions` |
 | **Gemini Sub Plugin** (`black4.gemini-subscription`) | `plugins/gemini-subscription/` | `subscriptions/src/gemini.js`, `subscriptions/src/common.js`, `subscriptions/src/conversations.js` | `npm run build --prefix subscriptions` |
+| **Codex Sub Plugin** (`black4.codex-subscription`) | `plugins/codex-subscription/` | `subscriptions/src/codex.js`, `subscriptions/src/common.js`, `subscriptions/src/conversations.js` | `npm run build --prefix subscriptions` |
 | **Grok Sub Plugin** (`black4.grok-subscription`) | `plugins/grok-subscription/` | `subscriptions/src/grok.js`, `subscriptions/src/common.js`, `subscriptions/src/conversations.js` | `npm run build --prefix subscriptions` |
 
 ## Local setup & verification

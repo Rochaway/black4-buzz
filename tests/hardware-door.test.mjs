@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  createDoor, listen, keyRing, replayStore, agentctlRunner, bodyDigest, MAX_BODY, ISSUER, TYP,
+  createDoor, listen, keyRing, replayStore, agentctlRunner, bodyDigest, allowedBindHost, MAX_BODY, ISSUER, TYP,
 } from "../machine/door.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -378,4 +378,15 @@ test("a busy machine answers 503 without spending the pass", async (t) => {
   release();
   await Promise.all(running);
   assert.equal((await d.post(LIST, auth(token))).status, 200, "the same pass works once there is room");
+});
+
+test("allowedBindHost allows loopback and private RFC1918 VPC addresses and refuses wildcards or public IPs", () => {
+  assert.equal(allowedBindHost(undefined), "127.0.0.1");
+  assert.equal(allowedBindHost("127.0.0.1"), "127.0.0.1");
+  assert.equal(allowedBindHost("10.30.16.4"), "10.30.16.4");
+  assert.equal(allowedBindHost("172.16.0.9"), "172.16.0.9");
+  assert.equal(allowedBindHost("192.168.1.5"), "192.168.1.5");
+  assert.equal(allowedBindHost("0.0.0.0"), null);
+  assert.equal(allowedBindHost("34.10.20.30"), null);
+  assert.equal(allowedBindHost("169.254.169.254"), null);
 });
