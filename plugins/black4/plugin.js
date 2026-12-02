@@ -2148,11 +2148,16 @@ export function apply(ctx) {
     const [error, setError] = React.useState("");
     let types = [];
     try { types = ctx.agents?.types?.() ?? []; } catch {}
+    const installer = (() => { try { return reflected("pluginInstaller"); } catch { return undefined; } })();
     const choices = harnessChoices(types);
+    const installable = installableHarnesses(types, installer);
     const keys = choices.map((choice) => choice.key).join(",");
     React.useEffect(() => {
       const bump = () => setTick((tick) => tick + 1);
-      const offs = choices.map((choice) => { try { return choice.type.provider?.subscribe?.(bump); } catch { return undefined; } });
+      const offs = [
+        ...choices.map((choice) => { try { return choice.type.provider?.subscribe?.(bump); } catch { return undefined; } }),
+        ...SUBSCRIPTION_HARNESSES.map((entry) => { try { return installer?.subscribeInstallationStatus?.(entry.pluginId, bump); } catch { return undefined; } }),
+      ];
       // Harnesses and agents appear as plugins load and setups finish.
       const timer = setInterval(bump, 5000);
       return () => { clearInterval(timer); for (const off of offs) { try { if (typeof off === "function") off(); } catch {} } };
@@ -2173,17 +2178,42 @@ export function apply(ctx) {
         setError(`Couldn't create the agent: ${failure?.message ?? failure}`);
       } finally { setBusy(""); }
     };
-    const rows = choices.map((choice) => {
-      const ready = choice.readiness === "ready";
-      const description = ready ? "Ready on this computer."
-        : choice.readiness === "checking" ? "Checking…"
-        : choice.readiness === "attention" ? (choice.why ?? "Needs setup on this computer.")
-        : "Checks its sign-in when you create the agent.";
-      const action = ready || choice.readiness === "unknown"
-        ? h(ui.Button, { size: "sm", variant: mine.length ? "outline" : "prominent", disabled: Boolean(busy), onClick: () => void create(choice) }, busy === choice.key ? "Creating…" : "Create")
-        : choice.fix ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => open({ kind: "settings", ...choice.fix }) }, "Set up") : null;
-      return h(ui.Row, { key: choice.key, title: choice.label, description, trailing: action });
-    });
+    const installPlugin = async (entry) => {
+      setBusy(entry.pluginId); setError("");
+      try {
+        const outcome = await installer.requestInstall(entry.source);
+        if (outcome === "unavailable") {
+          setError(`Open Settings → Plugins to install ${entry.pluginName}.`);
+        }
+        setTick((tick) => tick + 1);
+      } catch (failure) {
+        setError(`Couldn't install ${entry.pluginName}: ${failure?.message ?? failure}. Open Settings → Plugins to install it there.`);
+      } finally { setBusy(""); }
+    };
+    const rows = [
+      ...choices.map((choice) => {
+        const ready = choice.readiness === "ready";
+        const description = ready ? "Ready on this computer."
+          : choice.readiness === "checking" ? "Checking…"
+          : choice.readiness === "attention" ? (choice.why ?? "Needs setup on this computer.")
+          : "Checks its sign-in when you create the agent.";
+        const action = ready || choice.readiness === "unknown"
+          ? h(ui.Button, { size: "sm", variant: mine.length ? "outline" : "prominent", disabled: Boolean(busy), onClick: () => void create(choice) }, busy === choice.key ? "Creating…" : "Create")
+          : choice.fix ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => open({ kind: "settings", ...choice.fix }) }, "Set up") : null;
+        return h(ui.Row, { key: choice.key, title: choice.label, description, trailing: action });
+      }),
+      ...installable.map((entry) => {
+        const installed = entry.installStatus === "installed";
+        const description = installed
+          ? `Turn on ${entry.pluginName} in Settings → Plugins.`
+          : entry.description;
+        const action = installed || typeof installer?.requestInstall !== "function"
+          ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => open({ kind: "settings", section: "plugins" }) }, "Open Plugins")
+          : h(ui.Button, { size: "sm", variant: choices.length || mine.length ? "outline" : "prominent", disabled: Boolean(busy), onClick: () => void installPlugin(entry) },
+            busy === entry.pluginId ? "Installing…" : "Install");
+        return h(ui.Row, { key: entry.key, title: entry.label, description, trailing: action });
+      }),
+    ];
     return h("div", null,
       h(ui.SectionTitle, { title: "Your first agent" }),
       h(ui.Stack, { gap: 2 },
@@ -2191,8 +2221,7 @@ export function apply(ctx) {
           mine.length
             ? h(ui.Row, { title: "Your agents", description: mine.map((agent) => agent.name).join(", "), trailing: h(ui.Button, { size: "sm", onClick: () => openAgents() }, "Open Agents") })
             : h(ui.Row, { title: "Make an agent that works with you", description: "It runs on this computer, answers only you, and uses Black 4 as you. Mention it in any conversation to give it work." }),
-          ...(rows.length ? rows : [h(ui.Row, { key: "none", title: "No agent harness on this computer yet",
-            description: "Run the one-line setup command from Black 4 (Settings → Buzz), then quit and reopen Buzz." })])),
+          ...rows),
         error ? ui.ErrorLine(error) : null));
   }
 
@@ -2381,8 +2410,45 @@ export const LOCAL_HARNESSES = [
   { key: "black4.claude-subscription/claude", label: "Claude (your Claude plan)" },
   { key: "black4.codex-subscription/codex", label: "Codex (your ChatGPT plan)" },
 ];
+export const SUBSCRIPTION_PLUGINS_REPO = "https://github.com/joeyblack4/black4-buzz";
+export const SUBSCRIPTION_PLUGINS_REF = "stable";
+/** Black 4's local subscription plugins, offered for one-click install whenever
+ * Buzz's own harness for that provider is absent (as on Windows) and the
+ * subscription plugin is not active yet. */
+export const SUBSCRIPTION_HARNESSES = [
+  {
+    key: "black4.claude-subscription/claude",
+    pluginId: "black4.claude-subscription",
+    replaces: "buzz.claude-code/claude-code",
+    label: "Claude (your Claude plan)",
+    pluginName: "Claude Sub Plugin",
+    description: "Use your Claude subscription on this computer (Windows, macOS, Linux).",
+    source: { repository: SUBSCRIPTION_PLUGINS_REPO, reference: SUBSCRIPTION_PLUGINS_REF, path: "plugins/claude-subscription" },
+  },
+  {
+    key: "black4.codex-subscription/codex",
+    pluginId: "black4.codex-subscription",
+    replaces: "buzz.codex/codex",
+    label: "Codex (your ChatGPT plan)",
+    pluginName: "Codex Sub Plugin",
+    description: "Use your ChatGPT subscription on this computer (Windows, macOS, Linux).",
+    source: { repository: SUBSCRIPTION_PLUGINS_REPO, reference: SUBSCRIPTION_PLUGINS_REF, path: "plugins/codex-subscription" },
+  },
+];
 export const FIRST_AGENT_NAME = "Black 4 agent";
 export const FIRST_AGENT_INSTRUCTIONS = "You work with me on our business through the Black 4 tools. Start from our business context in Black 4, say what you are doing as you go, and ask before you change anything.";
+
+/** Subscription plugins to offer when neither Buzz's built-in harness nor the
+ * subscription plugin is active yet (the default state on Windows). */
+export function installableHarnesses(types, installer) {
+  const present = new Set((types ?? []).map((entry) => entry?.key).filter(Boolean));
+  return SUBSCRIPTION_HARNESSES.flatMap((entry) => {
+    if (present.has(entry.key) || present.has(entry.replaces)) return [];
+    let installStatus = "unavailable";
+    try { installStatus = installer?.getInstallationStatus?.(entry.pluginId) ?? "unavailable"; } catch {}
+    return [{ ...entry, installStatus }];
+  });
+}
 
 /** Each harness this Buzz offers, with its readiness: "ready", "attention"
  * (with Buzz's own label for what is wrong), "checking", or "unknown" for a

@@ -1,6 +1,6 @@
 export const inject = ["agents", "host", "react"];
 export function apply(ctx) {
-const spec = {"provider": "claude", "title": "Claude Sub Plugin", "defaultModel": "opus"};
+const spec = {"provider": "claude", "title": "Claude Sub Plugin", "defaultModel": "opus", "windowsInstall": true};
 const {agents, host, react: R} = ctx, h = R.createElement, kit = agents.harness;
 if (!kit || !host.spawn || !host.serveMcp) throw new Error('Update Buzz desktop to use subscription agents.');
 const processes = new Set(), runtimes = new Map(), listeners = new Set();
@@ -1390,7 +1390,7 @@ const {SectionTitle,Group,Row,Button,Input,Pill,TextField,Stack,Actions,Note,Err
 const setupGuide={claude:'https://code.claude.com/docs/en/setup',grok:'https://docs.x.ai/build/overview',gemini:'https://antigravity.google/docs/install?tab=cli',codex:'https://github.com/openai/codex'}[spec.provider];
 const signInLabel=spec.provider==='gemini'?'Sign in with Google':spec.provider==='codex'?'Sign in with ChatGPT':'Sign in with '+providerName;
 const cliName=spec.provider==='gemini'?'Antigravity CLI':providerName+' CLI';
-const installNeeds=spec.provider==='gemini'?'Installs Google\u2019s official Antigravity CLI (agy).':spec.provider==='codex'?'Installs OpenAI\u2019s official Codex CLI. No Node.js needed.':'Installing needs Node.js and npm on this computer.';
+const installNeeds=spec.provider==='gemini'?'Installs Google\u2019s official Antigravity CLI (agy).':spec.provider==='claude'?'Installs Anthropic\u2019s official Claude Code. No Node.js needed.':spec.provider==='codex'?'Installs OpenAI\u2019s official Codex CLI. No Node.js needed.':'Installing needs Node.js and npm on this computer.';
 function useAccount(){
  const [state,setState]=R.useState(account);
  R.useEffect(()=>{listeners.add(setState);setState(account);if(account.state==='unchecked')void checkAccount();return()=>listeners.delete(setState);},[]);
@@ -1683,11 +1683,13 @@ register(async(delivery,conversation,runtime,settings)=>{
   c=await context(delivery,conversation,runtime,settings);
   if(stopped||disposed||delivery.signal.aborted||!delivery.current())return;
   const model=delivery.model||delivery.config?.model||spec.defaultModel,effort=delivery.effort||delivery.config?.effort;
-  const args=['-p','--output-format','json','--permission-mode','dontAsk','--tools','default','--allowedTools','Read,Glob,Grep,Bash,Edit,Write,WebFetch,WebSearch,mcp__buzz','--strict-mcp-config','--mcp-config',JSON.stringify({mcpServers:{buzz:{type:'http',url:c.server.url,headers:Object.fromEntries(c.server.headers.map(h=>[h.name,h.value]))}}}),'--system-prompt',c.system,'--model',model];
+  // Windows caps CreateProcessW command lines at 32,767 chars; move very large system prompts to stdin there.
+  const inlineSystem=windows&&c.system.length>24000;
+  const args=['-p','--output-format','json','--permission-mode','dontAsk','--tools','default','--allowedTools','Read,Glob,Grep,Bash,Edit,Write,WebFetch,WebSearch,mcp__buzz','--strict-mcp-config','--mcp-config',JSON.stringify({mcpServers:{buzz:{type:'http',url:c.server.url,headers:Object.fromEntries(c.server.headers.map(h=>[h.name,h.value]))}}}),...(inlineSystem?[]:['--system-prompt',c.system]),'--model',model];
   if(effort)args.push('--effort',effort);if(c.previous)args.push('--resume',c.previous.id);
   let stdout='';process=await spawn(args,{cwd:c.cwd,onStdout:s=>{stdout+=s;if(stdout.length>8000000)void stop();}});
   if(stopped||disposed||delivery.signal.aborted){await stop();return;}
-  delivery.acknowledged?.();await process.end(c.prompt.text);consumed=true;
+  delivery.acknowledged?.();await process.end(inlineSystem?c.system+'\n\n'+c.prompt.text:c.prompt.text);consumed=true;
   const code=await process.exited;if(stopped)return;if(code!==0)throw new Error('Claude could not finish. Check your subscription connection in Settings.');
   const result=JSON.parse(stdout);if(result.is_error||!result.session_id)throw new Error('Claude did not complete successfully.');
   if (!delivery.signal.aborted && delivery.current()) c.remember(result.session_id);

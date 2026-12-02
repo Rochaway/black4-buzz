@@ -7,7 +7,14 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 const here = new URL(".", import.meta.url);
 const read = (path) => readFileSync(new URL(path, here), "utf8");
 const PROVIDERS = [
-  { provider: "claude", title: "Claude Sub Plugin", defaultModel: "opus", cli: "@anthropic-ai/claude-code" },
+  // Claude Code installs with Anthropic's native installer (no Node.js): ~/.local/bin/claude on macOS and Linux,
+  // %USERPROFILE%\.local\bin\claude.exe on Windows, which Buzz launches directly. npm's claude.cmd it cannot (and
+  // npm itself is npm.cmd there). The Windows installer leaves PATH alone, so the command adds the folder for this user.
+  { provider: "claude", title: "Claude Sub Plugin", defaultModel: "opus", windowsInstall: true,
+    install: { program: "bash", args: ["-c", "curl -fsSL https://claude.ai/install.sh | bash"] },
+    installWindows: { program: "powershell", args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+      "$ErrorActionPreference = 'Stop'; irm https://claude.ai/install.ps1 | iex; $b = Join-Path $env:USERPROFILE '.local\\bin'; $p = [string][Environment]::GetEnvironmentVariable('Path','User'); if (($p -split ';') -notcontains $b) { [Environment]::SetEnvironmentVariable('Path', (($p.TrimEnd(';') + ';' + $b).TrimStart(';')), 'User') }"] },
+    description: "Claude subscription agents with personal sign-in, models, reasoning effort, coding and Buzz tools. Runs on your computer, Windows included." },
   { provider: "grok", title: "Grok Sub Plugin", defaultModel: "grok-4.6", cli: "@xai-official/grok" },
   // Google's Antigravity CLI is not on npm: Google's own installer fetches it
   // and checks its SHA-512 (into ~/.local/bin/agy, on Buzz's PATH). Plans

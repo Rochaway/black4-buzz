@@ -7,10 +7,11 @@ it opens. Use a test computer or VM for the staging installer so it can own
 the `buzz://` protocol on that machine. Both channels use upstream Buzz.
 
 The managed policy installs and updates the core Black 4 plugin over HTTPS.
-The first install needs no Git or terminal. Existing Claude and Codex
-subscription plugins also receive managed updates when their packages are in
-the release. Cloud users only get the core plugin on first install. Once
-someone removes the plugin,
+The first install needs no Git or terminal. The Claude and Codex subscription
+plugins are recommended in **Settings → Plugins** over HTTPS (no Git required,
+including on Windows) and receive automatic updates once installed. Cloud users
+only get the core plugin automatically on first install. Once someone removes
+the plugin,
 Buzz remembers that choice. Updates apply automatically when the plugin
 publisher and host permissions are unchanged. Buzz asks for review when
 either changes. The policy refreshes at startup and every six hours while Buzz

@@ -1387,7 +1387,7 @@ const {SectionTitle,Group,Row,Button,Input,Pill,TextField,Stack,Actions,Note,Err
 const setupGuide={claude:'https://code.claude.com/docs/en/setup',grok:'https://docs.x.ai/build/overview',gemini:'https://antigravity.google/docs/install?tab=cli',codex:'https://github.com/openai/codex'}[spec.provider];
 const signInLabel=spec.provider==='gemini'?'Sign in with Google':spec.provider==='codex'?'Sign in with ChatGPT':'Sign in with '+providerName;
 const cliName=spec.provider==='gemini'?'Antigravity CLI':providerName+' CLI';
-const installNeeds=spec.provider==='gemini'?'Installs Google\u2019s official Antigravity CLI (agy).':spec.provider==='codex'?'Installs OpenAI\u2019s official Codex CLI. No Node.js needed.':'Installing needs Node.js and npm on this computer.';
+const installNeeds=spec.provider==='gemini'?'Installs Google\u2019s official Antigravity CLI (agy).':spec.provider==='claude'?'Installs Anthropic\u2019s official Claude Code. No Node.js needed.':spec.provider==='codex'?'Installs OpenAI\u2019s official Codex CLI. No Node.js needed.':'Installing needs Node.js and npm on this computer.';
 function useAccount(){
  const [state,setState]=R.useState(account);
  R.useEffect(()=>{listeners.add(setState);setState(account);if(account.state==='unchecked')void checkAccount();return()=>listeners.delete(setState);},[]);

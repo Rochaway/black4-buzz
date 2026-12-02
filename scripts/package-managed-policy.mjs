@@ -19,10 +19,10 @@ mkdirSync(artifactDirectory, { recursive: true });
 const artifactBase = `https://raw.githubusercontent.com/joeyblack4/black4-buzz/${policyBranches[channel]}/artifacts/${commit}/`;
 const plugins = [
   { directory: "black4", id: "ai.black4", install: "automatic" },
-  { directory: "claude-subscription", id: "black4.claude-subscription", install: "manual" },
+  { directory: "claude-subscription", id: "black4.claude-subscription", install: "recommend" },
 ];
 if (existsSync("plugins/codex-subscription/manifest.json")) {
-  plugins.push({ directory: "codex-subscription", id: "black4.codex-subscription", install: "manual" });
+  plugins.push({ directory: "codex-subscription", id: "black4.codex-subscription", install: "recommend" });
 }
 
 const policy = {
