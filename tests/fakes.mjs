@@ -105,7 +105,7 @@ export function fakeMcp(authkit, { answer = () => ({ result: {} }), sse = false,
   // `noAccess`: every MCP message gets HTTP 403 {"error":"no_black4_access"}, as for an
   // account in no Black 4 company; `access` answers /api/v1/access-requests (POST and GET).
   self.noAccess = false;
-  self.access = { answer: { email: "person@example.test", status: "requested", businesses: [{ name: "Fictional Co", status: "pending" }] }, calls: [] };
+  self.access = { answer: { email: "person@example.test", status: "requested", businesses: [{ name: "Fictional Co", status: "requested" }] }, calls: [] };
   self.handle = async (input) => {
     const url = new URL(input.url);
     if (url.pathname === "/api/v1/access-requests") {

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { accessWords, accessRequest, ACCESS_REQUESTS_URL } from "../plugins/black4/plugin.js";
+import { accessWords, accessAsked, accessRequest, ACCESS_REQUESTS_URL } from "../plugins/black4/plugin.js";
 import { fakeAuthKit, fakeMcp, https, freshPlugin } from "./fakes.mjs";
 const { createSession, createMcp, memoryStore } = await freshPlugin();
 
@@ -32,13 +32,21 @@ test("no access: asking posts the community and this Buzz's key; reading sends t
   await assert.rejects(accessRequest({ request: refused, token: "t", community: "c", ask: true }), /Try again in a minute/);
 });
 
-test("no access: each answer reads as one plain next step", () => {
-  assert.match(accessWords({ status: "requested", businesses: [{ name: "Fictional Co" }] }), /^Asked\. An Admin at Fictional Co sees your request/);
-  assert.match(accessWords({ status: "no_business" }), /isn't connected to a Black 4 business yet/);
-  assert.match(accessWords({ status: "already_member", businesses: [{ name: "Fictional Co" }] }), /already have access to Fictional Co/);
-  assert.match(accessWords({ requests: [{ name: "Fictional Co", status: "invited" }] }), /Fictional Co invited you\. Accept the invite in your email/);
-  assert.match(accessWords({ requests: [{ name: "Fictional Co", status: "pending" }] }), /^Asked\./);
-  assert.match(accessWords({ requests: [{ name: "Fictional Co", status: "declined" }] }), /didn't add you/);
+test("no access: each answer reads as one plain next step, in Platform Control's shapes", () => {
+  // POST /api/v1/access-requests: { email, status, businesses: [{ name, status: requested|already_member|invited }] }
+  assert.match(accessWords({ status: "requested", businesses: [{ name: "Fictional Co", status: "requested" }] }), /^Asked\. An Admin at Fictional Co sees your request/);
+  assert.match(accessWords({ status: "requested", businesses: [{ name: "Fictional Co", status: "invited" }] }), /Fictional Co invited you\. Accept the invite in your email/);
+  assert.match(accessWords({ status: "already_member", businesses: [{ name: "Fictional Co", status: "already_member" }] }), /already have access to Fictional Co/);
+  assert.match(accessWords({ status: "no_business", businesses: [] }), /isn't connected to a Black 4 business yet/);
+  // GET: { email, requests: [{ business, status: none|pending|invited|declined|member }] }
+  assert.match(accessWords({ requests: [{ business: "Fictional Co", status: "pending" }] }), /^Asked\. An Admin at Fictional Co/);
+  assert.match(accessWords({ requests: [{ business: "Fictional Co", status: "declined" }] }), /Fictional Co didn't add you/);
+  assert.match(accessWords({ requests: [{ business: "Fictional Co", status: "member" }] }), /already have access to Fictional Co/);
+  assert.equal(accessWords({ requests: [{ business: "Fictional Co", status: "none" }] }), null);
   assert.equal(accessWords({ requests: [] }), null);
   assert.equal(accessWords(null), null);
+  assert.equal(accessAsked({ requests: [{ business: "Fictional Co", status: "none" }] }), false);
+  assert.equal(accessAsked({ requests: [{ business: "Fictional Co", status: "declined" }] }), false);
+  assert.equal(accessAsked({ requests: [{ business: "Fictional Co", status: "pending" }] }), true);
+  assert.equal(accessAsked({ status: "requested", businesses: [{ name: "Fictional Co", status: "requested" }] }), true);
 });

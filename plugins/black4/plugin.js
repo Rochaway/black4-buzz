@@ -2041,7 +2041,7 @@ export function apply(ctx) {
     // Where an earlier ask stands, once per community.
     React.useEffect(() => { if (origin) void call(false); }, [origin]);
     const words = accessWords(answer);
-    const asked = Boolean(answer?.status === "requested" || (answer?.requests ?? []).some((entry) => entry.status === "pending"));
+    const asked = accessAsked(answer);
     return h(ui.Column, null,
       h(ui.SectionTitle, { title: "No Black 4 access yet" }),
       h(ui.Group, null,
@@ -2050,7 +2050,7 @@ export function apply(ctx) {
         words ? h(ui.Row, { title: "Your request", description: h("span", { role: "status" }, words) }) : null),
       error ? ui.ErrorLine(error) : null,
       h(ui.Actions, null,
-        origin && !asked ? h(ui.Button, { variant: "prominent", disabled: busy, onClick: () => void call(true) }, busy ? "Asking…" : "Ask for access") : null,
+        origin && !asked && answer?.status !== "no_business" ? h(ui.Button, { variant: "prominent", disabled: busy, onClick: () => void call(true) }, busy ? "Asking…" : "Ask for access") : null,
         h(ui.Button, { variant: "outline", onClick: reconnect }, "Try again"),
         h(ui.Button, { variant: "outline", onClick: () => void signOut() }, "Use a different account")));
   }
@@ -2145,21 +2145,31 @@ export async function accessRequest({ request, token, community, pubkey, ask = f
   return body ?? {};
 }
 
-const namesOf = (businesses) => (businesses ?? []).map((business) => business?.name).filter(Boolean).join(" and ") || "your company";
+const nameOf = (entry) => entry?.name ?? entry?.business;
+const namesOf = (entries) => (entries ?? []).map(nameOf).filter(Boolean).join(" and ") || "your company";
 
-/** One line on where this person stands, from an ask's answer or a read of their requests. */
+/** One line on where this person stands, from an ask's answer ({ status, businesses }) or a read of
+ * their requests ({ requests: [{ business, status: none|pending|invited|declined|member }] }). */
 export function accessWords(answer) {
   if (!answer) return null;
   if (answer.status === "no_business") return "This Buzz community isn't connected to a Black 4 business yet. Ask the person who invited you to Buzz.";
-  if (answer.status === "already_member") return `You already have access to ${namesOf(answer.businesses)}. Choose Try again.`;
-  const requests = answer.requests ?? (answer.status === "requested" ? (answer.businesses ?? []).map((business) => ({ ...business, status: business.status ?? "pending" })) : []);
-  if (!requests.length) return null;
-  const invited = requests.filter((entry) => entry.status === "invited");
-  if (invited.length) return `${namesOf(invited)} invited you. Accept the invite in your email, then choose Try again.`;
-  const pending = requests.filter((entry) => entry.status === "pending");
-  if (pending.length) return `Asked. An Admin at ${namesOf(pending)} sees your request in Black 4. This connects by itself once they invite you and you accept.`;
-  return `${namesOf(requests)} didn't add you. Ask an Admin there directly.`;
+  const entries = (answer.requests ?? answer.businesses ?? []).map((entry) => ({
+    ...entry,
+    // An ask answers "requested" for a new or refreshed request; a read says "pending".
+    status: entry.status === "requested" ? "pending" : entry.status === "already_member" ? "member" : entry.status,
+  }));
+  if (!entries.length) return answer.status === "already_member" ? "You already have access. Choose Try again." : null;
+  const of = (status) => entries.filter((entry) => entry.status === status);
+  if (of("member").length) return `You already have access to ${namesOf(of("member"))}. Choose Try again.`;
+  if (of("invited").length) return `${namesOf(of("invited"))} invited you. Accept the invite in your email, then choose Try again.`;
+  if (of("pending").length) return `Asked. An Admin at ${namesOf(of("pending"))} sees your request in Black 4. This connects by itself once they invite you and you accept.`;
+  if (of("declined").length) return `${namesOf(of("declined"))} didn't add you. Ask an Admin there directly.`;
+  return null;
 }
+
+/** Whether there is nothing left to ask: a request is waiting, an invite is open, or access exists. */
+export const accessAsked = (answer) => (answer?.requests ?? answer?.businesses ?? [])
+  .some((entry) => ["requested", "pending", "invited", "member", "already_member"].includes(entry?.status));
 
 // ---- member mentions ---------------------------------------------------------
 // Buzz 1.0 starts a turn for an @mention only when the owner (or the owner's
