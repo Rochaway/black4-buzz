@@ -6673,7 +6673,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
 
   const Configuration = ({ config, onChange, disabled, harnessControl, onReadyChange, fixedHost = null }) => {
     const baseDefaults = fixedHost
-      ? { ...hardwareDefaults(), machine: fixedHost.id, respondTo: fixedHost.businessId ? "business" : "owner-only", businessId: fixedHost.businessId ?? "", access: "platform" }
+      ? { ...hardwareDefaults(), machine: fixedHost.id, respondTo: fixedHost.businessId ? "business" : "owner-only", businessId: fixedHost.businessId ?? "", access: "full" }
       : hardwareDefaults();
     const value = { ...baseDefaults, ...(config ?? {}), ...(fixedHost ? { machine: fixedHost.id } : {}) };
     const machine = fixedHost ?? resolveMachine(value.machine);
@@ -6723,10 +6723,10 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         takesKey(status, value.harness) && h(Row, { title: "Pays with", trailing: h(Pill, { label: "Pays with", value: pays, options: PAYS, disabled,
           onChange: (next) => onChange({ ...value, pays: next, model: "", effort: "" }) }) }),
         h(ModelRows, { models, harness: value.harness, value: { ...value, pays }, disabled, onPick: (pick) => onChange({ ...value, ...pick }) }),
-        h(Row, { title: "Audience", description: cloudMode ? "Shared team agent or personal cloud agent (Black 4 tools only)." : value.access === "platform" ? "Customer-facing: only the Black 4 tools." : "Who it answers in the community.", trailing: h(Pill, { label: "Audience", value: audience,
+        h(Row, { title: "Audience", description: cloudMode ? "Shared team agent or personal cloud agent." : value.access === "platform" ? "Customer-facing: only the Black 4 tools." : "Who it answers in the community.", trailing: h(Pill, { label: "Audience", value: audience,
           options: audienceChoices, disabled, onChange: (next) => {
             const nextSettings = audienceSettings(next);
-            onChange({ ...value, ...nextSettings, ...(cloudMode ? { access: "platform" } : {}) });
+            onChange({ ...value, ...nextSettings, ...(cloudMode ? { access: "full" } : {}) });
           } }) }),
         ask && h(SignInRows, { machineId: machine.id, harness: value.harness, status, disabled, pays })),
       !ask && (SignInPrompt ? h(SignInPrompt, null) : ErrorLine(`Sign in to Black 4 in Settings → Black 4 to reach ${machine.label}.`)),
@@ -7115,7 +7115,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           machine: host.id,
           respondTo: host.businessId ? "business" : "owner-only",
           businessId: host.businessId ?? "",
-          access: "platform",
+          access: "full",
         },
       }),
       adopt: (carry, saved) => ({ ...saved, instructions: carry.instructions ?? saved.instructions }),

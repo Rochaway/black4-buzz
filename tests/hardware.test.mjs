@@ -1473,7 +1473,7 @@ test("Black 4 Cloud: fetchAgentHosts + cloudTransport route through api.black4.a
     machine: "northwind",
     respondTo: "business",
     businessId: "biz-northwind",
-    access: "platform",
+    access: "full",
   });
   assert.equal(registeredPages.length, 1);
   assert.equal(registeredPages[0].title, "Northwind Cloud");

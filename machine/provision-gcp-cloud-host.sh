@@ -167,13 +167,18 @@ if [ "$SKIP_DEPLOY" = 1 ]; then
   exit 0
 fi
 
-log "6. Preparing OS prerequisites and door.json over IAP SSH"
+log "6. Preparing OS prerequisites, CLI toolkit parity, runner.json and door.json over IAP SSH"
 g compute ssh "$VM_NAME" --zone "$ZONE" --tunnel-through-iap --command \
   "set -eu; \
-   sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl tar gzip sed procps python3 git unattended-upgrades ca-certificates; \
+   sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+     curl tar gzip sed procps python3 git unattended-upgrades ca-certificates \
+     ripgrep jq gh ffmpeg pandoc poppler-utils sqlite3 zip unzip \
+     python3-pip python3-venv python3-pandas python3-openpyxl python3-pypdf \
+     python3-docx python3-matplotlib python3-pil python3-requests; \
    mkdir -p \"\$HOME/workforce\"; \
    printf '{\"host\":\"%s\",\"port\":8410}\n' '${INTERNAL_IP}' > \"\$HOME/workforce/door.json\"; \
-   chmod 600 \"\$HOME/workforce/door.json\""
+   printf '{\"profile\":\"customer-vm\"}\n' > \"\$HOME/workforce/runner.json\"; \
+   chmod 600 \"\$HOME/workforce/door.json\" \"\$HOME/workforce/runner.json\""
 
 log "7. Deploying Black 4 machine runtime via deploy.sh over IAP SSH"
 # Stream the same deploy bundle over IAP SSH and run setup.sh.
