@@ -74,7 +74,7 @@ function server({ listed = ["whoami", "find_tools", "call_tool"], links = [], re
  * agents.register (to make it throw). `types` holds the registered agent types.
  * By default the person signed in earlier in this Buzz run (no automatic
  * link); `signedIn: false` starts signed out, to click Sign in. */
-async function harness(t, black4, { viewer = VIEWER, plugin = true, register, signedIn = true, authkit = fakeAuthKit(), agentctl, origin } = {}) {
+async function harness(t, black4, { viewer = VIEWER, plugin = true, register, signedIn = true, authkit = fakeAuthKit(), agentctl, agents: moreAgents = {}, origin } = {}) {
   const { apply, signInStore } = await freshPlugin();
   const mcp = fakeMcp(authkit, { answer: (message) => black4.answer(message) });
   mcp.renew = null; // the server below answers renew_signin
@@ -95,7 +95,7 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
   const h = (type, props, ...children) => { const kids = children.flat(); return { type, props: { ...(props ?? {}), children: kids }, children: kids }; };
   const ctx = {
     react: { createElement: h, useState: (v) => [typeof v === "function" ? v() : v, () => {}], useEffect: () => {}, useLayoutEffect: () => {}, useRef: (v) => ({ current: v }), useId: (() => { let n = 0; return () => `id-${++n}`; })(), Component: class { constructor(props) { this.props = props; } } },
-    agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.add(tool.name); toolMap.set(tool.name, tool); return () => { tools.delete(tool.name); toolMap.delete(tool.name); }; }, register: (type) => { addType(type); } },
+    agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.add(tool.name); toolMap.set(tool.name, tool); return () => { tools.delete(tool.name); toolMap.delete(tool.name); }; }, register: (type) => { addType(type); }, ...moreAgents },
     settingsCards: { register: (value) => { card = value; } },
     pages: { register() {} }, panels: { register() {} },
     conversation: { registerLink() {}, registerLinkPreview() {} },
@@ -605,4 +605,20 @@ test("Finish setup: after sign-in, a setup made in Black 4 offers Join with the 
   await ui.switchCommunity("wss://fictional.communities.buzz.xyz/");
   await until(() => /You're set up in Fictional Co/.test(ui.wholeText()), { what: "the finished setup" });
   assert.deepEqual(black4.finished, [{ setupId: "bzs_1", ownerKey: VIEWER }]);
+});
+
+test("Settings → Black 4: once signed in, Your first agent offers each local harness and Create makes the agent on a ready one", async (t) => {
+  const made = [];
+  const ready = (key, readiness) => ({ key, defaults: () => ({ config: { model: "m", instructions: "" } }), provider: { snapshot: () => ({ readiness, attentionLabel: readiness === "attention" ? "Install Claude integration" : undefined }) } });
+  const ui = await harness(t, server(), { agents: {
+    types: () => [ready("buzz.claude-code/claude-code", "attention"), ready("buzz.codex/codex", "ready")],
+    create: async (input) => { made.push(input); return { pubkey: "b".repeat(64) }; },
+  } });
+  await until(() => /Status Connected/.test(ui.wholeText()), { what: "the sign-in" });
+  const text = ui.wholeText();
+  assert.match(text, /Your first agent/);
+  assert.match(text, /Claude Install Claude integration Set up/);
+  assert.match(text, /Codex Ready on this computer\. Create/);
+  await ui.clickAnywhere("Create");
+  assert.deepEqual(made.map((input) => [input.type, input.name, input.config.model]), [["buzz.codex/codex", "Black 4 agent", "m"]]);
 });
