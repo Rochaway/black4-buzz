@@ -5,7 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   askMachine, hardwareProvider, hardwareDefaults, HEARTBEAT_MINUTES, HEARTBEAT_CHOICES, heartbeatChoices, beatFrom, heartbeatRemote, MACHINES, machineOf, statusReader, harnessOptions, signInState, readyToCreate, takesKey, defaultPays, PAYS,
-  createLogin, agentDirectory, summaryOf, signInOf, doorTransport, bodySha256, createSession, createMcp, readAnswer, memoryStore,
+  createLogin, agentDirectory, summaryOf, signInOf, doorTransport, cloudTransport, fetchAgentHosts, normalizeAgentHost, bodySha256, createSession, createMcp, readAnswer, memoryStore,
   modelsReader, modelChoices, applyPick, setModel, applyHardware, COMPACT_OPTIONS, buzzUi, CONVERSATION_ROWS, controlOptions, controlValue, BLACK4_MARK,
   audienceValue, audienceSettings, audienceOptions, businessesOf, unheardText,
 } from "../plugins/black4/plugin.js";
@@ -1394,4 +1394,87 @@ test("the owner sees the mentions an agent's gate dropped, and whether they are 
   assert.equal(unheardText({ count: 3, lastAt: 1795000000, waiting: 1 }, { time }), "3 dropped in the last day, last at 16:22. 1 heard after its restart.");
   assert.equal(unheardText({ count: 1, lastAt: 1795000000, waiting: 0 }, { time }), "1 dropped in the last day, last at 16:22.");
   assert.equal(unheardText({ count: 2, waiting: 2 }, { time }), "2 dropped in the last day. 2 heard after its restart.");
+});
+
+test("Black 4 Cloud: fetchAgentHosts + cloudTransport route through api.black4.ai and register an unmistakable '<Business> Cloud' type", async () => {
+  const calls = [];
+  const request = async (input) => {
+    calls.push(input);
+    if (input.method === "GET" && input.url === "https://api.black4.ai/v1/agent-hosts") {
+      return {
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          hosts: [{
+            hostId: "northwind",
+            label: "Northwind Cloud",
+            description: "Runs 24/7 in Northwind Cloud — shared with your team, nothing to install on your computer.",
+            kind: "cloud",
+            transport: "vpc_proxy",
+            businessId: "biz-northwind",
+            businessName: "Northwind Co",
+            communityHost: "northwind.communities.buzz.xyz",
+            canManage: true,
+          }],
+        }),
+      };
+    }
+    if (input.method === "POST" && input.url === "https://api.black4.ai/v1/agent-hosts/northwind/agentctl") {
+      return {
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ok: true, agents: [] }),
+      };
+    }
+    return { status: 404, headers: {}, body: "{}" };
+  };
+  const session = { accessToken: async () => "workos-bearer-token" };
+  const hosts = await fetchAgentHosts({ request, session });
+  assert.equal(hosts.length, 1);
+  assert.equal(hosts[0].id, "northwind");
+  assert.equal(hosts[0].label, "Northwind Cloud");
+  assert.equal(hosts[0].transport, "vpc_proxy");
+  assert.equal(normalizeAgentHost({ hostId: "x" }), null);
+
+  const ask = cloudTransport({ request, session, ownerKey: () => PUBKEY });
+  const reply = await askMachine(ask, hosts[0], { op: "list" }, { hosts });
+  assert.deepEqual(reply, { ok: true, agents: [] });
+  assert.equal(calls[1].headers.authorization, "Bearer workos-bearer-token");
+  assert.equal(calls[1].headers["x-black4-owner-key"], PUBKEY);
+
+  // Registering for a customer with one cloud host exposes "Northwind Cloud" directly under Installed in the Community.
+  const registeredTypes = [];
+  const registeredPages = [];
+  const fakeReact = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    Component: class {},
+    Fragment: Symbol("Fragment"),
+    useState: (v) => [typeof v === "function" ? v() : v, () => {}],
+    useEffect: () => {},
+    useLayoutEffect: () => {},
+    useRef: (v) => ({ current: v }),
+    useId: () => "id",
+  };
+  applyHardware(
+    {
+      react: fakeReact,
+      host: { request },
+      agents: { register: (entry) => registeredTypes.push(entry) },
+      pages: { register: (entry) => registeredPages.push(entry) },
+    },
+    { proxy: ask, hosts, account: { kind: "customer", email: "admin@northwind.example" } },
+  );
+  assert.equal(registeredTypes.length, 1);
+  assert.equal(registeredTypes[0].id, "cloud-northwind");
+  assert.equal(registeredTypes[0].title, "Northwind Cloud");
+  assert.match(registeredTypes[0].description, /Northwind Cloud/);
+  assert.deepEqual(registeredTypes[0].defaults().config, {
+    ...hardwareDefaults(),
+    machine: "northwind",
+    respondTo: "business",
+    businessId: "biz-northwind",
+    access: "platform",
+  });
+  assert.equal(registeredPages.length, 1);
+  assert.equal(registeredPages[0].title, "Northwind Cloud");
 });
