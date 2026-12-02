@@ -1286,6 +1286,46 @@ export function apply(ctx) {
     if (!data?.link || String(data.link.ownerKey).toLowerCase() !== key) throw new Error("Black 4 did not confirm the link.");
     return { status: "linked", key, link: data.link };
   };
+  // ---- finish setup (see joinLinkOf) ----------------------------------------
+  let setupPrompted = null; // the setup id Settings was opened for, once per Buzz run
+  const relayOrigin = () => { try { return ctx.relay?.snapshot?.()?.origin ?? ""; } catch { return ""; } };
+  const checkBuzzSetup = async () => {
+    if (state.status !== "connected" || !listedNames.has("get_buzz_setup")) return update({ buzzSetup: null });
+    let setup = null;
+    try { setup = (await callBlack4("get_buzz_setup", {}))?.setup ?? null; } catch { return; }
+    if (state.status !== "connected") return;
+    update({ buzzSetup: setup ? { ...setup, status: state.buzzSetup?.id === setup.id ? state.buzzSetup.status ?? "pending" : "pending" } : null });
+    if (!setup) return;
+    if (inCommunity(relayOrigin(), setup.communityId)) return void finishBuzzSetup();
+    // Bring the one next step forward once: Settings → Black 4 shows Finish setup.
+    if (setupPrompted !== setup.id) {
+      setupPrompted = setup.id;
+      try { void navigation()?.open?.({ version: 1, kind: "settings", section: settingsSection }); } catch {}
+    }
+  };
+  let finishing = null;
+  const finishBuzzSetup = () => finishing ??= (async () => {
+    const setup = state.buzzSetup;
+    const key = viewerKey();
+    try {
+      if (!setup || state.status !== "connected" || !key || !inCommunity(relayOrigin(), setup.communityId)) return;
+      update({ buzzSetup: { ...setup, status: "finishing", error: "" } });
+      const finish = () => callBlack4("finish_buzz_setup", { setupId: setup.id, ownerKey: key });
+      try { await finish(); }
+      catch (error) {
+        // This Buzz's key is linked at sign-in; if that hasn't landed yet, link it, then finish once more.
+        if (!/owner_key_not_linked/.test(String(error?.serverCode ?? error?.message ?? ""))) throw error;
+        await checkLink({ link: true });
+        await finish();
+      }
+      update({ buzzSetup: { ...setup, status: "finished", error: "" } });
+    } catch (error) {
+      if (state.buzzSetup?.id === setup?.id) update({ buzzSetup: { ...setup, status: "pending", error: error?.message ?? String(error) } });
+    } finally { finishing = null; }
+  })();
+  // Joining switches Buzz to the community: finish then.
+  try { ctx.relay?.subscribe?.(() => { if (state.buzzSetup?.status === "pending" && inCommunity(relayOrigin(), state.buzzSetup.communityId)) void finishBuzzSetup(); }); } catch {}
+
   /** Checks this Buzz's key. `{ link: true }` (right after Sign in) also
    * links it when it is not linked yet. */
   const checkLink = (options) => {
@@ -1417,6 +1457,7 @@ export function apply(ctx) {
       const link = linkOnConnect;
       linkOnConnect = false;
       void checkLink({ link });
+      void checkBuzzSetup();
     } catch (error) {
       if (attempt !== generation || stopped) return;
       // Signed out only when the sign-in server refused the grant (the session
@@ -2022,6 +2063,28 @@ export function apply(ctx) {
 
   // The Settings card, as Buzz's own (GitHub, Claude): a title and subtitle,
   // then sections of cards.
+  function FinishSetup({ setup }) {
+    const name = setup.communityName ?? setup.businessName ?? "your team";
+    const joinLink = joinLinkOf(setup.inviteUrl);
+    const here = inCommunity(relayOrigin(), setup.communityId);
+    if (setup.status === "finished") {
+      return h(ui.Column, null, h(ui.SectionTitle, { title: `You're set up in ${name}` }),
+        h(ui.Group, null, h(ui.Row, { title: "Done", description: h("span", { role: "status" }, `This Buzz is in ${name} and linked to your Black 4 account. Your agents here work with Black 4 as you.`) })));
+    }
+    return h(ui.Column, null,
+      h(ui.SectionTitle, { title: `Finish setup for ${name}` }),
+      h(ui.Group, null,
+        h(ui.Row, { title: here ? `You're in ${name}` : `Join ${name}`,
+          description: here ? "One step left: finish, and this Buzz is linked to your Black 4 account for it."
+            : joinLink ? "Buzz asks you to confirm joining. Once you're in, setup finishes by itself."
+            : "The invite expired. Ask an Admin to refresh it in Black 4 → Settings → Buzz." })),
+      setup.error ? ui.ErrorLine(setup.error) : null,
+      h(ui.Actions, null,
+        here
+          ? h(ui.Button, { variant: "prominent", disabled: setup.status === "finishing", onClick: () => void finishBuzzSetup() }, setup.status === "finishing" ? "Finishing…" : "Finish setup")
+          : joinLink ? h(ui.Button, { variant: "prominent", onClick: () => openInBrowser(joinLink) }, `Join ${name}`) : null));
+  }
+
   function NoAccess() {
     const [answer, setAnswer] = React.useState(null);
     const [busy, setBusy] = React.useState(false);
@@ -2065,6 +2128,7 @@ export function apply(ctx) {
       h(ui.Header, { id: "b4-settings-title", title: "Black 4", subtitle: "Gives every agent in Buzz the Black 4 tools, as you." }),
       h(ui.Stack, { gap: "section" },
         current.updateNeeded ? h(UpdateRow, null) : null,
+        connected && current.buzzSetup ? h(FinishSetup, { setup: current.buzzSetup }) : null,
         current.status === "no-access" ? h(NoAccess)
         : out
           // Signed out, the card is the one thing to do; Buzz opens it here.
@@ -2173,6 +2237,36 @@ export function accessWords(answer) {
 /** Whether there is nothing left to ask: a request is waiting, an invite is open, or access exists. */
 export const accessAsked = (answer) => (answer?.requests ?? answer?.businesses ?? [])
   .some((entry) => ["requested", "pending", "invited", "member", "already_member"].includes(entry?.status));
+
+// ---- finish setup ------------------------------------------------------------
+// One download for everyone (Sol Studio's bundled Buzz); the personal part is
+// in Black 4. Joining a business's Buzz community from Black 4's Home records a
+// one-hour setup for that person (get_buzz_setup, app-only). Once this plugin is
+// signed in, Settings → Black 4 shows Finish setup for <community>: Join opens
+// Buzz's own join dialog with the invite inside, so nobody copies a link, and
+// the setup finishes (finish_buzz_setup) once this Buzz identity, linked to the
+// person, is in that community (Joey and Sol Studio, 2026-12-01).
+
+/** Buzz's join deep link for a saved invite: https://<host>/invite/<code> or a buzz://join link. */
+export function joinLinkOf(inviteUrl) {
+  if (typeof inviteUrl !== "string" || !inviteUrl) return null;
+  if (/^buzz:\/\/join\/?\?/.test(inviteUrl)) return inviteUrl;
+  try {
+    const url = new URL(inviteUrl);
+    const code = /^\/invite\/([^/]+)\/?$/.exec(url.pathname)?.[1];
+    if (url.protocol !== "https:" || !code || url.search || url.hash || url.username) return null;
+    return `buzz://join?${new URLSearchParams({ relay: `wss://${url.host}/`, code: decodeURIComponent(code) })}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the selected Buzz community (relay origin) is the setup's community ("relay:wss://host/"). */
+export function inCommunity(origin, communityId) {
+  const host = (value) => { try { return new URL(String(value ?? "").replace(/^relay:/, "")).host.toLowerCase(); } catch { return ""; } };
+  const here = host(origin);
+  return Boolean(here) && here === host(communityId);
+}
 
 // ---- member mentions ---------------------------------------------------------
 // Buzz 1.0 starts a turn for an @mention only when the owner (or the owner's
