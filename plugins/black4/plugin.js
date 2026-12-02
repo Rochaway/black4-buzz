@@ -1403,20 +1403,17 @@ export function apply(ctx) {
           onApproval: () => { needApproval("hardware"); },
         })
       : undefined,
+    onChange: () => update({ hardware: hardware.offered ? "offered" : "hidden" }),
   });
   let hostSyncGen = 0;
   const syncHardware = () => {
     if (state.status !== "connected" || !state.account) return;
     const account = state.account;
     const mine = ++hostSyncGen;
-    // Offer staff default hardware immediately so staff never wait on the
-    // dynamic host discovery call, then refresh with any registered cloud hosts.
-    if (account.kind === "staff" && !hardware.offered) {
-      hardware.offer(MACHINES, account);
-      update({ hardware: hardware.offered ? "offered" : "hidden" });
-    }
-    // Bound: Buzz's host.request is a method that reads its own service (`this`).
-    void fetchAgentHosts({ request: typeof ctx.host?.request === "function" ? (input) => ctx.host.request(input) : undefined, session }).then((discovered) => {
+    // Fetch authorized cloud & hardware hosts via bound `hostRequest` before
+    // registering the hardware child scope, so staff and customer hosts mount
+    // in one clean pass without racing dispose/re-register.
+    void fetchAgentHosts({ request: typeof ctx.host?.request === "function" ? hostRequest : undefined, session }).then((discovered) => {
       if (stopped || mine !== hostSyncGen || state.status !== "connected") return;
       let resolved;
       if (account.kind === "staff") {
@@ -2597,6 +2594,11 @@ export function normalizeAgentHost(row) {
   };
 }
 
+const MACHINE_TIMEOUT_MS = 45 * 1000;
+const STATUS_TIMEOUT_MS = 12 * 1000;
+const STATUS_TTL_MS = 20 * 1000;
+const UNREACHABLE_TTL_MS = 4 * 1000;
+
 /** Fetches authorized cloud & hardware hosts from Platform Control (`GET /v1/agent-hosts`).
  * Returns an array of normalized hosts, or `null` when the server does not
  * implement the endpoint yet or cannot be reached. */
@@ -2623,11 +2625,6 @@ export async function fetchAgentHosts({ request, session, apiOrigin = API_ORIGIN
   };
   return ask(false);
 }
-
-const MACHINE_TIMEOUT_MS = 45 * 1000;
-const STATUS_TIMEOUT_MS = 12 * 1000;
-const STATUS_TTL_MS = 20 * 1000;
-const UNREACHABLE_TTL_MS = 4 * 1000;
 // The first `models` after a new Claude sign-in lists its models and proves the
 // default answers, which takes the machine some seconds; then it is cached.
 const MODELS_TIMEOUT_MS = 30 * 1000;
@@ -7280,47 +7277,69 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
  * to remove a registered agent type, but a registration lasts as long as the
  * scope that made it, so the types live in their own child scope (`ctx.plugin`),
  * disposed to withdraw or re-register when the authorized host list changes. */
-export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, register = applyHardware }) {
+export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, register = applyHardware, onChange } = {}) {
   let scope = null;
   let failed = false;
   let signature = null;
-  const fail = (error) => { failed = true; report(error); };
+  let offerGen = 0;
+  let disposing = null;
+  const fail = (error) => { failed = true; report(error); onChange?.(); };
   const keyOf = (hosts, account) => `${account?.kind ?? "staff"}|${(hosts ?? MACHINES).map((h) => `${h.id}:${h.label}:${h.canManage !== false}`).join(",")}`;
+  const mount = (hosts, account, nextSig) => {
+    signature = nextSig;
+    try {
+      if (typeof ctx.plugin !== "function") {
+        // An older host: the type stays until the plugin stops.
+        scope = { dispose() {} };
+        register(ctx, { report, access, sign, proxy, businesses, hosts, account });
+        onChange?.();
+        return;
+      }
+      scope = ctx.plugin({
+        name: "black4-hardware",
+        inject: ["react", "host", "agents", "pages"],
+        apply: (child) => {
+          try { register(child, { report, access, sign, proxy, businesses, hosts, account }); } catch (error) { fail(error); }
+        },
+      });
+      onChange?.();
+    } catch (error) {
+      fail(error);
+    }
+  };
+  const disposeCurrent = () => {
+    if (!scope) return disposing;
+    const prev = scope;
+    scope = null;
+    signature = null;
+    const pending = Promise.resolve()
+      .then(() => prev?.dispose?.())
+      .catch(() => {})
+      .finally(() => { if (disposing === pending) disposing = null; });
+    disposing = pending;
+    return pending;
+  };
   return {
     get offered() { return !!scope && !failed; },
     offer(hosts = MACHINES, account = null) {
       if (failed) return;
       const nextSig = keyOf(hosts, account);
       if (scope && signature === nextSig) return;
-      if (scope) {
-        const prev = scope;
-        scope = null;
-        try { Promise.resolve(prev?.dispose?.()).catch(() => {}); } catch {}
+      const mine = ++offerGen;
+      const wait = disposeCurrent();
+      if (!wait) {
+        mount(hosts, account, nextSig);
+        return;
       }
-      signature = nextSig;
-      try {
-        if (typeof ctx.plugin !== "function") {
-          // An older host: the type stays until the plugin stops.
-          scope = { dispose() {} };
-          register(ctx, { report, access, sign, proxy, businesses, hosts, account });
-          return;
-        }
-        scope = ctx.plugin({
-          name: "black4-hardware",
-          inject: ["react", "host", "agents", "pages"],
-          apply: (child) => {
-            try { register(child, { report, access, sign, proxy, businesses, hosts, account }); } catch (error) { fail(error); }
-          },
-        });
-      } catch (error) {
-        fail(error);
-      }
+      void wait.then(() => {
+        if (failed || mine !== offerGen) return;
+        mount(hosts, account, nextSig);
+      });
     },
     withdraw() {
-      const current = scope;
-      scope = null;
-      signature = null;
-      try { Promise.resolve(current?.dispose?.()).catch(() => {}); } catch {}
+      offerGen += 1;
+      disposeCurrent();
+      onChange?.();
     },
   };
 }
