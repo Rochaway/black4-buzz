@@ -43,6 +43,9 @@ test("no access: each answer reads as one plain next step, in Platform Control's
   assert.match(accessWords({ requests: [{ business: "Fictional Co", status: "declined" }] }), /Fictional Co didn't add you/);
   assert.match(accessWords({ requests: [{ business: "Fictional Co", status: "member" }] }), /already have access to Fictional Co/);
   assert.equal(accessWords({ requests: [{ business: "Fictional Co", status: "none" }] }), null);
+  // Names come only with a request of the caller's own; else the community's name stands in.
+  assert.match(accessWords({ status: "requested", communityName: "Fictional", businesses: [{ status: "requested" }] }), /^Asked\. An Admin at the company behind Fictional sees your request/);
+  assert.match(accessWords({ status: "requested", businesses: [{ status: "requested" }] }), /^Asked\. An Admin at your company/);
   assert.equal(accessWords({ requests: [] }), null);
   assert.equal(accessWords(null), null);
   assert.equal(accessAsked({ requests: [{ business: "Fictional Co", status: "none" }] }), false);

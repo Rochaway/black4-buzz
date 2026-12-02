@@ -2146,12 +2146,15 @@ export async function accessRequest({ request, token, community, pubkey, ask = f
 }
 
 const nameOf = (entry) => entry?.name ?? entry?.business;
-const namesOf = (entries) => (entries ?? []).map(nameOf).filter(Boolean).join(" and ") || "your company";
+// Platform Control names a business only to someone with a request there; otherwise the community's own name stands in.
+let fallbackName = "your company";
+const namesOf = (entries) => [...new Set((entries ?? []).map(nameOf).filter(Boolean))].join(" and ") || fallbackName;
 
 /** One line on where this person stands, from an ask's answer ({ status, businesses }) or a read of
  * their requests ({ requests: [{ business, status: none|pending|invited|declined|member }] }). */
 export function accessWords(answer) {
   if (!answer) return null;
+  fallbackName = answer.communityName ? `the company behind ${answer.communityName}` : "your company";
   if (answer.status === "no_business") return "This Buzz community isn't connected to a Black 4 business yet. Ask the person who invited you to Buzz.";
   const entries = (answer.requests ?? answer.businesses ?? []).map((entry) => ({
     ...entry,
