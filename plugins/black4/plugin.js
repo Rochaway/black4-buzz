@@ -2262,7 +2262,25 @@ export function apply(ctx) {
     },
     text: "When a person asks to add something to the Black 4 roadmap, requests a Black 4 feature, or runs into a concrete Black 4 product problem, offer a reviewed draft in a separate reply starting with the plain line Black 4 feedback draft, then a short title on the next line, a blank line, and a concise description (for bugs, expected and observed behavior; for feature requests, the goal and context). Omit credentials, private conversation links and unrelated business information. Tell the person they can choose Send to Black 4 from the draft message’s menu to edit and send it. Never send feedback on their behalf.",
   });
-  if (ctx.relay) relayMemberMentions(ctx);
+  // Who the owner's agents may answer when someone else @mentions them: the
+  // linked Buzz keys Black 4 lists for the owner (get_buzz_audience), read at
+  // most every 5 minutes. Not connected, the agent has no Black 4 tools, so
+  // there is nothing of the owner's to keep out.
+  let audience = { keys: null, at: 0, loading: null };
+  const admits = async (pubkey) => {
+    if (state.status !== "connected") return true;
+    if (!audience.keys || Date.now() - audience.at > 5 * 60_000) {
+      audience.loading ??= callBlack4("get_buzz_audience", {}).then((data) => {
+        audience = { keys: new Set((data?.keys ?? []).map((entry) => String(entry.pubkey).toLowerCase())), at: Date.now(), loading: null };
+      }, (error) => {
+        audience.loading = null;
+        console.warn(`[black4] could not read who your agents may answer: ${error?.message ?? error}`);
+      });
+      await audience.loading;
+    }
+    return Boolean(audience.keys?.has(String(pubkey).toLowerCase()));
+  };
+  if (ctx.relay) relayMemberMentions(ctx, admits);
 }
 
 // ---- no Black 4 access yet -------------------------------------------------
@@ -2442,7 +2460,7 @@ export function memberMentionWakes(event, agents, owner, name = (pubkey) => pubk
     }));
 }
 
-export function relayMemberMentions(ctx) {
+export function relayMemberMentions(ctx, admits = async () => true) {
   const seen = new Set();
   let view;
   let stopView = () => {};
@@ -2494,13 +2512,21 @@ export function relayMemberMentions(ctx) {
         if (event.delivery === "sending" || event.delivery === "failed") continue;
         seen.add(event.id);
         void session.profiles?.ensure?.([event.pubkey]).catch?.(() => {});
-        for (const wake of memberMentionWakes(event, agents, owner, name)) {
-          try {
-            ctx.agents.wake(wake.key, { channel: wake.channel, root: wake.root, text: wake.text });
-          } catch (error) {
-            console.warn(`[black4] could not wake ${wake.key.slice(0, 8)} for a member mention: ${error?.message ?? error}`);
+        const wakes = memberMentionWakes(event, agents, owner, name);
+        if (!wakes.length) continue;
+        // The owner's agent works with Black 4 as the owner: it answers only people
+        // Black 4 says it may (their linked key is in the owner's audience), never
+        // anyone who merely joined the community (Joey, 2026-12-01).
+        void admits(event.pubkey).then((ok) => {
+          if (!ok) return;
+          for (const wake of wakes) {
+            try {
+              ctx.agents.wake(wake.key, { channel: wake.channel, root: wake.root, text: wake.text });
+            } catch (error) {
+              console.warn(`[black4] could not wake ${wake.key.slice(0, 8)} for a member mention: ${error?.message ?? error}`);
+            }
           }
-        }
+        }, () => {});
       }
     };
     stopView = view.subscribe(deliver);
