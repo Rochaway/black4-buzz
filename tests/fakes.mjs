@@ -108,6 +108,11 @@ export function fakeMcp(authkit, { answer = () => ({ result: {} }), sse = false,
   self.access = { answer: { email: "person@example.test", status: "requested", communityName: "Fictional", businesses: [{ status: "requested" }] }, calls: [] };
   self.handle = async (input) => {
     const url = new URL(input.url);
+    if (url.pathname === "/v1/agent-hosts" && input.method === "GET") {
+      const token = /^Bearer (.+)$/.exec(input.headers?.authorization ?? "")?.[1];
+      if (!authkit.valid(token)) return json(401, { error: "invalid_token" });
+      return json(200, { hosts: self.agentHosts ?? [] });
+    }
     if (url.pathname === "/api/v1/access-requests") {
       const token = /^Bearer (.+)$/.exec(input.headers?.authorization ?? "")?.[1];
       if (!authkit.valid(token)) return json(401, { error: "invalid_token" });

@@ -105,7 +105,8 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
       subscribe: (listener) => { relayListeners.add(listener); return () => relayListeners.delete(listener); },
     },
     effect: (fn) => { const off = fn(); if (off) cleanups.push(off); },
-    host: { request: net.request },
+    // Buzz's host service: request is a method that reads its own fields, so a caller must not detach it.
+    host: { net, request(input) { return this.net.request(input); } },
   };
   if (plugin) {
     // A child scope, as cordis gives one: its registrations end with it.
@@ -621,4 +622,12 @@ test("Settings → Black 4: once signed in, Your first agent offers each local h
   assert.match(text, /Codex Ready on this computer\. Create/);
   await ui.clickAnywhere("Create");
   assert.deepEqual(made.map((input) => [input.type, input.name, input.config.model]), [["buzz.codex/codex", "Black 4 agent", "m"]]);
+});
+
+test("a cloud host Platform Control lists shows up as its own agent type (host.request is called as a method)", async (t) => {
+  const ui = await harness(t, server());
+  ui.mcp.agentHosts = [{ hostId: "northwind", label: "Northwind Cloud", kind: "cloud", transport: "vpc_proxy", businessId: "business-northwind", canManage: true }];
+  await until(() => /Status Connected/.test(ui.wholeText()), { what: "the sign-in" });
+  await until(() => [...ui.types].some((type) => type.id === "cloud-northwind"), { what: "the Northwind Cloud type" });
+  assert.equal([...ui.types].find((type) => type.id === "cloud-northwind").title, "Northwind Cloud");
 });
