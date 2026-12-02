@@ -97,6 +97,25 @@ jobs:
           foreach ($expected in @($env:BUZZ_BUILD_MANAGED_PLUGINS_URL, $env:BUZZ_BUILD_MANAGED_PLUGINS_SIGNER)) {
             if (!$binary.Contains($expected)) { throw "The application does not embed the managed plugin policy configuration" }
           }
+      - name: Verify Windows first launch installs Black 4 automatically
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          BUZZODZ_HOME: ${{ runner.temp }}/managed-buzz-first-launch
+        run: |
+          $app = Start-Process "$env:RUNNER_TEMP\managed-buzz-install\Buzz.exe" -PassThru
+          try {
+            $deadline = (Get-Date).AddMinutes(2)
+            do {
+              if ($app.HasExited) { throw "Buzz exited before installing Black 4: $($app.ExitCode)" }
+              $plugins = & .\target\debug\buzzodz.exe plugin list
+              if ($LASTEXITCODE -eq 0 -and ($plugins -match '^ai\.black4\s+enabled\s+external\b')) { return }
+              Start-Sleep -Seconds 2
+            } while ((Get-Date) -lt $deadline)
+            throw "Buzz did not install and enable Black 4 on first launch: $plugins"
+          } finally {
+            if (!$app.HasExited) { Stop-Process -Id $app.Id }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: managed-buzz-${{ inputs.channel }}-${{ matrix.runner }}-unsigned
