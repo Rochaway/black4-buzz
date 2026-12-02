@@ -11,7 +11,7 @@ repository keeps.
 ## Editing & building plugins
 
 - **Never hand-edit generated subscription bundles.** For `claude-subscription`,
-  `gemini-subscription`, and `grok-subscription`, edit `subscriptions/src/*` and
+  `codex-subscription`, `gemini-subscription`, and `grok-subscription`, edit `subscriptions/src/*` and
   run `npm run build --prefix subscriptions` so `plugins/<provider>-subscription/`
   stays in sync.
 - **Rebuild Black 4 plugin parts when changing `src/` or `kit/`.** Run
