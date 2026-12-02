@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { LOCAL_HARNESSES, SUBSCRIPTION_HARNESSES, harnessChoices, installableHarnesses, createFirstAgent, FIRST_AGENT_NAME, FIRST_AGENT_INSTRUCTIONS } from "../plugins/black4/plugin.js";
+import { LOCAL_HARNESSES, SUBSCRIPTION_HARNESSES, harnessChoices, installableHarnesses, harnessInstallRoute, needsGit, createFirstAgent, FIRST_AGENT_NAME, FIRST_AGENT_INSTRUCTIONS } from "../plugins/black4/plugin.js";
 
 const type = (key, readiness, extra = {}) => ({ key, defaults: () => ({ config: { model: "m", instructions: "", workspace: "~/.buzz" } }),
   ...(readiness ? { provider: { snapshot: () => ({ readiness, attentionLabel: readiness === "attention" ? "Install Claude integration" : undefined }) } } : {}), ...extra });
@@ -47,4 +47,25 @@ test("first agent: offers one-click Claude and Codex subscription plugins when B
   // Missing or throwing installer still offers both as unavailable (falls back to Open Plugins).
   const fallback = installableHarnesses([], { getInstallationStatus() { throw new Error("boom"); } });
   assert.deepEqual(fallback.map((e) => [e.pluginId, e.installStatus]), SUBSCRIPTION_HARNESSES.map((e) => [e.pluginId, "unavailable"]));
+});
+
+test("first agent: Install never runs Git when Black 4 itself came without Git (managed Buzz)", () => {
+  const request = { requestInstall: async () => "installed" };
+  // Black 4 installed as a checked download: Install opens Settings → Plugins, where the release recommends both.
+  assert.equal(harnessInstallRoute({ ...request, getInstallationSource: (id) => (id === "ai.black4" ? "url" : "absent") }), "plugins");
+  // Black 4 installed from GitHub with Git: Git is here, so the one-click repository install stays.
+  assert.equal(harnessInstallRoute({ ...request, getInstallationSource: () => "git" }), "git");
+  // An older Buzz that can't say how Black 4 was installed keeps the one-click install.
+  assert.equal(harnessInstallRoute(request), "git");
+  assert.equal(harnessInstallRoute({ ...request, getInstallationSource() { throw new Error("boom"); } }), "git");
+  // No installer API at all: Settings → Plugins.
+  assert.equal(harnessInstallRoute(undefined), "plugins");
+  // It asks about Black 4's own id when Buzz gives one.
+  assert.equal(harnessInstallRoute({ ...request, getInstallationSource: (id) => (id === "x.b4" ? "url" : "git") }, "x.b4"), "plugins");
+});
+
+test("first agent: a Git failure says what to do instead of a raw error", () => {
+  assert.equal(needsGit(new Error("Could not start Git: program not found. Install Git to load repositories.")), true);
+  assert.equal(needsGit(new Error("The plugin's manifest id is wrong")), false);
+  assert.equal(needsGit("digit"), false);
 });
