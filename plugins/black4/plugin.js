@@ -147,6 +147,7 @@ export const AUTHKIT = Object.freeze({
 // The same Black 4 MCP every agent uses, listing every tool: Buzz gets no
 // connection of its own (Joey, 2026-11-16).
 export const MCP_URL = "https://api.black4.ai/mcp";
+export const API_ORIGIN = new URL(MCP_URL).origin;
 const MCP_PROTOCOL = "2025-06-18";
 const REFRESH_EARLY_MS = 2 * 60 * 1000; // refresh this long before an access token ends
 const DEVICE_INTERVAL_S = 5; // RFC 8628's default poll interval
@@ -1307,6 +1308,22 @@ export function apply(ctx) {
   // withdrawn when a connected account is not. A dropped connection changes
   // nothing, so a reconnect never hides a staff member's agents. Its failure
   // is one sentence in the Settings card; nothing else depends on it.
+  const signHardware = async (input) => {
+    const ownerKey = viewerKey();
+    let answer;
+    try {
+      answer = await callBlack4(PASS_TOOL, { ...input, ...(ownerKey ? { ownerKey } : {}) }, { unavailable: "This Black 4 server can't sign hardware requests yet." });
+    } catch (error) {
+      // Approve is offered in place (callBlack4); hardware views read again once given.
+      if (error?.code === "approval") throw Object.assign(new Error(APPROVAL_TEXT), { code: "approval" });
+      if (error?.serverCode === "owner_key_not_linked" || /owner_key_not_linked/.test(String(error?.message))) {
+        void checkLink();
+        throw Object.assign(new Error("Your agents are not linked to you on this Buzz identity, or the key is linked to someone else. Choose Link my agents, then try again."), { code: "unlinked" });
+      }
+      throw error;
+    }
+    return answer?.data ?? answer;
+  };
   const hardware = hardwareSlot(ctx, {
     report: (error) => {
       console.warn("[black4] Black 4 hardware failed:", error);
@@ -1321,34 +1338,43 @@ export function apply(ctx) {
     },
     // The businesses an agent can answer (its Audience), as the signed-in person sees them.
     businesses: () => callBlack4("list_businesses", {}),
-    // One 60-second pass per door request, minted as the signed-in person.
-    // ownerKey: this Buzz identity's key, which becomes the pass's owner, so an
-    // activate matches the attestation this Buzz signs.
-    // A key that is not one of the person's live links (never linked,
-    // removed, or someone else's) is refused as owner_key_not_linked: say so
-    // and bring back the link step, in the form and in Settings.
-    sign: async (input) => {
-      const ownerKey = viewerKey();
-      let answer;
-      try {
-        answer = await callBlack4(PASS_TOOL, { ...input, ...(ownerKey ? { ownerKey } : {}) }, { unavailable: "This Black 4 server can't sign hardware requests yet." });
-      } catch (error) {
-        // Approve is offered in place (callBlack4); hardware views read again once given.
-        if (error?.code === "approval") throw Object.assign(new Error(APPROVAL_TEXT), { code: "approval" });
-        if (error?.serverCode === "owner_key_not_linked" || /owner_key_not_linked/.test(String(error?.message))) {
-          void checkLink();
-          throw Object.assign(new Error("Your agents are not linked to you on this Buzz identity, or the key is linked to someone else. Choose Link my agents, then try again."), { code: "unlinked" });
-        }
-        throw error;
-      }
-      return answer?.data ?? answer;
-    },
+    sign: signHardware,
+    proxy: typeof ctx.host?.request === "function"
+      ? cloudTransport({
+          request: (input) => ctx.host.request(input),
+          session,
+          ownerKey: () => viewerKey(),
+          sign: signHardware,
+          onUnlinked: () => { void checkLink(); },
+          onApproval: () => { needApproval("hardware"); },
+        })
+      : undefined,
   });
+  let hostSyncGen = 0;
   const syncHardware = () => {
     if (state.status !== "connected" || !state.account) return;
-    if (state.account.kind === "staff") hardware.offer();
-    else hardware.withdraw();
-    update({ hardware: hardware.offered ? "offered" : "hidden" });
+    const account = state.account;
+    const mine = ++hostSyncGen;
+    // Offer staff default hardware immediately so staff never wait on the
+    // dynamic host discovery call, then refresh with any registered cloud hosts.
+    if (account.kind === "staff" && !hardware.offered) {
+      hardware.offer(MACHINES, account);
+      update({ hardware: hardware.offered ? "offered" : "hidden" });
+    }
+    void fetchAgentHosts({ request: ctx.host?.request, session }).then((discovered) => {
+      if (stopped || mine !== hostSyncGen || state.status !== "connected") return;
+      let resolved;
+      if (account.kind === "staff") {
+        const list = Array.isArray(discovered) ? discovered : [];
+        const ids = new Set(list.map((entry) => entry.id));
+        resolved = [...list, ...MACHINES.filter((entry) => !ids.has(entry.id))];
+      } else {
+        resolved = Array.isArray(discovered) ? discovered.filter((entry) => entry.kind === "cloud") : [];
+      }
+      if (resolved.length) hardware.offer(resolved, account);
+      else hardware.withdraw();
+      update({ hardware: hardware.offered ? "offered" : "hidden" });
+    });
   };
 
   // ---- lifecycle ----------------------------------------------------------
@@ -2214,9 +2240,56 @@ export const BLACK4_MARK = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3
 export const BLACK4_BLUE = "#2F6FD0";
 
 export const MACHINES = [
-  { id: "commerce", label: "Commerce Mac", door: "https://black4-commerce-01.tail50b7f0.ts.net" },
+  { id: "commerce", label: "Commerce Mac", door: "https://black4-commerce-01.tail50b7f0.ts.net", kind: "hardware", transport: "direct_door", canManage: true },
 ];
 const DEFAULT_MACHINE = "commerce";
+
+/** Normalizes one host row from GET /v1/agent-hosts into the plugin's machine shape. */
+export function normalizeAgentHost(row) {
+  if (!row || typeof row !== "object") return null;
+  const id = typeof row.hostId === "string" ? row.hostId.trim() : typeof row.id === "string" ? row.id.trim() : "";
+  const label = typeof row.label === "string" ? row.label.trim() : "";
+  if (!id || !label) return null;
+  return {
+    id,
+    label,
+    description: typeof row.description === "string" ? row.description.trim() : "",
+    kind: row.kind === "hardware" ? "hardware" : "cloud",
+    transport: row.transport === "direct_door" ? "direct_door" : "vpc_proxy",
+    door: typeof row.doorUrl === "string" ? row.doorUrl.trim() : typeof row.door === "string" ? row.door.trim() : "",
+    businessId: typeof row.businessId === "string" && row.businessId.trim() ? row.businessId.trim() : null,
+    businessName: typeof row.businessName === "string" && row.businessName.trim() ? row.businessName.trim() : null,
+    communityHost: typeof row.communityHost === "string" && row.communityHost.trim() ? row.communityHost.trim().toLowerCase() : null,
+    canManage: row.canManage !== false,
+  };
+}
+
+/** Fetches authorized cloud & hardware hosts from Platform Control (`GET /v1/agent-hosts`).
+ * Returns an array of normalized hosts, or `null` when the server does not
+ * implement the endpoint yet or cannot be reached. */
+export async function fetchAgentHosts({ request, session, apiOrigin = API_ORIGIN, timeoutMs = STATUS_TIMEOUT_MS } = {}) {
+  if (typeof request !== "function" || typeof session?.accessToken !== "function") return null;
+  const ask = async (retried = false) => {
+    let token;
+    try { token = await session.accessToken({ force: retried }); } catch { return null; }
+    let response;
+    try {
+      response = await request({
+        url: `${apiOrigin}/v1/agent-hosts`,
+        method: "GET",
+        timeoutMs: clampTimeout(timeoutMs),
+        headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+      });
+    } catch { return null; }
+    if (response.status === 401 && !retried) return ask(true);
+    if (response.status !== 200) return null;
+    const body = jsonOf(response.body ?? "");
+    const list = Array.isArray(body?.hosts) ? body.hosts : Array.isArray(body) ? body : null;
+    if (!list) return null;
+    return list.map(normalizeAgentHost).filter(Boolean);
+  };
+  return ask(false);
+}
 
 const MACHINE_TIMEOUT_MS = 45 * 1000;
 const STATUS_TIMEOUT_MS = 12 * 1000;
@@ -2310,12 +2383,71 @@ export const hardwareDefaults = () => ({
 
 /** The machine an id or a config names. Unknown or missing (an agent made
  * before machines were a choice) resolves to the default machine. */
-export function machineOf(value) {
+export function machineOf(value, hosts = MACHINES) {
+  const list = Array.isArray(hosts) && hosts.length ? hosts : MACHINES;
+  if (value && typeof value === "object" && typeof value.id === "string" && typeof value.label === "string") {
+    return list.find((entry) => entry.id === value.id) ?? value;
+  }
   const id = typeof value === "string" ? value : value?.id ?? value?.machine;
-  return MACHINES.find((entry) => entry.id === id) ?? MACHINES.find((entry) => entry.id === DEFAULT_MACHINE);
+  return list.find((entry) => entry.id === id) ?? list.find((entry) => entry.id === DEFAULT_MACHINE) ?? list[0];
 }
 
 export const harnessLabel = (id) => HARNESSES.find((entry) => entry.id === id)?.label;
+
+/** Unified transport for Black 4 Cloud (`vpc_proxy` via api.black4.ai) and
+ * direct hardware doors (`direct_door`). Requires no manifest.host change per
+ * customer because all cloud hosts route through `https://api.black4.ai`. */
+export function cloudTransport({ request, session, apiOrigin = API_ORIGIN, ownerKey, sign, onUnlinked, onApproval } = {}) {
+  const direct = sign ? doorTransport({ request, sign }) : null;
+  const askProxy = async (machine, payload, { timeoutMs = MACHINE_TIMEOUT_MS, retried = false } = {}) => {
+    let token;
+    try { token = await session.accessToken({ force: retried }); } catch (error) {
+      throw Object.assign(new Error(`Could not reach ${machine.label}: sign in to Black 4 first (${plain(error?.message ?? error, 160)}).`), { code: "signin" });
+    }
+    const key = typeof ownerKey === "function" ? ownerKey() : ownerKey;
+    const headers = {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+      accept: "application/json",
+      ...(typeof key === "string" && key ? { "x-black4-owner-key": key } : {}),
+    };
+    let response;
+    try {
+      response = await request({
+        url: `${apiOrigin}/v1/agent-hosts/${encodeURIComponent(machine.id)}/agentctl`,
+        method: "POST",
+        body: JSON.stringify(payload),
+        timeoutMs: clampTimeout(timeoutMs + 5000),
+        headers,
+      });
+    } catch (error) {
+      throw Object.assign(new Error(`Could not reach ${machine.label}: Black 4 did not answer (${plain(error?.message ?? error, 160)}).`), { code: "door" });
+    }
+    if (response.status === 401 && !retried) return askProxy(machine, payload, { timeoutMs, retried: true });
+    const reply = jsonOf(response.body ?? "");
+    const serverCode = reply?.code ?? reply?.error;
+    if (response.status === 403 && serverCode === APPROVAL_CODE) {
+      onApproval?.();
+      throw Object.assign(new Error(APPROVAL_TEXT), { code: "approval" });
+    }
+    if (response.status === 403 && serverCode === "owner_key_not_linked") {
+      onUnlinked?.();
+      throw Object.assign(new Error("Your agents are not linked to you on this Buzz identity, or the key is linked to someone else. Choose Link my agents, then try again."), { code: "unlinked" });
+    }
+    if (reply && typeof reply === "object" && typeof reply.ok === "boolean") return reply;
+    const said = typeof reply?.message === "string" && reply.message
+      ? ` (${plain(reply.message, 160)})`
+      : typeof reply?.error === "string" && reply.error ? ` (${plain(reply.error, 160)})` : "";
+    throw Object.assign(new Error(`Could not reach ${machine.label}: HTTP ${response.status}${said}.`), { code: "door" });
+  };
+  return async (machine, payload, options = {}) => {
+    if (machine?.transport === "vpc_proxy" || !machine?.door) {
+      return askProxy(machine, payload, options);
+    }
+    if (!direct) throw Object.assign(new Error(`Could not reach ${machine.label}: direct hardware passes are unavailable.`), { code: "signin" });
+    return direct(machine, payload, options);
+  };
+}
 
 /** The door transport: one agentctl request to a machine, as `ask(machine,
  * request, { timeoutMs })` resolving agentctl's JSON reply. The body is
@@ -2357,8 +2489,8 @@ export function doorTransport({ request, sign }) {
 /** One request to a machine's agentctl through `ask` (see `doorTransport`):
  * `machine` is a machine, its id or a config. Rejects with the machine's own
  * error text, or with what kept the request from reaching it. */
-export async function askMachine(ask, machine, request, { signal, timeoutMs = MACHINE_TIMEOUT_MS } = {}) {
-  const target = machineOf(machine);
+export async function askMachine(ask, machine, request, { signal, timeoutMs = MACHINE_TIMEOUT_MS, hosts = MACHINES } = {}) {
+  const target = machineOf(machine, hosts);
   if (typeof ask !== "function") throw new Error(`Could not reach the ${target.label}: sign in to Black 4 first.`);
   signal?.throwIfAborted?.();
   let timer;
@@ -2391,7 +2523,7 @@ const unsupported = (error) => /unknown op|^pubkey must be 64 hex characters$/i.
  * it resolves `{ kind: "ok", harnesses }`, `{ kind: "unsupported" }` (the
  * machine predates the op) or `{ kind: "unreachable", error }`. Concurrent
  * reads share one request. */
-export function statusReader(ask, { op = "machine.status", ttlMs = STATUS_TTL_MS, ttlFor, timeoutMs = STATUS_TIMEOUT_MS, now = () => Date.now() } = {}) {
+export function statusReader(ask, { op = "machine.status", ttlMs = STATUS_TTL_MS, ttlFor, timeoutMs = STATUS_TIMEOUT_MS, now = () => Date.now(), hosts = MACHINES } = {}) {
   const cache = new Map(); // machine id -> { at, status }
   const flight = new Map(); // machine id -> promise
   const listeners = new Set();
@@ -2404,15 +2536,16 @@ export function statusReader(ask, { op = "machine.status", ttlMs = STATUS_TTL_MS
   };
   return {
     /** The cached status if still fresh; never calls the machine. */
-    peek: (machine) => fresh(machineOf(machine).id),
+    peek: (machine) => fresh(machineOf(machine, hosts).id),
     read(machine, { force = false } = {}) {
-      const { id } = machineOf(machine);
+      const target = machineOf(machine, hosts);
+      const { id } = target;
       if (!force) {
         const hit = fresh(id);
         if (hit) return Promise.resolve(hit);
         if (flight.has(id)) return flight.get(id);
       }
-      const request = askMachine(ask, id, { op }, { timeoutMs })
+      const request = askMachine(ask, target, { op }, { timeoutMs, hosts })
         // The models reply also lists buzz-acp's conversation levers (`controls`); an older machine lists none.
         .then((reply) => ({ kind: "ok", harnesses: Array.isArray(reply.harnesses) ? reply.harnesses : [],
           ...(reply.controls && typeof reply.controls === "object" ? { controls: reply.controls } : {}) }))
@@ -2730,7 +2863,8 @@ export function createLogin(ask, machine, harness, { pays = "subscription", onCh
 /** Which machine holds each agent. A hosted agent's config is gone once Buzz
  * has set it up, so later steps (which carry only the pubkey) find it here:
  * learned at creation, then from each machine's `list`, else the default. */
-export function agentDirectory(ask) {
+export function agentDirectory(ask, hosts = MACHINES) {
+  const list = Array.isArray(hosts) && hosts.length ? hosts : MACHINES;
   const known = new Map(); // pubkey -> { machine, harness?, respondTo? }
   const listeners = new Set();
   let scan = null;
@@ -2741,8 +2875,8 @@ export function agentDirectory(ask) {
     notify();
   };
   const refresh = () => {
-    scan ??= Promise.all(MACHINES.map((machine) =>
-      askMachine(ask, machine, { op: "list" }, { timeoutMs: STATUS_TIMEOUT_MS })
+    scan ??= Promise.all(list.map((machine) =>
+      askMachine(ask, machine, { op: "list" }, { timeoutMs: STATUS_TIMEOUT_MS, hosts: list })
         .then((reply) => {
           for (const row of reply.agents ?? []) {
             if (row?.pubkey) known.set(row.pubkey, { machine: machine.id, harness: row.harness, respondTo: audienceValue(row.respondTo, row.audience?.businessId) });
@@ -2759,18 +2893,18 @@ export function agentDirectory(ask) {
     refresh,
     /** The machine holding `pubkey`. With one machine there is nothing to find. */
     async machine(pubkey) {
-      if (known.has(pubkey)) return machineOf(known.get(pubkey).machine);
-      if (MACHINES.length > 1) await refresh();
-      return machineOf(known.get(pubkey)?.machine);
+      if (known.has(pubkey)) return machineOf(known.get(pubkey).machine, list);
+      if (list.length > 1) await refresh();
+      return machineOf(known.get(pubkey)?.machine, list);
     },
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
   };
 }
 
 /** One short line under the agent's name: "Claude Code · Commerce Mac". */
-export function summaryOf(agent, directory) {
+export function summaryOf(agent, directory, hosts = MACHINES) {
   const seen = directory?.peek?.(agent?.pubkey);
-  const machine = machineOf(agent?.config?.machine ?? seen?.machine);
+  const machine = machineOf(agent?.config?.machine ?? seen?.machine, hosts);
   const harness = harnessLabel(agent?.config?.harness ?? seen?.harness);
   return harness ? `${harness} · ${machine.label}` : machine.label;
 }
@@ -2778,50 +2912,52 @@ export function summaryOf(agent, directory) {
 /** The hosted steps Buzz calls, in terms of `askMachine`. Each is safe to repeat.
  * Creation goes to the machine the config names; later steps go to the
  * machine the directory says holds the agent. */
-export function hardwareProvider(ask, requestId = () => crypto.randomUUID(), directory = agentDirectory(ask)) {
+export function hardwareProvider(ask, requestId = () => crypto.randomUUID(), directory = agentDirectory(ask), hosts = MACHINES) {
+  const list = Array.isArray(hosts) && hosts.length ? hosts : MACHINES;
   const pending = new Map(); // name -> request id, so a retried creation gets the same agent
   const clean = (config) => {
     const value = { ...hardwareDefaults(), ...(config && typeof config === "object" ? config : {}) };
-    return { ...value, machine: machineOf(value.machine).id };
+    return { ...value, machine: machineOf(value.machine, list).id };
   };
   return {
     async provision({ name, picture, community, config, signal }) {
       const settled = clean(config);
       if (!pending.has(name)) pending.set(name, requestId());
-      const reply = await askMachine(ask, settled.machine, {
+      const target = machineOf(settled.machine, list);
+      const reply = await askMachine(ask, target, {
         op: "provision", name, community, requestId: pending.get(name),
         ...(picture ? { picture } : {}), config: settled,
-      }, { signal });
+      }, { signal, hosts: list });
       directory.remember(reply.pubkey, { machine: settled.machine, harness: settled.harness, respondTo: audienceValue(settled.respondTo, settled.businessId) });
       // Conversation levers chosen in the form: provision does not take them,
       // so they follow as settings.set, which only writes before activation.
       const controls = Object.fromEntries(Object.entries(settled.controls && typeof settled.controls === "object" ? settled.controls : {})
         .filter(([, value]) => value !== null && value !== undefined && value !== ""));
-      if (Object.keys(controls).length) await askMachine(ask, settled.machine, { op: "settings.set", pubkey: reply.pubkey, ...controls }, { signal });
+      if (Object.keys(controls).length) await askMachine(ask, target, { op: "settings.set", pubkey: reply.pubkey, ...controls }, { signal, hosts: list });
       return { pubkey: reply.pubkey, ...(picture ? { picture } : {}) };
     },
     async activate({ pubkey, name, community, auth, config, signal }) {
-      const machine = config === undefined ? await directory.machine(pubkey) : machineOf(clean(config).machine);
+      const machine = config === undefined ? await directory.machine(pubkey) : machineOf(clean(config).machine, list);
       await askMachine(ask, machine, {
         op: "activate", pubkey, community, auth: [...auth],
         ...(config === undefined ? {} : { config: clean(config) }),
-      }, { signal });
+      }, { signal, hosts: list });
       directory.remember(pubkey, { machine: machine.id });
       pending.delete(name);
     },
     async profile({ pubkey, name, picture, signal }) {
-      await askMachine(ask, await directory.machine(pubkey), { op: "profile", pubkey, name, picture: picture ?? null }, { signal });
+      await askMachine(ask, await directory.machine(pubkey), { op: "profile", pubkey, name, picture: picture ?? null }, { signal, hosts: list });
     },
     instructions: {
       async get({ pubkey, signal }) {
-        return (await askMachine(ask, await directory.machine(pubkey), { op: "instructions.get", pubkey }, { signal })).instructions ?? "";
+        return (await askMachine(ask, await directory.machine(pubkey), { op: "instructions.get", pubkey }, { signal, hosts: list })).instructions ?? "";
       },
       async set({ pubkey, instructions, signal }) {
-        await askMachine(ask, await directory.machine(pubkey), { op: "instructions.set", pubkey, instructions }, { signal });
+        await askMachine(ask, await directory.machine(pubkey), { op: "instructions.set", pubkey, instructions }, { signal, hosts: list });
       },
     },
     async remove({ pubkey, signal }) {
-      await askMachine(ask, await directory.machine(pubkey), { op: "remove", pubkey }, { signal });
+      await askMachine(ask, await directory.machine(pubkey), { op: "remove", pubkey }, { signal, hosts: list });
     },
   };
 }
@@ -6104,13 +6240,19 @@ export const controlValue = (row, schema, id) => (id === "" ? null : Array.isArr
  * `sign` mints a door pass (the MCP's `sign_hardware_request`);
  * `access` is the Agent access link (`use()` reads it in a component, `link()`
  * asks for it), so the form can offer the one step it needs. */
-export function applyHardware(ctx, { report = () => {}, access, sign, businesses } = {}) {
+export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, hosts, account } = {}) {
   const React = ctx.react;
   const h = React.createElement;
-  const ask = sign && typeof ctx.host?.request === "function"
-    ? doorTransport({ request: (input) => ctx.host.request(input), sign })
-    : undefined;
-  const statuses = statusReader(ask);
+  const activeHosts = Array.isArray(hosts) && hosts.length ? hosts : MACHINES;
+  const hardwareHosts = activeHosts.filter((entry) => entry.kind !== "cloud");
+  const cloudHosts = activeHosts.filter((entry) => entry.kind === "cloud");
+  const resolveMachine = (value) => machineOf(value, activeHosts);
+  const ask = typeof proxy === "function"
+    ? proxy
+    : sign && typeof ctx.host?.request === "function"
+      ? doorTransport({ request: (input) => ctx.host.request(input), sign })
+      : undefined;
+  const statuses = statusReader(ask, { hosts: activeHosts });
   // The businesses an agent can answer, read once per Buzz session from Black 4.
   let businessList = null;
   let businessRead = null;
@@ -6119,9 +6261,9 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
     businessRead ??= businesses().then((rows) => (businessList = businessesOf(rows)), () => []).finally(() => { businessRead = null; });
     return businessRead;
   };
-  const modelLists = modelsReader(ask);
-  const directory = agentDirectory(ask);
-  const remote = hardwareProvider(ask, undefined, directory);
+  const modelLists = modelsReader(ask, { hosts: activeHosts });
+  const directory = agentDirectory(ask, activeHosts);
+  const remote = hardwareProvider(ask, undefined, directory, activeHosts);
   const beats = heartbeatRemote(ask, directory);
 
   // Learn each agent's machine and harness once, off the render path, so
@@ -6168,7 +6310,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
       wasReachable.current = reachable;
       lastEpoch.current = epoch;
       setStatus(reader.peek(machineId));
-      const off = reader.subscribe((id) => { if (live && id === machineOf(machineId).id) setStatus(reader.peek(machineId)); });
+      const off = reader.subscribe((id) => { if (live && id === resolveMachine(machineId).id) setStatus(reader.peek(machineId)); });
       if (ask && reachable) void reader.read(machineId, back ? { force: true } : undefined).then((next) => { if (live) setStatus(next); });
       return () => { live = false; off(); };
     }, [machineId, reachable, epoch]);
@@ -6220,7 +6362,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
   /** Sign-in for one harness on one machine, as rows of the card: its state,
    * and the flow (a link to open, a code or key to paste) when one is under way. */
   const SignInRows = ({ machineId, harness, status, disabled, pays = "subscription", shape }) => {
-    const machine = machineOf(machineId);
+    const machine = resolveMachine(machineId);
     const state = signInState(status, harness, pays);
     const [login, setLogin] = React.useState({ step: "idle" });
     const [code, setCode] = React.useState("");
@@ -6228,7 +6370,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
     const flow = React.useRef(null);
     const inputId = React.useId();
     React.useEffect(() => {
-      const current = createLogin(ask, machine.id, harness, {
+      const current = createLogin(ask, machine, harness, {
         pays,
         onChange: setLogin,
         // A harness signed out lists no models; signed in, it does.
@@ -6308,9 +6450,20 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
       trailing: h(Button, { size: "sm", variant: "prominent", loading: linking, onClick: () => void access.link() }, "Link my agents") });
   };
 
-  const Configuration = ({ config, onChange, disabled, harnessControl, onReadyChange }) => {
-    const value = { ...hardwareDefaults(), ...(config ?? {}) };
-    const machine = machineOf(value.machine);
+  const cloudAudienceOptions = (host) => {
+    const teamLabel = host.businessName || host.label;
+    return [
+      ...(host.businessId ? [{ id: `business:${host.businessId}`, label: teamLabel }] : []),
+      { id: "owner-only", label: "Only me" },
+    ];
+  };
+
+  const Configuration = ({ config, onChange, disabled, harnessControl, onReadyChange, fixedHost = null }) => {
+    const baseDefaults = fixedHost
+      ? { ...hardwareDefaults(), machine: fixedHost.id, respondTo: fixedHost.businessId ? "business" : "owner-only", businessId: fixedHost.businessId ?? "", access: "platform" }
+      : hardwareDefaults();
+    const value = { ...baseDefaults, ...(config ?? {}), ...(fixedHost ? { machine: fixedHost.id } : {}) };
+    const machine = fixedHost ?? resolveMachine(value.machine);
     const status = useStatus(machine.id);
     const models = useModels(machine.id);
     const options = harnessOptions(status);
@@ -6336,7 +6489,11 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
     if (needsApproval && ApprovalPrompt) return h(Stack, null, h(Group, null, harnessControl), h(ApprovalPrompt, null));
 
     const noHarness = status?.kind === "ok" && !options.length;
-    const audience = audienceValue(value.respondTo === "anyone" ? "staff" : value.respondTo, value.businessId) || "staff";
+    const cloudMode = !!fixedHost || machine.kind === "cloud";
+    const defaultAudience = cloudMode && machine.businessId ? `business:${machine.businessId}` : "staff";
+    const audience = audienceValue(value.respondTo === "anyone" ? defaultAudience : value.respondTo, value.businessId) || defaultAudience;
+    const audienceChoices = cloudMode ? cloudAudienceOptions(machine) : audienceOptions(businessRows, { current: audience });
+    const machineChoices = hardwareHosts.length ? hardwareHosts : activeHosts;
     const schema = controlSchema(models);
     const controls = value.controls && typeof value.controls === "object" ? value.controls : {};
     const minutes = Number(value.heartbeat) > 0 ? Number(value.heartbeat) : 0;
@@ -6344,17 +6501,22 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
       h(Group, null,
         harnessControl,
         access && h(LinkRow),
-        h(Row, { title: "Runs on", trailing: h(Pill, { label: "Runs on", value: machine.id, options: MACHINES, disabled, onChange: (id) => onChange({ ...value, machine: id }) }) }),
-        h(Row, { title: "Runs", description: noHarness ? Alert(`No harness is installed on the ${machine.label}.`) : undefined,
+        fixedHost
+          ? h(Row, { title: "Runs on", description: "Always-on cloud host for your team.", trailing: Value(fixedHost.label) })
+          : h(Row, { title: "Runs on", trailing: h(Pill, { label: "Runs on", value: machine.id, options: machineChoices, disabled, onChange: (id) => onChange({ ...value, machine: id }) }) }),
+        h(Row, { title: "Runs", description: noHarness ? Alert(`No harness is installed on ${machine.label}.`) : undefined,
           trailing: h(Pill, { label: "Runs", value: value.harness, options: noHarness ? [] : offered, disabled: disabled || noHarness,
             onChange: (harness) => onChange({ ...value, harness, pays: "", model: "", effort: "" }) }) }),
         takesKey(status, value.harness) && h(Row, { title: "Pays with", trailing: h(Pill, { label: "Pays with", value: pays, options: PAYS, disabled,
           onChange: (next) => onChange({ ...value, pays: next, model: "", effort: "" }) }) }),
         h(ModelRows, { models, harness: value.harness, value: { ...value, pays }, disabled, onPick: (pick) => onChange({ ...value, ...pick }) }),
-        h(Row, { title: "Audience", description: value.access === "platform" ? "Customer-facing: only the Black 4 tools." : "Who it answers in the community.", trailing: h(Pill, { label: "Audience", value: audience,
-          options: audienceOptions(businessRows, { current: audience }), disabled, onChange: (next) => onChange({ ...value, ...audienceSettings(next) }) }) }),
+        h(Row, { title: "Audience", description: cloudMode ? "Shared team agent or personal cloud agent (Black 4 tools only)." : value.access === "platform" ? "Customer-facing: only the Black 4 tools." : "Who it answers in the community.", trailing: h(Pill, { label: "Audience", value: audience,
+          options: audienceChoices, disabled, onChange: (next) => {
+            const nextSettings = audienceSettings(next);
+            onChange({ ...value, ...nextSettings, ...(cloudMode ? { access: "platform" } : {}) });
+          } }) }),
         ask && h(SignInRows, { machineId: machine.id, harness: value.harness, status, disabled, pays })),
-      !ask && (SignInPrompt ? h(SignInPrompt, null) : ErrorLine("Sign in to Black 4 in Settings → Black 4 to reach Black 4 hardware.")),
+      !ask && (SignInPrompt ? h(SignInPrompt, null) : ErrorLine(`Sign in to Black 4 in Settings → Black 4 to reach ${machine.label}.`)),
       // The heartbeat is set with the agent (activate takes it, and what it does): empty is Black 4's standard.
       h("div", null,
         h(SectionTitle, { title: "Heartbeat" }),
@@ -6386,7 +6548,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
   const Settings = ({ agent, settingsHost, settingsSection, settingsContent }) => {
     const pubkey = agent.pubkey;
     const [seen, setSeen] = React.useState(() => directory.peek(pubkey));
-    const [machineId, setMachineId] = React.useState(() => machineOf(seen?.machine).id);
+    const [machineId, setMachineId] = React.useState(() => resolveMachine(seen?.machine).id);
     const [run, setRun] = React.useState({ loading: true });
     const [restarting, setRestarting] = React.useState(false);
     const [text, setText] = React.useState({ loading: true, base: "", draft: "" });
@@ -6444,7 +6606,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
       if (Object.keys(kept).length) drafts.set(pubkey, kept); else drafts.delete(pubkey);
     }, [pubkey]);
 
-    const machine = machineOf(machineId);
+    const machine = resolveMachine(machineId);
     const harness = run.harness ?? seen?.harness;
     const respondTo = run.respondTo ?? seen?.respondTo;
     const status = useStatus(machine.id);
@@ -6553,9 +6715,12 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
           // A customer-facing agent answers one business, so it is offered businesses only.
           h(Row, { title: "Audience", description: "Who it answers in the community.", trailing: respondTo
             ? h(Pill, { label: "Audience", shape, value: respondTo, disabled: busy,
-              // A full-access agent never answers a business; a customer-facing one answers only one.
-              options: run.access === "platform" ? audienceOptions(businessRows, { current: respondTo }).filter((option) => option.id.startsWith("business:"))
-                : audienceOptions([], { settings: true, current: respondTo }),
+              // Customer cloud hosts only allow their own business or owner-only.
+              // A full-access staff agent never answers a business; a customer-facing one answers only one.
+              options: machine.kind === "cloud"
+                ? cloudAudienceOptions(machine)
+                : run.access === "platform" ? audienceOptions(businessRows, { current: respondTo }).filter((option) => option.id.startsWith("business:"))
+                  : audienceOptions([], { settings: true, current: respondTo }),
               onChange: (next) => { const { respondTo: mode, businessId } = audienceSettings(next); void pick({ controls: mode === "business" ? { respondTo: mode, businessId } : { respondTo: mode } }, "machine"); } })
             : Value(run.loading ? "…" : "Unknown") }),
           // What its gate dropped: silent to the sender, so said here.
@@ -6663,8 +6828,8 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
       if (!reachable || !ask) return undefined;
       let live = true;
       setRows((prior) => ({ ...prior, loading: true }));
-      void Promise.all(MACHINES.map((machine) =>
-        askMachine(ask, machine, { op: "list" }, { timeoutMs: STATUS_TIMEOUT_MS })
+      void Promise.all(activeHosts.map((machine) =>
+        askMachine(ask, machine, { op: "list" }, { timeoutMs: STATUS_TIMEOUT_MS, hosts: activeHosts })
           .then((reply) => {
             const agents = (reply.agents ?? []).filter((row) => row?.pubkey);
             for (const row of agents) directory.remember(row.pubkey, { machine: machine.id, harness: row.harness, respondTo: audienceValue(row.respondTo, row.audience?.businessId) });
@@ -6674,13 +6839,18 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
       return () => { live = false; };
     }, [reachable, epoch, revision]);
 
-    const label = "Black 4 team";
+    const customerCloudOnly = account?.kind === "customer" && cloudHosts.length > 0 && hardwareHosts.length === 0;
+    const primaryCloud = cloudHosts.length === 1 ? cloudHosts[0] : null;
+    const label = customerCloudOnly ? (primaryCloud?.label ?? "Black 4 Cloud") : "Black 4 team";
     const all = rows.machines.flatMap(({ machine, agents }) => agents.map((agent) => ({ ...agent, machine })));
     const shown = show === "yours" ? all.filter((agent) => agent.yours) : all;
     const open = all.find((agent) => agent.pubkey === selected);
     const failures = rows.machines.filter((row) => row.error);
     const tabs = h(Tabs, { label: "Agent tabs", value: show, onChange: setShow,
       items: [{ value: "team", label: "All agents" }, { value: "yours", label: "Made by you" }] });
+    const createHint = primaryCloud
+      ? `Make one in Agents → New agent → ${primaryCloud.label}. Every teammate sees it here.`
+      : "Make one in Agents → New agent → Black 4 hardware. Every staff member sees it here.";
     const body = signedOut && SignInPrompt ? h(SignInPrompt, null)
       : rows.loading && !rows.machines.length ? Status("Loading agents…")
       : h(Stack, null,
@@ -6689,77 +6859,123 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
           ? h(AgentGrid, { label: "Agents", busy: rows.loading }, ...shown.map((agent) => h(AgentCard, { key: agent.pubkey,
               name: agent.name || agent.pubkey.slice(0, 8), picture: agent.picture, selected: agent.pubkey === selected, unavailable: !agent.activated,
               detail: `${harnessLabel(agent.harness) ?? agent.harness} · ${personOf(agent.createdBy)}`, art: robot(),
-              badge: h(CardMark, { art: Mark(16), label: "Black 4", color: BLACK4_BLUE }),
+              badge: h(CardMark, { art: Mark(16), label: agent.machine.kind === "cloud" ? agent.machine.label : "Black 4", color: BLACK4_BLUE }),
               menu: h(Menu, { label: `Actions for ${agent.name || "agent"}`, items: [
                 { label: "Open settings", onSelect: () => setSelected(agent.pubkey) },
                 { label: "Copy public key", onSelect: () => void globalThis.navigator?.clipboard?.writeText?.(agent.pubkey) }] }),
               onSelect: () => setSelected((value) => (value === agent.pubkey ? null : agent.pubkey)),
               onOpen: () => setSelected(agent.pubkey) })))
-          : !failures.length && h(EmptyState, { title: show === "yours" ? "You have not made a Black 4 agent yet" : "No Black 4 agents yet",
-              description: "Make one in Agents → New agent → Black 4 hardware. Every staff member sees it here." }));
+          : !failures.length && h(EmptyState, { title: show === "yours" ? "You have not made a cloud agent yet" : `No ${label} agents yet`,
+              description: createHint }));
     return h(AgentBrowse, { label, art: Mark(16), tabs,
       side: open ? h(TeamAgent, { key: open.pubkey, agent: open, onClose: () => setSelected(null), onChanged: refresh }) : null }, body);
   };
 
   // A component that throws shows one sentence in its place and is reported,
   // so the rest of Black 4 (and Buzz's own dialog around it) keeps working.
-  const guarded = (Component, where) => class Guarded extends React.Component {
+  const guarded = (Component, where, label = "Black 4 hardware") => class Guarded extends React.Component {
     constructor(props) { super(props); this.state = { failed: false }; }
     static getDerivedStateFromError() { return { failed: true }; }
     componentDidCatch(error) { report(error); }
     render() {
       return this.state.failed
-        ? h("p", { role: "alert" }, `Black 4 hardware could not show its ${where}. See Settings → Black 4.`)
+        ? h("p", { role: "alert" }, `${label} could not show its ${where}. See Settings → Black 4.`)
         : h(Component, this.props);
     }
   };
 
   const GuardedSettings = guarded(Settings, "settings");
 
-  ctx.agents.register({
-    id: "hardware",
-    title: "Black 4 hardware",
-    description: "Runs on a Black 4 machine, not this computer.",
-    defaults: () => ({ config: hardwareDefaults() }),
-    adopt: (carry, saved) => ({ ...saved, instructions: carry.instructions ?? saved.instructions }),
-    summary: (agent) => {
-      try { return summaryOf(agent, directory); } catch (error) { report(error); return "Black 4 hardware"; }
-    },
-    Create: guarded(Create, "instructions"),
-    CreateConfiguration: guarded(Configuration, "form"),
-    tabs: [{ id: "settings", title: "Settings", role: "settings", splitSettings: true, component: GuardedSettings }],
-    remote,
-  });
+  // Register each manageable customer cloud host as its own unmistakable type
+  // under "Installed in the Community" (e.g. "Northwind Cloud"), so teams can
+  // never confuse their shared cloud host with local harnesses.
+  for (const host of cloudHosts) {
+    if (host.canManage === false) continue;
+    const CloudConfiguration = (props) => h(Configuration, { ...props, fixedHost: host });
+    ctx.agents.register({
+      id: `cloud-${host.id}`,
+      title: host.label,
+      description: host.description || `Runs 24/7 in ${host.label} — shared with your team, nothing to install on your computer.`,
+      defaults: () => ({
+        config: {
+          ...hardwareDefaults(),
+          machine: host.id,
+          respondTo: host.businessId ? "business" : "owner-only",
+          businessId: host.businessId ?? "",
+          access: "platform",
+        },
+      }),
+      adopt: (carry, saved) => ({ ...saved, instructions: carry.instructions ?? saved.instructions }),
+      summary: (agent) => {
+        try { return summaryOf(agent, directory, activeHosts); } catch (error) { report(error); return host.label; }
+      },
+      Create: guarded(Create, "instructions"),
+      CreateConfiguration: guarded(CloudConfiguration, "form"),
+      tabs: [{ id: "settings", title: "Settings", role: "settings", splitSettings: true, component: GuardedSettings }],
+      remote,
+    });
+  }
 
+  // Staff hardware hosts (e.g. Commerce Mac) stay on id "hardware" for full
+  // compatibility with existing staff agents.
+  if (hardwareHosts.length > 0 && (!account || account.kind === "staff")) {
+    ctx.agents.register({
+      id: "hardware",
+      title: "Black 4 hardware",
+      description: "Runs on a Black 4 machine, not this computer.",
+      defaults: () => ({ config: { ...hardwareDefaults(), machine: hardwareHosts[0].id } }),
+      adopt: (carry, saved) => ({ ...saved, instructions: carry.instructions ?? saved.instructions }),
+      summary: (agent) => {
+        try { return summaryOf(agent, directory, activeHosts); } catch (error) { report(error); return "Black 4 hardware"; }
+      },
+      Create: guarded(Create, "instructions"),
+      CreateConfiguration: guarded(Configuration, "form"),
+      tabs: [{ id: "settings", title: "Settings", role: "settings", splitSettings: true, component: GuardedSettings }],
+      remote,
+    });
+  }
+
+  const pageTitle = account?.kind === "customer" && cloudHosts.length === 1 && hardwareHosts.length === 0
+    ? cloudHosts[0].label
+    : "Black 4 team";
   // Primary in the dock: Buzz lists a plugin page only when it is primary.
-  ctx.pages?.register?.({ id: "black4-agents", title: "Black 4 team", primary: true, placement: "dock", layout: "workspace", icon: BLACK4_MARK, component: guarded(AllAgents, "agents") });
+  ctx.pages?.register?.({ id: "black4-agents", title: pageTitle, primary: true, placement: "dock", layout: "workspace", icon: BLACK4_MARK, component: guarded(AllAgents, "agents") });
 }
 
-/** Offers the hardware type and takes it back. Buzz has no call to remove a
- * registered agent type, but a registration lasts as long as the scope that
- * made it, so the type lives in its own child scope (`ctx.plugin`), disposed to
- * withdraw it. Whatever the registration throws goes to `report`, never up to
- * the plugin: the MCP tools, Reviews and Agent access do not depend on it. */
-export function hardwareSlot(ctx, { report, access, sign, businesses, register = applyHardware }) {
+/** Offers the hardware/cloud agent types and takes them back. Buzz has no call
+ * to remove a registered agent type, but a registration lasts as long as the
+ * scope that made it, so the types live in their own child scope (`ctx.plugin`),
+ * disposed to withdraw or re-register when the authorized host list changes. */
+export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, register = applyHardware }) {
   let scope = null;
   let failed = false;
+  let signature = null;
   const fail = (error) => { failed = true; report(error); };
+  const keyOf = (hosts, account) => `${account?.kind ?? "staff"}|${(hosts ?? MACHINES).map((h) => `${h.id}:${h.label}:${h.canManage !== false}`).join(",")}`;
   return {
     get offered() { return !!scope && !failed; },
-    offer() {
-      if (scope || failed) return;
+    offer(hosts = MACHINES, account = null) {
+      if (failed) return;
+      const nextSig = keyOf(hosts, account);
+      if (scope && signature === nextSig) return;
+      if (scope) {
+        const prev = scope;
+        scope = null;
+        try { Promise.resolve(prev?.dispose?.()).catch(() => {}); } catch {}
+      }
+      signature = nextSig;
       try {
         if (typeof ctx.plugin !== "function") {
           // An older host: the type stays until the plugin stops.
           scope = { dispose() {} };
-          register(ctx, { report, access, sign, businesses });
+          register(ctx, { report, access, sign, proxy, businesses, hosts, account });
           return;
         }
         scope = ctx.plugin({
           name: "black4-hardware",
           inject: ["react", "host", "agents", "pages"],
           apply: (child) => {
-            try { register(child, { report, access, sign, businesses }); } catch (error) { fail(error); }
+            try { register(child, { report, access, sign, proxy, businesses, hosts, account }); } catch (error) { fail(error); }
           },
         });
       } catch (error) {
@@ -6769,6 +6985,7 @@ export function hardwareSlot(ctx, { report, access, sign, businesses, register =
     withdraw() {
       const current = scope;
       scope = null;
+      signature = null;
       try { Promise.resolve(current?.dispose?.()).catch(() => {}); } catch {}
     },
   };
