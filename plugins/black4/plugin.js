@@ -2178,7 +2178,10 @@ export function apply(ctx) {
         setError(`Couldn't create the agent: ${failure?.message ?? failure}`);
       } finally { setBusy(""); }
     };
+    const route = harnessInstallRoute(installer, ctx.pluginOwner?.id ?? "ai.black4");
+    const openPlugins = () => open({ kind: "settings", section: "plugins" });
     const installPlugin = async (entry) => {
+      if (route === "plugins") { openPlugins(); return; }
       setBusy(entry.pluginId); setError("");
       try {
         const outcome = await installer.requestInstall(entry.source);
@@ -2187,7 +2190,9 @@ export function apply(ctx) {
         }
         setTick((tick) => tick + 1);
       } catch (failure) {
-        setError(`Couldn't install ${entry.pluginName}: ${failure?.message ?? failure}. Open Settings → Plugins to install it there.`);
+        setError(needsGit(failure)
+          ? `${entry.pluginName} needs Git to install from GitHub, and this computer doesn't have it. Install Buzz from app.black4.ai (Home → Download Buzz), which needs no Git, or install Git, then try again.`
+          : `Couldn't install ${entry.pluginName}: ${failure?.message ?? failure}. Open Settings → Plugins to install it there.`);
       } finally { setBusy(""); }
     };
     const rows = [
@@ -2206,9 +2211,10 @@ export function apply(ctx) {
         const installed = entry.installStatus === "installed";
         const description = installed
           ? `Turn on ${entry.pluginName} in Settings → Plugins.`
+          : route === "plugins" ? `${entry.description} Install it from Black 4's recommended plugins.`
           : entry.description;
         const action = installed || typeof installer?.requestInstall !== "function"
-          ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => open({ kind: "settings", section: "plugins" }) }, "Open Plugins")
+          ? h(ui.Button, { size: "sm", variant: "outline", onClick: openPlugins }, "Open Plugins")
           : h(ui.Button, { size: "sm", variant: choices.length || mine.length ? "outline" : "prominent", disabled: Boolean(busy), onClick: () => void installPlugin(entry) },
             busy === entry.pluginId ? "Installing…" : "Install");
         return h(ui.Row, { key: entry.key, title: entry.label, description, trailing: action });
@@ -2437,6 +2443,22 @@ export const SUBSCRIPTION_HARNESSES = [
 ];
 export const FIRST_AGENT_NAME = "Black 4 agent";
 export const FIRST_AGENT_INSTRUCTIONS = "You work with me on our business through the Black 4 tools. Start from our business context in Black 4, say what you are doing as you go, and ask before you change anything.";
+
+/** How "Install" adds a subscription plugin here. A repository install runs
+ * Git, which a fresh Windows PC lacks. When Black 4 itself came without Git
+ * (a managed Buzz installs it as a checked download), the same release
+ * recommends these plugins in Settings → Plugins, also without Git, so the
+ * button opens there. Otherwise Git installed Black 4 and installs these too. */
+export function harnessInstallRoute(installer, selfId = "ai.black4") {
+  if (typeof installer?.requestInstall !== "function") return "plugins";
+  let kind;
+  try { kind = installer.getInstallationSource?.(selfId); } catch {}
+  return kind === "url" ? "plugins" : "git";
+}
+
+/** A failed install that only Git would fix: the person needs the plugins
+ * screen (or Git), not a retry. */
+export const needsGit = (failure) => /\bgit\b/i.test(String(failure?.message ?? failure ?? ""));
 
 /** Subscription plugins to offer when neither Buzz's built-in harness nor the
  * subscription plugin is active yet (the default state on Windows). */
