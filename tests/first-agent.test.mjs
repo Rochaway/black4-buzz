@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { LOCAL_HARNESSES, harnessChoices, createFirstAgent, FIRST_AGENT_NAME, FIRST_AGENT_INSTRUCTIONS } from "../plugins/black4/plugin.js";
+import { LOCAL_HARNESSES, SUBSCRIPTION_HARNESSES, harnessChoices, installableHarnesses, createFirstAgent, FIRST_AGENT_NAME, FIRST_AGENT_INSTRUCTIONS } from "../plugins/black4/plugin.js";
 
 const type = (key, readiness, extra = {}) => ({ key, defaults: () => ({ config: { model: "m", instructions: "", workspace: "~/.buzz" } }),
   ...(readiness ? { provider: { snapshot: () => ({ readiness, attentionLabel: readiness === "attention" ? "Install Claude integration" : undefined }) } } : {}), ...extra });
@@ -26,4 +26,25 @@ test("first agent: Create keeps the type's defaults, adds Black 4's instructions
   const [held] = harnessChoices([type("buzz.codex/codex", "ready", { admitsCreation: { check: async () => "Sign in to Codex first." } })]);
   await assert.rejects(createFirstAgent(agents, held), /Sign in to Codex first/);
   assert.equal(made.length, 1, "nothing created while the type holds creation");
+});
+
+test("first agent: offers one-click Claude and Codex subscription plugins when Buzz's built-in harnesses are absent (Windows)", () => {
+  const installer = { getInstallationStatus: (id) => (id === "black4.claude-subscription" ? "installed" : "absent") };
+  // On Windows with no built-in Claude/Codex and no active subscription plugins, both are offered.
+  const both = installableHarnesses([], installer);
+  assert.deepEqual(both.map((entry) => [entry.pluginId, entry.installStatus, entry.source.path]), [
+    ["black4.claude-subscription", "installed", "plugins/claude-subscription"],
+    ["black4.codex-subscription", "absent", "plugins/codex-subscription"],
+  ]);
+  // Once a built-in harness or subscription plugin is active, that provider is no longer offered to install.
+  assert.deepEqual(installableHarnesses([type("buzz.claude-code/claude-code", "ready")], installer).map((e) => e.pluginId), [
+    "black4.codex-subscription",
+  ]);
+  assert.deepEqual(installableHarnesses([type("black4.codex-subscription/codex")], installer).map((e) => e.pluginId), [
+    "black4.claude-subscription",
+  ]);
+  assert.deepEqual(installableHarnesses([type("buzz.claude-code/claude-code", "ready"), type("buzz.codex/codex", "ready")], installer), []);
+  // Missing or throwing installer still offers both as unavailable (falls back to Open Plugins).
+  const fallback = installableHarnesses([], { getInstallationStatus() { throw new Error("boom"); } });
+  assert.deepEqual(fallback.map((e) => [e.pluginId, e.installStatus]), SUBSCRIPTION_HARNESSES.map((e) => [e.pluginId, "unavailable"]));
 });
