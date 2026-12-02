@@ -1415,7 +1415,8 @@ export function apply(ctx) {
       hardware.offer(MACHINES, account);
       update({ hardware: hardware.offered ? "offered" : "hidden" });
     }
-    void fetchAgentHosts({ request: ctx.host?.request, session }).then((discovered) => {
+    // Bound: Buzz's host.request is a method that reads its own service (`this`).
+    void fetchAgentHosts({ request: typeof ctx.host?.request === "function" ? (input) => ctx.host.request(input) : undefined, session }).then((discovered) => {
       if (stopped || mine !== hostSyncGen || state.status !== "connected") return;
       let resolved;
       if (account.kind === "staff") {
