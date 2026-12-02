@@ -3616,6 +3616,46 @@ class Platform(Base):
         self.assertFalse((home2 / "workforce" / "accounts" / OWNER / "secrets" / "claude").exists(), "a sign-out there too")
         self.assertIn("unknown op", self.req(op="signin.sync")["error"], "only the customer-facing runner takes one")
 
+    def test_customer_vm_runner_runs_full_access_for_business_and_owner_only_and_passes_business_id(self):
+        self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm"}))
+        # Refuses staff audience on a dedicated customer VM.
+        bad = self.req(op="provision", name="Nope", community="wss://relay.example.com",
+                       config={"access": "full", "respondTo": "staff"})
+        self.assertFalse(bad.get("ok"))
+        self.assertIn("customer cloud VM", bad["error"])
+
+        # Allows full access across business & owner-only, and normalizes legacy access="platform" to "full".
+        made = self.req(op="provision", name="Sales Helper", community="wss://relay.example.com",
+                        config={"access": "platform", "respondTo": "business", "businessId": "biz_a", "pays": "subscription"})
+        self.assertTrue(made.get("ok"), made)
+        d = self.a.AGENTS / made["pubkey"]
+        self.assertEqual(json.loads((d / "agent.json").read_text())["access"], "full")
+        self.assertEqual(self.req(op="status", pubkey=d.name)["access"], "full")
+
+        # Activation and settings.set allow business <-> owner-only, refuse staff.
+        (self.home / "audience-reply.json").write_text(json.dumps(platform_answer((CUSTOMER_A, "biz_a"))))
+        act = self.req(op="activate", pubkey=d.name, community="wss://relay.example.com", auth=["auth", "a" * 64, "", "b" * 128],
+                       config={"respondTo": "business", "businessId": "biz_a"})
+        self.assertTrue(act.get("ok"), act)
+        self.assertIn("customer cloud VM", self.req(op="settings.set", pubkey=d.name, respondTo="staff")["error"])
+        sw = self.req(op="settings.set", pubkey=d.name, respondTo="owner-only")
+        self.assertTrue(sw.get("ok"), sw)
+        sw_back = self.req(op="settings.set", pubkey=d.name, respondTo="business", businessId="biz_a")
+        self.assertTrue(sw_back.get("ok"), sw_back)
+
+        # Verify ask_audience passes {"businessId": "biz_a"} to get_buzz_audience.
+        captured = []
+        orig = self.a.ask_black4
+        def spy(agent_dir, settings, tool, args=None):
+            captured.append((tool, args))
+            return orig(agent_dir, settings, tool, args)
+        self.a.ask_black4 = spy
+        try:
+            self.a.ask_audience(d, json.loads((d / "agent.json").read_text()))
+        finally:
+            self.a.ask_black4 = orig
+        self.assertEqual(captured, [("get_buzz_audience", {"businessId": "biz_a"})])
+
 
 # ---------------------------------------------------------------- a mention the gate drops
 
