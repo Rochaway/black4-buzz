@@ -72,7 +72,7 @@ function server({ listed = ["whoami", "find_tools", "call_tool"], links = [], re
  * agents.register (to make it throw). `types` holds the registered agent types.
  * By default the person signed in earlier in this Buzz run (no automatic
  * link); `signedIn: false` starts signed out, to click Sign in. */
-async function harness(t, black4, { viewer = VIEWER, plugin = true, register, signedIn = true, authkit = fakeAuthKit(), agentctl, agents: moreAgents = {} } = {}) {
+async function harness(t, black4, { viewer = VIEWER, plugin = true, register, signedIn = true, authkit = fakeAuthKit(), agentctl, agents: moreAgents = {}, origin } = {}) {
   const { apply, signInStore } = await freshPlugin();
   const mcp = fakeMcp(authkit, { answer: (message) => black4.answer(message) });
   mcp.renew = null; // the server below answers renew_signin
@@ -88,7 +88,7 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
   const addType = register ?? ((type) => { types.add(type); return () => types.delete(type); });
   const cleanups = [];
   const relayListeners = new Set();
-  const relay = { viewer };
+  const relay = { viewer, origin };
   // Children sit in props as well, as React keeps them, for components that render their children.
   const h = (type, props, ...children) => { const kids = children.flat(); return { type, props: { ...(props ?? {}), children: kids }, children: kids }; };
   const ctx = {
@@ -99,7 +99,7 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
     conversation: { registerLink() {}, registerLinkPreview() {} },
     browser: { available: false },
     relay: {
-      snapshot: () => ({ status: "ready", viewer: relay.viewer, session: {} }),
+      snapshot: () => ({ status: "ready", viewer: relay.viewer, origin: relay.origin, session: {} }),
       subscribe: (listener) => { relayListeners.add(listener); return () => relayListeners.delete(listener); },
     },
     effect: (fn) => { const off = fn(); if (off) cleanups.push(off); },
@@ -572,6 +572,22 @@ test("an agent's own link succeeding while the plugin's link waits: the prompt c
   black4.approvalRequired = false; // approved elsewhere
   await ui.agentTool("black4_link_agent_owner_key").call({}, {}, { ownerKey: OTHER, label: "An agent's own" });
   await until(() => /^Agent access Agents on Black 4 hardware Linked/.test(ui.text()), { timeoutMs: 6000, what: "linked by itself" });
+});
+
+test("a Buzz member with no Black 4 access sees why, can ask for it, and the plugin stops retrying loudly", async (t) => {
+  const ui = await harness(t, server(), { signedIn: false, origin: "wss://fictional.communities.buzz.xyz/" });
+  ui.mcp.noAccess = true;
+  await settle();
+  await ui.clickAnywhere("Sign in to Black 4");
+  await until(() => /No Black 4 access yet/.test(ui.wholeText()), { what: "the no-access screen" });
+  const text = ui.wholeText();
+  assert.match(text, /Being in this Buzz community doesn't give access by itself/);
+  assert.doesNotMatch(text, /refused your sign-in|Retrying in/);
+  assert.equal(ui.tools.size, 0, "no Black 4 tools offered");
+  await ui.clickAnywhere("Ask for access");
+  const [asked] = ui.mcp.access.calls.filter((call) => call.method === "POST");
+  assert.deepEqual(asked.body, { community: "wss://fictional.communities.buzz.xyz/", pubkey: VIEWER });
+  assert.ok(find(ui.whole(), "Use a different account"));
 });
 
 test("Settings → Black 4: once signed in, Your first agent offers each local harness and Create makes the agent on a ready one", async (t) => {

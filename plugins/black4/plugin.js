@@ -147,6 +147,12 @@ export const AUTHKIT = Object.freeze({
 // The same Black 4 MCP every agent uses, listing every tool: Buzz gets no
 // connection of its own (Joey, 2026-11-16).
 export const MCP_URL = "https://api.black4.ai/mcp";
+/** The MCP's answer to a sign-in that belongs to no Black 4 business. */
+export const NO_ACCESS_CODE = "no_black4_access";
+/** Where a person without access asks the business that owns their Buzz community for it. */
+export const ACCESS_REQUESTS_URL = new URL("/api/v1/access-requests", MCP_URL).href;
+/** How often the plugin checks again while it waits for an Admin to say yes. */
+export const NO_ACCESS_RECHECK_MS = 5 * 60_000;
 export const API_ORIGIN = new URL(MCP_URL).origin;
 const MCP_PROTOCOL = "2025-06-18";
 const REFRESH_EARLY_MS = 2 * 60 * 1000; // refresh this long before an access token ends
@@ -490,6 +496,12 @@ export function createMcp({ request, session, url = MCP_URL, clientInfo = { name
       // approved again (renew_signin). Refreshing would not help.
       const said = plain(jsonOf(response.body)?.message ?? "");
       throw Object.assign(new Error(said || "Approve your Black 4 sign-in again in your browser."), { code: "idle" });
+    }
+    if (response.status === 403 && jsonOf(response.body)?.error === NO_ACCESS_CODE) {
+      // Signed in fine, but this account belongs to no Black 4 business yet (a
+      // Buzz community member nobody invited to Black 4): asking for access is
+      // the next step, not signing in again or retrying.
+      throw Object.assign(new Error("This account has no Black 4 access yet."), { code: "no_access" });
     }
     if (response.status === 401 || response.status === 403) {
       const body = jsonOf(response.body);
@@ -955,7 +967,9 @@ export function apply(ctx) {
         `Black 4 is not connected in Buzz (${state.status}${state.detail ? `: ${state.detail}` : ""}). ` +
           (state.status === "idle"
             ? "Ask the owner to choose Approve in browser in Settings → Black 4."
-            : "Ask the owner to open Settings → Black 4 and choose Sign in."),
+            : state.status === "no-access"
+              ? "The owner's account has no Black 4 access yet: they can ask for it in Settings → Black 4."
+              : "Ask the owner to open Settings → Black 4 and choose Sign in."),
       );
     }
     let input = args ?? {};
@@ -1438,6 +1452,15 @@ export function apply(ctx) {
         update({ status: "signed-out", tools: 0, detail: session.snapshot().detail ?? error?.message ?? "" });
         if (session.snapshot().ended) promptSignIn(signedOutWhy());
       }
+      else if (error?.code === "no_access") {
+        clearTools();
+        stopQueuePolling();
+        retry = 0;
+        update({ status: "no-access", tools: 0, detail: "" });
+        clearTimeout(retryTimer);
+        // An Admin's yes arrives as an invite; once accepted, the next check connects.
+        retryTimer = setTimeout(start, NO_ACCESS_RECHECK_MS);
+      }
       else scheduleRetry(error?.message ?? String(error));
     } finally {
       if (attempt === generation) starting = false;
@@ -1714,6 +1737,7 @@ export function apply(ctx) {
     connected: "Connected",
     stopped: "Stopped",
     failed: "Not connected",
+    "no-access": "No Black 4 access yet",
   };
 
   function useBridgeState() {
@@ -2024,6 +2048,39 @@ export function apply(ctx) {
 
   // The Settings card, as Buzz's own (GitHub, Claude): a title and subtitle,
   // then sections of cards.
+  function NoAccess() {
+    const [answer, setAnswer] = React.useState(null);
+    const [busy, setBusy] = React.useState(false);
+    const [error, setError] = React.useState("");
+    let origin = "";
+    let viewer = "";
+    try { const relay = ctx.relay?.snapshot?.(); origin = relay?.origin ?? ""; viewer = relay?.viewer ?? ""; } catch {}
+    const call = async (ask) => {
+      setBusy(ask); setError("");
+      try {
+        const token = await session.accessToken();
+        setAnswer(await accessRequest({ request: hostRequest, token, community: origin, pubkey: viewer, ask }));
+      } catch (failure) {
+        if (ask) setError(failure?.message ?? String(failure));
+      } finally { setBusy(false); }
+    };
+    // Where an earlier ask stands, once per community.
+    React.useEffect(() => { if (origin) void call(false); }, [origin]);
+    const words = accessWords(answer);
+    const asked = accessAsked(answer);
+    return h(ui.Column, null,
+      h(ui.SectionTitle, { title: "No Black 4 access yet" }),
+      h(ui.Group, null,
+        h(ui.Row, { title: answer?.email ? `Signed in as ${answer.email}` : "Signed in",
+          description: "This account isn't in a Black 4 company yet. Being in this Buzz community doesn't give access by itself: an Admin of the company invites you." }),
+        words ? h(ui.Row, { title: "Your request", description: h("span", { role: "status" }, words) }) : null),
+      error ? ui.ErrorLine(error) : null,
+      h(ui.Actions, null,
+        origin && !asked && answer?.status !== "no_business" ? h(ui.Button, { variant: "prominent", disabled: busy, onClick: () => void call(true) }, busy ? "Asking…" : "Ask for access") : null,
+        h(ui.Button, { variant: "outline", onClick: reconnect }, "Try again"),
+        h(ui.Button, { variant: "outline", onClick: () => void signOut() }, "Use a different account")));
+  }
+
   function FirstAgent() {
     const [, setTick] = React.useState(0);
     const [busy, setBusy] = React.useState("");
@@ -2088,7 +2145,8 @@ export function apply(ctx) {
       h(ui.Header, { id: "b4-settings-title", title: "Black 4", subtitle: "Gives every agent in Buzz the Black 4 tools, as you." }),
       h(ui.Stack, { gap: "section" },
         current.updateNeeded ? h(UpdateRow, null) : null,
-        out
+        current.status === "no-access" ? h(NoAccess)
+        : out
           // Signed out, the card is the one thing to do; Buzz opens it here.
           ? h(ui.Column, null, h(SignInPrompt, { focus: true }),
             current.status === "idle" ? h(ui.Button, { variant: "outline", onClick: () => void signOut() }, "Sign out") : null)
@@ -2142,6 +2200,60 @@ export function apply(ctx) {
   });
   if (ctx.relay) relayMemberMentions(ctx);
 }
+
+// ---- no Black 4 access yet -------------------------------------------------
+// A Buzz community member nobody invited to Black 4 signs in and is refused
+// (no_black4_access). Instead of an error and endless retries, Settings →
+// Black 4 says so in plain words and offers Ask for access: a request to the
+// business that owns this Buzz community, which its Admins see in Black 4 →
+// Settings → People and answer with an invite. Joining a community grants
+// nothing by itself (Joey, 2026-12-01).
+
+/** Asks for access (`ask`), or reads where this person's requests stand, for the business that owns `community`. */
+export async function accessRequest({ request, token, community, pubkey, ask = false }) {
+  const headers = { authorization: `Bearer ${token}`, accept: "application/json" };
+  const input = ask
+    ? { url: ACCESS_REQUESTS_URL, method: "POST", headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ community, ...(/^[0-9a-f]{64}$/.test(pubkey ?? "") ? { pubkey } : {}) }) }
+    : { url: `${ACCESS_REQUESTS_URL}?community=${encodeURIComponent(community)}`, method: "GET", headers };
+  let response;
+  try { response = await request({ ...input, timeoutMs: 15_000 }); }
+  catch (error) { throw new Error(`Could not reach Black 4 (${plain(error?.message ?? error, 120)}).`); }
+  const body = jsonOf(response.body);
+  if (response.status < 200 || response.status >= 300) {
+    throw new Error(plain(body?.message ?? body?.error ?? `Black 4 answered ${response.status}.`, 200));
+  }
+  return body ?? {};
+}
+
+const nameOf = (entry) => entry?.name ?? entry?.business;
+// Platform Control names a business only to someone with a request there; otherwise the community's own name stands in.
+let fallbackName = "your company";
+const namesOf = (entries) => [...new Set((entries ?? []).map(nameOf).filter(Boolean))].join(" and ") || fallbackName;
+
+/** One line on where this person stands, from an ask's answer ({ status, businesses }) or a read of
+ * their requests ({ requests: [{ business, status: none|pending|invited|declined|member }] }). */
+export function accessWords(answer) {
+  if (!answer) return null;
+  fallbackName = answer.communityName ? `the company behind ${answer.communityName}` : "your company";
+  if (answer.status === "no_business") return "This Buzz community isn't connected to a Black 4 business yet. Ask the person who invited you to Buzz.";
+  const entries = (answer.requests ?? answer.businesses ?? []).map((entry) => ({
+    ...entry,
+    // An ask answers "requested" for a new or refreshed request; a read says "pending".
+    status: entry.status === "requested" ? "pending" : entry.status === "already_member" ? "member" : entry.status,
+  }));
+  if (!entries.length) return answer.status === "already_member" ? "You already have access. Choose Try again." : null;
+  const of = (status) => entries.filter((entry) => entry.status === status);
+  if (of("member").length) return `You already have access to ${namesOf(of("member"))}. Choose Try again.`;
+  if (of("invited").length) return `${namesOf(of("invited"))} invited you. Accept the invite in your email, then choose Try again.`;
+  if (of("pending").length) return `Asked. An Admin at ${namesOf(of("pending"))} sees your request in Black 4. This connects by itself once they invite you and you accept.`;
+  if (of("declined").length) return `${namesOf(of("declined"))} didn't add you. Ask an Admin there directly.`;
+  return null;
+}
+
+/** Whether there is nothing left to ask: a request is waiting, an invite is open, or access exists. */
+export const accessAsked = (answer) => (answer?.requests ?? answer?.businesses ?? [])
+  .some((entry) => ["requested", "pending", "invited", "member", "already_member"].includes(entry?.status));
 
 // ---- the first agent ---------------------------------------------------------
 // After sign-in, Settings → Black 4 (which Buzz opens by itself on install) ends
@@ -5325,6 +5437,7 @@ function reviewScreens(React, store, bridge) {
     "signed-out": "Not signed in to Black 4.",
     stopped: "Black 4 is stopped.",
     failed: "Black 4 is not connected.",
+    "no-access": "Your account has no Black 4 access yet. Open Settings → Black 4 to ask for it.",
   };
   const VERDICT_WORDS = { approved: "Approve", changes_requested: "Ask for changes", rejected: "Reject" };
   const COMPOSE = {
