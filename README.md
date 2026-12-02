@@ -328,10 +328,10 @@ agent's to change here: they live in Platform Control.
 
 The [Buzz canary](canary/README.md) checks every day that the latest Buzz still
 offers everything these plugins use; red on the release means do not update
-Buzz yet. Work lands on `main`. People install from `stable`, which only Joey
-moves, to a tested commit on `main`; installed plugins then offer **Update and
-reload**. Until a release, try `main` by installing from GitHub with ref
-`main`.
+Buzz yet. Work lands on `main`, staff test it on `staging`, and the tested
+commit is promoted to `stable` for customers. See the
+[managed release guide](docs/managed-plugin-releases.md) for publishing policy
+updates to each channel.
 
 ### Legacy: direct SSH to a machine's agentctl
 
@@ -405,9 +405,10 @@ until it is installed; at that moment, Buzz open or not, the notice becomes
 with any of **Update now** (the notice or Settings → Black 4) or **Update**
 next to Black 4 in Settings → Plugins; Buzz installs it in a few seconds.
 
-A Mac managed for Black 4 can list the plugin in Buzz's
-`managed-plugins.json` so Settings shows it as recommended, pinned to an exact
-commit. Buzz never installs it without the person's click.
+A managed Buzz desktop can install and update the core plugin from a signed
+policy. Compatible updates apply automatically. Use the staging desktop on
+its own test device or VM to test the same plugin bytes customers will get.
+See [managed plugin releases](docs/managed-plugin-releases.md).
 
 Updating **Buzz itself** is a separate question: its plugin API is a preview
 and can change. The [Buzz canary](canary/README.md) checks every day whether
