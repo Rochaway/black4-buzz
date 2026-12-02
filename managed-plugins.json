@@ -4,15 +4,22 @@
   "plugins": [
     {
       "id": "ai.black4",
-      "url": "https://raw.githubusercontent.com/joeyblack4/black4-buzz/managed-staging/artifacts/551727d1f9a297d77b64668019088e0dd1a8910a/black4.json",
-      "sha256": "e469d35dfc4d3d16640b074c5fdcfa5b7f8efaa568a0ff256c7b874223547382",
+      "url": "https://raw.githubusercontent.com/joeyblack4/black4-buzz/managed-staging/artifacts/217f7ed9d39dfc3ae1def66d6602af355c459a5b/black4.json",
+      "sha256": "cbda1f5686f928982e6a4181dc41d8280124a97189f3bcd6b98741753d3f2ad2",
       "install": "automatic",
       "update": "automatic"
     },
     {
       "id": "black4.claude-subscription",
-      "url": "https://raw.githubusercontent.com/joeyblack4/black4-buzz/managed-staging/artifacts/551727d1f9a297d77b64668019088e0dd1a8910a/claude-subscription.json",
-      "sha256": "d427d9496eca843174c5e45f35f2a3550ac61921c0e40f36182718c2898bd25e",
+      "url": "https://raw.githubusercontent.com/joeyblack4/black4-buzz/managed-staging/artifacts/217f7ed9d39dfc3ae1def66d6602af355c459a5b/claude-subscription.json",
+      "sha256": "988849507e068b1bf3a551d220adaa57b4ffdcb4beb7286b7fd5bbabe3e57f33",
+      "install": "manual",
+      "update": "automatic"
+    },
+    {
+      "id": "black4.codex-subscription",
+      "url": "https://raw.githubusercontent.com/joeyblack4/black4-buzz/managed-staging/artifacts/217f7ed9d39dfc3ae1def66d6602af355c459a5b/codex-subscription.json",
+      "sha256": "d1ecb216ca8bb095e089e948f530206e16c924f1fabf0840e449075daa792324",
       "install": "manual",
       "update": "automatic"
     }
