@@ -36,13 +36,15 @@ function server({ listed = ["whoami", "find_tools", "call_tool"], links = [], re
       return ok({ link: entry, created });
     },
     invite_customer_admin: () => (self.approvalRequired ? refusal(...APPROVAL_REFUSAL) : ok({ invited: true })),
+    get_buzz_setup: () => ok({ setup: self.buzzSetup ?? null }),
+    finish_buzz_setup: (args) => { self.finished.push(args); return ok({ finished: true, businessId: "business-fictional" }); },
     revoke_agent_access: ({ linkId }) => {
       const entry = links.find((value) => value.linkId === linkId);
       entry.revokedAt = "2026-11-14T13:00:00.000Z";
       return ok({ revoked: "link", id: linkId, changed: true });
     },
   };
-  const self = { calls, links, kind, approvalRequired: false, renew: { polls: ["pending", "approved"], calls: [] } };
+  const self = { calls, links, kind, approvalRequired: false, renew: { polls: ["pending", "approved"], calls: [] }, buzzSetup: null, finished: [] };
   const answer = (message) => {
     if (message.method === "initialize") return { result: {} };
     if (message.method === "tools/list") return { result: { tools: listed.map((name) => ({ name, inputSchema: { type: "object" } })) } };
@@ -148,6 +150,7 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
       await until(() => /Status Connected/.test(texts(whole()).join(" ")) && !/Checking…|Linking…/.test(texts(view()).join(" ")), { what: "the sign-in" });
     },
     switchViewer: async (key) => { relay.viewer = key; for (const listener of relayListeners) listener(); await settle(); },
+    switchCommunity: async (origin) => { relay.origin = origin; for (const listener of relayListeners) listener(); await settle(); },
   };
 }
 
@@ -588,6 +591,20 @@ test("a Buzz member with no Black 4 access sees why, can ask for it, and the plu
   const [asked] = ui.mcp.access.calls.filter((call) => call.method === "POST");
   assert.deepEqual(asked.body, { community: "wss://fictional.communities.buzz.xyz/", pubkey: VIEWER });
   assert.ok(find(ui.whole(), "Use a different account"));
+});
+
+test("Finish setup: after sign-in, a setup made in Black 4 offers Join with the invite inside, and finishes once Buzz is in that community", async (t) => {
+  const black4 = server({ listed: ["whoami", "find_tools", "call_tool", "get_buzz_setup", "finish_buzz_setup"] });
+  black4.buzzSetup = { id: "bzs_1", businessId: "business-fictional", businessName: "Fictional Business", communityId: "relay:wss://fictional.communities.buzz.xyz/",
+    communityName: "Fictional Co", inviteUrl: "https://fictional.communities.buzz.xyz/invite/abc", expiresAt: new Date(Date.now() + 3_600_000).toISOString() };
+  const ui = await harness(t, black4, { origin: "wss://elsewhere.communities.buzz.xyz/" });
+  await until(() => /Finish setup for Fictional Co/.test(ui.wholeText()), { what: "the Finish setup screen" });
+  assert.match(ui.wholeText(), /Buzz asks you to confirm joining/);
+  assert.ok(find(ui.whole(), "Join Fictional Co"), "one Join button, no link to copy");
+  assert.deepEqual(black4.finished, [], "nothing finishes outside the community");
+  await ui.switchCommunity("wss://fictional.communities.buzz.xyz/");
+  await until(() => /You're set up in Fictional Co/.test(ui.wholeText()), { what: "the finished setup" });
+  assert.deepEqual(black4.finished, [{ setupId: "bzs_1", ownerKey: VIEWER }]);
 });
 
 test("Settings → Black 4: once signed in, Your first agent offers each local harness and Create makes the agent on a ready one", async (t) => {

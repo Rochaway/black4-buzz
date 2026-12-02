@@ -53,3 +53,13 @@ test("no access: each answer reads as one plain next step, in Platform Control's
   assert.equal(accessAsked({ requests: [{ business: "Fictional Co", status: "pending" }] }), true);
   assert.equal(accessAsked({ status: "requested", businesses: [{ name: "Fictional Co", status: "requested" }] }), true);
 });
+
+test("finish setup: a saved invite becomes Buzz's join link, and the community check compares hosts", async () => {
+  const { joinLinkOf, inCommunity } = await import("../plugins/black4/plugin.js");
+  assert.equal(joinLinkOf("https://fictional.communities.buzz.xyz/invite/abc"), "buzz://join?relay=wss%3A%2F%2Ffictional.communities.buzz.xyz%2F&code=abc");
+  assert.equal(joinLinkOf("buzz://join?relay=wss%3A%2F%2Fx.example%2F&code=c"), "buzz://join?relay=wss%3A%2F%2Fx.example%2F&code=c");
+  for (const bad of ["http://x.example/invite/abc", "https://x.example/other/abc", "https://x.example/invite/abc?x=1", "", null]) assert.equal(joinLinkOf(bad), null, String(bad));
+  assert.equal(inCommunity("wss://Fictional.communities.buzz.xyz/", "relay:wss://fictional.communities.buzz.xyz/"), true);
+  assert.equal(inCommunity("wss://other.example/", "relay:wss://fictional.communities.buzz.xyz/"), false);
+  assert.equal(inCommunity("", "relay:wss://fictional.communities.buzz.xyz/"), false);
+});
