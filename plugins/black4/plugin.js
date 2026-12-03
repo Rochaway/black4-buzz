@@ -3515,6 +3515,30 @@ export async function enrollAgent(ask, { machine, pubkey, session, sessions, app
   }
 }
 
+/** What creating an agent in a sign-in community says when it could not be connected. */
+export const NEEDS_SIGNIN_TEXT = "This community admits agents only with your Builderlab sign-in. Choose Finish setup to connect it, or connect it in the agent's Settings (Builderlab sign-in); Black 4 keeps it renewed.";
+
+/**
+ * Connects one agent's Builderlab sign-in: with the session kept on this
+ * computer when there is one, else through the browser (`login`), whose
+ * session is then kept. Returns signin.grant's reply. The Settings row's
+ * Connect and creating an agent both use it.
+ */
+export async function connectSignin({ ask, machine, pubkey, me, sessions, login, hosts = MACHINES, approve = true, signal, onNote = () => {} }) {
+  const kept = me ? sessions?.get(me) : null;
+  if (kept) {
+    try { return await enrollAgent(ask, { machine, pubkey, session: kept, sessions, approve, hosts, signal }); }
+    catch (error) { if (signal?.aborted || !SESSION_REFUSED.test(String(error?.message ?? error))) throw error; }
+  }
+  if (typeof login !== "function") throw new Error("This Buzz cannot open a Builderlab sign-in.");
+  onNote("Finish signing in to Builderlab in your browser…");
+  const session = await login(signal);
+  const fresh = { ...session, owner: me };
+  if (me) sessions?.set(fresh);
+  onNote("Connecting…");
+  return enrollAgent(ask, { machine, pubkey, session: fresh, sessions, approve, hosts, signal });
+}
+
 /**
  * Renews, with the stored session and without the browser, the grants of
  * the signed-in person's own agents that need one within two days. Never
@@ -3600,7 +3624,7 @@ export function summaryOf(agent, directory, hosts = MACHINES) {
 /** The hosted steps Buzz calls, in terms of `askMachine`. Each is safe to repeat.
  * Creation goes to the machine the config names; later steps go to the
  * machine the directory says holds the agent. */
-export function hardwareProvider(ask, requestId = () => crypto.randomUUID(), directory = agentDirectory(ask), hosts = MACHINES) {
+export function hardwareProvider(ask, requestId = () => crypto.randomUUID(), directory = agentDirectory(ask), hosts = MACHINES, { connect } = {}) {
   const list = Array.isArray(hosts) && hosts.length ? hosts : MACHINES;
   const pending = new Map(); // name -> request id, so a retried creation gets the same agent
   const clean = (config) => {
@@ -3626,11 +3650,25 @@ export function hardwareProvider(ask, requestId = () => crypto.randomUUID(), dir
     },
     async activate({ pubkey, name, community, auth, config, signal }) {
       const machine = config === undefined ? await directory.machine(pubkey) : machineOf(clean(config).machine, list);
-      await askMachine(ask, machine, {
+      const reply = await askMachine(ask, machine, {
         op: "activate", pubkey, community, auth: [...auth],
         ...(config === undefined ? {} : { config: clean(config) }),
       }, { signal, hosts: list, approve: true });
       directory.remember(pubkey, { machine: machine.id });
+      if (reply?.needsSignin) {
+        // A community that admits agents only with their owner's Builderlab
+        // sign-in: the machine activated the agent but did not start it into
+        // a refusal. Connect it here (kept session, else the browser); it
+        // starts with the grant. Failing that, Finish setup asks again.
+        if (typeof connect !== "function") throw new Error(NEEDS_SIGNIN_TEXT);
+        let connected;
+        try { connected = await connect({ machine, pubkey, signal }); }
+        catch (error) {
+          if (signal?.aborted) throw error;
+          throw new Error(`${plain(error?.message ?? error, 200)} ${NEEDS_SIGNIN_TEXT}`);
+        }
+        if (connected?.startError) throw new Error(plain(connected.startError, 300));
+      }
       pending.delete(name);
     },
     async profile({ pubkey, name, picture, signal }) {
@@ -6952,7 +6990,11 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
   };
   const modelLists = modelsReader(ask, { hosts: activeHosts });
   const directory = agentDirectory(ask, activeHosts);
-  const remote = hardwareProvider(ask, undefined, directory, activeHosts);
+  // Creating an agent in a sign-in community connects its Builderlab sign-in
+  // (signinLogin and sessions are set just below; used only at activation).
+  const remote = hardwareProvider(ask, undefined, directory, activeHosts, {
+    connect: ({ machine, pubkey, signal }) => connectSignin({ ask, machine, pubkey, me: viewerKey(), sessions, login: signinLogin, hosts: activeHosts, signal }),
+  });
   const beats = heartbeatRemote(ask, directory);
 
   // Builderlab sign-in for agents in communities that require it (see
@@ -6964,6 +7006,9 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
   const loopback = loopbackFor(globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.platform);
   const spawnLoopback = typeof ctx.host?.spawn === "function" ? (args, options) => ctx.host.spawn(loopback.id, { args, ...options }) : undefined;
   const loopbackMissing = !spawnLoopback ? "This Buzz cannot open a Builderlab sign-in." : null;
+  const signinLogin = spawnLoopback
+    ? (signal) => builderlabLogin({ spawn: spawnLoopback, ready: loopback.ready, request: (input) => ctx.host.request(input), open: builderlab?.open ?? openLink, signal })
+    : undefined;
 
   // Learn each agent's machine and harness once, off the render path, so
   // summaries and later steps have them; then, hourly, renew grants due.
@@ -7179,20 +7224,8 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       const signal = (controller.current = new AbortController()).signal;
       setFlow({ step: "working", note: "Connecting…" });
       try {
-        const kept = me ? sessions.get(me) : null;
-        let reply = null;
-        if (kept) {
-          try { reply = await enrollAgent(ask, { machine, pubkey, session: kept, sessions, approve: true, hosts: activeHosts, signal }); }
-          catch (error) { if (signal.aborted || !SESSION_REFUSED.test(String(error?.message ?? error))) throw error; }
-        }
-        if (!reply) {
-          setFlow({ step: "working", note: "Finish signing in to Builderlab in your browser…" });
-          const session = await builderlabLogin({ spawn: spawnLoopback, ready: loopback.ready, request: (input) => ctx.host.request(input), open: builderlab?.open ?? openLink, signal });
-          const fresh = { ...session, owner: me };
-          if (me) sessions.set(fresh);
-          setFlow({ step: "working", note: "Connecting…" });
-          reply = await enrollAgent(ask, { machine, pubkey, session: fresh, sessions, approve: true, hosts: activeHosts, signal });
-        }
+        const reply = await connectSignin({ ask, machine, pubkey, me, sessions, login: signinLogin, hosts: activeHosts, signal,
+          onNote: (note) => setFlow({ step: "working", note }) });
         const until = Number(reply?.expiresAt) > 0 ? new Date(Number(reply.expiresAt) * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : null;
         setFlow({ step: "done", note: until ? `Connected until ${until}.` : "Connected." });
         onDone?.();
