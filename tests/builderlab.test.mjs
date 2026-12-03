@@ -9,7 +9,7 @@ import { spawn as spawnChild, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
-import { BUILDERLAB, LOOPBACK_READY, builderlabLogin, builderlabSessions, enrollAgent, loopbackFor, signinRenewer, signinNeed, MACHINES } from "../plugins/black4/plugin.js";
+import { BUILDERLAB, LOOPBACK_READY, NEEDS_SIGNIN_TEXT, builderlabLogin, builderlabSessions, connectSignin, enrollAgent, hardwareProvider, loopbackFor, signinRenewer, signinNeed, MACHINES } from "../plugins/black4/plugin.js";
 
 const ENDS = "2027-01-02T00:00:00Z";
 const b64url = (buffer) => Buffer.from(buffer).toString("base64url");
@@ -262,4 +262,55 @@ test("the Windows listener takes one request, prints it, and answers it with wha
   } finally {
     holder.close();
   }
+});
+
+test("creating an agent in a sign-in community connects it instead of failing", async () => {
+  const PUB = "c".repeat(64);
+  const AUTH = ["auth", "a".repeat(64), "", "b".repeat(128)];
+  const asked = [];
+  let activateReply = { ok: true, pid: null, needsSignin: true, profilePublished: true };
+  const ask = async (machine, request) => { asked.push(request.op); return request.op === "activate" ? activateReply : { ok: true }; };
+  const connects = [];
+  let connect = async (input) => { connects.push(input); return { ok: true, expiresAt: 2e9, pid: 42 }; };
+  const make = () => hardwareProvider(ask, () => "r", undefined, MACHINES, { connect: (input) => connect(input) });
+  await make().activate({ pubkey: PUB, name: "Dekra Marketing", community: "wss://x.example.org", auth: AUTH, config: {} });
+  assert.deepEqual(connects.map((c) => [c.machine.id, c.pubkey]), [[MACHINES[0].id, PUB]], "connected on its machine, for that agent");
+
+  connect = async () => { throw new Error("Builderlab did not sign you in."); };
+  await assert.rejects(make().activate({ pubkey: PUB, name: "D", community: "wss://x.example.org", auth: AUTH, config: {} }),
+    (error) => error.message.includes("Builderlab did not sign you in.") && error.message.includes(NEEDS_SIGNIN_TEXT), "says how to finish");
+
+  connect = async () => ({ ok: true, expiresAt: 2e9, pid: null, startError: "Claude Code is not signed in for x on this machine." });
+  await assert.rejects(make().activate({ pubkey: PUB, name: "D", community: "wss://x.example.org", auth: AUTH, config: {} }), /Claude Code is not signed in/);
+
+  await assert.rejects(hardwareProvider(ask, () => "r", undefined, MACHINES).activate({ pubkey: PUB, name: "D", community: "wss://x.example.org", auth: AUTH, config: {} }),
+    (error) => error.message === NEEDS_SIGNIN_TEXT, "without a way to connect, it says what to do");
+
+  connects.length = 0;
+  connect = async (input) => { connects.push(input); return { ok: true }; };
+  activateReply = { ok: true, pid: 7, profilePublished: true };
+  await make().activate({ pubkey: PUB, name: "D", community: "wss://x.example.org", auth: AUTH, config: {} });
+  assert.equal(connects.length, 0, "an agent that started needs nothing more");
+});
+
+test("connectSignin uses the kept session, falls back to the browser when it is refused, and keeps the new one", async () => {
+  const ME = "a".repeat(64);
+  const sent = [];
+  let refuse = false;
+  const ask = async (machine, request) => {
+    sent.push(request.session);
+    if (refuse && request.session === "old") return { ok: false, error: "Builderlab refused (400) [session_expired]" };
+    return { ok: true, expiresAt: 2e9 };
+  };
+  let held = { token: "old", expiresAt: 9e12, owner: ME };
+  const sessions = { get: (owner) => (held && owner === held.owner ? held : null), set: (value) => { held = value; }, clear: () => { held = null; } };
+  const logins = [];
+  const login = async () => { logins.push(1); return { token: "new", expiresAt: 9e12 }; };
+  await connectSignin({ ask, machine: MACHINES[0], pubkey: "p", me: ME, sessions, login });
+  assert.deepEqual([sent, logins.length], [["old"], 0], "no browser while a kept session works");
+  refuse = true; sent.length = 0;
+  await connectSignin({ ask, machine: MACHINES[0], pubkey: "p", me: ME, sessions, login });
+  assert.deepEqual([sent, logins.length, held.token, held.owner], [["old", "new"], 1, "new", ME]);
+  held = null;
+  await assert.rejects(connectSignin({ ask, machine: MACHINES[0], pubkey: "p", me: ME, sessions }), /cannot open a Builderlab sign-in/);
 });

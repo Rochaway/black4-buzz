@@ -599,6 +599,50 @@ def signin_view(d, s):
             "sessionEndsAt": int(kept["expiresAt"]) if kept else None}
 
 
+class NeedsSignin(Fail):
+    """An agent whose community admits it only with its owner's Builderlab
+    sign-in, and which has no grant and no kept session to get one: it is not
+    started into a refused connection. Not a failure of the agent: the
+    supervisor waits for a Connect instead of counting restarts."""
+
+
+NEEDS_SIGNIN = ("This community admits agents only with their owner's Builderlab sign-in. "
+                "Connect it in the agent's Settings (Builderlab sign-in); Black 4 keeps it renewed.")
+NEEDS_SIGNIN_WAIT = 300  # seconds the supervisor waits before looking again
+
+
+def waiting_for_signin(d, now=None):
+    """Mark the agent as waiting for its owner's Connect (restarts.json, with
+    no restart counted, looked at again in five minutes); the reply part
+    that tells the plugin."""
+    now = time.time() if now is None else now
+    write_private(d / "restarts.json", json.dumps({**restarts(d), "next": now + NEEDS_SIGNIN_WAIT, "signin": True}))
+    return {"needsSignin": True}
+
+
+def signin_ready(d, s, now=None):
+    """Before an agent starts: in a community that requires federated sign-in,
+    make sure it has a usable grant, enrolling it with its owner's kept session
+    when it has none. Raises NeedsSignin when neither is there. A community
+    whose answer is unknown starts as before."""
+    now = time.time() if now is None else now
+    grant = read_json(d / "fi-grant.json", None)
+    expires = grant.get("expiresAt") if isinstance(grant, dict) else None
+    if isinstance(expires, (int, float)) and expires > now + 60: return
+    if requires_signin(s.get("community") or "", now) is not True: return
+    owner = owner_of(s)
+    kept = kept_session(owner, now)
+    if kept:
+        reply = run_enroll(d, kept["session"])
+        if reply["ok"]:
+            (d / "fi-renew.json").unlink(missing_ok=True)
+            log_line("supervisor", f"connected the sign-in of {d.name[:8]} with its owner's kept session")
+            return
+        if reply["code"] in SESSION_ENDED: forget_session(owner)
+        log_line("supervisor", f"could not connect the sign-in of {d.name[:8]} [{reply['code']}]")
+    raise NeedsSignin(NEEDS_SIGNIN)
+
+
 def tail_text(path, n):
     try: return path.read_text(errors="replace")[-n:].strip()
     except OSError: return ""
@@ -3018,6 +3062,7 @@ def _start(d):
     use_agent_account(s)
     if not ACCOUNT:
         fail("This agent has no creator on this machine, so it has no one's sign-in to run on. A Black 4 admin gives it one (agentctl adopt-signins).")
+    signin_ready(d, s)
     harness = s.get("harness") or "claude"
     if harness not in HARNESS: fail(f"unknown harness {harness!r}")
     if not installed(harness):
@@ -3723,6 +3768,11 @@ def supervise_pass(now=None):
         delay = min(max(r.get("delay", 0) * 2, 5), RESTART_MAX_DELAY)
         try:
             log_line("supervisor", f"started {d.name[:8]} pid {start(d)}")
+        except NeedsSignin:
+            # Waiting for its owner's Connect is not stopping: no restart is
+            # counted; it is looked at again in five minutes.
+            if d.exists(): waiting_for_signin(d, now)
+            continue
         except Exception as e:  # Fail, or anything unexpected: back off all the same
             log_line("supervisor", f"start {d.name[:8]} failed: {str(e)[:200]}")
         if d.exists():
@@ -4852,9 +4902,13 @@ def handle(req):
         s["model"], s["effort"] = checked_choice(harness, s.get("model"), s.get("effort"), s["pays"])
         if "compactAt" in s: s["compactAt"] = checked_compact(harness, s.get("compactAt"), s.get("model") or None)
         write_settings(d, s)
-        pid = start(d)
+        # In a community that admits agents only with their owner's Builderlab
+        # sign-in, an agent with none is activated but not started: the plugin
+        # connects it (needsSignin) and starts it then.
+        try: pid, needs = start(d), {}
+        except NeedsSignin: pid, needs = None, waiting_for_signin(d)
         ok, detail = publish_profile(d)
-        return {"ok": True, "pid": pid, "profilePublished": ok, **({} if ok else {"profileError": detail})}
+        return {"ok": True, "pid": pid, **needs, "profilePublished": ok, **({} if ok else {"profileError": detail})}
 
     if op == "profile":
         renamed = bool(req.get("name")) and req["name"].strip() != (s.get("name") or "")
@@ -4950,7 +5004,13 @@ def handle(req):
         expires, restarted = enroll(d, req.get("session"))
         (d / "fi-renew.json").unlink(missing_ok=True)
         renews = keep_session(owner_of(s), req.get("session"), req.get("sessionExpiresAt"))
-        return {"ok": True, "expiresAt": expires, "restarted": restarted, "renews": renews}
+        # An agent that was waiting for this (needsSignin) starts now.
+        started = {}
+        if s.get("auth") and not running(d) and restarts(d).get("signin"):
+            (d / "restarts.json").unlink(missing_ok=True)
+            try: started = {"pid": start(d)}
+            except Fail as e: started = {"pid": None, "startError": str(e)[:300]}
+        return {"ok": True, "expiresAt": expires, "restarted": restarted, "renews": renews, **started}
 
     if op == "signin.forget":
         # The owner takes their kept session back; the grant runs out on its own.
@@ -4961,7 +5021,8 @@ def handle(req):
         if me:
             defer_apply(d)
             return {"ok": True, "pid": running(d), **later}
-        return {"ok": True, "pid": start(d)}
+        try: return {"ok": True, "pid": start(d)}
+        except NeedsSignin: return {"ok": True, "pid": None, **waiting_for_signin(d)}
 
     if op == "status":
         r = restarts(d)

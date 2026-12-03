@@ -3991,6 +3991,76 @@ class SignInEnrollment(Base):
         self.assertEqual(r["restarted"], False)
         self.assertEqual(self.a.running(d), pid)
 
+    def required_here(self):
+        self.a.fetch_requires_signin = lambda host: True
+
+    def test_a_new_agent_with_its_owners_kept_session_connects_itself_at_start(self):
+        self.required_here()
+        self.assertTrue(self.a.keep_session("a" * 64, SESSION, time.time() + 20 * 86400))
+        d = self.make_agent()
+        r = self.req(op="start", pubkey=d.name)
+        self.assertTrue(r["ok"] and r["pid"], r)
+        self.assertNotIn("needsSignin", r)
+        self.assertTrue((d / "fi-grant.json").exists())
+        self.assertEqual(self.wait_env(d)["BUZZ_RELAY_URL"], "ws://127.0.0.1:40404", "through the gate, never into a 401")
+        self.assertTrue(self.calls()[0]["stdin_ok"])
+
+    def test_without_a_session_it_waits_for_a_connect_and_starts_with_it(self):
+        self.required_here()
+        d = self.make_agent()
+        self.assertEqual(self.req(op="start", pubkey=d.name), {"ok": True, "pid": None, "needsSignin": True})
+        self.assertFalse(self.a.running(d), "not started into a refused connection")
+        self.assertEqual(self.calls(), [])
+        # The supervisor waits for the owner instead of counting restarts.
+        for i in range(3):
+            self.a.supervise_pass(now=time.time() + 400 * (i + 1))
+        self.assertFalse(self.a.running(d))
+        self.assertFalse(self.a.keeps_stopping(d))
+        self.assertEqual(self.a.restarts(d).get("count", 0), 0)
+        self.assertTrue(self.a.restarts(d)["signin"])
+        # The owner connects: the waiting agent starts at once.
+        r = self.req(op="signin.grant", pubkey=d.name, session=SESSION)
+        self.assertTrue(r["ok"] and r["pid"], r)
+        self.assertEqual(self.wait_env(d)["BUZZ_RELAY_URL"], "ws://127.0.0.1:40404")
+        self.assertNotIn("signin", self.a.restarts(d), "no longer waiting")
+
+    def test_the_supervisor_starts_a_waiting_agent_once_its_owners_session_is_kept(self):
+        self.required_here()
+        d = self.make_agent()
+        self.assertTrue(self.req(op="start", pubkey=d.name)["needsSignin"])
+        self.assertTrue(self.a.keep_session("a" * 64, SESSION, time.time() + 20 * 86400))
+        self.a.supervise_pass(now=time.time() + 400)
+        self.assertTrue(self.a.running(d))
+        self.assertEqual(self.wait_env(d)["BUZZ_RELAY_URL"], "ws://127.0.0.1:40404")
+        self.assertNotIn("signin", self.a.restarts(d), "no longer marked as waiting")
+
+    def test_activate_says_it_needs_a_signin_instead_of_failing(self):
+        self.required_here()
+        d = self.make_agent(activate=False)
+        r = self.req(op="activate", pubkey=d.name, auth=["auth", "a" * 64, "", "b" * 128], community="wss://relay.example.com")
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(r["needsSignin"])
+        self.assertIsNone(r["pid"])
+        self.assertTrue(self.a.read_settings(d).get("auth"), "activated all the same")
+
+    def test_an_ended_kept_session_is_dropped_and_the_agent_waits(self):
+        self.required_here()
+        self.assertTrue(self.a.keep_session("a" * 64, SESSION, time.time() + 20 * 86400))
+        (self.home / "enroll-refuse.txt").write_text("session_expired")
+        d = self.make_agent()
+        self.assertTrue(self.req(op="start", pubkey=d.name)["needsSignin"])
+        self.assertIsNone(self.a.kept_session("a" * 64))
+        self.assertFalse(self.a.running(d))
+
+    def test_an_unknown_answer_or_a_valid_grant_starts_as_before(self):
+        d = self.make_agent()  # the community's answer is unknown (None)
+        self.assertTrue(self.req(op="start", pubkey=d.name)["pid"])
+        self.a.stop(d)
+        self.required_here()
+        (d / "fi-grant.json").write_text(json.dumps({"grant": "g", "issuer": "https://issuer.example.org", "expiresAt": int(time.time()) + 86400}))
+        self.assertTrue(self.req(op="start", pubkey=d.name)["pid"])
+        self.assertEqual(self.calls(), [], "a valid grant needs no enrolling")
+
     def test_a_stopped_agent_is_not_started(self):
         d = self.make_agent()
         r = self.req(op="signin.grant", pubkey=d.name, session=SESSION)
