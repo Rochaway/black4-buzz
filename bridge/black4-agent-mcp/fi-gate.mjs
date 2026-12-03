@@ -84,16 +84,23 @@ export function proof(key, url, body) {
 /**
  * The agent's Authorization for `upstreamUrl`: a NIP-98 event (kind 27235) the
  * agent signed for the gate is signed again for the community, with the same
- * method and payload. Anything else passes through unchanged.
+ * method and payload; a Blossom upload authorization (kind 24242) naming the
+ * gate in its `server` tag is signed again naming the community's host, with
+ * the same verb, blob hashes and expiry. Anything else passes through unchanged.
  */
 export function resign(key, header, upstreamUrl) {
   const match = /^Nostr\s+(\S+)$/.exec(header || "");
   if (!match) return header;
   let event;
   try { event = JSON.parse(Buffer.from(match[1], "base64").toString("utf8")); } catch { return header; }
-  if (event?.kind !== 27235 || event.pubkey !== key.pubkey || !verifyEvent(event)) return header;
-  const tags = event.tags.map((tag) => (tag[0] === "u" ? ["u", upstreamUrl] : tag));
-  return "Nostr " + Buffer.from(JSON.stringify(key.sign(27235, tags, event.content))).toString("base64");
+  if (event?.pubkey !== key.pubkey || !verifyEvent(event)) return header;
+  let tags;
+  if (event.kind === 27235) tags = event.tags.map((tag) => (tag[0] === "u" ? ["u", upstreamUrl] : tag));
+  else if (event.kind === 24242 && event.tags.some((tag) => tag[0] === "server")) {
+    const host = new URL(upstreamUrl).host;
+    tags = event.tags.map((tag) => (tag[0] === "server" ? ["server", host] : tag));
+  } else return header;
+  return "Nostr " + Buffer.from(JSON.stringify(key.sign(event.kind, tags, event.content))).toString("base64");
 }
 
 /** The claims of a compact JWS, unverified (the community verifies it). */
