@@ -1632,3 +1632,45 @@ test("hardwareSlot waits for async dispose before re-registering overlapping hos
   assert.deepEqual(errors, []);
   assert.equal(slot.offered, true);
 });
+
+test("Black 4 Cloud: a step the person started that the proxy refuses for want of an approval approves in place and is asked once more; polls never approve", async () => {
+  const PUBKEY = "a".repeat(64);
+  let refusals = 0;
+  const calls = [];
+  const request = async (input) => {
+    calls.push(JSON.parse(input.body).op);
+    if (refusals > 0) {
+      refusals -= 1;
+      return { status: 403, headers: {}, body: JSON.stringify({ code: "signin_approval_required", message: "This needs a browser approval of this sign-in within the last 24 hours." }) };
+    }
+    return { status: 200, headers: {}, body: JSON.stringify({ ok: true, pubkey: "f".repeat(64) }) };
+  };
+  const session = { accessToken: async () => "workos-bearer-token" };
+  const host = { id: "northwind", label: "Northwind Cloud", kind: "cloud", transport: "vpc_proxy" };
+  const approvals = [];
+  const needs = [];
+  const ask = cloudTransport({ request, session, ownerKey: () => PUBKEY, onApproval: () => needs.push(1), approve: async () => { approvals.push(1); return true; } });
+  const words = /^Error: Black 4 hardware needs your approval in your browser\.$/;
+
+  // Finish setup / Create: refused, approved in place, then once more.
+  refusals = 1;
+  const reply = await askMachine(ask, host, { op: "provision", name: "Rock" }, { hosts: [host], approve: true });
+  assert.equal(reply.pubkey, "f".repeat(64));
+  assert.deepEqual([approvals.length, needs.length, calls.length], [1, 1, 2], "one approval, then the same request again");
+
+  // Not approved (Cancel, declined, expired): today's words, asked no more.
+  refusals = 1;
+  const kept = cloudTransport({ request, session, ownerKey: () => PUBKEY, approve: async () => false });
+  await assert.rejects(askMachine(kept, host, { op: "provision", name: "Rock" }, { hosts: [host], approve: true }), words);
+  assert.equal(calls.length, 3);
+
+  // A poll (no `approve`) sets the state but never opens a browser.
+  refusals = 1;
+  await assert.rejects(askMachine(ask, host, { op: "machine.status" }, { hosts: [host] }), words);
+  assert.deepEqual([approvals.length, needs.length, calls.length], [1, 2, 4]);
+
+  // Refused again right after an approval: once more only, never a loop.
+  refusals = 2;
+  await assert.rejects(askMachine(ask, host, { op: "provision", name: "Rock" }, { hosts: [host], approve: true }), words);
+  assert.deepEqual([approvals.length, calls.length], [2, 6]);
+});
