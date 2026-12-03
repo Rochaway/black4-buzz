@@ -1007,6 +1007,92 @@ class SelfChange(Base):
         self.assertTrue(r["ok"], "a teammate may change it")
         self.assertNotIn("applies", r, "and it restarts now, never deferred for a caller")
 
+    def test_a_persons_change_mid_turn_waits_for_the_turn_in_flight(self):
+        self.sign_in()
+        agent = self.make_agent("claude")
+        (self.home / "turn.txt").write_text("x")  # a mention being answered
+        self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
+        pid = self.a.running(agent)
+        time.sleep(0.5)
+        self.assertEqual(self.a.turns_in_flight(agent), 1)
+        spawned = []
+        self.a.spawn_apply = lambda d: spawned.append(d.name)
+        r = self.req(op="profile", pubkey=agent.name, name="Renamed Helper")
+        self.assertEqual(r.get("applies"), "after the turn in flight", "a rename never cuts the reply being written")
+        self.assertEqual(self.a.running(agent), pid)
+        self.assertEqual(self.req(op="instructions.set", pubkey=agent.name, instructions="Be brief.")["applies"], "after the turn in flight")
+        self.assertEqual(self.req(op="settings.set", pubkey=agent.name, compactAt=250000)["applies"], "after the turn in flight")
+        self.assertEqual(self.req(op="heartbeat.set", pubkey=agent.name, minutes=30)["applies"], "after the turn in flight")
+        self.assertEqual(self.a.running(agent), pid, "nothing signalled mid-turn")
+        self.assertEqual(spawned, [agent.name] * 4)
+        self.assertIsNone(json.loads((agent / self.a.APPLY_MARK).read_text())["logAt"], "it waits for nothing in flight, not for a turn of its own")
+        import threading
+        self.a.APPLY_WAIT, self.a.TURN_SETTLE = 20, 0.2
+        waiter = threading.Thread(target=self.a.apply_later, args=(agent,)); waiter.start()
+        time.sleep(1.0)
+        self.assertEqual(self.a.running(agent), pid)
+        (self.home / "finish.txt").write_text("x")
+        waiter.join(30)
+        new = self.a.running(agent)
+        self.assertTrue(new and new != pid, "restarted once the turn ended")
+        env = json.loads((agent / "work" / "env.json").read_text())
+        self.assertEqual(env["BUZZ_ACP_DISPLAY_NAME"], "Renamed Helper")
+        self.assertEqual(env["BUZZ_ACP_HEARTBEAT_INTERVAL"], str(30 * 60))
+        (self.home / "turn.txt").unlink()
+        self.a.spawn_apply = lambda d: self.fail("idle: nothing to wait for")
+        self.assertNotIn("applies", self.req(op="profile", pubkey=agent.name, name="Idle Helper"))
+        self.assertNotEqual(self.a.running(agent), new, "idle: at once")
+
+    def write_raw(self, agent, *lines):
+        (agent / "agent.raw.log").write_bytes(b"".join(lines))
+
+    def prompt_line(self, *events):
+        blocks = "".join(f"<buzz-event type=\\\"@mention\\\">\\nEvent ID: {e}\\nChannel: general (#{'0' * 8}-0000-0000-0000-{'0' * 12})\\nKind: 9\\n"
+                         f"From: Sam (npub: npub1x, hex: {'b' * 64})\\nTime: {when}\\nContent: hi\\n</buzz-event>" for e, when in events)
+        return ('\x1b[2m2026-12-03T19:19:11Z\x1b[0m DEBUG acp::wire: \u2192 {"id":2,"jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"<thread-context>\\nEvent ID: ' + "c" * 64 + ' is context, not a request</thread-context>' + blocks + '","type":"text"}]}}\n').encode()
+
+    def test_a_start_hears_again_what_the_last_run_cut_off(self):
+        agent = self.make_agent("claude", activate=False)
+        start = b"\x1b[2m2026-12-03T19:18:29Z\x1b[0m  \x1b[32mINFO\x1b[0m \x1b[2mbuzz_acp\x1b[0m\x1b[2m:\x1b[0m buzz-acp starting: relay=x\n"
+        first, second, earlier = "1" * 64, "2" * 64, "9" * 64
+        self.write_raw(agent,
+                       b"2026-12-03T18:00:00Z  INFO buzz_acp: buzz-acp starting: relay=x\n", self.prompt_line((earlier, "2026-12-03T18:00:01+00:00")),
+                       start,
+                       self.prompt_line((first, "2026-12-03T19:19:01+00:00")),
+                       self.prompt_line((second, "2026-12-03T19:20:40+00:00")),
+                       b"2026-12-03T19:21:18Z  INFO pool::prompt: turn delivered Buzz events for channel 782c55dd-0000: " + second.encode() + b"\n")
+        cut = self.a.cut_off_events(agent)
+        at = self.a.log_stamp("2026-12-03T19:19:01")
+        self.assertEqual(cut, [(first, at)], "only the last run's prompts, less what it delivered; context is not a request")
+        self.assertIsNone(self.a.replay_floor(agent, now=at + 60), "first start or a deliberate stop: nothing heard again")
+        (agent / "pid").write_text("999999")  # it died on its own
+        os.utime(agent / "agent.raw.log", (at + 30, at + 30))
+        self.assertEqual(self.a.replay_floor(agent, now=at + 60), {"floor": int(at) - 1, "cut": [(first, at)]}, "back to the unfinished mention")
+        self.write_raw(agent, start)
+        os.utime(agent / "agent.raw.log", (at + 30, at + 30))
+        self.assertEqual(self.a.replay_floor(agent, now=at + 60)["floor"], int(at + 30) - 1, "a crash: from its last word")
+        self.assertEqual(self.a.replay_floor(agent, now=at + 3600)["floor"], int(at + 3600 - self.a.REPLAY_MAX) - 1, "never past what buzz-acp replays")
+        # A two-event prompt (a steer), one delivered by a later turn.
+        self.write_raw(agent, start, self.prompt_line((first, "2026-12-03T19:19:01+00:00"), (second, "2026-12-03T19:19:05+00:00")),
+                       b"2026-12-03T19:19:30Z  INFO pool::prompt: turn delivered Buzz events for channel x: " + first.encode() + b"," + second.encode() + b"\n")
+        self.assertEqual(self.a.cut_off_events(agent), [])
+
+    def test_a_restart_tells_buzz_acp_where_the_last_run_stopped_hearing(self):
+        self.sign_in()
+        agent = self.make_agent("claude")
+        self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
+        env = json.loads((agent / "work" / "env.json").read_text())
+        self.assertNotIn("BUZZ_ACP_REPLAY_FLOOR", env, "a first start hears from now")
+        before = time.time()
+        self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
+        env = json.loads((agent / "work" / "env.json").read_text())
+        self.assertLessEqual(abs(int(env["BUZZ_ACP_REPLAY_FLOOR"]) - before), 3, "a restart hears again from the moment it stopped")
+        self.assertIn("hears again what came since", (self.a.RUN / "supervisor.log").read_text())
+        self.a.stop(agent)
+        self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
+        env = json.loads((agent / "work" / "env.json").read_text())
+        self.assertNotIn("BUZZ_ACP_REPLAY_FLOOR", env, "after a deliberate stop it does not")
+
     def test_every_harness_home_tells_the_agent_what_it_is_and_how_to_change_itself(self):
         self.a.ROOT.mkdir(parents=True, exist_ok=True)
         (self.a.ROOT / "machine.json").write_text('{"name": "testbox"}')

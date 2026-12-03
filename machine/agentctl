@@ -82,7 +82,9 @@ to read and change its own heartbeat, model, effort, instructions and restart
 with agentctl from its shell. Such a request (from inside the agent's own
 process tree) is saved at once and applied after its current turn, by a
 detached waiter, so the turn that asked still finishes; see "an agent changing
-itself" below. Requests from people restart the agent at once.
+itself" below. Requests from people restart the agent at once when it is
+idle, and after the turn in flight when it is busy; a start hears again what a
+restart or a crash cut off (see "a restart never loses a mention").
 
 Black 4 MCP: when setup.sh has installed the connector (mcp/black4), every agent
 gets it as buzz-acp's MCP server. It signs each request with the agent's own key
@@ -3128,6 +3130,7 @@ def _start(d):
     if picked.get("problem"): fail(picked["problem"])
     compact_at = s.get("compactAt") if isinstance(s.get("compactAt"), int) and not isinstance(s.get("compactAt"), bool) else None
     model_env, args = launch(harness, picked, pays, compact_at)
+    replay = replay_floor(d)  # before stop: whether the last run is up, and its log as it ended
     stop(d)
     (d / "launch.json").unlink(missing_ok=True)
     (d / "work").mkdir(exist_ok=True)
@@ -3146,6 +3149,10 @@ def _start(d):
         "BUZZ_ACP_AGENT_COMMAND": command,
         "BUZZ_ACP_LAZY_POOL": "true",
     })
+    if replay:
+        env["BUZZ_ACP_REPLAY_FLOOR"] = str(replay["floor"])
+        log_line("supervisor", f"{d.name[:8]} hears again what came since {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(replay['floor']))}"
+                               + (f", with {len(replay['cut'])} mention(s) its last run did not finish" if replay["cut"] else ""))
     # buzz-acp forwards this to the Black 4 connector, which sends it as the
     # agent's name: the agent and every worker it fans out log as this agent.
     if (s.get("name") or "").strip(): env["BUZZ_ACP_DISPLAY_NAME"] = s["name"].strip()
@@ -3281,7 +3288,8 @@ def stop_harness_agents(harness, pays=None):
 # mid-turn does not wait (checked on 0.5.30: it cancels the turn after a few
 # seconds of silence), so nothing is signalled before that. A turn that has not
 # ended after APPLY_WAIT is stopped the hard way. Changes from people (the door,
-# SSH) restart at once, as before.
+# SSH) wait the same way, but only while a turn is in flight (see "a restart
+# never loses a mention").
 
 APPLY_WAIT = 10 * 60   # a self-change waits this long for the agent's turn to end
 TURN_SETTLE = 5        # then this long of a quiet log, for the reply to go out
@@ -3500,6 +3508,92 @@ def apply_later(d):
     finally:
         (d / APPLY_MARK).unlink(missing_ok=True)
         lock.close()
+
+
+# ---------------------------------------------------------------- a restart never loses a mention
+# buzz-acp hears only what the relay sends it while it is up: it subscribes
+# from the moment it starts, and a SIGTERM cancels the turns in flight. So a
+# restart lost two things: a mention whose turn it cut (the reply never came,
+# and nothing picks it up again), and anything said in the seconds it was
+# down. buzz-acp 0.5.30 takes BUZZ_ACP_REPLAY_FLOOR (unix seconds; at most 15
+# minutes back, crates/buzz-acp/src/lib.rs startup_watermark_with_floor): its
+# first subscription starts there instead of at its start. Each start sets it
+#   - to the moment the last run stopped, when this start stops it (a change,
+#     a sign-in, a supervisor restart), or to the last line it wrote, when it
+#     died on its own (a crash, the machine going down: its pid file is still
+#     there). Nothing said after that was heard.
+#   - further back, to the oldest mention a turn of the last run took and never
+#     finished: the prompts buzz-acp sent (each event in one as "Event ID: <id>
+#     ... Time: <when>", in agent.raw.log's wire lines) less the events its
+#     "turn delivered Buzz events" lines name. A mention queued behind a turn
+#     in flight came after that turn's own mention, so it is heard again too.
+# A first start, or one after a deliberate stop (no pid file), hears nothing
+# again. A mention answered between the oldest unfinished one and the stop
+# would be answered twice; restarts wait for the turns in flight (below), so
+# only a turn stopped the hard way or a crash can leave one unfinished.
+#
+# Changes from people (the door, SSH) used to restart at once, cutting the
+# turn in flight. They now restart at once only when no turn is in flight (or
+# the log cannot tell); otherwise the same detached waiter as a self-change
+# restarts the agent once nothing is in flight (APPLY_WAIT at most), and the
+# reply says "applies": "after the turn in flight". A start asked for in person
+# is still at once: someone restarting a stuck agent means now.
+REPLAY_MAX = 15 * 60  # buzz-acp clamps its replay floor to this far back
+CUT_EVENT = re.compile(rb"Event ID: ([0-9a-f]{64})\\n.{0,2000}?\\nTime: (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)")
+DELIVERED = re.compile(rb"turn delivered Buzz events for channel \S+: ([0-9a-f,]+)")
+
+
+def cut_off_events(d):
+    """The mentions the last run's turns took and never finished, oldest
+    first: [(event id, unix seconds)]."""
+    text = b""
+    for name in ("agent.raw.log.1", "agent.raw.log"):
+        try:
+            with open(d / name, "rb") as f: text += f.read()
+        except OSError:
+            pass
+    start = text.rfind(TURN_START)
+    if start < 0: return []
+    taken, delivered = {}, set()
+    for line in text[start:].split(b"\n"):
+        if b"session/prompt" in line and WIRE in line:
+            for m in CUT_EVENT.finditer(line):
+                when = log_stamp(m.group(2).decode())
+                if when is not None: taken.setdefault(m.group(1).decode(), when)
+        else:
+            m = DELIVERED.search(ANSI.sub(b"", line))
+            if m: delivered.update(x.decode() for x in m.group(1).split(b",") if x)
+    return sorted(((e, t) for e, t in taken.items() if e not in delivered), key=lambda x: x[1])
+
+
+def replay_floor(d, now=None):
+    """Where the next run's subscription starts (see "a restart never loses a
+    mention"): {"floor": unix seconds, "cut": [(event, when)]}, or None to
+    start from now. Called before the last run is stopped."""
+    now = now or time.time()
+    if running(d): base = now
+    elif (d / "pid").exists():
+        try: base = (d / "agent.raw.log").stat().st_mtime
+        except OSError: return None
+    else: return None
+    cut = cut_off_events(d)
+    floor = min([base] + [t for _, t in cut])
+    return {"floor": int(max(floor, now - REPLAY_MAX)) - 1, "cut": cut}
+
+
+def apply_change(d, me, locked=False):
+    """A saved change reaching an activated agent: after its turn when it asked
+    itself; from a person, at once when nothing is in flight, else after the
+    turn in flight. Returns what the reply adds."""
+    if me:
+        defer_apply(d)
+        return {"applies": "after this turn"}
+    if running(d) and (turns_in_flight(d) or 0) > 0:
+        log_line("supervisor", f"{d.name[:8]} changed mid-turn; restarting it once no turn is in flight")
+        defer_apply(d, audience=True)
+        return {"applies": "after the turn in flight"}
+    (_start if locked else start)(d)
+    return {}
 
 
 # ---------------------------------------------------------------- persistence
@@ -4918,8 +5012,8 @@ def handle(req):
         ok, detail = publish_profile(d)
         if not ok: fail("profile was not published: " + detail)
         # A new name reaches Black 4's records from the agent's next start.
-        if renamed and s.get("auth") and running(d): defer_apply(d) if me else start(d)
-        return {"ok": True, **(later if renamed else {})}
+        applied = apply_change(d, me) if renamed and s.get("auth") and running(d) else {}
+        return {"ok": True, **applied}
 
     if op == "heartbeat.get":
         return {"ok": True, **heartbeat_view(s)}
@@ -4936,8 +5030,8 @@ def handle(req):
             if prompt is not None and not isinstance(prompt, str): fail("prompt is text")
             s["heartbeatPrompt"] = (prompt or "").strip()[:HEARTBEAT_PROMPT_MAX]
         write_settings(d, s)
-        if s.get("auth"): defer_apply(d) if me else start(d)
-        return {"ok": True, **heartbeat_view(s), **later}
+        applied = apply_change(d, me) if s.get("auth") else {}
+        return {"ok": True, **heartbeat_view(s), **applied}
 
     if op == "instructions.get":
         return {"ok": True, "instructions": s.get("instructions") or ""}
@@ -4946,8 +5040,8 @@ def handle(req):
             s = read_settings(d)
             s["instructions"] = str(req.get("instructions") or "")[:20000]
             write_settings(d, s)
-            if s.get("auth"): defer_apply(d) if me else _start(d)
-        return {"ok": True, **later}
+            applied = apply_change(d, me, locked=True) if s.get("auth") else {}
+        return {"ok": True, **applied}
 
     if op == "settings.set":
         # The agent's model and effort ("" is the harness's default here), how
@@ -4995,8 +5089,8 @@ def handle(req):
                 else: s.pop("businessId", None)
             if "allow" in req: s["allow"] = list(dict.fromkeys(str(k) for k in req["allow"]))
             write_settings(d, s)
-            if s.get("auth"): defer_apply(d) if me else _start(d)
-        return {"ok": True, "pays": pays, "respondTo": respond_to(s), "audience": audience_view(d, s), "allow": s.get("allow") or [], **model_fields(s, d=d), **later}
+            applied = apply_change(d, me, locked=True) if s.get("auth") else {}
+        return {"ok": True, "pays": pays, "respondTo": respond_to(s), "audience": audience_view(d, s), "allow": s.get("allow") or [], **model_fields(s, d=d), **applied}
 
     if op == "signin.grant":
         # The owner's sign-in session, from the plugin: exchanged for the
