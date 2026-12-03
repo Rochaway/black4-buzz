@@ -1,0 +1,16 @@
+# The machine side of a release: what machine/deploy.sh copies to a machine
+# and what `agentctl self-update` takes out of a release before it runs
+# setup.sh. One path per line, from the repository root. setup.sh may use only
+# files listed here (machine/tests checks that).
+machine/release-files.txt
+machine/setup.sh
+machine/agentctl
+machine/door.mjs
+machine/qwen-account.mjs
+machine/pins.json
+machine/staff.json
+machine/platform-user.sh
+bridge/black4-agent-mcp/black4-agent-mcp.mjs
+bridge/black4-agent-mcp/fi-gate.mjs
+bridge/black4-agent-mcp/package.json
+bridge/black4-agent-mcp/package-lock.json
