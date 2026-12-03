@@ -20,8 +20,7 @@
 // The grant is in <agent>/fi-grant.json ({grant, issuer, expiresAt}), written
 // when the owner enrolls the agent; the gate mints a fresh assertion from it
 // shortly before each one expires. Nothing secret is logged. It binds only
-// 127.0.0.1; any process that could reach it runs as the agent's own OS user
-// and can read the agent's key anyway.
+// 127.0.0.1. Loopback alone does not identify the calling process.
 //
 //   node fi-gate.mjs <agent folder>
 //
@@ -86,14 +85,16 @@ export function proof(key, url, body) {
  * agent signed for the gate is signed again for the community, with the same
  * method and payload. Anything else passes through unchanged.
  */
-export function resign(key, header, upstreamUrl) {
+export function resign(key, header, upstreamUrl, localUrl) {
   const match = /^Nostr\s+(\S+)$/.exec(header || "");
   if (!match) return header;
   let event;
   try { event = JSON.parse(Buffer.from(match[1], "base64").toString("utf8")); } catch { return header; }
   if (event?.kind !== 27235 || event.pubkey !== key.pubkey || !verifyEvent(event)) return header;
+  const urls = event.tags.filter((tag) => tag[0] === "u");
+  if (urls.length !== 1 || urls[0][1] !== localUrl) return header;
   const tags = event.tags.map((tag) => (tag[0] === "u" ? ["u", upstreamUrl] : tag));
-  return "Nostr " + Buffer.from(JSON.stringify(key.sign(27235, tags, event.content))).toString("base64");
+  return "Nostr " + Buffer.from(JSON.stringify(key.sign(27235, tags, event.content, event.created_at))).toString("base64");
 }
 
 /** The claims of a compact JWS, unverified (the community verifies it). */
@@ -292,10 +293,15 @@ export function gate({ community, key, authTag, assertion, log = () => {}, conne
   const host = upstream.hostname;
   const port = Number(upstream.port) || 443;
   const relay = `wss://${upstream.host}`;
+  const communityOrigin = `https://${upstream.host}`;
 
   const server = http.createServer(async (req, res) => {
     try {
-      const target = new URL(req.url, `https://${upstream.host}`);
+      const target = new URL(req.url, communityOrigin);
+      if (!req.url.startsWith("/") || target.origin !== communityOrigin || target.username || target.password || target.hash) {
+        res.writeHead(400).end();
+        return;
+      }
       const chunks = [];
       let size = 0;
       for await (const chunk of req) {
@@ -308,7 +314,10 @@ export function gate({ community, key, authTag, assertion, log = () => {}, conne
         if (["host", "connection", "content-length", "transfer-encoding", "keep-alive", "upgrade", "nostr-federated-identity"].includes(name)) continue;
         headers[name] = value;
       }
-      if (headers.authorization) headers.authorization = resign(key, headers.authorization, target.href);
+      if (headers.authorization) {
+        const localUrl = `http://127.0.0.1:${req.socket.localPort}${req.url}`;
+        headers.authorization = resign(key, headers.authorization, target.href, localUrl);
+      }
       headers["nostr-federated-identity"] = `Bearer ${await assertion()}`;
       const body = chunks.length && !["GET", "HEAD"].includes(req.method) ? Buffer.concat(chunks) : undefined;
       const response = await fetchImpl(target, { method: req.method, headers, body, redirect: "manual", signal: AbortSignal.timeout(120_000) });
