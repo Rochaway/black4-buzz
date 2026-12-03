@@ -1049,7 +1049,8 @@ class SelfChange(Base):
     def prompt_line(self, *events):
         blocks = "".join(f"<buzz-event type=\\\"@mention\\\">\\nEvent ID: {e}\\nChannel: general (#{'0' * 8}-0000-0000-0000-{'0' * 12})\\nKind: 9\\n"
                          f"From: Sam (npub: npub1x, hex: {'b' * 64})\\nTime: {when}\\nContent: hi\\n</buzz-event>" for e, when in events)
-        return ('\x1b[2m2026-12-03T19:19:11Z\x1b[0m DEBUG acp::wire: \u2192 {"id":2,"jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"<thread-context>\\nEvent ID: ' + "c" * 64 + ' is context, not a request</thread-context>' + blocks + '","type":"text"}]}}\n').encode()
+        # Coloured as buzz-acp 0.5.30 writes it: the target split by escape codes.
+        return ('\x1b[2m2026-12-03T19:19:11Z\x1b[0m \x1b[34mDEBUG\x1b[0m \x1b[2macp::wire\x1b[0m\x1b[2m:\x1b[0m \u2192 {"id":2,"jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"<thread-context>\\nEvent ID: ' + "c" * 64 + ' is context, not a request</thread-context>' + blocks + '","type":"text"}]}}\n').encode()
 
     def test_a_start_hears_again_what_the_last_run_cut_off(self):
         agent = self.make_agent("claude", activate=False)
