@@ -339,6 +339,73 @@ def stop(d):
             try: os.killpg(pid, signal.SIGKILL)
             except OSError: pass
     (d / "pid").unlink(missing_ok=True)
+    stop_gate(d)
+
+
+# ---------------------------------------------------------------- the sign-in gate
+# A community that requires federated sign-in (NIP-FI, e.g. a Builderlab
+# community with "require sign-in" on) refuses buzz-acp and the buzz CLI: they
+# never send the assertion it asks for. When the owner has enrolled the agent
+# there (an agent grant from the owner's sign-in server, kept in fi-grant.json
+# in the agent's folder), the agent and agentctl's own CLI calls reach the
+# community through fi-gate.mjs (bridge/black4-agent-mcp) on 127.0.0.1, which
+# mints the assertions from the grant and logs in as the agent. Without a
+# grant nothing changes. The gate exits a minute after the agent's buzz-acp
+# is gone, so one started for a CLI call alone does not linger.
+GATE_WAIT = 10  # seconds a starting gate may take to write its port
+
+
+def gate_port(d):
+    """The port of this agent's live gate, or None."""
+    try: info = json.loads((d / "fi-gate.json").read_text())
+    except (OSError, ValueError): return None
+    pid, port = info.get("pid"), info.get("port")
+    if not isinstance(pid, int) or not isinstance(port, int): return None
+    try: os.kill(pid, 0)
+    except OSError: return None
+    return port if "fi-gate" in process_command(pid) else None
+
+
+def stop_gate(d):
+    try: pid = json.loads((d / "fi-gate.json").read_text()).get("pid")
+    except (OSError, ValueError): pid = None
+    if isinstance(pid, int) and "fi-gate" in process_command(pid):
+        try: os.kill(pid, signal.SIGTERM)
+        except OSError: pass
+    (d / "fi-gate.json").unlink(missing_ok=True)
+
+
+def ensure_gate(d, fresh=False):
+    """The port of this agent's sign-in gate, started when needed; None when
+    the agent has no grant (its community takes it directly)."""
+    if not (d / "fi-grant.json").exists(): return None
+    if fresh: stop_gate(d)
+    port = gate_port(d)
+    if port: return port
+    gate = VENDOR / "black4-agent-mcp" / "fi-gate.mjs"
+    node = BIN / "node"
+    if not gate.exists() or not os.access(node, os.X_OK): fail("This machine has no sign-in gate yet: run setup again.")
+    (d / "fi-gate.json").unlink(missing_ok=True)
+    subprocess.Popen([str(node), str(gate), str(d)], cwd=str(gate.parent), env=base_env(),
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    for _ in range(GATE_WAIT * 10):
+        port = gate_port(d)
+        if port: return port
+        time.sleep(0.1)
+    fail("The agent's sign-in gate did not start: " + tail_text(d / "fi-gate.log", 300))
+
+
+def tail_text(path, n):
+    try: return path.read_text(errors="replace")[-n:].strip()
+    except OSError: return ""
+
+
+def relay_url(d, s, scheme):
+    """Where this agent reaches its community: `scheme` (wss or https) on the
+    community itself, or its gate on 127.0.0.1 (ws or http) when it has one."""
+    port = ensure_gate(d)
+    if port: return f"{'ws' if scheme == 'wss' else 'http'}://127.0.0.1:{port}"
+    return f"{scheme}://" + s["community"].split("://", 1)[1]
 
 
 class agent_lock:
@@ -2052,7 +2119,7 @@ def runner_buzz(d, s, args, timeout=20):
     buzz = BIN / "buzz"
     if not os.access(buzz, os.X_OK) or not s.get("auth") or "://" not in (s.get("community") or ""): return None
     env = {**base_env(), "BUZZ_PRIVATE_KEY": (d / "key").read_text().strip(), "BUZZ_AUTH_TAG": json.dumps(s["auth"]),
-           "BUZZ_RELAY_URL": "https://" + s["community"].split("://", 1)[1], "BUZZ_OUTPUT_FORMAT": "json"}
+           "BUZZ_RELAY_URL": relay_url(d, s, "https"), "BUZZ_OUTPUT_FORMAT": "json"}
     try:
         done = subprocess.run([str(buzz), *args], env=env, capture_output=True, text=True, timeout=timeout, cwd=str(d))
     except (OSError, subprocess.TimeoutExpired):
@@ -2822,7 +2889,10 @@ def _start(d):
     env.update({
         "BUZZ_PRIVATE_KEY": (d / "key").read_text().strip(),
         # The harness speaks WebSocket to the relay; the CLI below uses HTTPS.
-        "BUZZ_RELAY_URL": "wss://" + s["community"].split("://", 1)[1],
+        # A community that requires sign-in is reached through the agent's
+        # gate (see "the sign-in gate"), started fresh with each start.
+        "BUZZ_RELAY_URL": "ws://127.0.0.1:%d" % ensure_gate(d, fresh=True) if (d / "fi-grant.json").exists()
+                          else "wss://" + s["community"].split("://", 1)[1],
         "BUZZ_AUTH_TAG": json.dumps(s["auth"]),
         "BUZZ_ACP_AGENT_COMMAND": command,
         "BUZZ_ACP_LAZY_POOL": "true",
@@ -4127,7 +4197,7 @@ def logout(harness, pays="subscription"):
 def buzz(d, *args):
     s = read_settings(d)
     env = dict(base_env(), BUZZ_PRIVATE_KEY=(d / "key").read_text().strip(),
-               BUZZ_RELAY_URL=s["community"], BUZZ_AUTH_TAG=json.dumps(s["auth"]))
+               BUZZ_RELAY_URL=relay_url(d, s, "https"), BUZZ_AUTH_TAG=json.dumps(s["auth"]))
     return subprocess.run([str(BIN / "buzz"), *args], env=env, capture_output=True, text=True, timeout=30)
 
 

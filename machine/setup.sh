@@ -327,6 +327,10 @@ if [ -f "$CONNECTOR/black4-agent-mcp.mjs" ]; then
   fi
   cp "$CONNECTOR/black4-agent-mcp.mjs" "$MCP_DIR/black4-agent-mcp.mjs.tmp"
   mv "$MCP_DIR/black4-agent-mcp.mjs.tmp" "$MCP_DIR/black4-agent-mcp.mjs"
+  # The sign-in gate (agentctl, "the sign-in gate"): how an agent the owner
+  # enrolled reaches a community that requires federated sign-in.
+  cp "$CONNECTOR/fi-gate.mjs" "$MCP_DIR/fi-gate.mjs.tmp"
+  mv "$MCP_DIR/fi-gate.mjs.tmp" "$MCP_DIR/fi-gate.mjs"
   mkdir -p "$ROOT/mcp"
   cat > "$ROOT/mcp/black4.tmp" <<'SH'
 #!/bin/sh
