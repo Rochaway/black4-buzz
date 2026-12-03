@@ -3337,18 +3337,28 @@ export function createLogin(ask, machine, harness, { pays = "subscription", onCh
 // A Buzz community can require Builderlab sign-in (NIP-FI). It then admits a
 // Black 4 agent only under an agent grant its owner gave it (block/buzz
 // docs/nips/NIP-FA.md "Agent keys"). The owner signs in to Builderlab in the
-// browser; Builderlab sends the browser back only to 127.0.0.1, so the Mac's
-// own nc (the manifest's "loopback" process) takes that one request. The
+// browser; Builderlab sends the browser back only to 127.0.0.1, so a listener
+// on this computer takes that one request: the Mac's own nc (the manifest's
+// "loopback" process), or PowerShell on Windows ("loopback-windows"). The
 // session it yields stays on this computer (localStorage, like the Black 4
-// sign-in) and goes to the agent's machine once per grant (agentctl
-// signin.grant), which exchanges it with the agent's key and keeps only the
-// grant. While the session lasts (about a month) grants are renewed here
-// without the browser.
+// sign-in) and goes to the agent's machine (agentctl signin.grant), which
+// exchanges it with the agent's key for a grant and keeps it, with when it
+// ends, to renew the grant itself while it lasts (about a month). Grants are
+// also renewed from here, without the browser, for a machine that does not.
 export const BUILDERLAB = "https://app.builderlab.xyz/api/goose";
 const BUILDERLAB_WAIT_MS = 10 * 60 * 1000;
 const BUILDERLAB_SESSION_KEY = "black4.builderlab.session";
 const BUILDERLAB_TIMEOUT_MS = 30 * 1000;
 const LISTEN_SETTLE_MS = 300; // nc that cannot take its port exits at once
+const LISTEN_READY_MS = 20 * 1000; // PowerShell can take seconds to start
+/** The Windows loopback listener's first line, once it listens. */
+export const LOOPBACK_READY = "black4-loopback-ready";
+
+/** Which manifest process takes the browser's return on this computer: the
+ * Mac's (and Linux's) nc, or PowerShell on Windows, which says when it listens. */
+export function loopbackFor(platform) {
+  return /^win/i.test(String(platform ?? "")) ? { id: "loopback-windows", ready: LOOPBACK_READY } : { id: "loopback", ready: null };
+}
 const SIGNIN_OFFER_S = 3 * 86400; // the Renew button shows this long before a grant ends
 const SIGNIN_RENEW_S = 2 * 86400; // and the stored session renews it this long before
 export const SIGNIN_RENEW_EVERY_MS = 60 * 60 * 1000;
@@ -3374,7 +3384,8 @@ const loopbackPage = (status, text) => {
 /**
  * The owner's Builderlab session, from a sign-in in their browser:
  * `{ token, expiresAt }` (Unix seconds). `spawn(args, options)` starts the
- * manifest's loopback listener (nc -l 127.0.0.1 <port>); `request` is
+ * manifest's loopback listener (nc -l 127.0.0.1 <port>, or PowerShell, which
+ * first prints `ready` on a line of its own); `request` is
  * ctx.host.request; `open` opens a link in the default browser. Follows
  * NIP-FA "Browser login": an S256 handoff, then the session checked once more.
  */
@@ -3382,7 +3393,7 @@ export async function builderlabLogin({ spawn, request, open, signal,
   random = (n) => globalThis.crypto.getRandomValues(new Uint8Array(n)),
   digest = (bytes) => globalThis.crypto.subtle.digest("SHA-256", bytes),
   pickPort = () => 49152 + Math.floor(Math.random() * 16384),
-  waitMs = BUILDERLAB_WAIT_MS, settleMs = LISTEN_SETTLE_MS, later = (fn, ms) => setTimeout(fn, ms) } = {}) {
+  waitMs = BUILDERLAB_WAIT_MS, settleMs = LISTEN_SETTLE_MS, later = (fn, ms) => setTimeout(fn, ms), ready = null, readyMs = LISTEN_READY_MS } = {}) {
   if (typeof spawn !== "function" || typeof request !== "function") throw new Error("This Buzz cannot open a Builderlab sign-in.");
   const secret = base64url(random(32));
   const challenge = base64url(await digest(new TextEncoder().encode(secret)));
@@ -3395,13 +3406,27 @@ export async function builderlabLogin({ spawn, request, open, signal,
     port = pickPort();
     let text = "";
     let take;
+    let listening;
     const arrived = new Promise((resolve) => { take = resolve; });
+    // A listener that says when it listens (`ready`, PowerShell on Windows,
+    // slow to start) is waited for; nc says nothing and is given settleMs.
+    const heard = new Promise((resolve) => { listening = resolve; });
     const proc = await spawn([String(port)], { onStdout: (chunk) => {
       text += chunk;
+      if (ready) {
+        if (!text.startsWith(ready + "\n")) return;
+        listening(true);
+        const head = text.slice(ready.length + 1);
+        if (/\r?\n\r?\n/.test(head) || head.length > 16384) take(head);
+        return;
+      }
       if (/\r?\n\r?\n/.test(text) || text.length > 16384) take(text);
     } });
-    const quit = await Promise.race([proc.exited.then(() => true, () => true), new Promise((resolve) => later(() => resolve(false), settleMs))]);
-    if (quit) continue; // its port was taken: another one
+    const up = ready
+      ? Promise.race([heard, new Promise((resolve) => later(() => resolve(false), readyMs))])
+      : new Promise((resolve) => later(() => resolve(true), settleMs));
+    const quit = await Promise.race([proc.exited.then(() => true, () => true), up.then((ok) => !ok)]);
+    if (quit) { try { proc.kill(); } catch {} continue; } // its port was taken: another one
     listener = proc;
     received = arrived;
   }
@@ -3483,7 +3508,7 @@ export function builderlabSessions({ storage = () => globalThis.localStorage, ke
  * signin.grant). A refusal of the session itself forgets it here. */
 export async function enrollAgent(ask, { machine, pubkey, session, sessions, approve = false, hosts = MACHINES, signal }) {
   try {
-    return await askMachine(ask, machine, { op: "signin.grant", pubkey, session: session.token }, { signal, hosts, approve });
+    return await askMachine(ask, machine, { op: "signin.grant", pubkey, session: session.token, sessionExpiresAt: session.expiresAt }, { signal, hosts, approve });
   } catch (error) {
     if (SESSION_REFUSED.test(String(error?.message ?? error))) sessions?.clear();
     throw error;
@@ -3505,6 +3530,7 @@ export function signinRenewer({ ask, sessions, viewerKey, hosts = MACHINES, now 
     const renewed = [];
     for (const [pubkey, row] of entries) {
       if (row?.owner !== me || row?.signin?.required !== true) continue;
+      if (row.signin.renews === true) continue; // its machine renews it itself
       const expires = Number(row.signin.expiresAt);
       if (row.signin.expiresAt && Number.isFinite(expires) && expires > now() / 1000 + SIGNIN_RENEW_S) continue;
       if (now() - (tried.get(pubkey) ?? -Infinity) < everyMs) continue;
@@ -6935,9 +6961,9 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
   const viewerKey = () => { try { return builderlab?.viewerKey?.() ?? null; } catch { return null; } };
   const sessions = builderlab?.sessions ?? builderlabSessions();
   const renewSignins = signinRenewer({ ask, sessions, viewerKey, hosts: activeHosts });
-  const spawnLoopback = typeof ctx.host?.spawn === "function" ? (args, options) => ctx.host.spawn("loopback", { args, ...options }) : undefined;
-  const loopbackMissing = /win/i.test(String(globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.platform ?? ""))
-    ? "Connecting it works from a Mac for now." : !spawnLoopback ? "This Buzz cannot open a Builderlab sign-in." : null;
+  const loopback = loopbackFor(globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.platform);
+  const spawnLoopback = typeof ctx.host?.spawn === "function" ? (args, options) => ctx.host.spawn(loopback.id, { args, ...options }) : undefined;
+  const loopbackMissing = !spawnLoopback ? "This Buzz cannot open a Builderlab sign-in." : null;
 
   // Learn each agent's machine and harness once, off the render path, so
   // summaries and later steps have them; then, hourly, renew grants due.
@@ -7139,9 +7165,13 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     React.useEffect(() => () => controller.current?.abort(), []);
     if (!signin || signin.required !== true) return null;
     const need = signinNeed(signin);
-    const ends = Number(signin.expiresAt) > 0 ? new Date(Number(signin.expiresAt) * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : null;
+    const day = (seconds) => Number(seconds) > 0 ? new Date(Number(seconds) * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : null;
+    const ends = day(signin.expiresAt);
+    // The machine renews it with the owner's kept Builderlab sign-in until that ends.
+    const boxRenews = signin.renews === true && day(signin.sessionEndsAt)
+      ? `Its machine renews it until ${day(signin.sessionEndsAt)}; then sign in again.` : null;
     const title = "Builderlab sign-in";
-    if (!need && flow.step !== "done") return h(Row, { title, description: "This community admits agents signed in with Builderlab.", trailing: Value(`Until ${ends}`) });
+    if (!need && flow.step !== "done") return h(Row, { title, description: boxRenews ?? "This community admits agents signed in with Builderlab.", trailing: Value(`Until ${ends}`) });
     const me = viewerKey();
     if (owner && me && owner !== me) return h(Row, { title, description: Alert(need === "connect" ? "Its owner connects it: this community admits agents only with their owner’s Builderlab sign-in." : `Ends ${ends}. Its owner renews it.`) });
     const connect = async () => {
@@ -7157,7 +7187,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         }
         if (!reply) {
           setFlow({ step: "working", note: "Finish signing in to Builderlab in your browser…" });
-          const session = await builderlabLogin({ spawn: spawnLoopback, request: (input) => ctx.host.request(input), open: builderlab?.open ?? openLink, signal });
+          const session = await builderlabLogin({ spawn: spawnLoopback, ready: loopback.ready, request: (input) => ctx.host.request(input), open: builderlab?.open ?? openLink, signal });
           const fresh = { ...session, owner: me };
           if (me) sessions.set(fresh);
           setFlow({ step: "working", note: "Connecting…" });
@@ -7178,6 +7208,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       : working ? flow.note
       : missing ? Alert(missing)
       : need === "connect" ? (signin.expiresAt ? "Its sign-in ended. This community admits agents only with your Builderlab sign-in." : "This community admits agents only with your Builderlab sign-in. Connect it once; Black 4 renews it.")
+      : boxRenews ? `Ends ${ends}. ${boxRenews}`
       : `Ends ${ends}. Black 4 renews it while Buzz is open; renew now if it stays closed.`;
     return h(Row, { title, description, trailing: h(React.Fragment, null,
       working && h(Spinner),
