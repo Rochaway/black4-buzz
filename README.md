@@ -277,6 +277,19 @@ machine needs an entry in `MACHINES` in `plugins/black4/plugin.js` with its
 door's origin, and that origin in the manifest's `networkOrigins`. Existing
 installs then ask the person to review the update.
 
+After that first deploy the machine keeps itself current. About every 10
+minutes its door asks GitHub which commit its release channel is at (`stable`
+for `~/workforce`, `staging` for a second runner such as `~/workforce-dev`;
+the promote-stable workflow moves both). When the channel has moved, it takes
+that commit's machine files (the list in `machine/release-files.txt`, the same
+files deploy.sh copies) and runs their `setup.sh`, recording the commit in
+`<root>/release.json` only once setup succeeds. A failed release is retried
+after 1, 4 and then every 12 hours; a newer one at once. Running agents keep
+running, as with deploy.sh. A hand deploy stays until the channel's next
+release. `list` and `machine.status` report `release`: the channel, the
+installed commit, the last check and the last error. `{"channel": "off"}` in
+release.json stops it.
+
 Cron runs `agentctl supervise` at boot and every minute; it restarts an agent
 that stops, waiting 5, 10, 20 … up to 300 seconds while it keeps stopping, and
 `status` then says `keepsStopping` with the end of its log. Each agent's
