@@ -901,6 +901,11 @@ export function apply(ctx) {
   // not show (the person was busy elsewhere) is left to the in-place Sign in.
   // Navigation is optional: a host without it still activates.
   const settingsSection = `${ctx.pluginOwner?.id ?? "ai.black4"}/connection`;
+  // Black 4's home page in the dock is where a person starts; a Buzz without
+  // plugin pages opens Settings → Black 4 instead.
+  const homeTarget = () => typeof ctx.pages?.register === "function"
+    ? { version: 1, kind: "page", pluginId: ctx.pluginOwner?.id ?? "ai.black4", pageId: HOME_PAGE }
+    : { version: 1, kind: "settings", section: settingsSection };
   const revision = typeof ctx.pluginOwner?.revision === "string" && ctx.pluginOwner.revision ? ctx.pluginOwner.revision : null;
   const navigation = () => {
     try { return ctx.reflect?.get?.("navigation") ?? undefined; } catch { return undefined; }
@@ -914,7 +919,7 @@ export function apply(ctx) {
       if (reason === "installed" && !(result?.status === "failed" && !result.presented)) promptedRevision.remember(revision);
     };
     try {
-      Promise.resolve(nav.open({ version: 1, kind: "settings", section: settingsSection })).then(shown, () => {});
+      Promise.resolve(nav.open(homeTarget())).then(shown, () => {});
     } catch {}
   };
   const signedOutWhy = () => (signInPrompt.connected ? "ended" : "installed");
@@ -1298,10 +1303,10 @@ export function apply(ctx) {
     update({ buzzSetup: setup ? { ...setup, status: state.buzzSetup?.id === setup.id ? state.buzzSetup.status ?? "pending" : "pending" } : null });
     if (!setup) return;
     if (inCommunity(relayOrigin(), setup.communityId)) return void finishBuzzSetup();
-    // Bring the one next step forward once: Settings → Black 4 shows Finish setup.
+    // Bring the one next step forward once: Black 4's home shows Join.
     if (setupPrompted !== setup.id) {
       setupPrompted = setup.id;
-      try { void navigation()?.open?.({ version: 1, kind: "settings", section: settingsSection }); } catch {}
+      try { void navigation()?.open?.(homeTarget()); } catch {}
     }
   };
   let finishing = null;
@@ -2150,6 +2155,7 @@ export function apply(ctx) {
     try { types = ctx.agents?.types?.() ?? []; } catch {}
     const installer = (() => { try { return reflected("pluginInstaller"); } catch { return undefined; } })();
     const choices = harnessChoices(types);
+    const clouds = cloudChoices(types);
     const installable = installableHarnesses(types, installer);
     const keys = choices.map((choice) => choice.key).join(",");
     React.useEffect(() => {
@@ -2195,7 +2201,11 @@ export function apply(ctx) {
           : `Couldn't install ${entry.pluginName}: ${failure?.message ?? failure}. Open Settings → Plugins to install it there.`);
       } finally { setBusy(""); }
     };
+    // A cloud the business has runs 24/7 with nothing to install: it comes first.
     const rows = [
+      ...clouds.map((choice) => h(ui.Row, { key: choice.key, title: choice.label,
+        description: "Recommended. Runs around the clock, with nothing to install on this computer.",
+        trailing: h(ui.Button, { size: "sm", variant: mine.length ? "outline" : "prominent", disabled: Boolean(busy), onClick: () => void create(choice) }, busy === choice.key ? "Creating…" : "Create") })),
       ...choices.map((choice) => {
         const ready = choice.readiness === "ready";
         const description = ready ? "Ready on this computer."
@@ -2203,7 +2213,7 @@ export function apply(ctx) {
           : choice.readiness === "attention" ? (choice.why ?? "Needs setup on this computer.")
           : "Checks its sign-in when you create the agent.";
         const action = ready || choice.readiness === "unknown"
-          ? h(ui.Button, { size: "sm", variant: mine.length ? "outline" : "prominent", disabled: Boolean(busy), onClick: () => void create(choice) }, busy === choice.key ? "Creating…" : "Create")
+          ? h(ui.Button, { size: "sm", variant: mine.length || clouds.length ? "outline" : "prominent", disabled: Boolean(busy), onClick: () => void create(choice) }, busy === choice.key ? "Creating…" : "Create")
           : choice.fix ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => open({ kind: "settings", ...choice.fix }) }, "Set up") : null;
         return h(ui.Row, { key: choice.key, title: choice.label, description, trailing: action });
       }),
@@ -2221,12 +2231,12 @@ export function apply(ctx) {
       }),
     ];
     return h("div", null,
-      h(ui.SectionTitle, { title: "Your first agent" }),
+      h(ui.SectionTitle, { title: mine.length ? "Your agents" : "Your first agent" }),
       h(ui.Stack, { gap: 2 },
         h(ui.Group, null,
           mine.length
             ? h(ui.Row, { title: "Your agents", description: mine.map((agent) => agent.name).join(", "), trailing: h(ui.Button, { size: "sm", onClick: () => openAgents() }, "Open Agents") })
-            : h(ui.Row, { title: "Make an agent that works with you", description: "It runs on this computer, answers only you, and uses Black 4 as you. Mention it in any conversation to give it work." }),
+            : h(ui.Row, { title: "Make an agent that works with you", description: "It uses Black 4 as you. Mention it in any conversation to give it work." }),
           ...rows),
         error ? ui.ErrorLine(error) : null));
   }
@@ -2241,7 +2251,8 @@ export function apply(ctx) {
       h(ui.Header, { id: "b4-settings-title", title: "Black 4", subtitle: "Gives every agent in Buzz the Black 4 tools, as you." }),
       h(ui.Stack, { gap: "section" },
         current.updateNeeded ? h(UpdateRow, null) : null,
-        connected && current.buzzSetup ? h(FinishSetup, { setup: current.buzzSetup }) : null,
+        // Getting started lives on Black 4's home page, not here.
+        h(HomeRow, null),
         current.status === "no-access" ? h(NoAccess)
         : out
           // Signed out, the card is the one thing to do; Buzz opens it here.
@@ -2264,7 +2275,6 @@ export function apply(ctx) {
               // Approve here too. The link step shows its own.
               connected && current.renewal && current.agentLink?.status !== "approval" ? h(SignInPrompt, { renewal: true }) : null)),
         connected ? h(AgentAccess, { link: current.agentLink, connected: true, hardware: current.hardware === "offered", staff: current.account?.kind === "staff" }) : null,
-        connected && typeof ctx.agents?.create === "function" ? h(FirstAgent) : null,
         feedbackReady ? h("section", { "aria-label": "Product feedback" },
           h(ui.SectionTitle, { title: "Product feedback" }),
           h(ui.Group, null, h(ui.Row, {
@@ -2278,6 +2288,87 @@ export function apply(ctx) {
       feedbackOpen ? h(FeedbackDialog, { key: "feedback", close: () => setFeedbackOpen(false) }) : null);
   }
 
+  // ---- Black 4 home: where a person starts ---------------------------------
+  // An owner should never have to find Settings to get going. Home is a dock
+  // page that walks them through the four steps in order, with one action on
+  // screen at a time, and becomes their Black 4 at a glance once all are done.
+  const myAgents = () => {
+    try {
+      const viewer = ctx.relay?.snapshot?.()?.viewer;
+      return (ctx.agents?.snapshot?.()?.agents ?? []).filter((agent) => !viewer || agent.owner === viewer);
+    } catch { return []; }
+  };
+  const openTarget = (target) => { try { void navigation()?.open?.({ version: 1, ...target }); } catch {} };
+  const openHome = () => openTarget(homeTarget());
+
+  /** Settings' pointer to Home while setup isn't finished. */
+  function HomeRow() {
+    const current = useBridgeState();
+    const { next } = homeSteps({ status: current.status, setup: current.buzzSetup, link: current.agentLink?.status, agents: myAgents().length });
+    if (!next || typeof ctx.pages?.register !== "function") return null;
+    return h(ui.Group, null, h(ui.Row, { title: "Getting started",
+      description: "Black 4's home page walks you through setup, one step at a time.",
+      trailing: h(ui.Button, { size: "sm", variant: "prominent", onClick: openHome }, "Open Black 4") }));
+  }
+
+  function Home() {
+    const current = useBridgeState();
+    const [, setTick] = React.useState(0);
+    const [feedbackOpen, setFeedbackOpen] = React.useState(false);
+    // Agents appear as Buzz creates them.
+    React.useEffect(() => { const timer = setInterval(() => setTick((tick) => tick + 1), 5000); return () => clearInterval(timer); }, []);
+    const mine = myAgents();
+    const setup = current.buzzSetup;
+    const name = setup?.communityName ?? setup?.businessName ?? "your company";
+    const { steps, next } = homeSteps({ status: current.status, setup, link: current.agentLink?.status, agents: mine.length });
+    const titles = {
+      "sign-in": "Sign in to Black 4",
+      join: setup ? `Join ${name}` : "Join your company",
+      link: "Let your agents work as you",
+      agent: "Create your first agent",
+    };
+    const hints = {
+      "sign-in": "Use the Microsoft or Google account you use at app.black4.ai.",
+      join: "Your team and your agents meet in the same Buzz community.",
+      link: "Your agents use Black 4 for you, with exactly your access.",
+      agent: "Pick where it runs. You can add more later.",
+    };
+    const checklist = h(ui.Group, null, ...steps.map((step, index) => h(ui.Row, { key: step.id,
+      title: `${index + 1}. ${titles[step.id]}`,
+      description: step.done ? undefined : step.id === next ? hints[step.id] : "After the step above",
+      trailing: step.done ? h(ui.Badge, { tone: "success" }, "Done") : step.id === next ? h(ui.Badge, null, "Next") : null })));
+    let action = null;
+    if (next === "sign-in") {
+      action = current.status === "no-access" ? h(NoAccess)
+        : ["signed-out", "signing-in", "idle"].includes(current.status) ? h(SignInPrompt, { focus: true })
+        : current.status === "starting" ? ui.Status("Connecting to Black 4")
+        : h(ui.Column, null, current.detail ? ui.Alert(current.detail) : null,
+          current.status === "stopped" ? null : h(ui.Actions, null, h(ui.Button, { variant: "prominent", onClick: reconnect }, "Try again")));
+    } else if (next === "join") action = h(FinishSetup, { setup });
+    else if (next === "link") action = h(AgentAccess, { link: current.agentLink, connected: true, hardware: false, staff: false });
+    else if (next === "agent" && typeof ctx.agents?.create === "function") action = h(FirstAgent);
+    const done = !next;
+    const ready = done ? h(ui.Stack, { gap: "section" },
+      h(ui.Group, null,
+        h(ui.Row, { title: "Reviews", description: "What your agents need you to approve shows up here.",
+          trailing: h(ui.Button, { size: "sm", onClick: () => openTarget({ kind: "page", pluginId: ctx.pluginOwner?.id ?? "ai.black4", pageId: REVIEWS_PAGE }) }, "Open Reviews") }),
+        canSendFeedback() ? h(ui.Row, { title: "Ask Black 4", description: "Request something new or tell us what's not working.",
+          trailing: h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setFeedbackOpen(true) }, "Send to Black 4") }) : null,
+        h(ui.Row, { title: "Account", description: current.account?.email ? `Signed in as ${current.account.email}` : "Signed in",
+          trailing: h(ui.Button, { size: "sm", variant: "outline", onClick: () => openTarget({ kind: "settings", section: settingsSection }) }, "Settings") })),
+      typeof ctx.agents?.create === "function" ? h(FirstAgent) : null) : null;
+    return h(ui.Page, { label: "Black 4", header: h(ui.PanelHeader, { title: "Black 4" }) },
+      h(ui.Header, { title: done ? "You're all set" : "Get your AI team working",
+        subtitle: done ? `Mention your agents in any conversation to give them work.` : "Four steps. Each one takes a click or two." }),
+      current.updateNeeded ? h(UpdateRow, null) : null,
+      done ? null : checklist,
+      // The next step's own controls, under their own title: one action on screen.
+      action ? h("section", { "aria-label": `Next: ${titles[next]}` }, action) : null,
+      ready,
+      feedbackOpen ? h(FeedbackDialog, { key: "feedback", close: () => setFeedbackOpen(false) }) : null);
+  }
+
+  ctx.pages?.register?.({ id: HOME_PAGE, title: "Black 4", primary: true, placement: "dock", layout: "workspace", icon: BLACK4_MARK, component: Home });
   ctx.settingsCards.register({ id: "connection", title: "Black 4", component: Black4Settings });
   ctx.conversation?.registerMessageAction?.({
     id: "send-product-feedback",
@@ -2441,6 +2532,34 @@ export const SUBSCRIPTION_HARNESSES = [
     source: { repository: SUBSCRIPTION_PLUGINS_REPO, reference: SUBSCRIPTION_PLUGINS_REF, path: "plugins/codex-subscription" },
   },
 ];
+/** The home page's id in the dock. */
+export const HOME_PAGE = "home";
+
+/** Where a person stands in getting set up: the four steps, in order, and the
+ * first not yet done (null once all are). A step the server can't offer
+ * ("unavailable" link) never holds the person back. Pure, for tests. */
+export function homeSteps({ status, setup, link, agents = 0 } = {}) {
+  const connected = status === "connected";
+  const steps = [
+    { id: "sign-in", done: connected },
+    { id: "join", done: connected && (!setup || setup.status === "finished") },
+    { id: "link", done: connected && (link === "linked" || link === "removing" || link === "unavailable") },
+    { id: "agent", done: connected && agents > 0 },
+  ];
+  return { steps, next: steps.find((step) => !step.done)?.id ?? null };
+}
+
+/** The business's cloud agent types Black 4 offers here ("Northwind Cloud"),
+ * best first: nothing to install, and they keep working while the computer
+ * is off. Pure, for tests. */
+export function cloudChoices(types) {
+  return (types ?? []).flatMap((type) => {
+    const key = typeof type?.key === "string" ? type.key : "";
+    if (!/\/cloud-[^/]+$/.test(key)) return [];
+    return [{ key, type, label: type.title ?? type.label ?? "Cloud", readiness: "unknown" }];
+  });
+}
+
 export const FIRST_AGENT_NAME = "Black 4 agent";
 export const FIRST_AGENT_INSTRUCTIONS = "You work with me on our business through the Black 4 tools. Start from our business context in Black 4, say what you are doing as you go, and ask before you change anything.";
 

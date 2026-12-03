@@ -169,7 +169,7 @@
         "agents.addInstructions(0)": ["id", "text"],
         "agents.addTool(0)": ["name", "description", "inputSchema", "call"],
         "agents.wake(1)": ["channel", "root", "text"],
-        "pages.register(0)": ["id", "title", "primary", "placement", "layout", "route", "badge", "component"],
+        "pages.register(0)": ["id", "title", "primary", "placement", "layout", "route", "badge", "icon", "component"],
         "pages.register(0).route": ["version", "validate"],
         "conversation.registerMessageAction(0)": ["id", "title", "matches", "component"],
         "conversation.registerAccessory(0)": ["id", "title", "order", "placement", "component"],

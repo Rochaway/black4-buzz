@@ -40,8 +40,11 @@ Terminal, Node, Tailscale or an SSH key.
    Commerce Mac's door (`black4-commerce-01.tail50b7f0.ts.net`). Choose
    **Install plugin**.
 2. **Turn it on** in **Settings → Plugins**. Plugins start off.
-3. **Sign in.** The first time the plugin starts, Buzz opens **Settings →
-   Black 4** by itself with **Sign in to Black 4** ready (press Return or click it). Your
+3. **Sign in.** The first time the plugin starts, Buzz opens **Black 4** (its
+   home page in the dock) by itself with **Sign in to Black 4** ready (press
+   Return or click it). Home walks you through four steps, one at a time:
+   sign in, join your company's community, let your agents work as you, and
+   create your first agent (your business's cloud first, when it has one). Your
    browser opens with the code already filled in: check that it matches the
    large code Buzz shows, then approve. Buzz updates by itself.
    While you are signed out, the same **Sign in to Black 4** button also sits

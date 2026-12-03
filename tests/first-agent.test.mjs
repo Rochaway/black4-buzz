@@ -69,3 +69,24 @@ test("first agent: a Git failure says what to do instead of a raw error", () => 
   assert.equal(needsGit(new Error("The plugin's manifest id is wrong")), false);
   assert.equal(needsGit("digit"), false);
 });
+
+test("home: the four steps in order, the first not done is next, and a link the server can't offer never holds anyone back", async () => {
+  const { homeSteps, HOME_PAGE } = await import("../plugins/black4/plugin.js");
+  assert.equal(HOME_PAGE, "home");
+  const next = (input) => homeSteps(input).next;
+  assert.equal(next({ status: "signed-out" }), "sign-in");
+  assert.equal(next({ status: "connected", setup: { status: "pending" }, link: "linked", agents: 1 }), "join");
+  assert.equal(next({ status: "connected", setup: { status: "finished" }, link: "unlinked" }), "link");
+  assert.equal(next({ status: "connected", setup: null, link: "unavailable" }), "agent");
+  assert.equal(next({ status: "connected", link: "linked", agents: 2 }), null);
+  assert.deepEqual(homeSteps({ status: "connected", link: "linked", agents: 1 }).steps.map((step) => step.id), ["sign-in", "join", "link", "agent"]);
+  // A dropped connection shows sign-in again rather than claiming the rest is done.
+  assert.deepEqual(homeSteps({ status: "error", link: "linked", agents: 3 }).steps.map((step) => step.done), [false, false, false, false]);
+});
+
+test("home: only Black 4's cloud agent types are offered as clouds, labelled by their title", async () => {
+  const { cloudChoices } = await import("../plugins/black4/plugin.js");
+  const choices = cloudChoices([{ key: "ai.black4/cloud-northwind", title: "Northwind Cloud" }, { key: "ai.black4/hardware", title: "Black 4 hardware" }, { key: "buzz.codex/codex" }, null, { key: 7 }]);
+  assert.deepEqual(choices.map((choice) => [choice.key, choice.label]), [["ai.black4/cloud-northwind", "Northwind Cloud"]]);
+  assert.deepEqual(cloudChoices(undefined), []);
+});

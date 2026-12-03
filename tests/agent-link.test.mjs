@@ -84,6 +84,7 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
   const net = https({ authkit, mcp, door });
   if (signedIn) await signInStore.save(authkit.issue().refresh_token);
   let card;
+  let home;
   const types = new Set();
   const tools = new Set();
   const toolMap = new Map();
@@ -97,7 +98,7 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
     react: { createElement: h, useState: (v) => [typeof v === "function" ? v() : v, () => {}], useEffect: () => {}, useLayoutEffect: () => {}, useRef: (v) => ({ current: v }), useId: (() => { let n = 0; return () => `id-${++n}`; })(), Component: class { constructor(props) { this.props = props; } } },
     agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.add(tool.name); toolMap.set(tool.name, tool); return () => { tools.delete(tool.name); toolMap.delete(tool.name); }; }, register: (type) => { addType(type); }, ...moreAgents },
     settingsCards: { register: (value) => { card = value; } },
-    pages: { register() {} }, panels: { register() {} },
+    pages: { register: (value) => { if (value.id === "home") home = value; } }, panels: { register() {} },
     conversation: { registerLink() {}, registerLinkPreview() {} },
     browser: { available: false },
     relay: {
@@ -139,6 +140,8 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
     net,
     door,
     wholeText: () => texts(whole()).join(" "),
+    homeText: () => texts(expand(home.component())).join(" "),
+    clickHome: async (label) => { const found = find(expand(home.component()), label); assert.ok(found, `no "${label}" button on Home`); found.props.onClick(); await settle(); },
     agentTool: (name) => toolMap.get(name),
     clickAnywhere: async (label) => { const found = find(whole(), label); assert.ok(found, `no "${label}" button`); found.props.onClick(); await settle(); },
     text: () => texts(view()).join(" "),
@@ -599,29 +602,35 @@ test("Finish setup: after sign-in, a setup made in Black 4 offers Join with the 
   black4.buzzSetup = { id: "bzs_1", businessId: "business-fictional", businessName: "Fictional Business", communityId: "relay:wss://fictional.communities.buzz.xyz/",
     communityName: "Fictional Co", inviteUrl: "https://fictional.communities.buzz.xyz/invite/abc", expiresAt: new Date(Date.now() + 3_600_000).toISOString() };
   const ui = await harness(t, black4, { origin: "wss://elsewhere.communities.buzz.xyz/" });
-  await until(() => /Finish setup for Fictional Co/.test(ui.wholeText()), { what: "the Finish setup screen" });
-  assert.match(ui.wholeText(), /Buzz asks you to confirm joining/);
-  assert.ok(find(ui.whole(), "Join Fictional Co"), "one Join button, no link to copy");
+  await until(() => /2\. Join Fictional Co Your team and your agents meet in the same Buzz community\. Next/.test(ui.homeText()), { what: "Home's Join step" });
+  assert.match(ui.homeText(), /Finish setup for Fictional Co/);
+  assert.match(ui.homeText(), /Buzz asks you to confirm joining/);
+  assert.match(ui.wholeText(), /Getting started .* Open Black 4/, "Settings points to Home");
   assert.deepEqual(black4.finished, [], "nothing finishes outside the community");
   await ui.switchCommunity("wss://fictional.communities.buzz.xyz/");
-  await until(() => /You're set up in Fictional Co/.test(ui.wholeText()), { what: "the finished setup" });
+  await until(() => black4.finished.length === 1, { what: "the finished setup" });
+  assert.match(ui.homeText(), /2\. Join Fictional Co Done/);
   assert.deepEqual(black4.finished, [{ setupId: "bzs_1", ownerKey: VIEWER }]);
 });
 
-test("Settings → Black 4: once signed in, Your first agent offers each local harness and Create makes the agent on a ready one", async (t) => {
+test("Black 4 home: once signed in and linked, Your first agent offers the business's cloud first, then each local harness, and Create makes the agent", async (t) => {
   const made = [];
   const ready = (key, readiness) => ({ key, defaults: () => ({ config: { model: "m", instructions: "" } }), provider: { snapshot: () => ({ readiness, attentionLabel: readiness === "attention" ? "Install Claude integration" : undefined }) } });
   const ui = await harness(t, server(), { agents: {
-    types: () => [ready("buzz.claude-code/claude-code", "attention"), ready("buzz.codex/codex", "ready")],
+    types: () => [ready("buzz.claude-code/claude-code", "attention"), ready("buzz.codex/codex", "ready"),
+      { key: "ai.black4/cloud-northwind", title: "Northwind Cloud", defaults: () => ({ config: { machine: "northwind", instructions: "" } }) }],
     create: async (input) => { made.push(input); return { pubkey: "b".repeat(64) }; },
   } });
   await until(() => /Status Connected/.test(ui.wholeText()), { what: "the sign-in" });
-  const text = ui.wholeText();
-  assert.match(text, /Your first agent/);
-  assert.match(text, /Claude Install Claude integration Set up/);
-  assert.match(text, /Codex Ready on this computer\. Create/);
-  await ui.clickAnywhere("Create");
-  assert.deepEqual(made.map((input) => [input.type, input.name, input.config.model]), [["buzz.codex/codex", "Black 4 agent", "m"]]);
+  assert.doesNotMatch(ui.wholeText(), /Your first agent/, "Settings no longer carries setup");
+  await until(() => /3\. Let your agents work as you Your agents use Black 4 for you, with exactly your access\. Next.*Your agents in Buzz/.test(ui.homeText()), { what: "Home's link step" });
+  await ui.clickHome("Link my agents");
+  await until(() => /4\. Create your first agent Pick where it runs\. You can add more later\. Next/.test(ui.homeText()), { what: "Home's agent step" });
+  const text = ui.homeText();
+  assert.match(text, /1\. Sign in to Black 4 Done 2\. Join your company Done 3\. Let your agents work as you Done 4\./);
+  assert.match(text, /Northwind Cloud Recommended\. Runs around the clock, with nothing to install on this computer\. Create.*Claude Install Claude integration Set up.*Codex Ready on this computer\. Create/);
+  await ui.clickHome("Create");
+  assert.deepEqual(made.map((input) => [input.type, input.name, input.config.machine]), [["ai.black4/cloud-northwind", "Black 4 agent", "northwind"]]);
 });
 
 test("a cloud host Platform Control lists shows up as its own agent type (host.request is called as a method)", async (t) => {

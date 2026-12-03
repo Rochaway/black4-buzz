@@ -8,7 +8,7 @@ import { fakeAuthKit, fakeMcp, fakeDoor, https, freshPlugin, settle, until, AUTH
 
 const REVIEW = "https://app.black4.ai/r/rv_example?item=hero&v=3";
 const QUEUE = "https://app.black4.ai/reviews";
-const SECTION = "ai.black4/connection";
+const HOME = { version: 1, kind: "page", pluginId: "ai.black4", pageId: "home" };
 
 const whoami = (message) => message.method === "tools/list"
   ? { result: { tools: [{ name: "whoami", inputSchema: { type: "object" } }, { name: "review_queue", inputSchema: { type: "object" } }, { name: "call_tool", inputSchema: { type: "object" } }, { name: "renew_signin", inputSchema: { type: "object" } }] } }
@@ -57,6 +57,7 @@ async function harness(t, { signedIn = false, polls = ["authorization_pending", 
     panel: (target = QUEUE) => expand(regs.panel.component({ target })),
     preview: () => expand(regs.preview.component({ url: REVIEW, open() {} })),
     workspace: () => expand(regs.page.component()),
+    home: () => expand(regs.pages.home.component()),
     badge: () => regs.page.badge(),
     click: (label, where = settings()) => { const found = button(where, label); assert.ok(found, `no "${label}" in: ${texts(where).join(" ")}`); found.props.onClick(); },
     communityChanged: async () => { for (const listener of relayListeners) listener(); await settle(); },
@@ -99,10 +100,11 @@ function deviceStorage(t, { broken = false } = {}) {
   return values;
 }
 
-test("installed and enabled while signed out: Buzz opens Settings → Black 4 once, at its Sign in", async (t) => {
+test("installed and enabled while signed out: Buzz opens Black 4's home once, at its Sign in", async (t) => {
   const app = await harness(t);
   await settle();
-  assert.deepEqual(app.opened, [{ version: 1, kind: "settings", section: SECTION }]);
+  assert.deepEqual(app.opened, [HOME]);
+  assert.ok(button(app.home(), "Sign in to Black 4"), "Home's first step is Sign in");
   const signIn = button(app.settings(), "Sign in to Black 4");
   assert.ok(signIn, "the card is the one action");
   assert.equal(signIn.props.autoFocus, true, "focused, so Return signs in");
@@ -176,10 +178,10 @@ test("an open Buzz could not show is not remembered, so the next launch tries ag
   assert.equal(device.get("ai.black4.signin-prompted"), "rev-1", "superseded is the person's own navigation");
 });
 
-test("the section follows the installed plugin's id", async (t) => {
+test("the home page follows the installed plugin's id", async (t) => {
   const app = await harness(t, { owner: "ai.black4-dev" });
   await settle();
-  assert.equal(app.opened[0].section, "ai.black4-dev/connection");
+  assert.deepEqual(app.opened[0], { ...HOME, pluginId: "ai.black4-dev" });
 });
 
 test("a sign-in that is still good (earlier in this Buzz run) opens nothing", async (t) => {
@@ -281,7 +283,7 @@ test("a sign-in that ends later (refresh refused) opens Settings once, showing w
   assert.equal(app.opened.length, 2, "and only once");
 });
 
-test("a sign-in that ends while idle (an agent's call finds it revoked) opens Settings once", async (t) => {
+test("a sign-in that ends while idle (an agent's call finds it revoked) opens Black 4's home once", async (t) => {
   const app = await harness(t, { signedIn: true });
   await app.connected();
   assert.deepEqual(app.opened, []);
@@ -289,8 +291,9 @@ test("a sign-in that ends while idle (an agent's call finds it revoked) opens Se
   app.authkit.access.clear();
   await assert.rejects(app.tools.get("black4_whoami").call({}, {}, {}));
   await until(() => button(app.settings(), "Sign in to Black 4"), { what: "signed out" });
-  assert.deepEqual(app.opened, [{ version: 1, kind: "settings", section: SECTION }]);
+  assert.deepEqual(app.opened, [HOME]);
   assert.match(text(app.settings()), /sign-in ended/i);
+  assert.match(text(app.home()), /sign-in ended/i);
   await app.communityChanged();
   assert.equal(app.opened.length, 1);
 });
