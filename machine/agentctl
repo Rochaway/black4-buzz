@@ -3556,7 +3556,8 @@ def cut_off_events(d):
     if start < 0: return []
     taken, delivered = {}, set()
     for line in text[start:].split(b"\n"):
-        if b"session/prompt" in line and WIRE in line:
+        # A wire line is coloured as buzz-acp writes it ("acp::wire" split by escape codes).
+        if b"session/prompt" in line and WIRE in ANSI.sub(b"", line):
             for m in CUT_EVENT.finditer(line):
                 when = log_stamp(m.group(2).decode())
                 if when is not None: taken.setdefault(m.group(1).decode(), when)
