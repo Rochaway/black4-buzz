@@ -64,6 +64,19 @@ test("an agent's NIP-98 proof for the gate is signed again for the community, me
   assert.deepEqual(out.tags, [["u", "https://acme.communities.example/query?x=1"], ["method", "POST"], ["payload", sha("{}")]]);
 });
 
+test("an agent's Blossom upload authorization for the gate is signed again for the community's host, verb, hashes and expiry unchanged", () => {
+  const expiry = String(Math.floor(Date.now() / 1000) + 300);
+  const event = agent.sign(24242, [["t", "upload"], ["x", sha("blob")], ["expiration", expiry], ["server", "127.0.0.1:40013"]], "Upload photo.jpg");
+  const out = decodeAuth(resign(agent, nostrAuth(event), "https://acme.communities.example/media/upload"));
+  assert.ok(verifyEvent(out));
+  assert.equal(out.kind, 24242);
+  assert.equal(out.pubkey, agent.pubkey);
+  assert.equal(out.content, "Upload photo.jpg");
+  assert.deepEqual(out.tags, [["t", "upload"], ["x", sha("blob")], ["expiration", expiry], ["server", "acme.communities.example"]]);
+  const foreign = nostrAuth(other.sign(24242, [["t", "upload"], ["server", "127.0.0.1:40013"]]));
+  assert.equal(resign(agent, foreign, "https://acme.communities.example/media/upload"), foreign);
+});
+
 test("the gate signs nothing for another key, a forged proof or another kind", () => {
   const foreign = nostrAuth(other.sign(27235, [["u", "http://127.0.0.1:4000/x"], ["method", "GET"]]));
   assert.equal(resign(agent, foreign, "https://acme.communities.example/x"), foreign);
@@ -72,6 +85,8 @@ test("the gate signs nothing for another key, a forged proof or another kind", (
   assert.equal(resign(agent, nostrAuth(forged), "https://x/admin"), nostrAuth(forged));
   const blossom = nostrAuth(agent.sign(24242, [["t", "upload"]]));
   assert.equal(resign(agent, blossom, "https://x/upload"), blossom);
+  const note = nostrAuth(agent.sign(1, [["server", "127.0.0.1:40013"]]));
+  assert.equal(resign(agent, note, "https://x/upload"), note);
   assert.equal(resign(agent, "Bearer abc", "https://x"), "Bearer abc");
 });
 
