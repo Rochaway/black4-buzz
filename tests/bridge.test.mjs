@@ -24,6 +24,8 @@ async function harness(t, options = {}) {
     answer: (message) => {
       if (message.method === "tools/list") return { result: { tools: options.tools ?? tools } };
       const name = message.params?.name;
+      const custom = options.answer?.(message);
+      if (custom) return custom;
       if (name === "whoami") return { result: { content: [{ type: "text", text: '{"kind":"staff","email":"operator@example.test"}' }] } };
       if (options.holdCalls && message.method === "tools/call") return held.hold({ result: { content: [{ type: "text", text: "late" }] } });
       if (name === "review_queue" && options.queue) return { result: typeof options.queue === "function" ? options.queue() : options.queue };
@@ -358,6 +360,45 @@ test("large catalogs register only direct entry tools plus black4_find_tools and
     h.registered.get("black4_call_tool").call({ key: "agent" }, {}, { name: "decide_review_item", arguments: {} }),
     /Agents cannot decide/,
   );
+});
+
+test("black4_find_tools also asks the server's find_tools for tools outside the connection's toolset", async (t) => {
+  const catalog = [
+    { name: "whoami", description: "Identity", inputSchema: { type: "object" } },
+    { name: "find_tools", description: "Search unlisted tools", inputSchema: { type: "object" } },
+    { name: "call_tool", description: "Run an unlisted tool", inputSchema: { type: "object" } },
+    { name: "get_skill_file", description: "Load a skill file", inputSchema: { type: "object" } },
+    ...Array.from({ length: 18 }, (_, i) => ({ name: `extra_tool_${i}`, description: `Extra tool ${i}`, inputSchema: { type: "object" } })),
+  ];
+  const unlisted = [
+    { name: "search_assets", title: "Search assets", description: "Find a business's assets by words, tags, source or likeness.", readOnly: true, inputSchema: { type: "object", properties: { query: { type: "string" } } } },
+    { name: "sign_hardware_request", description: "Sign hardware", inputSchema: { type: "object" } },
+  ];
+  let serverDown = false;
+  const h = await harness(t, {
+    tools: catalog,
+    answer: (message) => {
+      if (message.method !== "tools/call" || message.params?.name !== "find_tools") return;
+      if (serverDown) return { result: { isError: true, content: [{ type: "text", text: "unavailable" }] } };
+      return { result: { content: [{ type: "text", text: JSON.stringify({ tools: unlisted, total: unlisted.length }) }] } };
+    },
+  });
+  await settle();
+  const found = JSON.parse(await h.registered.get("black4_find_tools").call({ key: "agent" }, {}, { query: "photos" }));
+  assert.deepEqual(found.tools.map((tool) => tool.name), ["search_assets"], "the server's match counts with no keyword hit; hardware stays out");
+  assert.equal(found.tools[0].readOnly, true);
+  assert.deepEqual(h.mcp.calls.at(-1).params, { name: "find_tools", arguments: { query: "photos", limit: 15 } });
+
+  const both = JSON.parse(await h.registered.get("black4_find_tools").call({ key: "agent" }, {}, { query: "skill assets" }));
+  assert.deepEqual(both.tools.map((tool) => tool.name).sort(), ["get_skill_file", "search_assets"]);
+
+  serverDown = true;
+  const local = JSON.parse(await h.registered.get("black4_find_tools").call({ key: "agent" }, {}, { query: "skill" }));
+  assert.deepEqual(local.tools.map((tool) => tool.name), ["get_skill_file"], "a server failure still answers from the listed tools");
+
+  const res = await h.registered.get("black4_call_tool").call({ key: "agent" }, {}, { name: "search_assets", arguments: { query: "tree" } });
+  assert.equal(res, "readable result");
+  assert.deepEqual(h.mcp.calls.at(-1).params, { name: "call_tool", arguments: { name: "search_assets", arguments: { query: "tree" } } });
 });
 
 test("tool disposers clear registered tools on reconnect/account switch, idle, and sign-out", async (t) => {

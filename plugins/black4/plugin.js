@@ -1070,14 +1070,31 @@ export function apply(ctx) {
               const t = `${tool.title ?? ""} ${tool.description ?? ""}`.toLowerCase();
               return words.reduce((sum, word) => sum + (n.includes(word) ? 3 : 0) + (t.includes(word) ? 1 : 0), 0);
             };
-            const matched = [...deferredTools.values()]
-              .map((tool) => ({ tool, score: scoreTool(tool) }))
-              .filter((entry) => entry.score > 0)
-              .sort((a, b) => b.score - a.score || a.tool.name.localeCompare(b.tool.name));
+            const local = [...deferredTools.values()]
+              .map((tool) => ({ tool, score: scoreTool(tool), rank: 0 }))
+              .filter((entry) => entry.score > 0);
+            // The connection lists only its toolset (core by default); the
+            // server's find_tools searches every other tool the sign-in may
+            // use. Its matches count even when no keyword is in their text.
+            const unlisted = [];
+            if (listedNames.has("find_tools")) {
+              try {
+                const answer = JSON.parse(await toolCall("find_tools")(client, context, { ...(rawQuery.trim() ? { query: String(args.query).slice(0, 200) } : {}), limit }));
+                for (const [rank, tool] of (Array.isArray(answer?.tools) ? answer.tools : []).entries()) {
+                  const name = String(tool?.name ?? "");
+                  if (!name || deferredTools.has(name) || mintsPass(name) || renews(name) || appOnlyNames.has(name.toLowerCase())) continue;
+                  unlisted.push({ tool, score: Math.max(1, scoreTool(tool)), rank: rank + 1 });
+                }
+              } catch (error) {
+                note(`Black 4 find_tools did not answer: ${error?.message ?? error}`);
+              }
+            }
+            const matched = [...local, ...unlisted]
+              .sort((a, b) => b.score - a.score || a.rank - b.rank || a.tool.name.localeCompare(b.tool.name));
             const out = matched.slice(0, limit).map(({ tool }) => ({
               name: tool.name,
               description: tool.description ?? tool.title ?? tool.name,
-              readOnly: tool.annotations?.readOnlyHint === true,
+              readOnly: tool.annotations?.readOnlyHint === true || tool.readOnly === true,
               inputSchema: tool.inputSchema && tool.inputSchema.type === "object" ? tool.inputSchema : { type: "object", properties: {} },
             }));
             return JSON.stringify({
