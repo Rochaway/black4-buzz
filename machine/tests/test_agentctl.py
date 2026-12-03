@@ -4060,7 +4060,7 @@ class SignInEnrollment(Base):
         self.assertTrue(first)
         (d / "work" / "env.json").unlink()
         r = self.req(op="signin.grant", pubkey=d.name, session=SESSION)
-        self.assertEqual(r, {"ok": True, "expiresAt": 1900000000, "restarted": True, "renews": False})
+        self.assertEqual(r, {"ok": True, "expiresAt": 1900000000, "restarted": True, "renews": False, "profilePublished": True})
         self.assertNotEqual(self.a.running(d), first, "the agent was started again")
         self.assertEqual(self.wait_env(d)["BUZZ_RELAY_URL"], "ws://127.0.0.1:40404")
         call = self.calls()[0]
@@ -4110,6 +4110,7 @@ class SignInEnrollment(Base):
         self.assertTrue(r["ok"] and r["pid"], r)
         self.assertEqual(self.wait_env(d)["BUZZ_RELAY_URL"], "ws://127.0.0.1:40404")
         self.assertNotIn("signin", self.a.restarts(d), "no longer waiting")
+        self.assertTrue(r["profilePublished"], "its name, refused at activate, is published once it can get in")
 
     def test_the_supervisor_starts_a_waiting_agent_once_its_owners_session_is_kept(self):
         self.required_here()

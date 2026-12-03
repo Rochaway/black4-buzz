@@ -5105,6 +5105,12 @@ def handle(req):
             (d / "restarts.json").unlink(missing_ok=True)
             try: started = {"pid": start(d)}
             except Fail as e: started = {"pid": None, "startError": str(e)[:300]}
+        # A community that requires sign-in refuses the profile published at
+        # activate (no grant yet), and nothing published it again: the agent
+        # showed as its bare key. Now that it can get in, publish it.
+        if s.get("auth") and s.get("name"):
+            ok, detail = publish_profile(d)
+            started = {**started, "profilePublished": ok, **({} if ok else {"profileError": detail})}
         return {"ok": True, "expiresAt": expires, "restarted": restarted, "renews": renews, **started}
 
     if op == "signin.forget":
