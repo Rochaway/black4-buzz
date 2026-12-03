@@ -4111,6 +4111,28 @@ class SignInEnrollment(Base):
         self.assertEqual(self.wait_env(d)["BUZZ_RELAY_URL"], "ws://127.0.0.1:40404")
         self.assertNotIn("signin", self.a.restarts(d), "no longer waiting")
 
+    def test_a_waiting_agents_profile_is_published_when_its_owner_connects(self):
+        # Without a sign-in the community refuses the profile, so activate
+        # leaves it for the Connect; otherwise Buzz shows the agent as a key.
+        self.required_here()
+        write_exe(self.a.BIN / "buzz", FAKE_BUZZ_CLI)
+        d = self.make_agent(activate=False)
+        r = self.req(op="activate", pubkey=d.name, auth=["auth", "a" * 64, "", "b" * 128], community="wss://relay.example.com")
+        self.assertTrue(r["needsSignin"])
+        self.assertFalse(r["profilePublished"])
+        self.assertNotIn("profileError", r)
+        profiles = lambda: [c for c in self.buzz_calls() if c["argv"][:2] == ["users", "set-profile"]]
+        self.assertEqual(profiles(), [], "not sent into a refusal")
+        r = self.req(op="signin.grant", pubkey=d.name, session=SESSION)
+        self.assertTrue(r["pid"] and r["profilePublished"], r)
+        [call] = profiles()
+        self.assertIn(self.a.read_settings(d)["name"], call["argv"])
+        self.assertEqual(call["relay"], "http://127.0.0.1:40404", "through the gate, with the new grant")
+
+    def buzz_calls(self):
+        f = self.home / "buzz-calls.txt"
+        return [json.loads(line) for line in f.read_text().splitlines()] if f.exists() else []
+
     def test_the_supervisor_starts_a_waiting_agent_once_its_owners_session_is_kept(self):
         self.required_here()
         d = self.make_agent()

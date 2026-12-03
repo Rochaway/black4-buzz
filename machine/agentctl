@@ -5002,6 +5002,9 @@ def handle(req):
         # connects it (needsSignin) and starts it then.
         try: pid, needs = start(d), {}
         except NeedsSignin: pid, needs = None, waiting_for_signin(d)
+        # Without a sign-in the community refuses the agent's profile too, so
+        # it is published when the owner connects (signin.grant) instead.
+        if needs: return {"ok": True, "pid": pid, **needs, "profilePublished": False}
         ok, detail = publish_profile(d)
         return {"ok": True, "pid": pid, **needs, "profilePublished": ok, **({} if ok else {"profileError": detail})}
 
@@ -5105,6 +5108,10 @@ def handle(req):
             (d / "restarts.json").unlink(missing_ok=True)
             try: started = {"pid": start(d)}
             except Fail as e: started = {"pid": None, "startError": str(e)[:300]}
+            # Its profile was refused while it had no sign-in (see activate):
+            # publish it now, or Buzz shows the agent as a bare key.
+            ok, detail = publish_profile(d)
+            started.update({"profilePublished": ok, **({} if ok else {"profileError": detail})})
         return {"ok": True, "expiresAt": expires, "restarted": restarted, "renews": renews, **started}
 
     if op == "signin.forget":
