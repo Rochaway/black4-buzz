@@ -46,6 +46,7 @@ export const KEYS_MISS_EVERY = 60;    // an unknown kid refetches at most this o
 export const AGENTCTL_TIMEOUT = 120;  // login.finish alone may wait 85 s
 export const MAX_IN_FLIGHT = 16;
 export const LOG_CAP = 1 << 20;
+export const SELF_UPDATE_EVERY = 10 * 60_000; // the door asks agentctl to check for a release this often
 // The same shape agentctl accepts for an email caller (machine/agentctl).
 export const EMAIL = /^(?=.{3,254}$)[a-z0-9][a-z0-9._%+-]{0,63}@[a-z0-9-]+(\.[a-z0-9-]+)+$/;
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -335,6 +336,34 @@ function fileLog(file) {
   };
 }
 
+/**
+ * Starts `agentctl self-update --detach` a minute or three after the door
+ * comes up, then about every 10 minutes: the machine keeps its own install
+ * current (agentctl, "self-update"), and the door is the one process that is
+ * always up. agentctl decides whether anything is due and runs the update
+ * apart from the door, so a door that the update restarts does not stop it.
+ */
+export function scheduleSelfUpdate({ start, every = SELF_UPDATE_EVERY, random = Math.random, timers = { setTimeout, clearTimeout } }) {
+  let timer = null;
+  const next = (ms) => { timer = timers.setTimeout(() => { try { start(); } catch {} next(every + random() * 60_000); }, ms); };
+  next(60_000 + random() * 120_000);
+  return () => timers.clearTimeout(timer);
+}
+
+/** Runs `agentctl self-update --detach` with the environment agentctlRunner gives it. */
+export function selfUpdateStarter({ python = "/usr/bin/python3", agentctl, env = {}, log = () => {} }) {
+  return () => {
+    const me = os.userInfo();
+    const runtime = process.env.XDG_RUNTIME_DIR ? { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR } : {};
+    const child = spawn(python, [agentctl, "self-update", "--detach"], {
+      stdio: "ignore",
+      env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: os.homedir(), USER: me.username, LOGNAME: me.username, SHELL: me.shell || "/bin/sh", ...runtime, ...env },
+    });
+    child.on("error", (e) => log(`self-update did not start: ${e.message}`));
+    child.unref();
+  };
+}
+
 export async function main() {
   const self = fs.realpathSync(fileURLToPath(import.meta.url));
   const root = path.dirname(path.dirname(self));
@@ -370,6 +399,7 @@ export async function main() {
     fail(`cannot listen on ${host}:${port}: ${e.message}`);
   }
   log(`door ${process.pid} up on ${host}:${port} for ${machine}, keys ${jwksUrl === JWKS_URL ? "Platform Control" : jwksUrl}`);
+  scheduleSelfUpdate({ start: selfUpdateStarter({ agentctl: path.join(root, "bin", "agentctl"), env: released ? {} : { BLACK4_WORKFORCE_ROOT: root }, log }) });
   const born = fs.statSync(self).mtimeMs;
   const watch = setInterval(() => {
     let changed = true;

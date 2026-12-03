@@ -30,6 +30,9 @@ Not requests (run from cron or by agentctl itself):
   agentctl audience <pubkey>  asks Platform Control for an agent's audience again
   agentctl dropped <pubkey>   handles the mentions an agent's gate dropped (see
                               "a mention the gate drops")
+  agentctl self-update [--now | --detach | --manual <label>]
+                              installs the machine's release channel when it
+                              has moved (see "self-update"); the door starts it
   agentctl tool-gate          a customer-facing agent's Claude Code hook (see
                               "the customer-facing profile")
   agentctl login-helper <id>  holds one sign-in open between SSH calls
@@ -1595,7 +1598,7 @@ def machine_status():
     threads = [threading.Thread(target=check, args=(row,)) for row in rows if row["installed"]]
     for t in threads: t.start()
     for t in threads: t.join(100)
-    return {"ok": True, "machine": machine_name(), "harnesses": rows}
+    return {"ok": True, "machine": machine_name(), "harnesses": rows, "release": release_view()}
 
 
 def machine_name():
@@ -4682,7 +4685,7 @@ def handle(req):
                          "keepsStopping": keeps_stopping(d), "createdBy": s.get("createdBy"), "heartbeat": heartbeat_minutes(s),
                          "picture": s.get("picture"), "owner": owner_of(s), "yours": bool(CALLER) and s.get("createdBy") == CALLER,
                          "access": access_of(s), "signin": signin_view(d, s), **model_fields(s, cache.setdefault(ACCOUNT, {}), d)})
-        return {"ok": True, "agents": rows + platform_rows("list")}
+        return {"ok": True, "agents": rows + platform_rows("list"), "release": release_view()}
 
     d = folder(req.get("pubkey"))
     if op in CHANGES and d.exists(): may_change(read_settings(d), op)
@@ -4885,6 +4888,243 @@ def adopt_signins(who):
     print(json.dumps({"ok": True, "account": who, "agents": moved}))
 
 
+# ---------------------------------------------------------------- self-update
+# A machine keeps its own install current. The door (machine/door.mjs, always
+# up on a main runner) starts `agentctl self-update --detach` about every 10
+# minutes. That asks GitHub which commit the machine's release channel is at
+# (the black4-buzz branches `stable` or `staging`, which only the
+# promote-stable workflow moves) and, when it is not the installed one, takes
+# that exact commit's tarball, unpacks only the machine files the release
+# lists (machine/release-files.txt, the same list deploy.sh copies), and runs
+# its setup.sh as deploy.sh does. The commit is recorded only once setup.sh
+# succeeds; a release whose setup failed is tried again after 1, 4, then every
+# 12 hours, and a newer release at once. Running agents keep running, as with
+# deploy.sh: what applies at start reaches each agent at its next restart.
+#
+# <root>/release.json holds it all: channel ("stable" for ~/workforce,
+# "staging" for any other root; "off" stops it), installed (the commit, or
+# "manual <label>" after a hand deploy), the last check and error. A hand
+# deploy (deploy.sh) is kept until the channel moves past the commit it was at
+# then: the next release wins.
+
+RELEASE_REPO = "joeyblack4/black4-buzz"
+RELEASE_LIST = "machine/release-files.txt"
+RELEASE_CHECK_EVERY = 5 * 60          # a check this soon after the last one does nothing
+RELEASE_MAX_BYTES = 32 << 20          # a release tarball is about 1 MB
+RELEASE_SETUP_TIMEOUT = 30 * 60
+RELEASE_RETRY = (3600, 4 * 3600, 12 * 3600)  # a failed release, tried again after these
+COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+RELEASE_PATH_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$")
+MANUAL_LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+
+
+def release_file():
+    return ROOT / "release.json"
+
+
+def default_channel():
+    return "stable" if ROOT == HOME / "workforce" else "staging"
+
+
+def release_state():
+    st = read_json(release_file(), {})
+    st = st if isinstance(st, dict) else {}
+    if st.get("channel") not in ("stable", "staging", "off"): st["channel"] = default_channel()
+    return st
+
+
+def save_release(st):
+    ROOT.mkdir(parents=True, exist_ok=True)
+    write_private(release_file(), json.dumps(st, indent=1))
+
+
+def release_view():
+    """What list and machine.status report about this machine's install."""
+    st = release_state()
+    return {k: st.get(k) for k in ("channel", "installed", "lastCheck", "lastError")}
+
+
+def fetch_channel_head(channel, etag=None):
+    """The commit the channel's branch is at: (commit, etag), (None, etag)
+    when unchanged since `etag` (GitHub answers 304, which costs no rate
+    limit). Raises OSError when GitHub cannot say."""
+    import urllib.error, urllib.request
+    headers = {"Accept": "application/vnd.github.sha", "User-Agent": "black4-agentctl"}
+    if etag: headers["If-None-Match"] = etag
+    req = urllib.request.Request(f"https://api.github.com/repos/{RELEASE_REPO}/commits/{channel}", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.read(200).decode().strip(), r.headers.get("ETag")
+    except urllib.error.HTTPError as e:
+        if e.code == 304: return None, etag
+        raise OSError(f"GitHub answered {e.code}")
+    except ValueError as e:
+        raise OSError(str(e))
+
+
+def fetch_release(commit):
+    """That exact commit's tarball, at most RELEASE_MAX_BYTES."""
+    import urllib.request
+    req = urllib.request.Request(f"https://codeload.github.com/{RELEASE_REPO}/tar.gz/{commit}", headers={"User-Agent": "black4-agentctl"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        blob = r.read(RELEASE_MAX_BYTES + 1)
+    if len(blob) > RELEASE_MAX_BYTES: raise OSError("the release is larger than expected")
+    return blob
+
+
+def release_paths(text):
+    """The paths a release lists: one per line, # comments; each a plain
+    relative path (no .., no absolute paths)."""
+    paths = []
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line: continue
+        if not RELEASE_PATH_RE.match(line) or ".." in line.split("/"): raise ValueError(f"not a release path: {line[:80]!r}")
+        paths.append(line)
+    if RELEASE_LIST not in paths or "machine/setup.sh" not in paths: raise ValueError("the release list must name itself and machine/setup.sh")
+    return paths
+
+
+def unpack_release(blob, dest):
+    """The listed files out of a release tarball (GitHub's: everything under
+    one <repo>-<commit>/ folder) into dest, regular files only."""
+    import io as _io, tarfile
+    with tarfile.open(fileobj=_io.BytesIO(blob), mode="r:gz") as tar:
+        members = {}
+        for m in tar.getmembers():
+            parts = m.name.split("/", 1)
+            if len(parts) == 2 and m.isfile(): members[parts[1]] = m
+        if RELEASE_LIST not in members: raise ValueError("the release has no machine file list")
+        wanted = release_paths(tar.extractfile(members[RELEASE_LIST]).read().decode())
+        for rel in wanted:
+            if rel not in members: raise ValueError(f"the release lists {rel} but does not have it")
+            out = dest / rel
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(tar.extractfile(members[rel]).read())
+            out.chmod(0o755 if members[rel].mode & 0o111 else 0o644)
+    return wanted
+
+
+def run_setup(src):
+    """Run the release's setup.sh as deploy.sh does: (succeeded, the end of
+    its output). Its whole output is in run/self-update-setup.log."""
+    out_file = private_dir(RUN) / "self-update-setup.log"
+    env = {**os.environ, "BLACK4_WORKFORCE_ROOT": str(ROOT)}
+    env.pop("MACHINE_NAME", None)  # keep machine.json as it is
+    try:
+        with open(out_file, "w") as out:
+            done = subprocess.run(["/bin/sh", str(src / "machine" / "setup.sh")], cwd=str(ROOT), env=env,
+                                  stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, timeout=RELEASE_SETUP_TIMEOUT)
+        ok = done.returncode == 0
+    except subprocess.TimeoutExpired:
+        ok = False
+    return ok, tail_text(out_file, 400)
+
+
+def self_update(now=None, force=False):
+    """One check, and an install when the channel has moved. See above."""
+    if platform_runner(): return {"ok": True, "skipped": "the main runner installs this runner"}
+    now = int(time.time() if now is None else now)
+    private_dir(RUN)
+    lock = open(RUN / "self-update.lock", "a")
+    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        return {"ok": True, "skipped": "another update is running"}
+    try:
+        st = release_state()
+        if st["channel"] == "off": return {"ok": True, "skipped": "self-update is off"}
+        if not force and now - (st.get("lastCheck") or 0) < RELEASE_CHECK_EVERY: return {"ok": True, "skipped": "checked recently"}
+        st["lastCheck"] = now
+        try:
+            head, etag = fetch_channel_head(st["channel"], st.get("etag") if st.get("head") else None)
+        except OSError as e:
+            st["lastError"] = f"could not ask GitHub for {st['channel']}: {str(e)[:200]}"
+            save_release(st)
+            log_line("self-update", st["lastError"])
+            return {"ok": False, "error": st["lastError"]}
+        head = head or st.get("head")
+        if not isinstance(head, str) or not COMMIT_RE.match(head):
+            st["lastError"] = "GitHub did not name a commit"
+            st.pop("etag", None)
+            save_release(st)
+            return {"ok": False, "error": st["lastError"]}
+        st["head"], st["etag"] = head, etag
+        if head == st.get("installed"):
+            st["lastError"] = None
+            save_release(st)
+            return {"ok": True, "installed": head, "changed": False}
+        if st.get("heldAt") == head:
+            save_release(st)
+            return {"ok": True, "installed": st.get("installed"), "changed": False, "held": "a hand deploy stays until the next release"}
+        failed = st.get("failed") or {}
+        if failed.get("commit") == head and now < (failed.get("next") or 0):
+            save_release(st)
+            return {"ok": True, "installed": st.get("installed"), "changed": False, "waiting": failed.get("next")}
+        try: blob = fetch_release(head)
+        except OSError as e:  # GitHub out of reach: just the next check
+            st["lastError"] = f"could not download {head[:12]}: {str(e)[:200]}"
+            save_release(st)
+            log_line("self-update", st["lastError"])
+            return {"ok": False, "error": st["lastError"]}
+        staging = ROOT / ".release-staging"
+        shutil.rmtree(staging, ignore_errors=True)
+        try:
+            log_line("self-update", f"installing {st['channel']} {head}")
+            unpack_release(blob, staging)
+            ok, output = run_setup(staging)
+        except Exception as e:  # a bad download or archive: nothing was installed
+            ok, output = False, f"could not get the release: {type(e).__name__}: {str(e)[:200]}"
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        if ok:
+            st.update({"installed": head, "installedAt": now, "lastError": None})
+            for key in ("failed", "heldAt"): st.pop(key, None)
+            log_line("self-update", f"installed {head}")
+        else:
+            count = failed.get("count", 0) + 1 if failed.get("commit") == head else 1
+            st["failed"] = {"commit": head, "count": count, "next": now + RELEASE_RETRY[min(count, len(RELEASE_RETRY)) - 1]}
+            st["lastError"] = f"setup of {head[:12]} failed: {output.strip()[-300:]}"
+            log_line("self-update", f"setup of {head} failed (attempt {count}); see run/self-update-setup.log")
+        save_release(st)
+        return {"ok": ok, "installed": st.get("installed"), "changed": ok, **({} if ok else {"error": st["lastError"]})}
+    finally:
+        lock.close()
+
+
+def note_manual(label):
+    """After a hand deploy (deploy.sh): the machine runs `label`, and keeps it
+    until the channel moves past the commit it is at now."""
+    if not MANUAL_LABEL_RE.match(label or ""): fail("a deploy label is letters, digits, . _ -")
+    st = release_state()
+    held = None
+    if st["channel"] != "off":
+        try: held, _ = fetch_channel_head(st["channel"])
+        except OSError as e: log_line("self-update", f"hand deploy {label}: could not ask GitHub: {str(e)[:200]}")
+    st.update({"installed": f"manual {label}", "installedAt": int(time.time()), "lastError": None,
+               "heldAt": held if isinstance(held, str) and COMMIT_RE.match(held) else None})
+    st.pop("failed", None)
+    save_release(st)
+    return {"ok": True, "installed": st["installed"], "heldAt": st["heldAt"]}
+
+
+def spawn_self_update():
+    """Start a self-update apart from the caller (the door), so a door that
+    setup.sh restarts does not take it down: its own systemd --user unit on
+    Linux, a new session elsewhere."""
+    cmd = [PYTHON, str(BIN / "agentctl"), "self-update"]
+    if LINUX and shutil.which("systemd-run"):
+        envs = [f"--setenv={k}={v}" for k, v in runner_env().items()]
+        done = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", f"--unit={UNIT_NAME}-update", *envs, *cmd],
+                              capture_output=True, text=True)
+        if done.returncode == 0: return {"ok": True, "started": True}
+        if "already" in done.stderr: return {"ok": True, "started": False}
+        log_line("self-update", f"systemd-run: {done.stderr.strip()[-200:]}")
+    subprocess.Popen(cmd, env={**os.environ, **runner_env()}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True, cwd=str(HOME))
+    return {"ok": True, "started": True}
+
+
 def main(argv=None):
     global CALLER
     argv = sys.argv[1:] if argv is None else argv
@@ -4904,6 +5144,12 @@ def main(argv=None):
     if argv[:1] == ["dropped"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
         return handle_dropped(AGENTS / argv[1])
     if argv[:1] == ["list"] and len(argv) == 1: sys.exit(print_list())
+    if argv == ["self-update"]: return print(json.dumps(self_update()))
+    if argv == ["self-update", "--now"]: return print(json.dumps(self_update(force=True)))
+    if argv == ["self-update", "--detach"]: return print(json.dumps(spawn_self_update()))
+    if argv[:2] == ["self-update", "--manual"] and len(argv) == 3:
+        try: return print(json.dumps(note_manual(argv[2])))
+        except Fail as e: print(json.dumps({"ok": False, "error": str(e)})); sys.exit(1)
     if argv[:1] == ["doctor"]: sys.exit(print_doctor())
     if argv[:1] == ["login-helper"] and len(argv) == 2: return login_helper(argv[1])
     if argv[:1] == ["check"] and len(argv) == 2 and harness_of(argv[1]) in SIGN_IN: return run_check(argv[1])

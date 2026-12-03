@@ -52,7 +52,7 @@ The door adds no new trust between staff. Every agent on the machine runs with f
 
 ## Running it
 
-`machine/deploy.sh` ships `door.mjs`, and `setup.sh` installs it as `<root>/bin/door.mjs` with two cron lines: `@reboot` and every minute. These are separate from the supervisor's lines because agentctl drops those once no agent is activated, and the first `provision` arrives through the door.
+`machine/deploy.sh` ships `door.mjs`, and `setup.sh` installs it as `<root>/bin/door.mjs` with two cron lines: `@reboot` and every minute. These are separate from the supervisor's lines because agentctl drops those once no agent is activated, and the first `provision` arrives through the door. Because the door is always up, it is also what keeps the machine current: a minute or three after it starts, and about every 10 minutes after that, it runs `agentctl self-update --detach` (README, "Set up a new machine").
 
 Cron restarts a stopped door within a minute. Binding the port is the lock, so extra copies exit at once. A door exits when its file is replaced, and cron starts the new one. The log is `run/door.log` (cut over to `.1` past 1 MB).
 

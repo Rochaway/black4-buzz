@@ -802,7 +802,7 @@ class Callers(Base):
         return json.loads(out.stdout)
 
     def test_forced_command_ignores_what_the_client_asked_and_never_supervises(self):
-        self.assertEqual(self.run_main("--caller", "sam"), {"ok": True, "agents": []})
+        self.assertEqual(self.run_main("--caller", "sam")["agents"], [])
         self.assertFalse(self.run_main("--caller", "Not Valid")["ok"])
         self.assertFalse(self.run_main("--caller")["ok"])
         # `--caller x supervise` is not a way in: anything after the label is refused.
@@ -2914,8 +2914,8 @@ class SetupPins(unittest.TestCase):
         self.assertIn('QWEN_DIR="$VENDOR/qwen-code"', self.text)
         self.assertIn('ln -sfn "$QWEN_DIR/node_modules/.bin/qwen" "$BIN/qwen"', self.text)
         self.assertIn('cp "$SRC/machine/qwen-account.mjs" "$BIN/qwen-account.mjs.tmp"', self.text)
-        deploy = (AGENTCTL.parent / "deploy.sh").read_text()
-        self.assertIn("machine/qwen-account.mjs", deploy, "deploy.sh ships it with agentctl")
+        shipped = (AGENTCTL.parent / "release-files.txt").read_text()
+        self.assertIn("machine/qwen-account.mjs", shipped, "deploy.sh and self-update ship it with agentctl")
         self.assertNotIn("qwen", self.text[self.text.index('"name": "workforce-acp"'):self.text.index("npm install --prefix \"$ACP_DIR\"")],
                          "never in the adapters' package.json: that reinstalls them under running agents")
 
@@ -4033,3 +4033,240 @@ class SignInEnrollment(Base):
         self.assertFalse(self.a.requires_signin("https://relay.example.com", now=t + 3600 + 301))
         self.assertEqual(answers, [])
         self.assertIsNone(self.a.requires_signin("https://bad host"))
+
+
+REPO = Path(__file__).resolve().parent.parent.parent
+HEAD_A, HEAD_B = "a" * 40, "b" * 40
+
+
+def release_tarball(commit, setup="exit 0", files=None, listed=None):
+    """A GitHub-style release tarball (everything under <repo>-<commit>/)."""
+    import io as _io, tarfile
+    listed = listed if listed is not None else ["machine/release-files.txt", "machine/setup.sh", "machine/agentctl"]
+    files = {"machine/release-files.txt": "# list\n" + "\n".join(listed) + "\n",
+             "machine/setup.sh": "#!/bin/sh\n" + setup + "\n",
+             "machine/agentctl": "#!/usr/bin/python3\n# the release's agentctl\n",
+             "plugins/black4/plugin.js": "// not machine side\n",
+             "machine/teammates.sh": "# in the repository, not in the release list\n",
+             **(files or {})}
+    buf = _io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, text in files.items():
+            data = text.encode()
+            info = tarfile.TarInfo(f"black4-buzz-{commit}/{name}")
+            info.size, info.mode = len(data), 0o755 if name.endswith((".sh", "agentctl")) else 0o644
+            tar.addfile(info, _io.BytesIO(data))
+    return buf.getvalue()
+
+
+class SelfUpdate(Base):
+    def setUp(self):
+        super().setUp()
+        self.head = HEAD_A
+        self.etag_seen = []
+        self.fetched = []
+        self.blobs = {}
+        def head(channel, etag=None):
+            self.etag_seen.append((channel, etag))
+            if isinstance(self.head, Exception): raise self.head
+            return self.head, f'"{self.head}"'
+        def release(commit):
+            self.fetched.append(commit)
+            return self.blobs[commit]
+        self.a.fetch_channel_head = head
+        self.a.fetch_release = release
+        self.ran = self.a.ROOT / "setup-ran"
+        # The release's setup.sh records each run and the root it was given.
+        self.ok_setup = 'echo "$BLACK4_WORKFORCE_ROOT" >> "$BLACK4_WORKFORCE_ROOT/setup-ran"; ls "$(dirname "$0")" > "$BLACK4_WORKFORCE_ROOT/setup-saw"'
+        self.bad_setup = 'echo "$BLACK4_WORKFORCE_ROOT" >> "$BLACK4_WORKFORCE_ROOT/setup-ran"; echo "doctor: PROBLEM node missing"; exit 1'
+
+    def runs(self):
+        return len(self.ran.read_text().splitlines()) if self.ran.exists() else 0
+
+    def state(self):
+        return json.loads((self.a.ROOT / "release.json").read_text())
+
+    def test_installs_a_new_release_and_records_it_only_then(self):
+        self.blobs[HEAD_A] = release_tarball(HEAD_A, self.ok_setup)
+        r = self.a.self_update(now=1000)
+        self.assertEqual((r["ok"], r["changed"], r["installed"]), (True, True, HEAD_A), r)
+        self.assertEqual(self.runs(), 1)
+        self.assertEqual(self.ran.read_text().strip(), str(self.a.ROOT), "setup.sh runs on this root")
+        self.assertEqual((self.a.ROOT / "setup-saw").read_text().split(), ["agentctl", "release-files.txt", "setup.sh"],
+                         "only the listed machine files are unpacked")
+        self.assertFalse((self.a.ROOT / ".release-staging").exists(), "the unpacked release is removed")
+        st = self.state()
+        self.assertEqual((st["channel"], st["installed"], st["lastError"]), ("stable", HEAD_A, None))
+        self.assertEqual(self.a.release_view(), {"channel": "stable", "installed": HEAD_A, "lastCheck": 1000, "lastError": None})
+
+    def test_no_change_runs_nothing(self):
+        self.blobs[HEAD_A] = release_tarball(HEAD_A, self.ok_setup)
+        self.a.self_update(now=1000)
+        r = self.a.self_update(now=2000)
+        self.assertEqual((r["ok"], r["changed"]), (True, False), r)
+        self.assertEqual(self.runs(), 1)
+        self.assertEqual(self.fetched, [HEAD_A], "the release is downloaded once")
+        self.assertEqual(self.etag_seen[-1], ("stable", f'"{HEAD_A}"'), "it asks GitHub with the last ETag (a 304 is free)")
+
+    def test_an_unchanged_answer_304_uses_the_known_head(self):
+        self.blobs[HEAD_A] = release_tarball(HEAD_A, self.ok_setup)
+        self.a.self_update(now=1000)
+        self.a.fetch_channel_head = lambda channel, etag=None: (None, etag)
+        r = self.a.self_update(now=2000)
+        self.assertEqual((r["ok"], r["changed"], r["installed"]), (True, False, HEAD_A), r)
+
+    def test_checks_at_most_every_five_minutes(self):
+        self.blobs[HEAD_A] = release_tarball(HEAD_A, self.ok_setup)
+        self.a.self_update(now=1000)
+        self.assertEqual(self.a.self_update(now=1000 + 60)["skipped"], "checked recently")
+        self.assertEqual(len(self.etag_seen), 1)
+        self.assertEqual(self.a.self_update(now=1000 + 60, force=True)["changed"], False, "--now checks all the same")
+
+    def test_a_failed_setup_is_not_recorded_and_waits_before_trying_again(self):
+        self.blobs[HEAD_A] = release_tarball(HEAD_A, self.ok_setup)
+        self.a.self_update(now=1000)
+        agentctl_before = (self.a.BIN / "agentctl").read_bytes() if (self.a.BIN / "agentctl").exists() else None
+        self.head = HEAD_B
+        self.blobs[HEAD_B] = release_tarball(HEAD_B, self.bad_setup)
+        r = self.a.self_update(now=2000)
+        self.assertFalse(r["ok"])
+        self.assertIn("PROBLEM node missing", r["error"])
+        st = self.state()
+        self.assertEqual(st["installed"], HEAD_A, "the machine still says what it had")
+        self.assertEqual(st["failed"], {"commit": HEAD_B, "count": 1, "next": 2000 + 3600})
+        self.assertIn("node missing", st["lastError"])
+        self.assertEqual((self.a.BIN / "agentctl").read_bytes() if (self.a.BIN / "agentctl").exists() else None, agentctl_before)
+        self.assertEqual(self.runs(), 2)
+        self.assertTrue(self.a.self_update(now=2000 + 1800)["waiting"], "not again within the hour")
+        self.assertEqual(self.runs(), 2)
+        self.a.self_update(now=2000 + 3600)
+        self.assertEqual(self.runs(), 3, "after an hour, once more")
+        self.assertEqual(self.state()["failed"], {"commit": HEAD_B, "count": 2, "next": 5600 + 4 * 3600})
+        # A newer release is tried at once.
+        HEAD_C = "c" * 40
+        self.head, self.blobs[HEAD_C] = HEAD_C, release_tarball(HEAD_C, self.ok_setup)
+        r = self.a.self_update(now=5600 + 400)
+        self.assertEqual((r["ok"], r["installed"]), (True, HEAD_C), r)
+        self.assertNotIn("failed", self.state())
+
+    def test_github_out_of_reach_changes_nothing(self):
+        self.head = OSError("timed out")
+        r = self.a.self_update(now=1000)
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.runs(), 0)
+        self.assertEqual(self.fetched, [])
+        st = self.state()
+        self.assertIsNone(st.get("installed"))
+        self.assertIn("could not ask GitHub", st["lastError"])
+
+    def test_a_download_that_fails_is_tried_at_the_next_check(self):
+        def unreachable(commit): raise OSError("connection reset")
+        self.a.fetch_release = unreachable
+        self.assertFalse(self.a.self_update(now=1000)["ok"])
+        self.assertNotIn("failed", self.state(), "a network error is not a failed release")
+        self.assertIn("could not download", self.state()["lastError"])
+
+    def test_a_bad_download_is_not_installed(self):
+        self.blobs[HEAD_A] = b"not a tarball"
+        r = self.a.self_update(now=1000)
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.runs(), 0)
+        self.assertIsNone(self.state().get("installed"))
+        self.assertEqual(self.state()["failed"]["commit"], HEAD_A)
+
+    def test_a_second_run_never_overlaps(self):
+        import fcntl as _fcntl
+        self.a.RUN.mkdir(parents=True, exist_ok=True)
+        with open(self.a.RUN / "self-update.lock", "a") as held:
+            _fcntl.flock(held, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            r = self.a.self_update(now=1000)
+        self.assertEqual(r, {"ok": True, "skipped": "another update is running"})
+        self.assertEqual(self.etag_seen, [])
+
+    def test_a_hand_deploy_stays_until_the_next_release(self):
+        self.blobs[HEAD_B] = release_tarball(HEAD_B, self.ok_setup)
+        r = self.a.note_manual("1a2b3c4d5e6f-dirty")
+        self.assertEqual(r, {"ok": True, "installed": "manual 1a2b3c4d5e6f-dirty", "heldAt": HEAD_A})
+        self.assertEqual(self.a.self_update(now=1000)["held"], "a hand deploy stays until the next release")
+        self.assertEqual(self.runs(), 0)
+        self.head = HEAD_B
+        self.assertEqual(self.a.self_update(now=2000)["installed"], HEAD_B, "the next release wins")
+        self.assertEqual(self.runs(), 1)
+        self.assertNotIn("heldAt", self.state())
+        with self.assertRaises(self.a.Fail): self.a.note_manual("x; rm -rf /")
+
+    def test_channels(self):
+        self.assertEqual(self.a.release_state()["channel"], "stable", "~/workforce follows stable")
+        self.a.set_root(self.home, "workforce-dev")
+        self.assertEqual(self.a.release_state()["channel"], "staging", "a second runner follows staging")
+        self.a.save_release({"channel": "off"})
+        self.assertEqual(self.a.self_update(now=1000)["skipped"], "self-update is off")
+        self.assertEqual(self.etag_seen, [])
+
+    def test_the_customer_facing_runner_is_installed_by_its_main_runner(self):
+        self.a.ROOT.mkdir(parents=True, exist_ok=True)
+        self.a.RUNNER_FILE.write_text('{"profile": "platform"}')
+        self.assertIn("main runner", self.a.self_update(now=1000)["skipped"])
+        self.assertEqual(self.etag_seen, [])
+
+    def test_release_paths_are_plain_and_complete(self):
+        ok = "machine/release-files.txt\nmachine/setup.sh  # setup\n\n"
+        self.assertEqual(self.a.release_paths(ok), ["machine/release-files.txt", "machine/setup.sh"])
+        for bad in ("../etc/passwd", "/etc/passwd", "machine/../../x", "machine/a b"):
+            with self.assertRaises(ValueError, msg=bad): self.a.release_paths(ok + bad + "\n")
+        with self.assertRaises(ValueError): self.a.release_paths("machine/setup.sh\n")
+        self.blobs[HEAD_A] = release_tarball(HEAD_A, self.ok_setup, listed=["machine/release-files.txt", "machine/setup.sh", "machine/missing.mjs"])
+        self.assertFalse(self.a.self_update(now=1000)["ok"], "a listed file the release lacks stops the install")
+        self.assertEqual(self.runs(), 0)
+
+    def test_status_and_list_report_the_install(self):
+        self.blobs[HEAD_A] = release_tarball(HEAD_A, self.ok_setup)
+        self.a.self_update(now=1000)
+        self.assertEqual(self.req(op="list")["release"]["installed"], HEAD_A)
+        self.assertEqual(self.req(op="machine.status")["release"]["channel"], "stable")
+
+
+class ReleaseFiles(unittest.TestCase):
+    """deploy.sh and self-update copy the same machine files: the list in
+    machine/release-files.txt, which must hold every file setup.sh uses."""
+
+    def listed(self):
+        loader = importlib.machinery.SourceFileLoader("agentctl_list", str(AGENTCTL))
+        spec = importlib.util.spec_from_loader("agentctl_list", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod.release_paths((REPO / "machine" / "release-files.txt").read_text())
+
+    def test_setup_uses_only_listed_files_and_they_exist(self):
+        listed = self.listed()
+        setup = (REPO / "machine" / "setup.sh").read_text()
+        used = {m for m in re.findall(r'\$SRC/((?:machine|bridge)/[A-Za-z0-9._/-]+\.[A-Za-z]+)', setup)}
+        used |= {f"bridge/black4-agent-mcp/{m}" for m in re.findall(r'\$CONNECTOR/([A-Za-z0-9._-]+\.[A-Za-z]+)', setup)}
+        self.assertIn("bridge/black4-agent-mcp/fi-gate.mjs", used)
+        self.assertEqual(sorted(used - set(listed)), [], "setup.sh uses files the release does not ship")
+        for path in listed: self.assertTrue((REPO / path).is_file(), path)
+
+    def test_deploy_copies_the_list_and_nothing_else(self):
+        deploy = (REPO / "machine" / "deploy.sh").read_text()
+        self.assertIn("machine/release-files.txt", deploy)
+        tar_line = next(line for line in deploy.splitlines() if "tar -czf" in line)
+        self.assertEqual(tar_line.strip(), "COPYFILE_DISABLE=1 tar -czf - $FILES |")
+        self.assertIn("self-update --manual", deploy, "a hand deploy is recorded so self-update leaves it until the next release")
+
+
+class SelfUpdateDetach(Base):
+    def test_linux_runs_it_in_its_own_systemd_unit(self):
+        fake_bin = self.home / "fakebin"
+        fake_bin.mkdir()
+        calls = self.home / "systemd-run.txt"
+        write_exe(fake_bin / "systemd-run", f"#!/bin/sh\necho \"$@\" >> {calls}\n[ -f {self.home}/busy ] && {{ echo 'Unit black4-runner-workforce-dev-update.service already loaded' >&2; exit 1; }}\nexit 0\n")
+        os.environ["PATH"] = f"{fake_bin}:/usr/bin:/bin"
+        self.a.LINUX = True
+        self.a.set_root(self.home, "workforce-dev")
+        self.assertEqual(self.a.spawn_self_update(), {"ok": True, "started": True})
+        args = calls.read_text().split()
+        self.assertEqual(args[:4], ["--user", "--collect", "--quiet", "--unit=black4-runner-workforce-dev-update"])
+        self.assertIn(f"--setenv=BLACK4_WORKFORCE_ROOT={self.a.ROOT}", args)
+        self.assertEqual(args[-2:], [str(self.a.BIN / "agentctl"), "self-update"])
+        (self.home / "busy").write_text("")
+        self.assertEqual(self.a.spawn_self_update(), {"ok": True, "started": False}, "one already running is enough")
