@@ -358,7 +358,7 @@ const pillsIn = (tree) => rowsIn(tree).filter((row) => row.options);
 const buttonsIn = (tree) => all(tree, (node) => has(node, "buzz-button")).map((button) => ({ label: textIn(button).trim(), disabled: button.props.disabled, click: () => button.props.onClick?.({ preventDefault() {} }) }));
 
 /** The hardware type registered on a test host whose machine answers `reply`. */
-function hardwareOn(reply, { businesses } = {}) {
+function hardwareOn(reply, { businesses, builderlab } = {}) {
   const { React, settle, unmount } = testReact();
   const asked = [];
   const pages = {};
@@ -369,7 +369,7 @@ function hardwareOn(reply, { businesses } = {}) {
     agents: { register: (registered) => { type = registered; } },
     pages: { register: (page) => { pages[page.id] = page; } },
   };
-  applyHardware(ctx, { sign: async () => ({ pass: "test-pass" }), businesses });
+  applyHardware(ctx, { sign: async () => ({ pass: "test-pass" }), businesses, builderlab });
   return { type, pages, React, settle, unmount, asked };
 }
 
@@ -1673,4 +1673,53 @@ test("Black 4 Cloud: a step the person started that the proxy refuses for want o
   refusals = 2;
   await assert.rejects(askMachine(ask, host, { op: "provision", name: "Rock" }, { hosts: [host], approve: true }), words);
   assert.deepEqual([approvals.length, calls.length], [2, 6]);
+});
+
+
+test("render: an agent in a community that requires Builderlab sign-in offers Connect to its owner, and connects with the kept session", async () => {
+  const OWNER = "c".repeat(64);
+  let signin = { required: true, expiresAt: null };
+  const fleetWithSignin = (request) => {
+    if (request.op === "status") return { ...fleet(request), owner: OWNER, signin };
+    if (request.op === "signin.grant") { signin = { required: true, expiresAt: 1_900_000_000 }; return { ok: true, expiresAt: 1_900_000_000, restarted: true }; }
+    return fleet(request);
+  };
+  const held = { token: "sess-1", expiresAt: 9e12, owner: OWNER };
+  const sessions = { get: (owner) => (owner === OWNER ? held : null), set() {}, clear() {} };
+  const { type, React, settle, asked } = hardwareOn(fleetWithSignin, { builderlab: { viewerKey: () => OWNER, sessions } });
+  const tree = await settle(React.createElement(type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" }));
+  const row = rowsIn(tree).find((entry) => entry.title === "Builderlab sign-in");
+  assert.match(row.description, /admits agents only with your Builderlab sign-in/);
+  buttonsIn(tree).find((button) => button.label === "Connect").click();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(asked.filter((entry) => entry.op === "signin.grant"), [{ op: "signin.grant", pubkey: PUBKEY, session: "sess-1" }]);
+  const after = await settle(React.createElement(type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" }));
+  assert.match(rowsIn(after).find((entry) => entry.title === "Builderlab sign-in").description, /Connected until|admits agents signed in/);
+
+  // No session kept, and no way to open the browser sign-in here: said, and the button is off.
+  signin = { required: true, expiresAt: null };
+  const bare = hardwareOn(fleetWithSignin, { builderlab: { viewerKey: () => OWNER, sessions: { get: () => null, set() {}, clear() {} } } });
+  const cannot = await bare.settle(bare.React.createElement(bare.type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" }));
+  assert.match(rowsIn(cannot).find((entry) => entry.title === "Builderlab sign-in").description, /cannot open a Builderlab sign-in|from a Mac/);
+  assert.equal(buttonsIn(cannot).find((button) => button.label === "Connect").disabled, true);
+
+  // Someone else's agent: no button, its owner connects it.
+  const theirs = hardwareOn(fleetWithSignin, { builderlab: { viewerKey: () => "d".repeat(64), sessions } });
+  signin = { required: true, expiresAt: null };
+  const other = await theirs.settle(theirs.React.createElement(theirs.type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" }));
+  assert.match(rowsIn(other).find((entry) => entry.title === "Builderlab sign-in").description, /Its owner connects it/);
+  assert.equal(buttonsIn(other).find((button) => button.label === "Connect"), undefined);
+
+  // A community that does not require it shows no row.
+  signin = { required: false, expiresAt: null };
+  const open = hardwareOn(fleetWithSignin, { builderlab: { viewerKey: () => OWNER, sessions } });
+  const plainTree = await open.settle(open.React.createElement(open.type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" }));
+  assert.equal(rowsIn(plainTree).find((entry) => entry.title === "Builderlab sign-in"), undefined);
+});
+
+test("summaryOf says when an agent still needs its Builderlab sign-in", () => {
+  const directory = { peek: () => ({ machine: MACHINES[0].id, harness: "claude", signin: { required: true, expiresAt: null } }) };
+  assert.match(summaryOf({ pubkey: PUBKEY }, directory), /Needs Builderlab sign-in$/);
+  const fine = { peek: () => ({ machine: MACHINES[0].id, harness: "claude", signin: { required: true, expiresAt: Date.now() / 1000 + 10 * 86400 } }) };
+  assert.doesNotMatch(summaryOf({ pubkey: PUBKEY }, fine), /Builderlab/);
 });

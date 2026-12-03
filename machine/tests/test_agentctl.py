@@ -27,6 +27,9 @@ def load():
     spec = importlib.util.spec_from_loader("agentctl", loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
+    # Never the network: a test community's "requires sign-in" is unknown
+    # unless the test says otherwise.
+    mod.fetch_requires_signin = lambda host: None
     return mod
 
 
@@ -142,7 +145,7 @@ if os.path.exists(os.path.join(home, "turn.txt")):
     while not os.path.exists(os.path.join(home, "finish.txt")): time.sleep(0.1)
     print('2026-11-17T00:00:00.000000Z DEBUG acp::wire: \u2190 {{"jsonrpc": "2.0", "id": 2, "result": {{"stopReason": "end_turn"}}}}', flush=True)
 with open("env.json", "w") as f:
-    json.dump({{k: v for k, v in os.environ.items() if k.startswith(("BUZZ_ACP", "BLACK4_", "RUST_LOG", "CLAUDE_CODE", "CLAUDE_CONFIG_DIR", "PATH", "CODEX", "GROK", "QWEN", "NO_BROWSER", "OPENAI", "XAI", "INITIAL_AGENT_MODE", "GOOSE", "ANTHROPIC", "AGY_", "GEMINI"))}}, f)
+    json.dump({{k: v for k, v in os.environ.items() if k.startswith(("BUZZ_ACP", "BUZZ_RELAY", "BLACK4_", "RUST_LOG", "CLAUDE_CODE", "CLAUDE_CONFIG_DIR", "PATH", "CODEX", "GROK", "QWEN", "NO_BROWSER", "OPENAI", "XAI", "INITIAL_AGENT_MODE", "GOOSE", "ANTHROPIC", "AGY_", "GEMINI"))}}, f)
 while True: time.sleep(1)
 """
 
@@ -3912,3 +3915,121 @@ class DroppedMentions(Base):
         self.a.defer_apply = lambda d, audience=False: None
         self.a.handle_dropped(self.d)
         self.assertEqual(self.sends(), [])
+
+
+# ---------------------------------------------------------------- enrolling an agent at a sign-in community
+
+SESSION = "bl_session_" + "z" * 40
+
+# Stands in for node running fi-gate.mjs: `enroll <dir>` takes the session on
+# stdin and saves a grant; `<dir>` alone is the gate, which writes its port.
+FAKE_GATE_NODE = f"""#!{PY}
+import json, os, sys, time
+home = os.environ["HOME"]
+args = sys.argv[1:]
+if args[1:2] == ["enroll"]:
+    d = args[2]
+    got = sys.stdin.read()
+    with open(os.path.join(home, "enroll-calls.json"), "a") as f:
+        f.write(json.dumps({{"argv": args, "env_has_session": any("{SESSION}" in v for v in os.environ.values()),
+                             "stdin_ok": got.strip() == "{SESSION}"}}) + "\\n")
+    if os.path.exists(os.path.join(home, "enroll-refuse.txt")):
+        print(json.dumps({{"ok": False, "code": "invalid_grant", "error": "Builderlab refused the agent grant (400 invalid_grant)"}})); sys.exit(1)
+    with open(os.path.join(d, "fi-grant.json"), "w") as f: f.write(json.dumps({{"grant": "g", "issuer": "https://issuer.example.org", "expiresAt": 1900000000}}))
+    print(json.dumps({{"ok": True, "expiresAt": 1900000000}})); sys.exit(0)
+d = args[1]
+with open(os.path.join(d, "fi-gate.json"), "w") as f: f.write(json.dumps({{"port": 40404, "pid": os.getpid()}}))
+for _ in range(600):
+    if not os.path.exists(os.path.join(d, "pid")) and _ > 50: break
+    time.sleep(0.1)
+"""
+
+
+class SignInEnrollment(Base):
+    def setUp(self):
+        super().setUp()
+        self.sign_in()
+        write_exe(self.a.BIN / "node", FAKE_GATE_NODE)
+        gate = self.a.VENDOR / "black4-agent-mcp" / "fi-gate.mjs"
+        gate.parent.mkdir(parents=True)
+        gate.write_text("// stand-in\n")
+
+    def calls(self):
+        f = self.home / "enroll-calls.json"
+        return [json.loads(line) for line in f.read_text().splitlines()] if f.exists() else []
+
+    def no_file_holds_the_session(self):
+        for path in self.home.rglob("*"):
+            if path.is_file() and path.name not in ("enroll-calls.json", "node"):
+                self.assertNotIn(SESSION, path.read_text(errors="replace"), path)
+
+    def test_enrolling_a_running_agent_without_a_gate_restarts_it_through_one(self):
+        d = self.make_agent()
+        self.a.start(d)
+        first = self.a.running(d)
+        self.assertTrue(first)
+        (d / "work" / "env.json").unlink()
+        r = self.req(op="signin.grant", pubkey=d.name, session=SESSION)
+        self.assertEqual(r, {"ok": True, "expiresAt": 1900000000, "restarted": True})
+        self.assertNotEqual(self.a.running(d), first, "the agent was started again")
+        self.assertEqual(self.wait_env(d)["BUZZ_RELAY_URL"], "ws://127.0.0.1:40404")
+        call = self.calls()[0]
+        self.assertTrue(call["stdin_ok"])
+        self.assertFalse(call["env_has_session"])
+        self.assertNotIn(SESSION, " ".join(call["argv"]))
+        self.no_file_holds_the_session()
+
+    def test_a_running_gate_picks_the_new_grant_up_without_a_restart(self):
+        d = self.make_agent()
+        self.a.start(d)
+        pid = self.a.running(d)
+        self.a.gate_port = lambda d: 40404
+        r = self.req(op="signin.grant", pubkey=d.name, session=SESSION)
+        self.assertEqual(r["restarted"], False)
+        self.assertEqual(self.a.running(d), pid)
+
+    def test_a_stopped_agent_is_not_started(self):
+        d = self.make_agent()
+        r = self.req(op="signin.grant", pubkey=d.name, session=SESSION)
+        self.assertEqual((r["ok"], r["restarted"]), (True, False))
+        self.assertFalse(self.a.running(d))
+
+    def test_refusals_and_bad_sessions_change_nothing(self):
+        d = self.make_agent()
+        for bad in (None, "", "two words", "x" * 4097, 7):
+            r = self.req(op="signin.grant", pubkey=d.name, session=bad)
+            self.assertFalse(r["ok"], bad)
+        self.assertEqual(self.calls(), [], "a bad session never reaches the sign-in server")
+        (self.home / "enroll-refuse.txt").write_text("x")
+        r = self.req(op="signin.grant", pubkey=d.name, session=SESSION)
+        self.assertFalse(r["ok"])
+        self.assertIn("invalid_grant", r["error"])
+        self.assertNotIn(SESSION, r["error"])
+        self.assertFalse((d / "fi-grant.json").exists())
+        bare = self.make_agent(activate=False)
+        self.assertFalse(self.req(op="signin.grant", pubkey=bare.name, session=SESSION)["ok"])
+        self.no_file_holds_the_session()
+
+    def test_list_says_whether_the_community_requires_sign_in_and_when_the_grant_ends(self):
+        d = self.make_agent()
+        asked = []
+        self.a.fetch_requires_signin = lambda host: asked.append(host) or True
+        row = self.req(op="list")["agents"][0]
+        self.assertEqual(row["signin"], {"required": True, "expiresAt": None})
+        self.req(op="signin.grant", pubkey=d.name, session=SESSION)
+        row = self.req(op="list")["agents"][0]
+        self.assertEqual(row["signin"], {"required": True, "expiresAt": 1900000000})
+        self.assertEqual(asked, ["relay.example.com"], "kept an hour, not asked on every list")
+        self.assertNotIn("grant", json.dumps(row["signin"]).replace("expiresAt", ""))
+
+    def test_the_answer_is_asked_again_after_an_hour_and_an_unreadable_one_keeps_the_last(self):
+        answers = [True, None, False]
+        self.a.fetch_requires_signin = lambda host: answers.pop(0)
+        t = 1_000_000
+        self.assertTrue(self.a.requires_signin("https://relay.example.com", now=t))
+        self.assertTrue(self.a.requires_signin("https://relay.example.com", now=t + 3599))
+        self.assertTrue(self.a.requires_signin("https://relay.example.com", now=t + 3600), "unreadable: the last answer")
+        self.assertTrue(self.a.requires_signin("https://relay.example.com", now=t + 3700), "and not asked again at once")
+        self.assertFalse(self.a.requires_signin("https://relay.example.com", now=t + 3600 + 301))
+        self.assertEqual(answers, [])
+        self.assertIsNone(self.a.requires_signin("https://bad host"))

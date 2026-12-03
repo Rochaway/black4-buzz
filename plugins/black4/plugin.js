@@ -165,6 +165,22 @@ const headerOf = (response, name) => {
   for (const [key, value] of Object.entries(response?.headers ?? {})) if (key.toLowerCase() === name) return value;
   return undefined;
 };
+/** Opens a link in the default browser, as a click on it would: Buzz sends
+ * a link with target _blank to the system browser. */
+export function openLink(url) {
+  try {
+    const doc = globalThis.document;
+    if (!doc?.body?.appendChild) return;
+    const anchor = doc.createElement("a");
+    anchor.href = url;
+    anchor.target = "_blank";
+    anchor.rel = "noopener noreferrer";
+    anchor.style.display = "none";
+    doc.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  } catch {}
+}
 const plain = (text, max = 300) => String(text ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, max);
 const jsonOf = (text) => { try { return JSON.parse(text); } catch { return undefined; } };
 const form = (fields) => Object.entries(fields).filter(([, value]) => value != null && value !== "")
@@ -918,22 +934,7 @@ export function apply(ctx) {
     } catch {}
   };
   const signedOutWhy = () => (signInPrompt.connected ? "ended" : "installed");
-  /** Opens a sign-in link in the default browser, as a click on it would:
-   * Buzz sends a link with target _blank to the system browser. */
-  const openInBrowser = (url) => {
-    try {
-      const doc = globalThis.document;
-      if (!doc?.body?.appendChild) return;
-      const anchor = doc.createElement("a");
-      anchor.href = url;
-      anchor.target = "_blank";
-      anchor.rel = "noopener noreferrer";
-      anchor.style.display = "none";
-      doc.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-    } catch {}
-  };
+  const openInBrowser = openLink;
 
   // ---- agent tools --------------------------------------------------------
   const relayFor = (client) => {
@@ -1409,6 +1410,8 @@ export function apply(ctx) {
     },
     // The businesses an agent can answer (its Audience), as the signed-in person sees them.
     businesses: () => callBlack4("list_businesses", {}),
+    // Whose Builderlab sign-in an agent's grant comes from: this Buzz identity's.
+    builderlab: { viewerKey: () => viewerKey(), open: openInBrowser },
     sign: signHardware,
     proxy: typeof ctx.host?.request === "function"
       ? cloudTransport({
@@ -3330,6 +3333,191 @@ export function createLogin(ask, machine, harness, { pays = "subscription", onCh
   };
 }
 
+// ---- Builderlab sign-in for an agent ------------------------------------------
+// A Buzz community can require Builderlab sign-in (NIP-FI). It then admits a
+// Black 4 agent only under an agent grant its owner gave it (block/buzz
+// docs/nips/NIP-FA.md "Agent keys"). The owner signs in to Builderlab in the
+// browser; Builderlab sends the browser back only to 127.0.0.1, so the Mac's
+// own nc (the manifest's "loopback" process) takes that one request. The
+// session it yields stays on this computer (localStorage, like the Black 4
+// sign-in) and goes to the agent's machine once per grant (agentctl
+// signin.grant), which exchanges it with the agent's key and keeps only the
+// grant. While the session lasts (about a month) grants are renewed here
+// without the browser.
+export const BUILDERLAB = "https://app.builderlab.xyz/api/goose";
+const BUILDERLAB_WAIT_MS = 10 * 60 * 1000;
+const BUILDERLAB_SESSION_KEY = "black4.builderlab.session";
+const BUILDERLAB_TIMEOUT_MS = 30 * 1000;
+const LISTEN_SETTLE_MS = 300; // nc that cannot take its port exits at once
+const SIGNIN_OFFER_S = 3 * 86400; // the Renew button shows this long before a grant ends
+const SIGNIN_RENEW_S = 2 * 86400; // and the stored session renews it this long before
+export const SIGNIN_RENEW_EVERY_MS = 60 * 60 * 1000;
+/** A machine's refusal that means the session itself is no good. */
+const SESSION_REFUSED = /\[(invalid_request|session_required|session_expired|invalid_session)\]/;
+
+const base64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+/** What an agent's sign-in row offers: null (nothing to do), "connect" (no
+ * grant, or it ended) or "renew" (it ends within three days). */
+export function signinNeed(signin, now = Date.now() / 1000) {
+  if (!signin || signin.required !== true) return null;
+  const expires = Number(signin.expiresAt);
+  if (!signin.expiresAt || !Number.isFinite(expires) || expires <= now) return "connect";
+  return expires < now + SIGNIN_OFFER_S ? "renew" : null;
+}
+
+const loopbackPage = (status, text) => {
+  const html = `<!doctype html><html><head><meta charset="utf-8"><title>Builderlab sign-in</title></head><body><p>${text}</p></body></html>`;
+  return `HTTP/1.1 ${status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${new TextEncoder().encode(html).length}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n${html}`;
+};
+
+/**
+ * The owner's Builderlab session, from a sign-in in their browser:
+ * `{ token, expiresAt }` (Unix seconds). `spawn(args, options)` starts the
+ * manifest's loopback listener (nc -l 127.0.0.1 <port>); `request` is
+ * ctx.host.request; `open` opens a link in the default browser. Follows
+ * NIP-FA "Browser login": an S256 handoff, then the session checked once more.
+ */
+export async function builderlabLogin({ spawn, request, open, signal,
+  random = (n) => globalThis.crypto.getRandomValues(new Uint8Array(n)),
+  digest = (bytes) => globalThis.crypto.subtle.digest("SHA-256", bytes),
+  pickPort = () => 49152 + Math.floor(Math.random() * 16384),
+  waitMs = BUILDERLAB_WAIT_MS, settleMs = LISTEN_SETTLE_MS, later = (fn, ms) => setTimeout(fn, ms) } = {}) {
+  if (typeof spawn !== "function" || typeof request !== "function") throw new Error("This Buzz cannot open a Builderlab sign-in.");
+  const secret = base64url(random(32));
+  const challenge = base64url(await digest(new TextEncoder().encode(secret)));
+  const nonce = base64url(random(16));
+
+  let listener = null;
+  let port = 0;
+  let received = null;
+  for (let attempt = 0; attempt < 3 && !listener; attempt++) {
+    port = pickPort();
+    let text = "";
+    let take;
+    const arrived = new Promise((resolve) => { take = resolve; });
+    const proc = await spawn([String(port)], { onStdout: (chunk) => {
+      text += chunk;
+      if (/\r?\n\r?\n/.test(text) || text.length > 16384) take(text);
+    } });
+    const quit = await Promise.race([proc.exited.then(() => true, () => true), new Promise((resolve) => later(() => resolve(false), settleMs))]);
+    if (quit) continue; // its port was taken: another one
+    listener = proc;
+    received = arrived;
+  }
+  if (!listener) throw new Error("Could not open a local address for the Builderlab sign-in. Try again.");
+
+  const answer = async (status, text) => { try { await listener.end(loopbackPage(status, text)); } catch {} };
+  try {
+    const start = new URL(`${BUILDERLAB}/v1/login/start`);
+    start.searchParams.set("return_to", `http://127.0.0.1:${port}/callback/${nonce}`);
+    start.searchParams.set("handoff_challenge", challenge);
+    start.searchParams.set("handoff_challenge_method", "S256");
+    open(start.toString());
+
+    let abort;
+    const raw = await Promise.race([
+      received,
+      listener.exited.then(() => { throw new Error("The Builderlab sign-in stopped before it finished. Try again."); }),
+      new Promise((_, reject) => {
+        later(() => reject(new Error("The Builderlab sign-in was not finished in 10 minutes. Try again.")), waitMs);
+        abort = () => reject(new DOMException("Cancelled.", "AbortError"));
+        signal?.addEventListener?.("abort", abort, { once: true });
+      }),
+    ]).finally(() => signal?.removeEventListener?.("abort", abort));
+
+    const line = String(raw).split(/\r?\n/, 1)[0];
+    const asked = /^GET (\/\S*) HTTP\/1\.[01]$/.exec(line);
+    const target = asked ? new URL(asked[1], "http://127.0.0.1") : null;
+    if (!target || target.pathname !== `/callback/${nonce}`) {
+      await answer("404 Not Found", "This is not the Builderlab sign-in Buzz is waiting for.");
+      throw new Error("The Builderlab sign-in came back to the wrong address. Try again.");
+    }
+    const code = target.searchParams.get("code");
+    if (!code) {
+      await answer("200 OK", "Builderlab did not sign you in. Go back to Buzz and try again.");
+      const why = target.searchParams.get("error");
+      throw new Error(`Builderlab did not sign you in${why ? ` (${plain(why, 80)})` : ""}.`);
+    }
+    await answer("200 OK", "Signed in to Builderlab. You can close this tab and go back to Buzz.");
+
+    const exchange = await request({ url: `${BUILDERLAB}/v1/login/exchange`, method: "POST", timeoutMs: BUILDERLAB_TIMEOUT_MS,
+      headers: { "content-type": "application/json", accept: "application/json" }, body: JSON.stringify({ code, handoff_secret: secret }) });
+    const session = jsonOf(exchange?.body ?? "");
+    if (exchange?.status !== 200 || typeof session?.session_token !== "string" || !session.session_token) {
+      throw new Error(`Builderlab did not finish the sign-in (HTTP ${exchange?.status ?? "?"}). Try again.`);
+    }
+    const ends = Date.parse(session.expires_at);
+    // NIP-FA: commit a login only when /v1/session describes the same session.
+    const check = await request({ url: `${BUILDERLAB}/v1/session`, method: "GET", timeoutMs: BUILDERLAB_TIMEOUT_MS,
+      headers: { authorization: `Bearer ${session.session_token}`, accept: "application/json" } });
+    const checked = jsonOf(check?.body ?? "");
+    if (check?.status !== 200 || !Number.isFinite(ends) || Date.parse(checked?.expires_at) !== ends) {
+      throw new Error("Builderlab's sign-in could not be confirmed. Try again.");
+    }
+    return { token: session.session_token, expiresAt: Math.floor(ends / 1000) };
+  } finally {
+    // nc exits once its answer is sent; this is for a sign-in given up on.
+    later(() => { void Promise.resolve().then(() => listener.kill()).catch(() => {}); }, 2000);
+  }
+}
+
+/** The owner's Builderlab session on this computer, kept for the Buzz
+ * identity (`owner`) that signed in. Nothing past its end is returned. */
+export function builderlabSessions({ storage = () => globalThis.localStorage, key = BUILDERLAB_SESSION_KEY, now = () => Date.now() / 1000 } = {}) {
+  let memory;
+  const disk = () => { try { return storage() ?? null; } catch { return null; } };
+  return {
+    get(owner) {
+      let value = memory;
+      if (value === undefined) { try { value = JSON.parse(disk()?.getItem(key) ?? "null"); } catch { value = null; } memory = value; }
+      if (!value || typeof value.token !== "string" || !(Number(value.expiresAt) > now() + 60)) return null;
+      return owner && value.owner === owner ? value : null;
+    },
+    set(value) { memory = value; try { disk()?.setItem(key, JSON.stringify(value)); } catch {} },
+    clear() { memory = null; try { disk()?.removeItem(key); } catch {} },
+  };
+}
+
+/** Enrolls one agent with the owner's session on its machine (agentctl
+ * signin.grant). A refusal of the session itself forgets it here. */
+export async function enrollAgent(ask, { machine, pubkey, session, sessions, approve = false, hosts = MACHINES, signal }) {
+  try {
+    return await askMachine(ask, machine, { op: "signin.grant", pubkey, session: session.token }, { signal, hosts, approve });
+  } catch (error) {
+    if (SESSION_REFUSED.test(String(error?.message ?? error))) sessions?.clear();
+    throw error;
+  }
+}
+
+/**
+ * Renews, with the stored session and without the browser, the grants of
+ * the signed-in person's own agents that need one within two days. Never
+ * asks for an approval (a refusal leaves the Renew button showing); each
+ * agent is tried at most once an hour.
+ */
+export function signinRenewer({ ask, sessions, viewerKey, hosts = MACHINES, now = () => Date.now(), everyMs = SIGNIN_RENEW_EVERY_MS }) {
+  const tried = new Map();
+  return async (entries) => {
+    const me = typeof viewerKey === "function" ? viewerKey() : viewerKey;
+    const session = me ? sessions.get(me) : null;
+    if (!session) return [];
+    const renewed = [];
+    for (const [pubkey, row] of entries) {
+      if (row?.owner !== me || row?.signin?.required !== true) continue;
+      const expires = Number(row.signin.expiresAt);
+      if (row.signin.expiresAt && Number.isFinite(expires) && expires > now() / 1000 + SIGNIN_RENEW_S) continue;
+      if (now() - (tried.get(pubkey) ?? -Infinity) < everyMs) continue;
+      tried.set(pubkey, now());
+      try {
+        await enrollAgent(ask, { machine: machineOf(row.machine, hosts), pubkey, session, sessions, hosts });
+        renewed.push(pubkey);
+      } catch {}
+    }
+    return renewed;
+  };
+}
+
 /** Which machine holds each agent. A hosted agent's config is gone once Buzz
  * has set it up, so later steps (which carry only the pubkey) find it here:
  * learned at creation, then from each machine's `list`, else the default. */
@@ -3349,7 +3537,8 @@ export function agentDirectory(ask, hosts = MACHINES) {
       askMachine(ask, machine, { op: "list" }, { timeoutMs: STATUS_TIMEOUT_MS, hosts: list })
         .then((reply) => {
           for (const row of reply.agents ?? []) {
-            if (row?.pubkey) known.set(row.pubkey, { machine: machine.id, harness: row.harness, respondTo: audienceValue(row.respondTo, row.audience?.businessId) });
+            if (row?.pubkey) known.set(row.pubkey, { machine: machine.id, harness: row.harness, respondTo: audienceValue(row.respondTo, row.audience?.businessId),
+              owner: typeof row.owner === "string" ? row.owner : undefined, signin: row.signin && typeof row.signin === "object" ? row.signin : undefined });
           }
         })
         .catch(() => {})))
@@ -3360,6 +3549,8 @@ export function agentDirectory(ask, hosts = MACHINES) {
   return {
     remember,
     peek: (pubkey) => known.get(pubkey),
+    /** Every agent seen, as [pubkey, { machine, owner, signin, … }]. */
+    entries: () => [...known.entries()],
     refresh,
     /** The machine holding `pubkey`. With one machine there is nothing to find. */
     async machine(pubkey) {
@@ -3376,7 +3567,8 @@ export function summaryOf(agent, directory, hosts = MACHINES) {
   const seen = directory?.peek?.(agent?.pubkey);
   const machine = machineOf(agent?.config?.machine ?? seen?.machine, hosts);
   const harness = harnessLabel(agent?.config?.harness ?? seen?.harness);
-  return harness ? `${harness} · ${machine.label}` : machine.label;
+  const line = harness ? `${harness} · ${machine.label}` : machine.label;
+  return signinNeed(seen?.signin) === "connect" ? `${line} · Needs Builderlab sign-in` : line;
 }
 
 /** The hosted steps Buzz calls, in terms of `askMachine`. Each is safe to repeat.
@@ -6711,7 +6903,7 @@ export const controlValue = (row, schema, id) => (id === "" ? null : Array.isArr
  * `sign` mints a door pass (the MCP's `sign_hardware_request`);
  * `access` is the Agent access link (`use()` reads it in a component, `link()`
  * asks for it), so the form can offer the one step it needs. */
-export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, hosts, account } = {}) {
+export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, hosts, account, builderlab } = {}) {
   const React = ctx.react;
   const h = React.createElement;
   const activeHosts = Array.isArray(hosts) && hosts.length ? hosts : MACHINES;
@@ -6737,9 +6929,26 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
   const remote = hardwareProvider(ask, undefined, directory, activeHosts);
   const beats = heartbeatRemote(ask, directory);
 
+  // Builderlab sign-in for agents in communities that require it (see
+  // builderlabLogin): the person's session on this computer, and the grants
+  // it renews by itself.
+  const viewerKey = () => { try { return builderlab?.viewerKey?.() ?? null; } catch { return null; } };
+  const sessions = builderlab?.sessions ?? builderlabSessions();
+  const renewSignins = signinRenewer({ ask, sessions, viewerKey, hosts: activeHosts });
+  const spawnLoopback = typeof ctx.host?.spawn === "function" ? (args, options) => ctx.host.spawn("loopback", { args, ...options }) : undefined;
+  const loopbackMissing = /win/i.test(String(globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.platform ?? ""))
+    ? "Connecting it works from a Mac for now." : !spawnLoopback ? "This Buzz cannot open a Builderlab sign-in." : null;
+
   // Learn each agent's machine and harness once, off the render path, so
-  // summaries and later steps have them.
-  if (ask) setTimeout(() => { void directory.refresh(); }, 0);
+  // summaries and later steps have them; then, hourly, renew grants due.
+  // The hourly pass reads the machines only for someone with a session kept
+  // here, so no one else's Buzz asks them anything more than before.
+  const sweep = () => directory.refresh().then(() => renewSignins(directory.entries())).catch(() => {});
+  if (ask) setTimeout(() => { void sweep(); }, 0);
+  if (ask && typeof ctx.effect === "function") ctx.effect(() => {
+    const timer = setInterval(() => { const me = viewerKey(); if (me && sessions.get(me)) void sweep(); }, SIGNIN_RENEW_EVERY_MS);
+    return () => clearInterval(timer);
+  });
 
   // The screens are drawn in Buzz's own primitives (buzzUi), laid out as
   // Buzz's Settings: a title, a rounded card of rows, each row a label and a
@@ -6921,6 +7130,61 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       trailing: h(Button, { size: "sm", variant: "prominent", loading: linking, onClick: () => void access.link() }, "Link my agents") });
   };
 
+  /** The agent's Builderlab sign-in, for a community that requires one:
+   * Connect (or Renew) opens Builderlab in the browser, then the grant goes
+   * to the agent's machine. Only the agent's owner can give it one. */
+  const SigninRow = ({ machine, pubkey, signin, owner, onDone, shape }) => {
+    const [flow, setFlow] = React.useState({ step: "idle" });
+    const controller = React.useRef(null);
+    React.useEffect(() => () => controller.current?.abort(), []);
+    if (!signin || signin.required !== true) return null;
+    const need = signinNeed(signin);
+    const ends = Number(signin.expiresAt) > 0 ? new Date(Number(signin.expiresAt) * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : null;
+    const title = "Builderlab sign-in";
+    if (!need && flow.step !== "done") return h(Row, { title, description: "This community admits agents signed in with Builderlab.", trailing: Value(`Until ${ends}`) });
+    const me = viewerKey();
+    if (owner && me && owner !== me) return h(Row, { title, description: Alert(need === "connect" ? "Its owner connects it: this community admits agents only with their owner’s Builderlab sign-in." : `Ends ${ends}. Its owner renews it.`) });
+    const connect = async () => {
+      if (flow.step === "working") return;
+      const signal = (controller.current = new AbortController()).signal;
+      setFlow({ step: "working", note: "Connecting…" });
+      try {
+        const kept = me ? sessions.get(me) : null;
+        let reply = null;
+        if (kept) {
+          try { reply = await enrollAgent(ask, { machine, pubkey, session: kept, sessions, approve: true, hosts: activeHosts, signal }); }
+          catch (error) { if (signal.aborted || !SESSION_REFUSED.test(String(error?.message ?? error))) throw error; }
+        }
+        if (!reply) {
+          setFlow({ step: "working", note: "Finish signing in to Builderlab in your browser…" });
+          const session = await builderlabLogin({ spawn: spawnLoopback, request: (input) => ctx.host.request(input), open: builderlab?.open ?? openLink, signal });
+          const fresh = { ...session, owner: me };
+          if (me) sessions.set(fresh);
+          setFlow({ step: "working", note: "Connecting…" });
+          reply = await enrollAgent(ask, { machine, pubkey, session: fresh, sessions, approve: true, hosts: activeHosts, signal });
+        }
+        const until = Number(reply?.expiresAt) > 0 ? new Date(Number(reply.expiresAt) * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : null;
+        setFlow({ step: "done", note: until ? `Connected until ${until}.` : "Connected." });
+        onDone?.();
+      } catch (error) {
+        if (!signal.aborted) setFlow({ step: "idle", error: plain(error?.message ?? error, 300) });
+      }
+    };
+    if (flow.step === "done") return h(Row, { title, description: flow.note, trailing: Value("Connected") });
+    const working = flow.step === "working";
+    // With a session kept here no browser is needed, so nothing is missing.
+    const missing = me && sessions.get(me) ? null : loopbackMissing;
+    const description = flow.error ? Alert(flow.error)
+      : working ? flow.note
+      : missing ? Alert(missing)
+      : need === "connect" ? (signin.expiresAt ? "Its sign-in ended. This community admits agents only with your Builderlab sign-in." : "This community admits agents only with your Builderlab sign-in. Connect it once; Black 4 renews it.")
+      : `Ends ${ends}. Black 4 renews it while Buzz is open; renew now if it stays closed.`;
+    return h(Row, { title, description, trailing: h(React.Fragment, null,
+      working && h(Spinner),
+      working && h(Button, { size: "sm", shape, onClick: () => { controller.current?.abort(); setFlow({ step: "idle" }); } }, "Cancel"),
+      !working && h(Button, { size: "sm", shape, variant: "prominent", disabled: !!missing, onClick: () => void connect() }, need === "renew" ? "Renew" : "Connect")) });
+  };
+
   const cloudAudienceOptions = (host) => {
     const teamLabel = host.businessName || host.label;
     return [
@@ -7054,6 +7318,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           setRun({ loading: false, running: !!reply.running, activated: !!reply.activated, harness: reply.harness, respondTo: audience, pays,
             access: reply.access === "platform" ? "platform" : "full",
             createdBy: typeof reply.createdBy === "string" ? reply.createdBy : null, yours: reply.yours !== false,
+            owner: typeof reply.owner === "string" ? reply.owner : null, signin: reply.signin && typeof reply.signin === "object" ? reply.signin : null,
             controls: reply.controls && typeof reply.controls === "object" ? reply.controls : null,
             unheard: unheardText(reply.audience?.unheard),
             ...("model" in reply ? { model: { pays, model: reply.modelChosen ? reply.model : "", effort: reply.effortChosen ? reply.effort : "",
@@ -7179,6 +7444,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           harness && (run.yours === false
             ? h(Row, { title: run.pays === "key" ? "API key" : "Sign-in", trailing: Value(run.createdBy ? `${run.createdBy}’s` : "No one’s") })
             : h(SignInRows, { machineId: machine.id, harness, status, disabled: false, pays: run.pays ?? "subscription", shape })),
+          run.signin && h(SigninRow, { machine, pubkey, signin: run.signin, owner: run.owner, shape, onDone: () => setRevision((value) => value + 1) }),
           h(Row, { title: "Status", description: run.error ? Alert(run.error) : undefined, trailing: h(React.Fragment, null,
             run.loading ? Status("Checking…") : Value(run.running ? "Running" : run.activated === false ? "Not set up" : "Stopped"),
             h(Button, { size: "sm", shape, loading: restarting, disabled: run.loading, onClick: () => void restart() }, "Restart")) }),
@@ -7417,7 +7683,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
  * to remove a registered agent type, but a registration lasts as long as the
  * scope that made it, so the types live in their own child scope (`ctx.plugin`),
  * disposed to withdraw or re-register when the authorized host list changes. */
-export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, register = applyHardware, onChange } = {}) {
+export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, builderlab, register = applyHardware, onChange } = {}) {
   let scope = null;
   let failed = false;
   let signature = null;
@@ -7431,7 +7697,7 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, reg
       if (typeof ctx.plugin !== "function") {
         // An older host: the type stays until the plugin stops.
         scope = { dispose() {} };
-        register(ctx, { report, access, sign, proxy, businesses, hosts, account });
+        register(ctx, { report, access, sign, proxy, businesses, hosts, account, builderlab });
         onChange?.();
         return;
       }
@@ -7439,7 +7705,7 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, reg
         name: "black4-hardware",
         inject: ["react", "host", "agents", "pages"],
         apply: (child) => {
-          try { register(child, { report, access, sign, proxy, businesses, hosts, account }); } catch (error) { fail(error); }
+          try { register(child, { report, access, sign, proxy, businesses, hosts, account, builderlab }); } catch (error) { fail(error); }
         },
       });
       onChange?.();

@@ -20,12 +20,21 @@
         "discovery.category",
         "discovery.tags",
         "updates.defaultEnabled",
-        "host.networkOrigins"
+        "host.networkOrigins",
+        "host.processes[].id",
+        "host.processes[].program",
+        "host.processes[].args"
       ],
       "uses": [
         "effect",
         "react",
         "provide",
+        "host.spawn",
+        "host.spawn(1).args",
+        "host.spawn(1).onStdout",
+        "host.spawn=>.end",
+        "host.spawn=>.kill",
+        "host.spawn=>.exited",
         "host.request",
         "host.request(0).url",
         "host.request(0).method",

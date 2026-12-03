@@ -14,7 +14,7 @@ const DIR = new URL("../bridge/black4-agent-mcp/", import.meta.url);
 if (!fs.existsSync(new URL("node_modules/@noble/curves/package.json", DIR))) {
   throw new Error("The connector's dependency is missing: run  npm ci --prefix bridge/black4-agent-mcp");
 }
-const { signer, verifyEvent, resign, assertions, gate, openUpstream, readFrame, textFrame } = await import(new URL("fi-gate.mjs", DIR).href);
+const { signer, verifyEvent, resign, assertions, gate, openUpstream, readFrame, textFrame, enroll, saveGrant } = await import(new URL("fi-gate.mjs", DIR).href);
 
 const agent = signer(crypto.randomBytes(32).toString("hex"));
 const other = signer(crypto.randomBytes(32).toString("hex"));
@@ -267,4 +267,75 @@ test("HTTP goes to the community with the header and the proof signed for the co
   } finally {
     server.close();
   }
+});
+
+
+// ------------------------------------------------------------- enrolling
+const SESSION = "owner-session-" + "q".repeat(30);
+const GRANTED = { access_token: "grant-new", issued_token_type: "urn:nostr:params:oauth:token-type:nip-fi-agent-grant", token_type: "N_A",
+  expires_in: 691200, nostr_owner_pubkey: owner.pubkey, nip_fi_issuer: "https://issuer.example" };
+/** The sign-in server's agent-grant route: records each request, answers `reply`. */
+function grantServer(reply = () => ({ status: 200, body: GRANTED })) {
+  const seen = [];
+  const fetchImpl = async (url, init) => {
+    seen.push({ url, init });
+    const { status, body } = reply();
+    return { status, text: async () => (typeof body === "string" ? body : JSON.stringify(body)) };
+  };
+  return { seen, fetchImpl };
+}
+
+test("enroll sends the six NIP-FA fields with an agent-signed proof and no Authorization header", async () => {
+  const server = grantServer();
+  const grant = await enroll({ key: agent, authTag: AUTH_TAG, session: SESSION, issuer: ISSUER + "/", fetchImpl: server.fetchImpl, now: () => 1000 });
+  assert.deepEqual(grant, { grant: "grant-new", issuer: ISSUER, expiresAt: 1000 + 691200 });
+  const [{ url, init }] = server.seen;
+  assert.equal(url, ISSUER + "/v1/nip-fi/agent-grant");
+  assert.equal(init.redirect, "manual");
+  assert.deepEqual(Object.keys(init.headers).sort(), ["content-type", "nostr-authorization"], "the session never goes in a header");
+  const form = new URLSearchParams(init.body);
+  assert.deepEqual([...form.keys()], ["grant_type", "subject_token", "subject_token_type", "requested_token_type", "agent_pubkey", "owner_attestation"]);
+  assert.equal(form.get("subject_token"), SESSION);
+  assert.equal(form.get("agent_pubkey"), agent.pubkey);
+  assert.deepEqual(JSON.parse(form.get("owner_attestation")), AUTH_TAG);
+  const event = decodeAuth(init.headers["nostr-authorization"]);
+  assert.ok(verifyEvent(event));
+  assert.equal(event.pubkey, agent.pubkey);
+  assert.deepEqual(event.tags, [["u", url], ["method", "POST"], ["payload", sha(init.body)]]);
+});
+
+test("enroll refuses a grant for another owner, of another type, or empty, and its errors never carry the session", async () => {
+  const cases = [
+    [{ status: 200, body: { ...GRANTED, nostr_owner_pubkey: other.pubkey } }, /another owner/],
+    [{ status: 200, body: { ...GRANTED, issued_token_type: "urn:other" } }, /another kind of token/],
+    [{ status: 200, body: { ...GRANTED, token_type: "Bearer" } }, /another kind of token/],
+    [{ status: 200, body: { ...GRANTED, access_token: "" } }, /has no grant/],
+    [{ status: 200, body: { ...GRANTED, nip_fi_issuer: "" } }, /has no grant/],
+    [{ status: 400, body: { error: "invalid_grant" } }, /400 invalid_grant/],
+    [{ status: 302, body: "" }, /302 http_302/],
+  ];
+  for (const [answer, message] of cases) {
+    const server = grantServer(() => answer);
+    const error = await enroll({ key: agent, authTag: AUTH_TAG, session: SESSION, issuer: ISSUER, fetchImpl: server.fetchImpl }).then(() => null, (e) => e);
+    assert.ok(error, JSON.stringify(answer));
+    assert.match(error.message, message);
+    assert.doesNotMatch(error.message + (error.code ?? ""), new RegExp(SESSION));
+  }
+  const server = grantServer();
+  for (const session of ["", "two words", "x".repeat(4097), null]) {
+    await assert.rejects(enroll({ key: agent, authTag: AUTH_TAG, session, issuer: ISSUER, fetchImpl: server.fetchImpl }), /not valid/);
+  }
+  await assert.rejects(enroll({ key: agent, authTag: null, session: SESSION, issuer: ISSUER, fetchImpl: server.fetchImpl }), /no owner attestation/);
+  assert.equal(server.seen.length, 0, "nothing is sent for a bad session or a missing attestation");
+});
+
+test("saveGrant writes fi-grant.json for the agent's user only, in the shape assertions() reads", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fi-enroll-"));
+  try {
+    saveGrant(dir, { grant: "g-1", issuer: ISSUER, expiresAt: 42 });
+    const file = path.join(dir, "fi-grant.json");
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { grant: "g-1", issuer: ISSUER, expiresAt: 42 });
+    assert.deepEqual(fs.readdirSync(dir), ["fi-grant.json"], "no temporary file left");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
