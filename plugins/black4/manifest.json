@@ -12,7 +12,11 @@
     "networkOrigins": [
       "https://overjoyed-tea-41.authkit.app",
       "https://api.black4.ai",
-      "https://black4-commerce-01.tail50b7f0.ts.net"
+      "https://black4-commerce-01.tail50b7f0.ts.net",
+      "https://app.builderlab.xyz"
+    ],
+    "processes": [
+      { "id": "loopback", "program": "nc", "args": ["-l", "127.0.0.1"] }
     ]
   }
 }

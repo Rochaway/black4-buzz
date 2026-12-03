@@ -27,6 +27,13 @@
 //
 // It writes {"port", "pid"} to <agent>/fi-gate.json and exits when the
 // agent's buzz-acp (<agent>/pid) is gone, or when asked to stop (SIGTERM).
+//
+//   node fi-gate.mjs enroll <agent folder>   (the owner's session on stdin)
+//
+// Enrolls the agent: exchanges the owner's sign-in session (which the Black 4
+// plugin got in the owner's browser) for an agent grant signed for by the
+// agent's key, and saves it as fi-grant.json. The session is used once and
+// kept nowhere. Prints {"ok": true, "expiresAt"} or {"ok": false, "code", "error"}.
 import http from "node:http";
 import tls from "node:tls";
 import crypto from "node:crypto";
@@ -35,7 +42,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { schnorr } from "@noble/curves/secp256k1.js";
 
+export const BUILDERLAB = "https://app.builderlab.xyz/api/goose";
 const ASSERTION_PATH = "/v1/nip-fi/agent-assertion";
+const GRANT_PATH = "/v1/nip-fi/agent-grant";
+const TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange";
+const SESSION_TOKEN = "urn:nostr:params:oauth:token-type:nip-fa-session";
+const GRANT_TOKEN = "urn:nostr:params:oauth:token-type:nip-fi-agent-grant";
 const AGENT_JWT = "nip-fi-agent+jwt";
 const REMINT_BEFORE = 120; // seconds before an assertion expires
 const MAX_BODY = 64 * 1024 * 1024;
@@ -122,6 +134,52 @@ export function assertions({ key, relay, grantFile, fetchImpl = fetch, now = () 
     cached = await pending;
     return cached.assertion;
   };
+}
+
+/**
+ * The agent grant for `key` under the owner's sign-in `session` and NIP-OA
+ * `authTag` (block/buzz docs/nips/NIP-FA.md "Agent grant"): the session goes
+ * only in the form, never in an Authorization header, and every attempt
+ * carries a fresh NIP-98 proof. Errors never carry the session.
+ */
+export async function enroll({ key, authTag, session, issuer = BUILDERLAB, fetchImpl = fetch, now = () => Date.now() / 1000 }) {
+  const refuse = (code, message) => Object.assign(new Error(message), { code });
+  if (typeof session !== "string" || !session || /\s/.test(session) || session.length > 4096) throw refuse("invalid_session", "the sign-in session is not valid");
+  if (!Array.isArray(authTag) || authTag.length !== 4 || authTag[0] !== "auth") throw refuse("no_attestation", "the agent has no owner attestation");
+  const base = issuer.replace(/\/+$/, "");
+  const url = base + GRANT_PATH;
+  const body = new URLSearchParams([
+    ["grant_type", TOKEN_EXCHANGE], ["subject_token", session], ["subject_token_type", SESSION_TOKEN],
+    ["requested_token_type", GRANT_TOKEN], ["agent_pubkey", key.pubkey], ["owner_attestation", JSON.stringify(authTag)],
+  ]).toString();
+  const response = await fetchImpl(url, {
+    method: "POST", redirect: "manual", signal: AbortSignal.timeout(UPSTREAM_TIMEOUT),
+    headers: { "content-type": "application/x-www-form-urlencoded", "nostr-authorization": proof(key, url, body) },
+    body,
+  });
+  const text = await response.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch {}
+  if (response.status !== 200) {
+    const code = typeof json?.error === "string" && /^[a-z_]{1,40}$/.test(json.error) ? json.error : `http_${response.status}`;
+    throw refuse(code, `Builderlab refused the agent grant (${response.status} ${code})`);
+  }
+  if (json?.issued_token_type !== GRANT_TOKEN || json?.token_type !== "N_A") throw refuse("bad_grant", "Builderlab answered with another kind of token");
+  if (json.nostr_owner_pubkey !== authTag[1]) throw refuse("bad_grant", "Builderlab answered for another owner");
+  if (typeof json.access_token !== "string" || !json.access_token || typeof json.nip_fi_issuer !== "string" || !json.nip_fi_issuer) {
+    throw refuse("bad_grant", "Builderlab's answer has no grant");
+  }
+  const lifetime = Number(json.expires_in);
+  return { grant: json.access_token, issuer: base, expiresAt: Math.floor(now() + (Number.isFinite(lifetime) && lifetime > 0 ? lifetime : 0)) };
+}
+
+/** Saves a grant as <dir>/fi-grant.json, readable by the agent's user only. */
+export function saveGrant(dir, { grant, issuer, expiresAt }) {
+  const file = path.join(dir, "fi-grant.json");
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ grant, issuer, expiresAt }), { mode: 0o600 });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, file);
 }
 
 // ------------------------------------------------------------- WebSocket frames
@@ -362,4 +420,24 @@ function main() {
   for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => process.exit(0));
 }
 
-if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) main();
+async function enrollMain(dirArg) {
+  const reply = (value, code) => { process.stdout.write(JSON.stringify(value) + "\n"); process.exitCode = code; };
+  try {
+    const dir = path.resolve(dirArg || "");
+    const settings = JSON.parse(fs.readFileSync(path.join(dir, "agent.json"), "utf8"));
+    const key = signer(fs.readFileSync(path.join(dir, "key"), "utf8"));
+    const chunks = [];
+    for await (const chunk of process.stdin) chunks.push(chunk);
+    const session = Buffer.concat(chunks).toString("utf8").trim();
+    const grant = await enroll({ key, authTag: settings.auth, session });
+    saveGrant(dir, grant);
+    reply({ ok: true, expiresAt: grant.expiresAt }, 0);
+  } catch (e) {
+    reply({ ok: false, code: e.code || "failed", error: e.code ? e.message : `enrollment failed: ${e.name}` }, 1);
+  }
+}
+
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
+  if (process.argv[2] === "enroll") enrollMain(process.argv[3]);
+  else main();
+}

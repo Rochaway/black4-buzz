@@ -395,6 +395,94 @@ def ensure_gate(d, fresh=False):
     fail("The agent's sign-in gate did not start: " + tail_text(d / "fi-gate.log", 300))
 
 
+ENROLL_TIMEOUT = 30      # seconds the sign-in server may take to issue a grant
+SIGNIN_CHECK_EVERY = 3600  # seconds a community's "requires sign-in" answer is kept
+SIGNIN_RETRY = 300         # seconds before an unreadable answer is asked for again
+SESSION_RE = re.compile(r"^\S{1,4096}$")
+
+
+def enroll(d, session):
+    """Enroll the agent with its owner's sign-in session (the plugin got it in
+    the owner's browser): fi-gate.mjs exchanges it for an agent grant and saves
+    fi-grant.json. The session goes on the child's stdin only: never in a
+    command line, the environment, a file or a log. An agent already running
+    without a gate restarts so it goes through one; a running gate picks the
+    new grant up at its next assertion. Returns (expiresAt, restarted)."""
+    if not isinstance(session, str) or not SESSION_RE.fullmatch(session): fail("the sign-in session is not valid")
+    s = read_settings(d)
+    if not s.get("auth"): fail("the agent has no owner attestation yet")
+    gate = VENDOR / "black4-agent-mcp" / "fi-gate.mjs"
+    node = BIN / "node"
+    if not gate.exists() or not os.access(node, os.X_OK): fail("This machine has no sign-in gate yet: run setup again.")
+    try:
+        done = subprocess.run([str(node), str(gate), "enroll", str(d)], cwd=str(gate.parent), env=base_env(),
+                              input=session, capture_output=True, text=True, timeout=ENROLL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        fail("Builderlab did not answer in time; try again.")
+    try: reply = json.loads((done.stdout.strip().splitlines() or [""])[-1])
+    except ValueError: reply = None
+    if not isinstance(reply, dict): fail("the sign-in enrollment gave no answer")
+    if not reply.get("ok"):
+        code = str(reply.get("code") or "failed")[:40]
+        raise Fail(f"{str(reply.get('error') or 'enrollment failed')[:300]} [{code}]")
+    restarted = False
+    with agent_lock(d):
+        if _running_ungated(d):
+            stop(d)
+            _start(d)
+            restarted = True
+    return int(reply.get("expiresAt") or 0), restarted
+
+
+def _running_ungated(d):
+    return bool(running(d)) and gate_port(d) is None
+
+
+def fetch_requires_signin(host):
+    """The community's NIP-11 answer to "requires federated sign-in": True,
+    False, or None when it could not be read."""
+    status, body = http_get_json(f"https://{host}/", {"Accept": "application/nostr+json"}, timeout=3)
+    if status != 200 or not isinstance(body, dict) or not isinstance(body.get("requires_nip_fi"), bool): return None
+    return body["requires_nip_fi"]
+
+
+def requires_signin(community, now=None):
+    """Whether this community requires federated sign-in, kept an hour per
+    host in run/signin-required.json; None when unknown."""
+    try: host = community.split("://", 1)[1].split("/", 1)[0].lower()
+    except (AttributeError, IndexError): return None
+    if not re.fullmatch(r"[a-z0-9.-]+(:\d+)?", host): return None
+    now = time.time() if now is None else now
+    cache_file = RUN / "signin-required.json"
+    cache = read_json(cache_file, {})
+    if not isinstance(cache, dict): cache = {}
+    hit = cache.get(host)
+    if isinstance(hit, dict) and isinstance(hit.get("at"), (int, float)) and now - hit["at"] < SIGNIN_CHECK_EVERY:
+        return hit.get("required")
+    required = fetch_requires_signin(host)
+    if required is None:
+        # Unreadable: keep what was known, and ask again in five minutes, not
+        # on every list (each try may wait its full timeout).
+        required = hit.get("required") if isinstance(hit, dict) else None
+        cache[host] = {"required": required, "at": int(now) - SIGNIN_CHECK_EVERY + SIGNIN_RETRY}
+    else:
+        cache[host] = {"required": required, "at": int(now)}
+    try:
+        private_dir(RUN)
+        write_private(cache_file, json.dumps(cache))
+    except OSError: pass
+    return required
+
+
+def signin_view(d, s):
+    """For the plugin: whether the agent's community requires sign-in, and when
+    its agent grant ends (None without one). No secret leaves the folder."""
+    grant = read_json(d / "fi-grant.json", None)
+    expires = grant.get("expiresAt") if isinstance(grant, dict) else None
+    return {"required": requires_signin(s.get("community") or ""),
+            "expiresAt": int(expires) if isinstance(expires, (int, float)) else None}
+
+
 def tail_text(path, n):
     try: return path.read_text(errors="replace")[-n:].strip()
     except OSError: return ""
@@ -1284,7 +1372,7 @@ def http_get_json(url, headers, timeout=20):
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs): return None
 
-    req = urllib.request.Request(url, headers={**headers, "Accept": "application/json", "User-Agent": "black4-agentctl"})
+    req = urllib.request.Request(url, headers={"Accept": "application/json", **headers, "User-Agent": "black4-agentctl"})
     try:
         with urllib.request.build_opener(NoRedirect).open(req, timeout=timeout) as r:
             status, body = r.status, r.read()
@@ -4435,7 +4523,7 @@ def sync_platform_signin():
 
 # ---------------------------------------------------------------- requests
 
-CHANGES = {"remove", "activate", "profile", "instructions.set", "settings.set", "start", "heartbeat.set"}
+CHANGES = {"remove", "activate", "profile", "instructions.set", "settings.set", "start", "heartbeat.set", "signin.grant"}
 SELF_APPLY = {"profile", "instructions.set", "settings.set", "start", "heartbeat.set"}  # restart later when the agent asks
 
 
@@ -4593,7 +4681,7 @@ def handle(req):
                          "respondTo": respond_to(s), "audience": audience_view(d, s), "activated": bool(s.get("auth")), "running": bool(running(d)),
                          "keepsStopping": keeps_stopping(d), "createdBy": s.get("createdBy"), "heartbeat": heartbeat_minutes(s),
                          "picture": s.get("picture"), "owner": owner_of(s), "yours": bool(CALLER) and s.get("createdBy") == CALLER,
-                         "access": access_of(s), **model_fields(s, cache.setdefault(ACCOUNT, {}), d)})
+                         "access": access_of(s), "signin": signin_view(d, s), **model_fields(s, cache.setdefault(ACCOUNT, {}), d)})
         return {"ok": True, "agents": rows + platform_rows("list")}
 
     d = folder(req.get("pubkey"))
@@ -4738,6 +4826,11 @@ def handle(req):
             if s.get("auth"): defer_apply(d) if me else _start(d)
         return {"ok": True, "pays": pays, "respondTo": respond_to(s), "audience": audience_view(d, s), "allow": s.get("allow") or [], **model_fields(s, d=d), **later}
 
+    if op == "signin.grant":
+        # The owner's sign-in session, from the plugin, for this one exchange.
+        expires, restarted = enroll(d, req.get("session"))
+        return {"ok": True, "expiresAt": expires, "restarted": restarted}
+
     if op == "start":
         if me:
             defer_apply(d)
@@ -4750,6 +4843,7 @@ def handle(req):
                 "name": s.get("name"), "harness": s.get("harness"), "pays": pays_of(s), "respondTo": respond_to(s), "audience": audience_view(d, s), "allow": s.get("allow") or [],
                 "keepsStopping": keeps_stopping(d), "restarts": r.get("count", 0), "access": access_of(s), **model_fields(s, d=d),
                 "createdBy": s.get("createdBy"), "yours": bool(CALLER) and s.get("createdBy") == CALLER,
+                "owner": owner_of(s), "signin": signin_view(d, s),
                 **({"nextRestart": int(r["next"])} if r.get("next") and not running(d) else {}),
                 "log": log_tail(d, 1500)}
 
