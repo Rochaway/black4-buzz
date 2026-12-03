@@ -1418,6 +1418,8 @@ export function apply(ctx) {
           sign: signHardware,
           onUnlinked: () => { void checkLink(); },
           onApproval: () => { needApproval("hardware"); },
+          // A step the person started approves in place, then goes on by itself.
+          approve: () => approveFor("hardware"),
         })
       : undefined,
     onChange: () => update({ hardware: hardware.offered ? "offered" : "hidden" }),
@@ -1647,8 +1649,26 @@ export function apply(ctx) {
     }
     return false;
   };
-  /** Approve in browser: the renewal, shown in place on every surface. */
-  const approve = async () => {
+  /** Approve in browser: the renewal, shown in place on every surface. One
+   * at a time: a second Approve (a button, or a hardware step the person
+   * started) joins the one under way. */
+  let approving = null;
+  const approve = () => {
+    if (!approving) {
+      const run = runApproval().finally(() => { if (approving === run) approving = null; });
+      approving = run;
+    }
+    return approving;
+  };
+  /** A hardware step the person started (Finish setup, Create) met the
+   * approval gate: approve in place, as the button would. True once given,
+   * so the step is asked once more; false after Cancel, a decline or expiry. */
+  const approveFor = async (reason) => {
+    needApproval(reason);
+    await approve();
+    return !state.renewal;
+  };
+  const runApproval = async () => {
     if (stopped || !state.renewal || state.renewal.status !== "needed") return;
     const mine = ++renewTicket;
     const live = () => mine === renewTicket && !stopped && !!state.renewal;
@@ -1702,6 +1722,7 @@ export function apply(ctx) {
   };
   const cancelApproval = () => {
     renewTicket += 1;
+    approving = null; // the next Approve starts afresh; the run under way ends at its next look
     if (state.renewal) update({ renewal: { reason: state.renewal.reason, status: "needed" } });
   };
   // Back in this window (focus): approved elsewhere, or after Cancel? One
@@ -2700,6 +2721,7 @@ export function normalizeAgentHost(row) {
 }
 
 const MACHINE_TIMEOUT_MS = 45 * 1000;
+const APPROVAL_WAIT_MS = 15 * 60 * 1000; // a browser approval (renew_signin) is good for about 10 minutes
 const STATUS_TIMEOUT_MS = 12 * 1000;
 const STATUS_TTL_MS = 20 * 1000;
 const UNREACHABLE_TTL_MS = 4 * 1000;
@@ -2832,7 +2854,7 @@ export const harnessLabel = (id) => HARNESSES.find((entry) => entry.id === id)?.
 /** Unified transport for Black 4 Cloud (`vpc_proxy` via api.black4.ai) and
  * direct hardware doors (`direct_door`). Requires no manifest.host change per
  * customer because all cloud hosts route through `https://api.black4.ai`. */
-export function cloudTransport({ request, session, apiOrigin = API_ORIGIN, ownerKey, sign, onUnlinked, onApproval } = {}) {
+export function cloudTransport({ request, session, apiOrigin = API_ORIGIN, ownerKey, sign, onUnlinked, onApproval, approve } = {}) {
   const direct = sign ? doorTransport({ request, sign }) : null;
   const askProxy = async (machine, payload, { timeoutMs = MACHINE_TIMEOUT_MS, retried = false } = {}) => {
     let token;
@@ -2875,12 +2897,24 @@ export function cloudTransport({ request, session, apiOrigin = API_ORIGIN, owner
       : typeof reply?.error === "string" && reply.error ? ` (${plain(reply.error, 160)})` : "";
     throw Object.assign(new Error(`Could not reach ${machine.label}: HTTP ${response.status}${said}.`), { code: "door" });
   };
-  return async (machine, payload, options = {}) => {
+  const once = (machine, payload, options) => {
     if (machine?.transport === "vpc_proxy" || !machine?.door) {
       return askProxy(machine, payload, options);
     }
     if (!direct) throw Object.assign(new Error(`Could not reach ${machine.label}: direct hardware passes are unavailable.`), { code: "signin" });
     return direct(machine, payload, options);
+  };
+  // `approve: true` marks a step the person started (Finish setup, Create):
+  // refused for want of a recent approval, it runs the browser approval
+  // (`approve`, resolving true once given) and is asked once more. Reads and
+  // polls never set it, so no approval opens on its own.
+  return async (machine, payload, { approve: wanted = false, ...options } = {}) => {
+    try {
+      return await once(machine, payload, options);
+    } catch (error) {
+      if (error?.code !== "approval" || !wanted || typeof approve !== "function" || !(await approve())) throw error;
+      return once(machine, payload, options);
+    }
   };
 }
 
@@ -2924,18 +2958,19 @@ export function doorTransport({ request, sign }) {
 /** One request to a machine's agentctl through `ask` (see `doorTransport`):
  * `machine` is a machine, its id or a config. Rejects with the machine's own
  * error text, or with what kept the request from reaching it. */
-export async function askMachine(ask, machine, request, { signal, timeoutMs = MACHINE_TIMEOUT_MS, hosts = MACHINES } = {}) {
+export async function askMachine(ask, machine, request, { signal, timeoutMs = MACHINE_TIMEOUT_MS, hosts = MACHINES, approve = false } = {}) {
   const target = machineOf(machine, hosts);
   if (typeof ask !== "function") throw new Error(`Could not reach the ${target.label}: sign in to Black 4 first.`);
   signal?.throwIfAborted?.();
   let timer;
   let abort;
   const cut = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`The ${target.label} did not answer in time.`)), timeoutMs);
+    // A step the person started may wait for their browser approval first (cloudTransport); the machine's own answer still has `timeoutMs`.
+    timer = setTimeout(() => reject(new Error(`The ${target.label} did not answer in time.`)), timeoutMs + (approve ? APPROVAL_WAIT_MS : 0));
     abort = () => reject(new DOMException("Cancelled.", "AbortError"));
     signal?.addEventListener?.("abort", abort, { once: true });
   });
-  const asked = Promise.resolve().then(() => ask(target, request, { timeoutMs }));
+  const asked = Promise.resolve().then(() => ask(target, request, { timeoutMs, approve }));
   asked.catch(() => {}); // a late failure after a timeout or Cancel is not unhandled
   let reply;
   try {
@@ -3182,7 +3217,7 @@ export function createLogin(ask, machine, harness, { pays = "subscription", onCh
   };
   /** Asks for a new sign-in and shows its link; a reply for a cancelled or
    * replaced attempt is cancelled on the machine instead. */
-  const open = (mine, extra = {}) => askMachine(ask, machine, { op: "login.start", harness, pays, flows: SIGN_IN_FLOWS }, { timeoutMs })
+  const open = (mine, extra = {}) => askMachine(ask, machine, { op: "login.start", harness, pays, flows: SIGN_IN_FLOWS }, { timeoutMs, approve: true })
     .then((reply) => {
       const id = typeof reply.loginId === "string" ? reply.loginId : null;
       if (disposed || mine !== generation) return cancelRemote(id);
@@ -3362,13 +3397,13 @@ export function hardwareProvider(ask, requestId = () => crypto.randomUUID(), dir
       const reply = await askMachine(ask, target, {
         op: "provision", name, community, requestId: pending.get(name),
         ...(picture ? { picture } : {}), config: settled,
-      }, { signal, hosts: list });
+      }, { signal, hosts: list, approve: true });
       directory.remember(reply.pubkey, { machine: settled.machine, harness: settled.harness, respondTo: audienceValue(settled.respondTo, settled.businessId) });
       // Conversation levers chosen in the form: provision does not take them,
       // so they follow as settings.set, which only writes before activation.
       const controls = Object.fromEntries(Object.entries(settled.controls && typeof settled.controls === "object" ? settled.controls : {})
         .filter(([, value]) => value !== null && value !== undefined && value !== ""));
-      if (Object.keys(controls).length) await askMachine(ask, target, { op: "settings.set", pubkey: reply.pubkey, ...controls }, { signal, hosts: list });
+      if (Object.keys(controls).length) await askMachine(ask, target, { op: "settings.set", pubkey: reply.pubkey, ...controls }, { signal, hosts: list, approve: true });
       return { pubkey: reply.pubkey, ...(picture ? { picture } : {}) };
     },
     async activate({ pubkey, name, community, auth, config, signal }) {
@@ -3376,23 +3411,23 @@ export function hardwareProvider(ask, requestId = () => crypto.randomUUID(), dir
       await askMachine(ask, machine, {
         op: "activate", pubkey, community, auth: [...auth],
         ...(config === undefined ? {} : { config: clean(config) }),
-      }, { signal, hosts: list });
+      }, { signal, hosts: list, approve: true });
       directory.remember(pubkey, { machine: machine.id });
       pending.delete(name);
     },
     async profile({ pubkey, name, picture, signal }) {
-      await askMachine(ask, await directory.machine(pubkey), { op: "profile", pubkey, name, picture: picture ?? null }, { signal, hosts: list });
+      await askMachine(ask, await directory.machine(pubkey), { op: "profile", pubkey, name, picture: picture ?? null }, { signal, hosts: list, approve: true });
     },
     instructions: {
       async get({ pubkey, signal }) {
         return (await askMachine(ask, await directory.machine(pubkey), { op: "instructions.get", pubkey }, { signal, hosts: list })).instructions ?? "";
       },
       async set({ pubkey, instructions, signal }) {
-        await askMachine(ask, await directory.machine(pubkey), { op: "instructions.set", pubkey, instructions }, { signal, hosts: list });
+        await askMachine(ask, await directory.machine(pubkey), { op: "instructions.set", pubkey, instructions }, { signal, hosts: list, approve: true });
       },
     },
     async remove({ pubkey, signal }) {
-      await askMachine(ask, await directory.machine(pubkey), { op: "remove", pubkey }, { signal, hosts: list });
+      await askMachine(ask, await directory.machine(pubkey), { op: "remove", pubkey }, { signal, hosts: list, approve: true });
     },
   };
 }
@@ -3408,7 +3443,7 @@ export function heartbeatRemote(ask, directory = agentDirectory(ask)) {
     async set({ pubkey, minutes, prompt, signal }) {
       return askMachine(ask, await directory.machine(pubkey), {
         op: "heartbeat.set", pubkey, ...(minutes === undefined ? {} : { minutes }), ...(prompt === undefined ? {} : { prompt }),
-      }, { signal });
+      }, { signal, approve: true });
     },
   };
 }
@@ -3441,7 +3476,7 @@ export function beatFrom(reply) {
  * what it does not offer, and restarts a running agent on it. */
 export async function setModel(ask, directory, { pubkey, model, effort, pays, compactAt, controls, signal }) {
   return askMachine(ask, await directory.machine(pubkey), { op: "settings.set", pubkey, model, effort, ...(pays ? { pays } : {}),
-    ...(compactAt !== undefined ? { compactAt: compactAt === "" ? null : compactAt } : {}), ...(controls ?? {}) }, { signal });
+    ...(compactAt !== undefined ? { compactAt: compactAt === "" ? null : compactAt } : {}), ...(controls ?? {}) }, { signal, approve: true });
 }
 
 /** Draw the dropdowns as the same pill over a transparent native <select> (the
@@ -7068,7 +7103,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       if (restarting) return;
       setRestarting(true);
       try {
-        await askMachine(ask, machine, { op: "start", pubkey });
+        await askMachine(ask, machine, { op: "start", pubkey }, { approve: true });
         setRevision((value) => value + 1);
       } catch (error) {
         setRun((prior) => ({ ...prior, error: String(error?.message ?? error) }));
