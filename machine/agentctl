@@ -23,6 +23,9 @@ Requests: {"op": ...} with op one of
                                            prints it, deploy.sh runs that)
   login.start, login.finish, login.cancel, logout   (a harness's subscription
                                            sign-in, or with pays "key" its API key)
+  signin.grant, signin.forget             (an agent's grant at a community that
+                                           requires sign-in, from its owner's
+                                           Builderlab session; see "the sign-in gate")
 
 Not requests (run from cron or by agentctl itself):
   agentctl supervise          keeps activated agents running; cron starts it
@@ -33,6 +36,8 @@ Not requests (run from cron or by agentctl itself):
   agentctl self-update [--now | --detach | --manual <label>]
                               installs the machine's release channel when it
                               has moved (see "self-update"); the door starts it
+  agentctl renew-signin <pubkey>   renews an agent's sign-in grant with its
+                              owner's kept session (see "the sign-in gate")
   agentctl tool-gate          a customer-facing agent's Claude Code hook (see
                               "the customer-facing profile")
   agentctl login-helper <id>  holds one sign-in open between SSH calls
@@ -404,37 +409,141 @@ SIGNIN_RETRY = 300         # seconds before an unreadable answer is asked for ag
 SESSION_RE = re.compile(r"^\S{1,4096}$")
 
 
-def enroll(d, session):
-    """Enroll the agent with its owner's sign-in session (the plugin got it in
-    the owner's browser): fi-gate.mjs exchanges it for an agent grant and saves
-    fi-grant.json. The session goes on the child's stdin only: never in a
-    command line, the environment, a file or a log. An agent already running
-    without a gate restarts so it goes through one; a running gate picks the
-    new grant up at its next assertion. Returns (expiresAt, restarted)."""
-    if not isinstance(session, str) or not SESSION_RE.fullmatch(session): fail("the sign-in session is not valid")
+def run_enroll(d, session):
+    """fi-gate.mjs's answer to enrolling the agent with this session:
+    {"ok": True, "expiresAt"} or {"ok": False, "code", "error"}. The session
+    goes on the child's stdin only: never in a command line, the environment,
+    a log or a reply."""
     s = read_settings(d)
-    if not s.get("auth"): fail("the agent has no owner attestation yet")
+    if not s.get("auth"): return {"ok": False, "code": "no_attestation", "error": "the agent has no owner attestation yet"}
     gate = VENDOR / "black4-agent-mcp" / "fi-gate.mjs"
     node = BIN / "node"
-    if not gate.exists() or not os.access(node, os.X_OK): fail("This machine has no sign-in gate yet: run setup again.")
+    if not gate.exists() or not os.access(node, os.X_OK):
+        return {"ok": False, "code": "no_gate", "error": "This machine has no sign-in gate yet: run setup again."}
     try:
         done = subprocess.run([str(node), str(gate), "enroll", str(d)], cwd=str(gate.parent), env=base_env(),
                               input=session, capture_output=True, text=True, timeout=ENROLL_TIMEOUT)
     except subprocess.TimeoutExpired:
-        fail("Builderlab did not answer in time; try again.")
+        return {"ok": False, "code": "timeout", "error": "Builderlab did not answer in time; try again."}
     try: reply = json.loads((done.stdout.strip().splitlines() or [""])[-1])
     except ValueError: reply = None
-    if not isinstance(reply, dict): fail("the sign-in enrollment gave no answer")
-    if not reply.get("ok"):
-        code = str(reply.get("code") or "failed")[:40]
-        raise Fail(f"{str(reply.get('error') or 'enrollment failed')[:300]} [{code}]")
+    if not isinstance(reply, dict): return {"ok": False, "code": "failed", "error": "the sign-in enrollment gave no answer"}
+    if reply.get("ok"): return {"ok": True, "expiresAt": int(reply.get("expiresAt") or 0)}
+    return {"ok": False, "code": str(reply.get("code") or "failed")[:40], "error": str(reply.get("error") or "enrollment failed")[:300]}
+
+
+def enroll(d, session):
+    """Enroll the agent with its owner's sign-in session (the plugin got it in
+    the owner's browser): fi-gate.mjs exchanges it for an agent grant and saves
+    fi-grant.json. An agent already running without a gate restarts so it goes
+    through one; a running gate picks the new grant up at its next assertion.
+    Returns (expiresAt, restarted)."""
+    if not isinstance(session, str) or not SESSION_RE.fullmatch(session): fail("the sign-in session is not valid")
+    reply = run_enroll(d, session)
+    if not reply["ok"]: raise Fail(f"{reply['error']} [{reply['code']}]")
     restarted = False
     with agent_lock(d):
         if _running_ungated(d):
             stop(d)
             _start(d)
             restarted = True
-    return int(reply.get("expiresAt") or 0), restarted
+    return reply["expiresAt"], restarted
+
+
+# The box renews grants itself. After a Connect, the owner's Builderlab session
+# is kept here (signins/builderlab/<owner pubkey>.json, this user only) until
+# it ends (about a month), and the supervisor renews each of that owner's
+# agent grants two days before it ends, at most once an hour per agent. The
+# session on its own signs nothing as the owner (that takes the owner's key,
+# which never comes here); Builderlab takes it only with a proof from the
+# agent's key. Anything running as this machine's user can read it, as it can
+# the agents' keys. Builderlab refusing the session drops it; refusing the
+# agent stops that agent's renewals until its owner connects it again.
+RENEW_BEFORE = 2 * 86400   # a grant is renewed this long before it ends
+RENEW_EVERY = 3600         # at most once an hour per agent ...
+RENEW_JITTER = 600         # ... spread over ten minutes
+SESSION_MAX_S = 90 * 86400  # no session claims to last longer than this
+SESSION_ENDED = {"invalid_request", "invalid_session", "session_required", "session_expired"}
+AGENT_REFUSED = {"invalid_grant", "agent_unsupported", "no_attestation"}
+
+
+def kept_session_file(owner):
+    return ROOT / "signins" / "builderlab" / f"{owner}.json"
+
+
+def keep_session(owner, session, expires_at, now=None):
+    """Keep the owner's session for renewals; False when its end is not a
+    plausible time to come."""
+    now = time.time() if now is None else now
+    if not isinstance(owner, str) or not HEX64.match(owner): return False
+    if not isinstance(session, str) or not SESSION_RE.fullmatch(session): return False
+    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)) or not now + 60 < expires_at <= now + SESSION_MAX_S: return False
+    private_dir(ROOT / "signins")
+    private_dir(ROOT / "signins" / "builderlab")
+    write_private(kept_session_file(owner), json.dumps({"session": session, "expiresAt": int(expires_at)}))
+    return True
+
+
+def kept_session(owner, now=None):
+    """The owner's kept session ({session, expiresAt}) while it lasts, else None."""
+    if not isinstance(owner, str) or not HEX64.match(owner): return None
+    kept = read_json(kept_session_file(owner), None)
+    now = time.time() if now is None else now
+    if not isinstance(kept, dict) or not isinstance(kept.get("session"), str) or not isinstance(kept.get("expiresAt"), (int, float)): return None
+    return kept if kept["expiresAt"] > now + 60 else None
+
+
+def forget_session(owner):
+    if isinstance(owner, str) and HEX64.match(owner): kept_session_file(owner).unlink(missing_ok=True)
+
+
+def renew_state(d):
+    state = read_json(d / "fi-renew.json", {})
+    return state if isinstance(state, dict) else {}
+
+
+def renew_due(d, s, now):
+    """Whether the supervisor should renew this agent's grant now."""
+    grant = read_json(d / "fi-grant.json", None)
+    expires = grant.get("expiresAt") if isinstance(grant, dict) else None
+    if not isinstance(expires, (int, float)) or expires >= now + RENEW_BEFORE: return False
+    state = renew_state(d)
+    if state.get("stopped") or now < state.get("next", 0): return False
+    return kept_session(owner_of(s), now) is not None
+
+
+def spawn_renew(d, now):
+    """Renew out of band (`agentctl renew-signin <pubkey>`), so a slow sign-in
+    server never holds up the supervisor. The next try is set first: one a
+    crash ends still waits its hour."""
+    write_private(d / "fi-renew.json", json.dumps({**renew_state(d), "next": int(now + RENEW_EVERY + secrets.randbelow(RENEW_JITTER + 1))}))
+    env = {**base_env(), **root_env()}
+    if os.environ.get("AGENTCTL_NO_CRON"): env["AGENTCTL_NO_CRON"] = "1"
+    try:
+        subprocess.Popen([PYTHON, str(SELF), "renew-signin", d.name], env=env, cwd=str(private_dir(RUN)),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def renew_signin(d, now=None):
+    """Renew one agent's grant with its owner's kept session."""
+    now = time.time() if now is None else now
+    s = read_settings(d)
+    owner = owner_of(s)
+    kept = kept_session(owner, now)
+    if not kept: return
+    reply = run_enroll(d, kept["session"])
+    if reply["ok"]:
+        log_line("supervisor", f"renewed the sign-in of {d.name[:8]} until {time.strftime('%Y-%m-%d', time.gmtime(reply['expiresAt']))}")
+    elif reply["code"] in SESSION_ENDED:
+        forget_session(owner)
+        log_line("supervisor", f"Builderlab ended the sign-in of owner {owner[:8]} [{reply['code']}]; renewals wait for them to connect again")
+    elif reply["code"] in AGENT_REFUSED:
+        write_private(d / "fi-renew.json", json.dumps({**renew_state(d), "stopped": reply["code"]}))
+        log_line("supervisor", f"Builderlab refused to renew {d.name[:8]} [{reply['code']}]; it waits for its owner to connect it again")
+    else:
+        log_line("supervisor", f"renewing {d.name[:8]} failed [{reply['code']}]; trying again within the hour")
 
 
 def _running_ungated(d):
@@ -482,8 +591,12 @@ def signin_view(d, s):
     its agent grant ends (None without one). No secret leaves the folder."""
     grant = read_json(d / "fi-grant.json", None)
     expires = grant.get("expiresAt") if isinstance(grant, dict) else None
+    kept = kept_session(owner_of(s))
     return {"required": requires_signin(s.get("community") or ""),
-            "expiresAt": int(expires) if isinstance(expires, (int, float)) else None}
+            "expiresAt": int(expires) if isinstance(expires, (int, float)) else None,
+            # The box renews it itself while the owner's kept session lasts.
+            "renews": bool(kept) and not renew_state(d).get("stopped"),
+            "sessionEndsAt": int(kept["expiresAt"]) if kept else None}
 
 
 def tail_text(path, n):
@@ -3592,6 +3705,8 @@ def supervise_pass(now=None):
         if running(d) and watch_drops(d, now) and now - DROPS_SPAWNED.get(d.name, 0) >= DROP_EVERY:
             DROPS_SPAWNED[d.name] = now
             spawn_dropped(d)
+        # Its sign-in grant, renewed with the owner's kept session, out of band.
+        if renew_due(d, s, now): spawn_renew(d, now)
         if applying(d): continue  # a self-change's waiter restarts it
         as_agent(d, s)
         r = restarts(d)
@@ -4526,7 +4641,7 @@ def sync_platform_signin():
 
 # ---------------------------------------------------------------- requests
 
-CHANGES = {"remove", "activate", "profile", "instructions.set", "settings.set", "start", "heartbeat.set", "signin.grant"}
+CHANGES = {"remove", "activate", "profile", "instructions.set", "settings.set", "start", "heartbeat.set", "signin.grant", "signin.forget"}
 SELF_APPLY = {"profile", "instructions.set", "settings.set", "start", "heartbeat.set"}  # restart later when the agent asks
 
 
@@ -4830,9 +4945,17 @@ def handle(req):
         return {"ok": True, "pays": pays, "respondTo": respond_to(s), "audience": audience_view(d, s), "allow": s.get("allow") or [], **model_fields(s, d=d), **later}
 
     if op == "signin.grant":
-        # The owner's sign-in session, from the plugin, for this one exchange.
+        # The owner's sign-in session, from the plugin: exchanged for the
+        # agent's grant, then kept for renewals when the plugin says when it ends.
         expires, restarted = enroll(d, req.get("session"))
-        return {"ok": True, "expiresAt": expires, "restarted": restarted}
+        (d / "fi-renew.json").unlink(missing_ok=True)
+        renews = keep_session(owner_of(s), req.get("session"), req.get("sessionExpiresAt"))
+        return {"ok": True, "expiresAt": expires, "restarted": restarted, "renews": renews}
+
+    if op == "signin.forget":
+        # The owner takes their kept session back; the grant runs out on its own.
+        forget_session(owner_of(s))
+        return {"ok": True}
 
     if op == "start":
         if me:
@@ -5141,6 +5264,8 @@ def main(argv=None):
     if argv[:1] == ["supervise"]: return supervise()
     if argv[:1] == ["audience"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
         return refresh_audience(AGENTS / argv[1]) and None
+    if argv[:1] == ["renew-signin"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
+        return renew_signin(AGENTS / argv[1])
     if argv[:1] == ["dropped"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
         return handle_dropped(AGENTS / argv[1])
     if argv[:1] == ["list"] and len(argv) == 1: sys.exit(print_list())

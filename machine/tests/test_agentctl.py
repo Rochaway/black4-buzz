@@ -14,6 +14,7 @@ all for a key starting sk-offline.
 """
 import contextlib, io, re, importlib.machinery, importlib.util, json, os, shutil, signal, stat, subprocess, sys, tempfile, textwrap, time, unittest
 from pathlib import Path
+from unittest import mock
 
 AGENTCTL = Path(__file__).resolve().parent.parent / "agentctl"
 PY = sys.executable
@@ -3933,8 +3934,10 @@ if args[1:2] == ["enroll"]:
     with open(os.path.join(home, "enroll-calls.json"), "a") as f:
         f.write(json.dumps({{"argv": args, "env_has_session": any("{SESSION}" in v for v in os.environ.values()),
                              "stdin_ok": got.strip() == "{SESSION}"}}) + "\\n")
-    if os.path.exists(os.path.join(home, "enroll-refuse.txt")):
-        print(json.dumps({{"ok": False, "code": "invalid_grant", "error": "Builderlab refused the agent grant (400 invalid_grant)"}})); sys.exit(1)
+    refuse = os.path.join(home, "enroll-refuse.txt")
+    if os.path.exists(refuse):
+        code = open(refuse).read().strip() or "invalid_grant"
+        print(json.dumps({{"ok": False, "code": code, "error": f"Builderlab refused the agent grant (400 {{code}})"}})); sys.exit(1)
     with open(os.path.join(d, "fi-grant.json"), "w") as f: f.write(json.dumps({{"grant": "g", "issuer": "https://issuer.example.org", "expiresAt": 1900000000}}))
     print(json.dumps({{"ok": True, "expiresAt": 1900000000}})); sys.exit(0)
 d = args[1]
@@ -3970,7 +3973,7 @@ class SignInEnrollment(Base):
         self.assertTrue(first)
         (d / "work" / "env.json").unlink()
         r = self.req(op="signin.grant", pubkey=d.name, session=SESSION)
-        self.assertEqual(r, {"ok": True, "expiresAt": 1900000000, "restarted": True})
+        self.assertEqual(r, {"ok": True, "expiresAt": 1900000000, "restarted": True, "renews": False})
         self.assertNotEqual(self.a.running(d), first, "the agent was started again")
         self.assertEqual(self.wait_env(d)["BUZZ_RELAY_URL"], "ws://127.0.0.1:40404")
         call = self.calls()[0]
@@ -4000,7 +4003,7 @@ class SignInEnrollment(Base):
             r = self.req(op="signin.grant", pubkey=d.name, session=bad)
             self.assertFalse(r["ok"], bad)
         self.assertEqual(self.calls(), [], "a bad session never reaches the sign-in server")
-        (self.home / "enroll-refuse.txt").write_text("x")
+        (self.home / "enroll-refuse.txt").write_text("invalid_grant")
         r = self.req(op="signin.grant", pubkey=d.name, session=SESSION)
         self.assertFalse(r["ok"])
         self.assertIn("invalid_grant", r["error"])
@@ -4015,12 +4018,123 @@ class SignInEnrollment(Base):
         asked = []
         self.a.fetch_requires_signin = lambda host: asked.append(host) or True
         row = self.req(op="list")["agents"][0]
-        self.assertEqual(row["signin"], {"required": True, "expiresAt": None})
+        self.assertEqual(row["signin"], {"required": True, "expiresAt": None, "renews": False, "sessionEndsAt": None})
         self.req(op="signin.grant", pubkey=d.name, session=SESSION)
         row = self.req(op="list")["agents"][0]
-        self.assertEqual(row["signin"], {"required": True, "expiresAt": 1900000000})
+        self.assertEqual(row["signin"], {"required": True, "expiresAt": 1900000000, "renews": False, "sessionEndsAt": None})
         self.assertEqual(asked, ["relay.example.com"], "kept an hour, not asked on every list")
         self.assertNotIn("grant", json.dumps(row["signin"]).replace("expiresAt", ""))
+
+    # ---- the box renews grants with the owner's kept session
+
+    def kept_file(self):
+        return self.a.ROOT / "signins" / "builderlab" / ("a" * 64 + ".json")
+
+    def grant_ending(self, d, at):
+        (d / "fi-grant.json").write_text(json.dumps({"grant": "g", "issuer": "https://issuer.example.org", "expiresAt": at}))
+
+    def test_a_connect_keeps_the_session_for_renewals_and_says_so_and_only_there(self):
+        d = self.make_agent()
+        self.a.fetch_requires_signin = lambda host: True
+        ends = int(time.time()) + 30 * 86400
+        r = self.req(op="signin.grant", pubkey=d.name, session=SESSION, sessionExpiresAt=ends)
+        self.assertEqual((r["ok"], r["renews"]), (True, True))
+        self.assertNotIn(SESSION, json.dumps(r))
+        f = self.kept_file()
+        self.assertEqual(json.loads(f.read_text()), {"session": SESSION, "expiresAt": ends})
+        self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(f.parent.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(f.parent.parent.stat().st_mode), 0o700)
+        row = self.req(op="list")["agents"][0]
+        self.assertEqual(row["signin"], {"required": True, "expiresAt": 1900000000, "renews": True, "sessionEndsAt": ends})
+        self.assertNotIn(SESSION, json.dumps(self.req(op="list")))
+        self.assertNotIn(SESSION, json.dumps(self.req(op="status", pubkey=d.name)))
+        for path in self.home.rglob("*"):
+            if path.is_file() and path != f and path.name not in ("enroll-calls.json", "node"):
+                self.assertNotIn(SESSION, path.read_text(errors="replace"), path)
+        self.assertEqual(self.req(op="signin.forget", pubkey=d.name), {"ok": True})
+        self.assertFalse(f.exists())
+        self.assertFalse(self.req(op="list")["agents"][0]["signin"]["renews"])
+
+    def test_a_kept_session_past_its_end_is_not_used(self):
+        d = self.make_agent()
+        now = time.time()
+        self.grant_ending(d, now + 3600)
+        self.a.keep_session("a" * 64, SESSION, now + 3600, now=now)
+        s = self.a.read_settings(d)
+        self.assertTrue(self.a.renew_due(d, s, now))
+        later = now + 3600 + 1
+        self.assertIsNone(self.a.kept_session("a" * 64, now=later))
+        self.assertFalse(self.a.renew_due(d, s, later), "an ended session renews nothing")
+
+    def test_an_implausible_session_end_keeps_nothing(self):
+        d = self.make_agent()
+        now = int(time.time())
+        for bad in (None, now - 10, now + 30, now + 91 * 86400, True, "soon"):
+            r = self.req(op="signin.grant", pubkey=d.name, session=SESSION, sessionExpiresAt=bad)
+            self.assertEqual((r["ok"], r["renews"]), (True, False), bad)
+            self.assertFalse(self.kept_file().exists(), bad)
+        self.assertIsNone(self.a.kept_session("a" * 64))
+
+    def test_renewal_is_due_two_days_before_the_end_with_a_kept_session_once_an_hour(self):
+        d = self.make_agent()
+        s = self.a.read_settings(d)
+        now = time.time()
+        self.assertFalse(self.a.renew_due(d, s, now), "no grant")
+        self.grant_ending(d, now + 3 * 86400)
+        self.a.keep_session("a" * 64, SESSION, now + 20 * 86400, now=now)
+        self.assertFalse(self.a.renew_due(d, s, now), "three days left")
+        self.grant_ending(d, now + 86400)
+        self.assertTrue(self.a.renew_due(d, s, now))
+        self.a.forget_session("a" * 64)
+        self.assertFalse(self.a.renew_due(d, s, now), "no kept session")
+        self.a.keep_session("a" * 64, SESSION, now + 20 * 86400, now=now)
+        with mock.patch.object(self.a.subprocess, "Popen") as popen:
+            self.a.spawn_renew(d, now)
+        self.assertEqual(popen.call_args[0][0][-2:], ["renew-signin", d.name])
+        self.assertNotIn(SESSION, json.dumps(popen.call_args[0][0]) + json.dumps(popen.call_args[1].get("env")))
+        self.assertFalse(self.a.renew_due(d, s, now + 3599), "tried within the hour")
+        self.assertTrue(self.a.renew_due(d, s, now + 3600 + 601))
+        (d / "fi-renew.json").write_text(json.dumps({"stopped": "invalid_grant"}))
+        self.assertFalse(self.a.renew_due(d, s, now + 9999), "stopped until its owner connects it again")
+
+    def test_the_supervisor_starts_a_due_renewal(self):
+        d = self.make_agent()
+        now = time.time()
+        self.grant_ending(d, now + 3600)
+        self.a.keep_session("a" * 64, SESSION, now + 20 * 86400, now=now)
+        spawned = []
+        self.a.spawn_renew = lambda d, now: spawned.append(d.name)
+        self.a.start = lambda d: 4242
+        self.a.supervise_pass(now=now)
+        self.assertEqual(spawned, [d.name])
+
+    def test_renewing_saves_the_new_grant_and_handles_each_refusal(self):
+        d = self.make_agent()
+        now = time.time()
+        self.grant_ending(d, now + 3600)
+        self.a.keep_session("a" * 64, SESSION, now + 20 * 86400, now=now)
+        self.a.renew_signin(d)
+        self.assertEqual(json.loads((d / "fi-grant.json").read_text())["expiresAt"], 1900000000)
+        self.assertTrue(self.calls()[-1]["stdin_ok"])
+        self.assertIn("renewed the sign-in", (self.a.RUN / "supervisor.log").read_text())
+        refuse = self.home / "enroll-refuse.txt"
+        refuse.write_text("http_503")
+        self.a.renew_signin(d)
+        self.assertTrue(self.kept_file().exists(), "a passing failure keeps the session")
+        self.assertFalse(self.a.renew_state(d).get("stopped"))
+        refuse.write_text("invalid_grant")
+        self.a.renew_signin(d)
+        self.assertEqual(self.a.renew_state(d).get("stopped"), "invalid_grant")
+        self.assertTrue(self.kept_file().exists(), "the owner's other agents still renew")
+        self.assertFalse(self.a.signin_view(d, self.a.read_settings(d))["renews"])
+        refuse.unlink()
+        self.req(op="signin.grant", pubkey=d.name, session=SESSION, sessionExpiresAt=int(now) + 20 * 86400)
+        self.assertEqual(self.a.renew_state(d), {}, "connecting again starts renewals over")
+        refuse.write_text("session_expired")
+        self.a.renew_signin(d)
+        self.assertFalse(self.kept_file().exists(), "an ended session is dropped")
+        self.assertNotIn(SESSION, (self.a.RUN / "supervisor.log").read_text())
 
     def test_the_answer_is_asked_again_after_an_hour_and_an_unreadable_one_keeps_the_last(self):
         answers = [True, None, False]
