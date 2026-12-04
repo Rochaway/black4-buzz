@@ -167,14 +167,25 @@ if [ "$SKIP_DEPLOY" = 1 ]; then
   exit 0
 fi
 
-log "6. Preparing OS prerequisites, CLI toolkit parity, runner.json and door.json over IAP SSH"
+log "6. Preparing OS prerequisites, 4G swap, Ops Agent, CLI toolkit parity, runner.json and door.json over IAP SSH"
 g compute ssh "$VM_NAME" --zone "$ZONE" --tunnel-through-iap --command \
   "set -eu; \
    sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
      curl tar gzip sed procps python3 git unattended-upgrades ca-certificates \
-     ripgrep jq gh ffmpeg pandoc poppler-utils sqlite3 zip unzip \
+     ripgrep jq gh ffmpeg pandoc poppler-utils sqlite3 zip unzip cloud-guest-utils \
      python3-pip python3-venv python3-pandas python3-openpyxl python3-pypdf \
      python3-docx python3-matplotlib python3-pil python3-requests; \
+   if [ ! -f /swapfile ]; then sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile; fi; \
+   swapon --show | grep -q /swapfile || sudo swapon /swapfile; \
+   grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab >/dev/null; \
+   echo 'vm.swappiness=10' | sudo tee /etc/sysctl.d/99-black4-swap.conf >/dev/null && sudo sysctl -q vm.swappiness=10; \
+   if ! systemctl is-active --quiet google-cloud-ops-agent; then \
+     curl -sSO https://dl.google.com/cloudagents/add-google-cloud-ops-agent-repo.sh && \
+     sudo bash add-google-cloud-ops-agent-repo.sh --also-install && \
+     rm -f add-google-cloud-ops-agent-repo.sh; \
+   fi; \
+   printf 'logging:\n  service:\n    pipelines: {}\nmetrics:\n  receivers:\n    hostmetrics:\n      type: hostmetrics\n      collection_interval: 60s\n  service:\n    pipelines:\n      default_pipeline:\n        receivers: [hostmetrics]\n' | sudo tee /etc/google-cloud-ops-agent/config.yaml >/dev/null; \
+   sudo systemctl restart google-cloud-ops-agent; \
    mkdir -p \"\$HOME/workforce\"; \
    printf '{\"host\":\"%s\",\"port\":8410}\n' '${INTERNAL_IP}' > \"\$HOME/workforce/door.json\"; \
    printf '{\"profile\":\"customer-vm\"}\n' > \"\$HOME/workforce/runner.json\"; \
