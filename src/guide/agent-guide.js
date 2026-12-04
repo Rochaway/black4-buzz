@@ -173,7 +173,7 @@ function agentSetupSummaryView(React, { summary, onOpenGuide }) {
 function agentGuidePage(React, { openReviews, openSettings } = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
-  const { Page, PanelHeader, PanelBody, Stack, Header, SectionTitle, Columns, InfoCard, ChipRow, Chip, Paragraph, Line, Disclosure, Button, Actions } = ui;
+  const { Page, PanelHeader, PanelBody, Stack, Title, SectionTitle, Columns, InfoCard, ChipRow, Chip, Paragraph, Line, Disclosure, Button, Actions } = ui;
   return function AgentGuidePage() {
     const headerActions = [
       openReviews ? h(Button, { key: "reviews", size: "sm", variant: "outline", onClick: openReviews }, "Reviews") : null,
@@ -185,11 +185,9 @@ function agentGuidePage(React, { openReviews, openSettings } = {}) {
     },
       h(PanelBody, null,
         h(Stack, { gap: "section" },
-          h(Header, {
-            level: 2,
-            title: "What your agents do, and what they can't",
-            subtitle: "Agents read your business, do the work and draft changes. Anything that touches a customer, money or a live system waits for a person to approve it.",
-          }),
+          h(Stack, { gap: 2 },
+            Title("What your agents do, and what they can't"),
+            Paragraph("Agents read your business, do the work and draft changes. Anything that touches a customer, money or a live system waits for a person to approve it.")),
           h("section", { "aria-label": "How it works" },
             h(Columns, { label: "How it works" },
               ...AGENT_GUIDE_STEPS.map((step) => h(InfoCard, { key: step.eyebrow, glyph: step.glyph, eyebrow: step.eyebrow, title: step.title },
