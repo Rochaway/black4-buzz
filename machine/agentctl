@@ -3052,6 +3052,16 @@ def start(d):
         return _start(d)
 
 
+def start_unless_running(d):
+    """The supervisor's start. An op (activate, a saved change) may be starting
+    this agent at this moment, before its pid is written, so the supervisor saw
+    it down. Once the op's start holds no lock, the agent runs: a second start
+    would cut the first off, gate and all, along with anything the op still
+    sends through that gate (its profile). None when it is running."""
+    with agent_lock(d):
+        return None if running(d) else _start(d)
+
+
 def as_agent(d, s=None):
     """Point the sign-in paths at this agent's creator, for one agent's work
     (the supervisor's pass covers everyone's agents)."""
@@ -3828,6 +3838,7 @@ def recheck_launch(d, s):
 
 AUDIENCE_SPAWNED = {}  # pubkey -> when this supervisor last started its refresh
 DROPS_SPAWNED = {}     # pubkey -> when this supervisor last started `agentctl dropped`
+PROFILE_SPAWNED = {}   # pubkey -> when this supervisor last started `agentctl profile`
 
 
 def supervise_pass(now=None):
@@ -3853,6 +3864,10 @@ def supervise_pass(now=None):
         if running(d):
             if r and now - r.get("at", now) > HEALTHY_AFTER: (d / "restarts.json").unlink(missing_ok=True)
             recheck_launch(d, s)
+            # Its name and picture again, when they did not go out, out of band.
+            if profile_pending(d) and now - PROFILE_SPAWNED.get(d.name, 0) >= PROFILE_RETRY:
+                PROFILE_SPAWNED[d.name] = now
+                spawn_profile(d)
             # Its list again about every 10 minutes (every minute while it has none), out of band.
             if respond_to(s) in AUDIENCE_MODES and audience_due(d, now) and now - AUDIENCE_SPAWNED.get(d.name, 0) >= AUDIENCE_RETRY:
                 AUDIENCE_SPAWNED[d.name] = now
@@ -3862,7 +3877,9 @@ def supervise_pass(now=None):
         if known_bad(slot_of(s.get("harness") or "claude", pays_of(s))): continue  # waits for a sign-in
         delay = min(max(r.get("delay", 0) * 2, 5), RESTART_MAX_DELAY)
         try:
-            log_line("supervisor", f"started {d.name[:8]} pid {start(d)}")
+            pid = start_unless_running(d)
+            if pid is None: continue  # an op started it meanwhile
+            log_line("supervisor", f"started {d.name[:8]} pid {pid}")
         except NeedsSignin:
             # Waiting for its owner's Connect is not stopping: no restart is
             # counted; it is looked at again in five minutes.
@@ -4553,11 +4570,39 @@ def buzz(d, *args):
 
 
 def publish_profile(d):
+    """Sends the agent's name and picture to its community. How it went is kept
+    in profile.json: one that failed (a gate cut off by a restart, a relay that
+    did not answer) is sent again by the supervisor while the agent runs, since
+    without it Buzz shows the agent as a bare key and mentions of it as one."""
     s = read_settings(d)
     args = ["users", "set-profile", "--name", s["name"]]
     if s.get("picture"): args += ["--avatar", s["picture"]]
-    done = buzz(d, *args)
-    return done.returncode == 0, (done.stderr or done.stdout)[-300:]
+    try:
+        done = buzz(d, *args)
+        ok, detail = done.returncode == 0, (done.stderr or done.stdout)[-300:]
+    except (OSError, subprocess.TimeoutExpired, Fail) as e:
+        ok, detail = False, str(e)[-300:]
+    if d.exists(): write_private(d / "profile.json", json.dumps({"ok": ok, "at": int(time.time())}))
+    return ok, detail
+
+
+PROFILE_RETRY = 300  # seconds between the supervisor's tries at a profile that did not go out
+
+
+def profile_pending(d):
+    """True when the agent's last profile publish failed."""
+    return (read_json(d / "profile.json", {}) or {}).get("ok") is False
+
+
+def spawn_profile(d):
+    """Starts `agentctl profile <pubkey>` detached; it outlives the supervisor's pass."""
+    env = {**base_env(), **root_env()}
+    if os.environ.get("AGENTCTL_NO_CRON"): env["AGENTCTL_NO_CRON"] = "1"
+    try:
+        subprocess.Popen([PYTHON, str(SELF), "profile", d.name], env=env, cwd=str(private_dir(RUN)),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
 
 
 def owner_of(settings):
@@ -5429,6 +5474,12 @@ def main(argv=None):
         return refresh_audience(AGENTS / argv[1]) and None
     if argv[:1] == ["renew-signin"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
         return renew_signin(AGENTS / argv[1])
+    if argv[:1] == ["profile"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
+        d = AGENTS / argv[1]
+        as_agent(d)
+        ok, detail = publish_profile(d)
+        if not ok: log_line("supervisor", f"profile of {d.name[:8]} did not go out: {detail[:200]}")
+        return None
     if argv[:1] == ["dropped"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
         return handle_dropped(AGENTS / argv[1])
     if argv[:1] == ["list"] and len(argv) == 1: sys.exit(print_list())

@@ -402,6 +402,8 @@ class Base(unittest.TestCase):
         self.a.agent_path = lambda: f"{bin_}:/usr/bin:/bin"
         # Sign-in checks run in this process, not in a detached `agentctl check`.
         self.a.spawn_check = lambda harness: self.a.run_check(harness)
+        # A profile sent again runs in the test that asks for it, never detached.
+        self.a.spawn_profile = lambda d: None
         # Likewise the Claude and Qwen model listings: tests make them with refresh_models.
         self.a.spawn_models_refresh = lambda harness="claude": None
         self.crontab = ""  # never the test computer's own crontab
@@ -3764,6 +3766,9 @@ if sys.argv[1:3] == ["messages", "get"]:
     print(open(path).read() if os.path.exists(path) else "[]")
 elif sys.argv[1:3] == ["messages", "send"]:
     print(json.dumps({{"event_id": "f" * 64, "accepted": True}}))
+elif sys.argv[1:3] == ["users", "set-profile"] and os.path.exists(os.path.join(home, "refuse-profile")):
+    print('{{"error":"network_error","retryable":true}}', file=sys.stderr)
+    sys.exit(1)
 """
 
 
@@ -4128,6 +4133,52 @@ class SignInEnrollment(Base):
         [call] = profiles()
         self.assertIn(self.a.read_settings(d)["name"], call["argv"])
         self.assertEqual(call["relay"], "http://127.0.0.1:40404", "through the gate, with the new grant")
+
+    def test_a_profile_that_did_not_go_out_is_sent_again_while_the_agent_runs(self):
+        # 2026-12-04: a new agent whose owner's session the machine kept was
+        # started, but its profile publish failed and nothing sent it again,
+        # so Buzz showed it as a bare key and mentions of it as one.
+        self.required_here()
+        self.assertTrue(self.a.keep_session("a" * 64, SESSION, time.time() + 20 * 86400))
+        write_exe(self.a.BIN / "buzz", FAKE_BUZZ_CLI)
+        (self.home / "refuse-profile").write_text("1")
+        d = self.make_agent(activate=False)
+        r = self.req(op="activate", pubkey=d.name, auth=["auth", "a" * 64, "", "b" * 128], community="wss://relay.example.com")
+        self.assertTrue(r["pid"], r)
+        self.assertFalse(r["profilePublished"])
+        self.assertTrue(self.a.profile_pending(d))
+        (self.home / "refuse-profile").unlink()
+        spawned = []
+        self.a.spawn_profile = lambda d: spawned.append(d.name)
+        self.a.spawn_audience = self.a.spawn_dropped = lambda d: None
+        self.a.spawn_renew = lambda d, now: None
+        now = time.time()
+        self.a.supervise_pass(now=now)
+        self.assertEqual(spawned, [d.name])
+        self.a.supervise_pass(now=now + 1)
+        self.assertEqual(spawned, [d.name], "not again before PROFILE_RETRY")
+        # What the spawned `agentctl profile <pubkey>` does.
+        self.a.main(["profile", d.name])
+        self.assertFalse(self.a.profile_pending(d))
+        last = [c for c in self.buzz_calls() if c["argv"][:2] == ["users", "set-profile"]][-1]
+        self.assertEqual(last["relay"], "http://127.0.0.1:40404", "through the gate")
+        self.a.supervise_pass(now=now + 1000)
+        self.assertEqual(spawned, [d.name], "a profile that went out is left alone")
+
+    def test_the_supervisor_leaves_alone_an_agent_an_op_is_starting(self):
+        # An op's start (activate, a saved change) holds the agent's lock and
+        # has not written its pid yet. The supervisor sees the agent down; a
+        # second start would cut the op's off, gate and all.
+        import threading
+        d = self.make_agent()
+        with self.a.agent_lock(d):
+            sup = threading.Thread(target=self.a.supervise_pass); sup.start()
+            time.sleep(0.5)  # the supervisor saw it down and waits for the lock
+            pid = self.a._start(d)
+        sup.join(20)
+        self.assertFalse(sup.is_alive())
+        self.assertEqual(self.a.running(d), pid, "still the op's start")
+        self.assertFalse(self.a.restarts(d), "no restart counted")
 
     def buzz_calls(self):
         f = self.home / "buzz-calls.txt"
