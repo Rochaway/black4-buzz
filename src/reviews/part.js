@@ -36,10 +36,14 @@ function reviewStep(order, entry, remembered = 0) {
   };
 }
 
-/** New things worth an OS notification, against what was seen before. */
+/** New things worth an OS notification, against what was seen before.
+ * When assignee metadata is present, skips items assigned to another teammate
+ * and prioritizes reviews assigned to the current user ahead of unassigned ones. */
 function reviewNews(queue, seen) {
-  const waiting = reviewOrder(queue).filter((entry) => !seen.waiting.has(entry.id));
-  const blocked = (queue?.blocked ?? []).filter((entry) => !seen.blocked.has(entry.decisionId));
+  const waiting = reviewOrder(queue)
+    .filter((entry) => !seen.waiting.has(entry.id) && reviewNotifyRelevant(entry))
+    .sort((a, b) => Number(b.assignedToMe === true) - Number(a.assignedToMe === true));
+  const blocked = (queue?.blocked ?? []).filter((entry) => !seen.blocked.has(entry.decisionId) && reviewNotifyRelevant(entry));
   return { waiting, blocked };
 }
 
@@ -75,7 +79,7 @@ function reviewsPart(ctx, bridge) {
 
   // ---- what the page shows: shared with the sidebar and notifications ----------
   // `goals`: the goal chosen per business ("" for all of them), for the session.
-  let view = { filter: null, entry: null, goals: {} };
+  let view = { filter: null, entry: null, goals: {}, assignee: REVIEW_ASSIGNEE_ALL };
   const viewListeners = new Set();
   const setView = (patch) => { view = { ...view, ...patch }; for (const listener of [...viewListeners]) listener(); };
   /** What a person works through with this business filter (null: every
@@ -84,17 +88,17 @@ function reviewsPart(ctx, bridge) {
   // The server filters and counts (the queue is capped): one answer for the
   // business, one for the goal. Until the goal's answer arrives, what is loaded
   // is narrowed by each review's own goals; the counts are always the server's.
-  const worked = (businessId) => {
+  const worked = (businessId, assignee = view.assignee) => {
     const base = businessId ? store.scopedQueue({ businessId }) : store.queue;
     const choices = reviewGoalChoices(base);
     const goal = reviewGoalNow(choices, view.goals[businessId ?? ""]);
     const exact = goal === REVIEW_ALL_GOALS ? base : store.scopedQueue({ businessId, goal });
     const queue = exact ?? base ?? (businessId ? store.queue : null);
-    return { choices, goal, queue, exact: !!exact, order: reviewShown(queue, { businessId, goal }) };
+    return { choices, goal, queue, exact: !!exact, order: reviewShown(queue, { businessId, goal, assignee }) };
   };
   /** Asks for the answers `worked` reads, while a surface shows them. */
-  const useWorked = (businessId, connected) => {
-    const work = worked(businessId);
+  const useWorked = (businessId, connected, assignee = view.assignee) => {
+    const work = worked(businessId, assignee);
     React.useEffect(() => {
       if (!connected) return;
       if (businessId && !store.scopedQueue({ businessId })) store.readScoped({ businessId }).catch(() => {});
@@ -122,9 +126,9 @@ function reviewsPart(ctx, bridge) {
   };
 
   /** Next, previous and the position for `entry`, in what the filters show. */
-  function useStepping(entry, setEntry, businessId = null) {
+  function useStepping(entry, setEntry, businessId = null, assignee = view.assignee) {
     useStore();
-    const { order } = worked(businessId);
+    const { order } = worked(businessId, assignee);
     const remembered = React.useRef(0);
     const step = reviewStep(order, entry, remembered.current);
     if (step.found) remembered.current = step.index;
@@ -163,14 +167,14 @@ function reviewsPart(ctx, bridge) {
     const [feedbackOpen, setFeedbackOpen] = React.useState(false);
     const setEntry = (entry) => setView({ entry });
     // The first waiting item is open from the start: one less click per session.
-    const work = useWorked(current.filter, link.status === "connected");
+    const work = useWorked(current.filter, link.status === "connected", current.assignee);
     const first = work.order[0];
     React.useEffect(() => {
       // Nothing open, or a customer chosen whose decisions aren't the one open.
       const elsewhere = view.filter && view.entry && view.entry.businessId && view.entry.businessId !== view.filter;
       if (first && (!view.entry || elsewhere)) setView({ entry: { businessId: first.businessId, assetId: first.assetId, itemKey: first.key } });
     }, [first?.id, current.filter]);
-    const step = useStepping(current.entry, setEntry, current.filter);
+    const step = useStepping(current.entry, setEntry, current.filter, current.assignee);
     surface = { next: step.next, previous: step.previous };
     React.useEffect(() => () => { surface = null; surfaceFocused = false; }, []);
     const order = work.order;
@@ -178,8 +182,14 @@ function reviewsPart(ctx, bridge) {
     const onGoal = (goal) => {
       chooseGoal(current.filter, goal);
       setPicked(new Set());
-      const next = worked(current.filter).order[0];
+      const next = worked(current.filter, current.assignee).order[0];
       setView({ entry: next ? { businessId: next.businessId, assetId: next.assetId, itemKey: next.key } : null });
+    };
+    const onAssignee = (assignee) => {
+      setPicked(new Set());
+      setBulkReject(null);
+      const next = worked(current.filter, assignee).order[0];
+      setView({ assignee, entry: next ? { businessId: next.businessId, assetId: next.assetId, itemKey: next.key } : null });
     };
     const onFilter = (filter) => { setPicked(new Set()); setBulkReject(null); setView({ filter, entry: null }); };
     // Picks that left the queue (decided) drop out of the selection.
@@ -231,10 +241,10 @@ function reviewsPart(ctx, bridge) {
     else if (error && !queue) list = h(ui.Failure, { message: plain(error.message, 300), retry, retryLabel: "Try again" });
     else if (!queue) list = h(ui.Skeleton, { layout: "list" });
     else list = h(QueueList, { queue: work.queue ?? queue, selectedId: current.entry ? order[reviewStep(order, current.entry).index]?.id : null, onOpen: setEntry,
-      picked: live, onPick: pick, notes, filter: current.filter, onFilter, goal: work.goal, goals: work.choices, onGoal, filters: false });
-    // The Customer and Goal menus stay above the list while it scrolls.
+      picked: live, onPick: pick, notes, filter: current.filter, onFilter, goal: work.goal, goals: work.choices, onGoal, assignee: current.assignee, onAssignee, filters: false });
+    // The Assignee, Customer, and Goal menus stay above the list while it scrolls.
     const listHeader = link.status === "connected" && queue
-      ? h(QueueFilters, { queue: work.queue ?? queue, filter: current.filter, onFilter, goal: work.goal, goals: work.choices, onGoal }) : null;
+      ? h(QueueFilters, { queue: work.queue ?? queue, filter: current.filter, onFilter, goal: work.goal, goals: work.choices, onGoal, assignee: current.assignee, onAssignee }) : null;
     const empty = h(ui.EmptyState, { glyph: "decisions", title: order.length ? "Choose a decision" : "Nothing to decide", frame: "none" });
     const detail = current.entry
       ? h(ReviewItem, { key: "item", entry: current.entry, step, onCommand, bar: bulkBar })
@@ -256,6 +266,7 @@ function reviewsPart(ctx, bridge) {
     const [entry, setEntry] = React.useState(locator?.kind === "review" ? locator : null);
     // The queue opens where Reviews is (the open community's business), unless the link names one.
     const [filter, setFilter] = React.useState(locator?.kind === "queue" && locator.businessId ? locator.businessId : view.filter);
+    const [assignee, setAssignee] = React.useState(view.assignee);
     React.useEffect(() => {
       const next = reviewLocator(target);
       setEntry(next?.kind === "review" ? next : null);
@@ -270,9 +281,9 @@ function reviewsPart(ctx, bridge) {
       seenHost.current = current.community.host;
       setFilter(current.community.filter);
     }, [current.community?.host]);
-    const step = useStepping(entry, setEntry, filter);
+    const step = useStepping(entry, setEntry, filter, assignee);
     const { link, queue, error, retry } = useQueue();
-    const work = useWorked(filter, link.status === "connected");
+    const work = useWorked(filter, link.status === "connected", assignee);
     let body;
     if (entry) body = h(ReviewItem, { entry, step, onBack: () => setEntry(null), onCommand, accountActions: accountActions(link, false) });
     else {
@@ -280,9 +291,9 @@ function reviewsPart(ctx, bridge) {
       if (link.status !== "connected") list = h(NotConnected, { link });
       else if (error && !queue) list = h(ui.Failure, { message: plain(error.message, 300), retry, retryLabel: "Try again" });
       else if (!queue) list = h(ui.Skeleton, { layout: "list" });
-      else list = h(QueueList, { queue: work.queue ?? queue, onOpen: setEntry, filter, onFilter: setFilter, goal: work.goal, goals: work.choices, onGoal: (goal) => chooseGoal(filter, goal) });
+      else list = h(QueueList, { queue: work.queue ?? queue, onOpen: setEntry, filter, onFilter: setFilter, goal: work.goal, goals: work.choices, onGoal: (goal) => chooseGoal(filter, goal), assignee, onAssignee: setAssignee });
       // The whole queue's total, else the server's total for what is shown.
-      const waiting = work.exact ? work.queue?.total : work.order.length;
+      const waiting = assignee === REVIEW_ASSIGNEE_ALL && work.exact ? work.queue?.total : work.order.length;
       body = h(ui.Subview, { header: h(ui.PanelHeader, { title: waiting ? `${waiting} waiting` : "Reviews",
         actions: [...accountActions(link, false), h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() })] }) }, h(ui.PanelBody, null, list));
     }
@@ -477,7 +488,7 @@ function reviewsPart(ctx, bridge) {
     if (status !== "connected" && lastStatus === "connected") {
       store.reset();
       seen.started = false; seen.waiting.clear(); seen.blocked.clear();
-      setView({ entry: null, filter: null, community: null });
+      setView({ entry: null, filter: null, community: null, assignee: REVIEW_ASSIGNEE_ALL });
       placed = { host: null, filter: null };
       businessNames.clear();
     }

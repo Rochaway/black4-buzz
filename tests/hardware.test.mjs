@@ -627,13 +627,13 @@ test("render: Settings splits into Identity and Settings, each a titled card of 
   assert.equal(find(identity, (node) => has(node, "buzz-textarea")).props.id, find(identity, (node) => has(node, "buzz-field-label")).props.htmlFor, "Instructions is a Buzz field");
   assert.doesNotMatch(textIn(identity), /HOST/, "the host's own settings show on the Settings tab only");
   const runtime = await settle(React.createElement(tab.component, { agent: { pubkey: PUBKEY }, settingsHost: host, settingsSection: "runtime", settingsContent: "HOST" }));
-  assert.deepEqual(all(runtime, (node) => has(node, "buzz-content-header-title")).map((node) => textIn(node).trim()), ["Machine", "Heartbeat", "Conversations"]);
-  assert.deepEqual(rowsIn(runtime).map((row) => row.title), ["Runs on", "Runs", "Pays with", "API key", "Status", "Audience", "Heartbeat",
+  assert.deepEqual(all(runtime, (node) => has(node, "buzz-content-header-title")).map((node) => textIn(node).trim()), ["How this agent is set up", "Machine", "Heartbeat", "Conversations"]);
+  assert.deepEqual(rowsIn(runtime).map((row) => row.title), ["Where it runs", "Who can wake it", "Black 4 identity", "Runs on", "Runs", "Pays with", "API key", "Status", "Audience", "Heartbeat",
     "Parallel work", "Session per", "New message while working", "Fresh session after", "Max turn length", "Context for replies"]);
   assert.match(textIn(runtime), /HOST$/);
   assert.equal(rowsIn(runtime).find((row) => row.title === "Runs on").description, "");
   const both = await settle(React.createElement(tab.component, { agent: { pubkey: PUBKEY }, settingsHost: host }));
-  assert.equal(rowsIn(both).length, 3 + 13, "no section named: both halves");
+  assert.equal(rowsIn(both).length, 3 + 16, "no section named: both halves");
 });
 
 test("render: Settings shows how the agent pays and its levers, and a change goes to its machine as settings.set", async () => {

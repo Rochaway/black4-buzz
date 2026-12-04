@@ -1396,6 +1396,11 @@ export function apply(ctx) {
     }
     return answer?.data ?? answer;
   };
+  const openGuide = () => {
+    try {
+      void navigation()?.open?.({ version: 1, kind: "page", pluginId: ctx.pluginOwner?.id ?? "ai.black4", pageId: AGENT_GUIDE_PAGE });
+    } catch {}
+  };
   const hardware = hardwareSlot(ctx, {
     report: (error) => {
       console.warn("[black4] Black 4 hardware failed:", error);
@@ -1412,6 +1417,7 @@ export function apply(ctx) {
     businesses: () => callBlack4("list_businesses", {}),
     // Whose Builderlab sign-in an agent's grant comes from: this Buzz identity's.
     builderlab: { viewerKey: () => viewerKey(), open: openInBrowser },
+    openGuide,
     sign: signHardware,
     proxy: typeof ctx.host?.request === "function"
       ? cloudTransport({
@@ -2306,6 +2312,13 @@ export function apply(ctx) {
               connected && current.renewal && current.agentLink?.status !== "approval" ? h(SignInPrompt, { renewal: true }) : null)),
         connected ? h(AgentAccess, { link: current.agentLink, connected: true, hardware: current.hardware === "offered", staff: current.account?.kind === "staff" }) : null,
         connected && typeof ctx.agents?.create === "function" ? h(FirstAgent) : null,
+        h("section", { "aria-label": "How Agents Work" },
+          h(ui.SectionTitle, { title: "How Agents Work" }),
+          h(ui.Group, null, h(ui.Row, {
+            title: "Agent guide",
+            description: "Local vs. cloud agents, who they respond to, linked Black 4 identities, and human Reviews.",
+            trailing: h(ui.Button, { size: "sm", variant: "subtle", onClick: openGuide }, "Open guide"),
+          }))),
         feedbackReady ? h("section", { "aria-label": "Product feedback" },
           h(ui.SectionTitle, { title: "Product feedback" }),
           h(ui.Group, null, h(ui.Row, {
@@ -2320,6 +2333,19 @@ export function apply(ctx) {
   }
 
   ctx.settingsCards.register({ id: "connection", title: "Black 4", component: Black4Settings });
+  const AgentGuide = agentGuidePage(React, {
+    openReviews: () => { try { void navigation()?.open?.({ version: 1, kind: "page", pluginId: ctx.pluginOwner?.id ?? "ai.black4", pageId: REVIEWS_PAGE }); } catch {} },
+    openSettings: () => { try { void navigation()?.open?.({ version: 1, kind: "settings", section: `${ctx.pluginOwner?.id ?? "ai.black4"}/connection` }); } catch {} },
+  });
+  ctx.pages?.register?.({
+    id: AGENT_GUIDE_PAGE,
+    title: "How Agents Work",
+    primary: true,
+    placement: "dock",
+    layout: "workspace",
+    icon: BLACK4_MARK,
+    component: AgentGuide,
+  });
   ctx.conversation?.registerMessageAction?.({
     id: "send-product-feedback",
     title: "Send to Black 4",
@@ -5086,16 +5112,77 @@ function reviewListed(queue) {
   const out = [];
   for (const review of queue?.reviews ?? []) {
     for (const item of review.items ?? []) {
+      const assignee = reviewAssigneeOf(review, item);
       out.push({ id: reviewItemId(review.businessId, review.assetId, item.key), businessId: review.businessId, businessName: review.businessName,
         assetId: review.assetId, reviewTitle: review.title, key: item.key, version: item.version, title: item.title, question: item.question,
         stake: item.stake, age: item.age, brief: item.brief, workType: item.workType, threadId: item.threadId ?? review.threadId ?? null,
         madeBy: item.madeBy ?? review.madeBy ?? null, requestedBy: item.requestedBy ?? review.requestedBy ?? null, job: item.job ?? review.job ?? null,
         producer: item.producer ?? review.producer ?? null, origin: item.origin ?? review.origin ?? null,
+        assigneeUserId: assignee.userId, assigneeName: assignee.name, assignedToMe: assignee.assignedToMe,
         capture: item.capture && typeof item.capture === "object" ? item.capture : review.capture && typeof review.capture === "object" ? review.capture : null,
         goals: reviewGoalsOf(item.goals ?? review.goals), replaces: reviewReplaces(review) });
     }
   }
   return out;
+}
+
+// ---- assignees: scope Reviews & notifications to what belongs to you --------
+const REVIEW_ASSIGNEE_ALL = "all";
+const REVIEW_ASSIGNEE_MINE = "mine";
+
+/** Normalizes assignee metadata from a review/item (gracefully null when an
+ * older API omits it). Supports flat (`assigneeUserId`, `assigneeName`,
+ * `assignedToMe`) and structured (`assignee: { userId, name, email }`) forms. */
+function reviewAssigneeOf(review, item) {
+  const rawUserId = item?.assigneeUserId ?? item?.assignee?.userId ?? item?.assignee?.id
+    ?? review?.assigneeUserId ?? review?.assignee?.userId ?? review?.assignee?.id;
+  const userId = typeof rawUserId === "string" && rawUserId.trim() ? rawUserId.trim().slice(0, 120) : null;
+  const rawName = item?.assigneeName ?? item?.assignee?.name ?? item?.assignee?.email
+    ?? review?.assigneeName ?? review?.assignee?.name ?? review?.assignee?.email;
+  const name = typeof rawName === "string" && rawName.trim() ? plain(rawName, 120) || null : null;
+  const assignedToMe = typeof item?.assignedToMe === "boolean"
+    ? item.assignedToMe
+    : typeof review?.assignedToMe === "boolean"
+      ? review.assignedToMe
+      : null;
+  return { userId, name, assignedToMe };
+}
+
+/** Human-readable assignee label for a row or item, or "" when unassigned/absent. */
+function reviewAssigneeLabel(entry) {
+  if (!entry) return "";
+  const assignedToMe = typeof entry.assignedToMe === "boolean" ? entry.assignedToMe : null;
+  const name = typeof entry.assigneeName === "string" && entry.assigneeName.trim()
+    ? entry.assigneeName.trim()
+    : reviewAssigneeOf(null, entry).name;
+  if (assignedToMe === true) return "Assigned to you";
+  if (name) return `Assigned to ${name}`;
+  return "";
+}
+
+/** True when the queue carries assignee metadata from the server. */
+function reviewHasAssignees(queue) {
+  if (!queue || typeof queue !== "object") return false;
+  if (Number.isInteger(queue.assignedToMe) || Number.isInteger(queue.assignedToMeCount)) return true;
+  return reviewListed(queue).some((entry) => entry.assignedToMe !== null || Boolean(entry.assigneeUserId) || Boolean(entry.assigneeName));
+}
+
+/** Whether an entry matches the active assignee filter ("all" or "mine"). */
+function reviewMatchesAssignee(entry, assignee = REVIEW_ASSIGNEE_ALL) {
+  if (!assignee || assignee === REVIEW_ASSIGNEE_ALL) return true;
+  if (assignee === REVIEW_ASSIGNEE_MINE) return entry?.assignedToMe === true;
+  return true;
+}
+
+/** Whether a review item should trigger an unread notification for the current
+ * user: true when assigned to them, unassigned, or when assignee metadata is
+ * absent (backward-compatible); false when explicitly assigned to someone else. */
+function reviewNotifyRelevant(entry) {
+  if (!entry || typeof entry !== "object") return false;
+  const assignee = reviewAssigneeOf(null, entry);
+  if (assignee.assignedToMe === true) return true;
+  if (assignee.userId || assignee.name) return false;
+  return true;
 }
 
 // ---- goals: work the reviews behind one goal first ----------------------------------
@@ -5140,9 +5227,10 @@ function reviewServes(entry, goal) {
   return !!entry.goals?.some((candidate) => candidate.path === goal);
 }
 /** What a person works through, in queue order: one business (or all), one
- * goal (or all). Next, previous, bulk approve and the counts use this. */
-function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS } = {}) {
-  return reviewOrder(queue).filter((entry) => (!businessId || entry.businessId === businessId) && reviewServes(entry, goal));
+ * goal (or all), and one assignee scope (all or mine). Next, previous, bulk
+ * approve and the counts use this. */
+function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL } = {}) {
+  return reviewOrder(queue).filter((entry) => (!businessId || entry.businessId === businessId) && reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee));
 }
 
 /** The queue grouped by business, in the order businesses first appear. */
@@ -6090,6 +6178,7 @@ function reviewScreens(React, store, bridge) {
     // The goals it serves: the review's own, else as the queue lists them.
     const own = reviewGoalsOf(item.goals ?? review.goals);
     const goals = own.length ? own : reviewListed(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key)?.goals ?? [];
+    const assignee = reviewAssigneeOf(review, item);
     return h(Disclosure, { title: "Details" },
       h(Stack, { gap: 4 },
         h(Group, null,
@@ -6107,6 +6196,7 @@ function reviewScreens(React, store, bridge) {
           // The byline already names the maker when Black 4 sends `producer`.
           row("Made by", item.producer ?? review.producer ? "" : reviewMadeBy(item.madeBy ?? review.madeBy)),
           row("Asked by", item.requestedBy),
+          row("Assigned to", assignee.assignedToMe ? "You" : assignee.name),
           row("Job", origin.jobName || origin.jobId),
           row("Goal", goals.map((goal) => goal.title).join(" · ")),
           row("Version", `${item.version}${review.title ? ` of ${review.title}` : ""}`)),
@@ -6246,9 +6336,12 @@ function reviewScreens(React, store, bridge) {
 
     // What approving writes to, from the pinned request: top right, beside the position.
     const destination = item ? reviewDestination(item) : null;
+    const itemAssignee = item ? reviewAssigneeOf(review, item) : null;
+    const assigneeLabel = itemAssignee ? reviewAssigneeLabel({ assignedToMe: itemAssignee.assignedToMe, assigneeName: itemAssignee.name }) : "";
     const header = (title) => h(PanelHeader, { title,
       navigation: onBack ? h(IconButton, { label: "Back to the queue", glyph: "back", large: true, onClick: onBack }) : null,
       actions: [
+        assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel }) : null,
         destination ? h(Chip, { key: "writes", label: destination.name, picture: destination.logo ?? undefined,
           title: destination.state === "known" ? `Approving changes ${destination.system}` : destination.name }) : null,
         step && step.position ? Caption(`${step.position} of ${step.total}`) : null,
@@ -6295,10 +6388,27 @@ function reviewScreens(React, store, bridge) {
   };
   const receiptWords = (receipt) => receipt ? reviewState(null, receipt).text + (receipt.state === "failed" ? " · didn't save" : receipt.state === "unknown" ? " · unconfirmed" : receipt.state === "conflict" ? " · changed" : "") : "";
 
-  /** The Customer and Goal menus over a queue, and the names of what they chose. */
-  function queueMenus({ queue, filter, onFilter, goal = REVIEW_ALL_GOALS, goals, onGoal, attention = [] }) {
+  /** The Assignee, Customer, and Goal menus over a queue, and the names of what they chose. */
+  function queueMenus({ queue, filter, onFilter, goal = REVIEW_ALL_GOALS, goals, onGoal, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, attention = [] }) {
     const filterName = filter ? (reviewBusinessCounts(store.queue).find((business) => business.businessId === filter)?.businessName
       ?? reviewGroups(queue).find((group) => group.businessId === filter)?.businessName ?? attention[0]?.businessName ?? bridge.businessName?.(filter) ?? "this business") : "";
+    const hasAssignees = reviewHasAssignees(store.queue ?? queue) || reviewHasAssignees(queue);
+    const mineCount = hasAssignees
+      ? reviewOrder(queue).filter((entry) => (!filter || entry.businessId === filter) && reviewServes(entry, goal) && entry.assignedToMe === true).length
+      : 0;
+    const assigneePicker = onAssignee && (hasAssignees || assignee === REVIEW_ASSIGNEE_MINE)
+      ? h(Tabs, {
+        key: "assignee",
+        variant: "segmented",
+        label: "Assignee",
+        value: assignee,
+        onChange: onAssignee,
+        items: [
+          { value: REVIEW_ASSIGNEE_ALL, label: "All" },
+          { value: REVIEW_ASSIGNEE_MINE, label: mineCount ? `Assigned to me · ${mineCount}` : "Assigned to me" },
+        ],
+      })
+      : null;
     // The Goal filter, only when some review here serves a goal.
     const goalPicker = goals?.goals?.length && onGoal ? h(ui.Pill, { key: "goal", label: "Goal", value: goal, onChange: onGoal, title: "Work the decisions behind one goal first",
       options: [{ id: REVIEW_ALL_GOALS, label: "All goals" },
@@ -6314,21 +6424,23 @@ function reviewScreens(React, store, bridge) {
       ...(filter && !businesses.some((business) => business.businessId === filter) ? [{ id: filter, label: `${filterName} · 0` }] : [])];
     const customerPicker = onFilter && (businesses.length > 1 || filter) ? h(ui.Pill, { key: "customer", label: "Customer", value: filter ?? REVIEW_ALL_CUSTOMERS,
       onChange: (value) => onFilter(value === REVIEW_ALL_CUSTOMERS ? null : value), title: "Work one customer's decisions", options: customerOptions }) : null;
-    return { filterName, goalName, customerPicker, goalPicker };
+    return { filterName, goalName, assigneePicker, customerPicker, goalPicker };
   }
 
   /** The list: approved work that needs a push (quiet, at the top), then
    * every waiting item grouped by business. Selection is explicit. */
-  function QueueList({ queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, filters = true }) {
+  function QueueList({ queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, filters = true }) {
     useStore();
     const groups = reviewGroups(queue).filter((group) => !filter || group.businessId === filter)
-      .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal)) })).filter((group) => group.items.length);
+      .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee)) })).filter((group) => group.items.length);
     const attention = [...(queue.stalled ?? []).map((entry) => ({ ...entry, why: `Not started · ${entry.waitingOn ? `waiting on ${entry.waitingOn}` : "nobody has picked it up"}` })),
       ...(queue.blocked ?? []).map((entry) => ({ ...entry, why: entry.note ? `Blocked · ${entry.note}` : "Blocked" }))]
-      .filter((entry) => (!filter || entry.businessId === filter) && (goal === REVIEW_ALL_GOALS || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal)));
-    const { filterName, goalName, customerPicker, goalPicker } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, attention });
+      .filter((entry) => (!filter || entry.businessId === filter)
+        && (goal === REVIEW_ALL_GOALS || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal))
+        && reviewMatchesAssignee(entry, assignee));
+    const { filterName, goalName, assigneePicker, customerPicker, goalPicker } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, assignee, onAssignee, attention });
     return h(Stack, { gap: 4 },
-      filters && (customerPicker || goalPicker) ? h(Actions, null, customerPicker, goalPicker) : null,
+      filters && (assigneePicker || customerPicker || goalPicker) ? h(Actions, null, assigneePicker, customerPicker, goalPicker) : null,
       attention.length ? h(ListGroup, { label: "Approved, not finished", count: attention.length },
         ...attention.map((entry) => h(SelectRow, { key: `a${entry.decisionId}`, title: entry.title, subtitle: entry.why, meta: entry.age, quiet: true,
           selected: selectedId === reviewItemId(entry.businessId, entry.assetId, entry.key),
@@ -6340,7 +6452,9 @@ function reviewScreens(React, store, bridge) {
           const { maker } = reviewByline(null, entry);
           const profile = maker.pubkey ? bridge.profile?.(maker.pubkey) : null;
           const kind = store.pictureKind(entry.businessId, entry.assetId, entry.key);
-          return h(SelectRow, { key: entry.id, title: question, subtitle: notes?.get(entry.id) || receiptWords(receipt) || `${bylineWords(null, entry)}${stake ? ` · ${stake}` : ""}`, meta: entry.age,
+          const assigned = reviewAssigneeLabel(entry);
+          const defaultSubtitle = [assigned, bylineWords(null, entry), stake].filter(Boolean).join(" · ");
+          return h(SelectRow, { key: entry.id, title: question, subtitle: notes?.get(entry.id) || receiptWords(receipt) || defaultSubtitle, meta: entry.age,
             avatar: h(Avatar, { name: profile?.name || maker.name, picture: profile?.picture, size: "small", shape: maker.agent ? "squircle" : "circle" }),
             thumbnail: store.queuePicture(entry) ?? (kind ? store.picture(entry.businessId, entry.assetId, entry.key, kind) : null),
             selected: selectedId === entry.id,
@@ -6348,15 +6462,15 @@ function reviewScreens(React, store, bridge) {
             onPick: onPick ? (value) => onPick(entry.id, value) : undefined,
             onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) });
         }))),
-      !groups.length && !attention.length ? h(EmptyState, { glyph: "inbox", title: goalName ? `Nothing waiting for ${goalName}` : filter ? `Nothing waiting for ${filterName}` : "Nothing is waiting for you", frame: "none" }) : null,
+      !groups.length && !attention.length ? h(EmptyState, { glyph: "inbox", title: assignee === REVIEW_ASSIGNEE_MINE ? "Nothing assigned to you" : goalName ? `Nothing waiting for ${goalName}` : filter ? `Nothing waiting for ${filterName}` : "Nothing is waiting for you", frame: "none" }) : null,
       queue.truncated ? Note(`Showing ${queue.listed} of ${queue.total}. Decide some to see the rest.`) : null);
   }
 
-  /** The Customer and Goal menus alone, for a page that keeps them above its scrolling list. */
-  function QueueFilters({ queue, filter, onFilter, goal, goals, onGoal }) {
+  /** The Assignee, Customer, and Goal menus alone, for a page that keeps them above its scrolling list. */
+  function QueueFilters({ queue, filter, onFilter, goal, goals, onGoal, assignee = REVIEW_ASSIGNEE_ALL, onAssignee }) {
     useStore();
-    const { customerPicker, goalPicker } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal });
-    return customerPicker || goalPicker ? h(Actions, null, customerPicker, goalPicker) : null;
+    const { assigneePicker, customerPicker, goalPicker } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, assignee, onAssignee });
+    return assigneePicker || customerPicker || goalPicker ? h(Actions, null, assigneePicker, customerPicker, goalPicker) : null;
   }
 
   /** Decides the picked items together (approve, or reject with one reason
@@ -6423,10 +6537,14 @@ function reviewStep(order, entry, remembered = 0) {
   };
 }
 
-/** New things worth an OS notification, against what was seen before. */
+/** New things worth an OS notification, against what was seen before.
+ * When assignee metadata is present, skips items assigned to another teammate
+ * and prioritizes reviews assigned to the current user ahead of unassigned ones. */
 function reviewNews(queue, seen) {
-  const waiting = reviewOrder(queue).filter((entry) => !seen.waiting.has(entry.id));
-  const blocked = (queue?.blocked ?? []).filter((entry) => !seen.blocked.has(entry.decisionId));
+  const waiting = reviewOrder(queue)
+    .filter((entry) => !seen.waiting.has(entry.id) && reviewNotifyRelevant(entry))
+    .sort((a, b) => Number(b.assignedToMe === true) - Number(a.assignedToMe === true));
+  const blocked = (queue?.blocked ?? []).filter((entry) => !seen.blocked.has(entry.decisionId) && reviewNotifyRelevant(entry));
   return { waiting, blocked };
 }
 
@@ -6462,7 +6580,7 @@ function reviewsPart(ctx, bridge) {
 
   // ---- what the page shows: shared with the sidebar and notifications ----------
   // `goals`: the goal chosen per business ("" for all of them), for the session.
-  let view = { filter: null, entry: null, goals: {} };
+  let view = { filter: null, entry: null, goals: {}, assignee: REVIEW_ASSIGNEE_ALL };
   const viewListeners = new Set();
   const setView = (patch) => { view = { ...view, ...patch }; for (const listener of [...viewListeners]) listener(); };
   /** What a person works through with this business filter (null: every
@@ -6471,17 +6589,17 @@ function reviewsPart(ctx, bridge) {
   // The server filters and counts (the queue is capped): one answer for the
   // business, one for the goal. Until the goal's answer arrives, what is loaded
   // is narrowed by each review's own goals; the counts are always the server's.
-  const worked = (businessId) => {
+  const worked = (businessId, assignee = view.assignee) => {
     const base = businessId ? store.scopedQueue({ businessId }) : store.queue;
     const choices = reviewGoalChoices(base);
     const goal = reviewGoalNow(choices, view.goals[businessId ?? ""]);
     const exact = goal === REVIEW_ALL_GOALS ? base : store.scopedQueue({ businessId, goal });
     const queue = exact ?? base ?? (businessId ? store.queue : null);
-    return { choices, goal, queue, exact: !!exact, order: reviewShown(queue, { businessId, goal }) };
+    return { choices, goal, queue, exact: !!exact, order: reviewShown(queue, { businessId, goal, assignee }) };
   };
   /** Asks for the answers `worked` reads, while a surface shows them. */
-  const useWorked = (businessId, connected) => {
-    const work = worked(businessId);
+  const useWorked = (businessId, connected, assignee = view.assignee) => {
+    const work = worked(businessId, assignee);
     React.useEffect(() => {
       if (!connected) return;
       if (businessId && !store.scopedQueue({ businessId })) store.readScoped({ businessId }).catch(() => {});
@@ -6509,9 +6627,9 @@ function reviewsPart(ctx, bridge) {
   };
 
   /** Next, previous and the position for `entry`, in what the filters show. */
-  function useStepping(entry, setEntry, businessId = null) {
+  function useStepping(entry, setEntry, businessId = null, assignee = view.assignee) {
     useStore();
-    const { order } = worked(businessId);
+    const { order } = worked(businessId, assignee);
     const remembered = React.useRef(0);
     const step = reviewStep(order, entry, remembered.current);
     if (step.found) remembered.current = step.index;
@@ -6550,14 +6668,14 @@ function reviewsPart(ctx, bridge) {
     const [feedbackOpen, setFeedbackOpen] = React.useState(false);
     const setEntry = (entry) => setView({ entry });
     // The first waiting item is open from the start: one less click per session.
-    const work = useWorked(current.filter, link.status === "connected");
+    const work = useWorked(current.filter, link.status === "connected", current.assignee);
     const first = work.order[0];
     React.useEffect(() => {
       // Nothing open, or a customer chosen whose decisions aren't the one open.
       const elsewhere = view.filter && view.entry && view.entry.businessId && view.entry.businessId !== view.filter;
       if (first && (!view.entry || elsewhere)) setView({ entry: { businessId: first.businessId, assetId: first.assetId, itemKey: first.key } });
     }, [first?.id, current.filter]);
-    const step = useStepping(current.entry, setEntry, current.filter);
+    const step = useStepping(current.entry, setEntry, current.filter, current.assignee);
     surface = { next: step.next, previous: step.previous };
     React.useEffect(() => () => { surface = null; surfaceFocused = false; }, []);
     const order = work.order;
@@ -6565,8 +6683,14 @@ function reviewsPart(ctx, bridge) {
     const onGoal = (goal) => {
       chooseGoal(current.filter, goal);
       setPicked(new Set());
-      const next = worked(current.filter).order[0];
+      const next = worked(current.filter, current.assignee).order[0];
       setView({ entry: next ? { businessId: next.businessId, assetId: next.assetId, itemKey: next.key } : null });
+    };
+    const onAssignee = (assignee) => {
+      setPicked(new Set());
+      setBulkReject(null);
+      const next = worked(current.filter, assignee).order[0];
+      setView({ assignee, entry: next ? { businessId: next.businessId, assetId: next.assetId, itemKey: next.key } : null });
     };
     const onFilter = (filter) => { setPicked(new Set()); setBulkReject(null); setView({ filter, entry: null }); };
     // Picks that left the queue (decided) drop out of the selection.
@@ -6618,10 +6742,10 @@ function reviewsPart(ctx, bridge) {
     else if (error && !queue) list = h(ui.Failure, { message: plain(error.message, 300), retry, retryLabel: "Try again" });
     else if (!queue) list = h(ui.Skeleton, { layout: "list" });
     else list = h(QueueList, { queue: work.queue ?? queue, selectedId: current.entry ? order[reviewStep(order, current.entry).index]?.id : null, onOpen: setEntry,
-      picked: live, onPick: pick, notes, filter: current.filter, onFilter, goal: work.goal, goals: work.choices, onGoal, filters: false });
-    // The Customer and Goal menus stay above the list while it scrolls.
+      picked: live, onPick: pick, notes, filter: current.filter, onFilter, goal: work.goal, goals: work.choices, onGoal, assignee: current.assignee, onAssignee, filters: false });
+    // The Assignee, Customer, and Goal menus stay above the list while it scrolls.
     const listHeader = link.status === "connected" && queue
-      ? h(QueueFilters, { queue: work.queue ?? queue, filter: current.filter, onFilter, goal: work.goal, goals: work.choices, onGoal }) : null;
+      ? h(QueueFilters, { queue: work.queue ?? queue, filter: current.filter, onFilter, goal: work.goal, goals: work.choices, onGoal, assignee: current.assignee, onAssignee }) : null;
     const empty = h(ui.EmptyState, { glyph: "decisions", title: order.length ? "Choose a decision" : "Nothing to decide", frame: "none" });
     const detail = current.entry
       ? h(ReviewItem, { key: "item", entry: current.entry, step, onCommand, bar: bulkBar })
@@ -6643,6 +6767,7 @@ function reviewsPart(ctx, bridge) {
     const [entry, setEntry] = React.useState(locator?.kind === "review" ? locator : null);
     // The queue opens where Reviews is (the open community's business), unless the link names one.
     const [filter, setFilter] = React.useState(locator?.kind === "queue" && locator.businessId ? locator.businessId : view.filter);
+    const [assignee, setAssignee] = React.useState(view.assignee);
     React.useEffect(() => {
       const next = reviewLocator(target);
       setEntry(next?.kind === "review" ? next : null);
@@ -6657,9 +6782,9 @@ function reviewsPart(ctx, bridge) {
       seenHost.current = current.community.host;
       setFilter(current.community.filter);
     }, [current.community?.host]);
-    const step = useStepping(entry, setEntry, filter);
+    const step = useStepping(entry, setEntry, filter, assignee);
     const { link, queue, error, retry } = useQueue();
-    const work = useWorked(filter, link.status === "connected");
+    const work = useWorked(filter, link.status === "connected", assignee);
     let body;
     if (entry) body = h(ReviewItem, { entry, step, onBack: () => setEntry(null), onCommand, accountActions: accountActions(link, false) });
     else {
@@ -6667,9 +6792,9 @@ function reviewsPart(ctx, bridge) {
       if (link.status !== "connected") list = h(NotConnected, { link });
       else if (error && !queue) list = h(ui.Failure, { message: plain(error.message, 300), retry, retryLabel: "Try again" });
       else if (!queue) list = h(ui.Skeleton, { layout: "list" });
-      else list = h(QueueList, { queue: work.queue ?? queue, onOpen: setEntry, filter, onFilter: setFilter, goal: work.goal, goals: work.choices, onGoal: (goal) => chooseGoal(filter, goal) });
+      else list = h(QueueList, { queue: work.queue ?? queue, onOpen: setEntry, filter, onFilter: setFilter, goal: work.goal, goals: work.choices, onGoal: (goal) => chooseGoal(filter, goal), assignee, onAssignee: setAssignee });
       // The whole queue's total, else the server's total for what is shown.
-      const waiting = work.exact ? work.queue?.total : work.order.length;
+      const waiting = assignee === REVIEW_ASSIGNEE_ALL && work.exact ? work.queue?.total : work.order.length;
       body = h(ui.Subview, { header: h(ui.PanelHeader, { title: waiting ? `${waiting} waiting` : "Reviews",
         actions: [...accountActions(link, false), h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() })] }) }, h(ui.PanelBody, null, list));
     }
@@ -6864,7 +6989,7 @@ function reviewsPart(ctx, bridge) {
     if (status !== "connected" && lastStatus === "connected") {
       store.reset();
       seen.started = false; seen.waiting.clear(); seen.blocked.clear();
-      setView({ entry: null, filter: null, community: null });
+      setView({ entry: null, filter: null, community: null, assignee: REVIEW_ASSIGNEE_ALL });
       placed = { host: null, filter: null };
       businessNames.clear();
     }
@@ -6921,7 +7046,292 @@ function reviewsSlot(ctx, bridge) {
   };
 }
 // ---- end reviews ----
-export { reviewScreens, reviewReplaces, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS };
+export { reviewScreens, reviewReplaces, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewMatchesAssignee, reviewNotifyRelevant, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, reviewNews };
+
+// ---- guide: stamped from src/guide/ by `npm run build`; edit it there ----
+// ---- How Agents Work: bundled explainer guide & setup summary ----------------
+// Drawn only with the Buzz UI kit. Explains agent types, audiences, Black 4
+// identity/permissions (NIP-OA attestation), and Reviews using fictional names.
+
+const AGENT_GUIDE_PAGE = "how-agents-work";
+
+/** Structured sections for the bundled "How Agents Work" guide. */
+const AGENT_GUIDE_SECTIONS = Object.freeze([
+  {
+    id: "types",
+    label: "Agent types",
+    title: "Types of agents",
+    subtitle: "Where an agent runs determines when it is awake and what tools it can reach.",
+    items: [
+      {
+        title: "Local agents (this computer)",
+        badge: "Local",
+        tone: "neutral",
+        description: "Run on your Mac or PC inside Buzz (Claude Code, Codex, Gemini, Grok). They use your computer's files and your local sign-in, and pause when Buzz closes or your computer sleeps.",
+      },
+      {
+        title: "Cloud & hosted agents",
+        badge: "Cloud · 24/7",
+        tone: "success",
+        description: "Run continuously on Black 4 Cloud or a dedicated Black 4 machine, even when your laptop is closed. Ideal for heartbeats, scheduled jobs, and always-on channel support.",
+      },
+      {
+        title: "Shared team agents",
+        badge: "Team",
+        tone: "neutral",
+        description: "Hosted agents set up for a business or staff team. Teammates can @mention them in shared channels and view or update their instructions and settings together in Black 4 team.",
+      },
+    ],
+  },
+  {
+    id: "audience",
+    label: "Who they answer",
+    title: "Who agents respond to",
+    subtitle: "Audience controls who can wake an agent in channels. Direct messages always stay restricted to the agent's owner.",
+    items: [
+      {
+        title: "Only me (owner-only)",
+        badge: "Owner only",
+        tone: "neutral",
+        description: "Answers only the person who created the agent and their own agents. Best for personal drafts, private workspaces, or agents with broad local file access.",
+      },
+      {
+        title: "Staff (staff)",
+        badge: "Staff",
+        tone: "neutral",
+        description: "Answers verified Black 4 staff members in channels and threads. Default for new Black 4 hardware agents.",
+      },
+      {
+        title: "One business (business)",
+        badge: "Business",
+        tone: "neutral",
+        description: "Answers Black 4 staff plus people linked to that specific business. Customer-facing agents run with platform-only Black 4 tools (no shell or local files).",
+      },
+      {
+        title: "Anyone in channel (anyone)",
+        badge: "Anyone in channel",
+        tone: "neutral",
+        description: "Answers any member who @mentions the agent in a shared channel. Local agents on your computer can also receive channel @mentions while Buzz is open.",
+      },
+    ],
+  },
+  {
+    id: "identity",
+    label: "Identity & permissions",
+    title: "How identity & permissions work",
+    subtitle: "Every Black 4 MCP request is signed with the agent's Buzz key and its owner's NIP-OA attestation.",
+    notice: {
+      title: "Black 4 authorizes the agent's linked account — not the person who tagged it",
+      body: "When someone @mentions an agent in chat, Platform Control checks which Black 4 account and Reviewer seat is linked to the agent's owner key. The agent acts with that linked account's permissions, regardless of who wrote the message.",
+    },
+    items: [
+      {
+        title: "Signed requests (NIP-OA attestation)",
+        badge: "Verified",
+        tone: "success",
+        description: "Each Black 4 tool call carries a cryptographic signature from the agent's key plus its owner's attestation. No passwords or static API keys are handed to the model.",
+      },
+      {
+        title: "Personal agents vs. shared team agents",
+        badge: "Key difference",
+        tone: "neutral",
+        description: "A personal agent inherits all businesses its owner can access. A shared team agent scoped to one business keeps customer work contained to that business.",
+      },
+    ],
+    example: {
+      title: "Example: Alex and Sam at Acme Co",
+      lines: [
+        "Alex links their Buzz identity to their Black 4 account, which has access to both Acme Co and Beta Labs.",
+        "If Alex leaves a personal agent open to Anyone in channel and Sam @mentions it in a shared channel, the agent calls Black 4 as Alex — using Alex's linked Black 4 account and permissions, not Sam's.",
+        "For shared channels, use a Shared team agent scoped to Acme Co, or set personal agents to Only me so private access stays personal.",
+      ],
+    },
+  },
+  {
+    id: "approvals",
+    label: "Setup & approvals",
+    title: "Connecting identities & approvals",
+    subtitle: "Three layers keep agents useful without giving up control.",
+    items: [
+      {
+        title: "1. Link your Buzz identity",
+        badge: "Settings → Black 4",
+        tone: "neutral",
+        description: "In Settings → Black 4 → Agent access, linking connects your Buzz key to your Black 4 account so your agents can authenticate to Black 4 MCP. You can remove the link at any time.",
+      },
+      {
+        title: "2. Tool access in Platform Control",
+        badge: "Platform Control",
+        tone: "neutral",
+        description: "Platform Control governs which businesses, connectors, and skills an account can reach. Buzz plugins never invent or widen permissions on their own.",
+      },
+      {
+        title: "3. Human decisions in Reviews",
+        badge: "Humans decide",
+        tone: "success",
+        description: "Agents can read data and draft work, while writes to customer systems (ads, storefronts, CRM, publishing) open a Review. Only a human reviewer can approve, ask for changes, or reject.",
+      },
+    ],
+  },
+]);
+
+/** Structured setup summary for an agent, shown at the top of its view so
+ * where it runs, who can wake it, and which Black 4 identity it acts as are
+ * unmistakable at a glance. */
+function agentSetupSummary({ machine, respondTo, businessRows = [], createdBy, yours = true, account, agentLink, access = "full", local = false } = {}) {
+  const isCloud = !local && machine?.kind === "cloud";
+  const location = local
+    ? { label: "Local computer", badge: "Local", tone: "neutral", detail: "Runs on this computer while Buzz is open." }
+    : isCloud
+      ? { label: machine?.label || "Black 4 Cloud", badge: "Cloud · 24/7", tone: "success", detail: "Runs 24/7 in the cloud, even when your computer is off." }
+      : { label: machine?.label || "Black 4 hardware", badge: "Hosted · 24/7", tone: "success", detail: "Runs continuously on a dedicated Black 4 machine." };
+
+  const rawAudience = String(respondTo || (local ? "anyone" : ""));
+  let audience;
+  if (rawAudience === "owner-only") {
+    audience = { label: "Owner only", badge: "Owner only", tone: "neutral", open: false, detail: "Only the agent's owner can wake or message it." };
+  } else if (rawAudience === "staff") {
+    audience = { label: "Black 4 staff", badge: "Staff", tone: "neutral", open: true, detail: "Any verified Black 4 staff member can @mention it in channels. Actions still run under its linked Black 4 identity." };
+  } else if (rawAudience.startsWith("business:")) {
+    const bizId = rawAudience.slice("business:".length);
+    const bizName = (businessRows ?? []).find((row) => row.id === bizId)?.name || bizId;
+    audience = {
+      label: bizName,
+      badge: `Business · ${bizName}`,
+      tone: "neutral",
+      open: true,
+      detail: access === "platform"
+        ? `Staff and ${bizName} members can @mention it in channels. Restricted to Black 4 tools only.`
+        : `Staff and ${bizName} members can @mention it in channels. Actions still run under its linked Black 4 identity.`,
+    };
+  } else if (rawAudience === "anyone") {
+    audience = {
+      label: "Anyone in channel",
+      badge: "Anyone in channel",
+      tone: "neutral",
+      open: true,
+      detail: local
+        ? "Anyone in a shared channel can @mention it while Buzz is open. Actions run under your linked Black 4 identity."
+        : "Anyone in a shared channel can @mention it. Actions still run under its linked Black 4 identity.",
+    };
+  } else {
+    audience = { label: "Checking…", badge: "Checking…", tone: "neutral", open: false, detail: "Reading who can wake this agent." };
+  }
+
+  let identity;
+  const linked = agentLink?.status === "linked";
+  if (yours === false && createdBy) {
+    identity = {
+      label: `${createdBy}’s Black 4 account`,
+      badge: "Owner’s seat",
+      tone: "neutral",
+      detail: access === "platform"
+        ? "Acts with its creator's Black 4 identity · Black 4 tools only (writes gated by Reviews)."
+        : "Acts with its creator's Black 4 identity · writes to customer systems require human approval in Reviews.",
+    };
+  } else if (account?.email) {
+    identity = {
+      label: account.email,
+      badge: linked ? "Linked" : agentLink?.status ? "Not linked" : "Connected",
+      tone: linked ? "success" : "neutral",
+      detail: access === "platform"
+        ? "Acts as your Black 4 account · Black 4 tools only (no shell or local files)."
+        : "Acts as your Black 4 account · writes to customer systems require human approval in Reviews.",
+    };
+  } else {
+    identity = {
+      label: "Linked Black 4 account",
+      badge: linked ? "Linked" : "Sign in",
+      tone: linked ? "success" : "neutral",
+      detail: "Signs Black 4 MCP requests with the agent's key and its owner's NIP-OA attestation.",
+    };
+  }
+
+  return { location, audience, identity };
+}
+
+/** Compact, unmistakable setup card rendered at the top of an open agent. */
+function agentSetupSummaryView(React, { summary, onOpenGuide }) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const { SectionTitle, Group, Row, Badge, Button, Stack, Actions } = ui;
+  return h("div", null,
+    h(SectionTitle, { title: "How this agent is set up" }),
+    h(Stack, { gap: 2 },
+      h(Group, null,
+        h(Row, {
+          title: "Where it runs",
+          description: summary.location.detail,
+          trailing: h(Badge, { tone: summary.location.tone }, summary.location.badge),
+        }),
+        h(Row, {
+          title: "Who can wake it",
+          description: summary.audience.detail,
+          trailing: h(Badge, { tone: summary.audience.tone }, summary.audience.badge),
+        }),
+        h(Row, {
+          title: "Black 4 identity",
+          description: `${summary.identity.label} · ${summary.identity.detail}`,
+          trailing: h(Badge, { tone: summary.identity.tone }, summary.identity.badge),
+        })),
+      onOpenGuide
+        ? h(Actions, null, h(Button, { size: "sm", variant: "subtle", onClick: onOpenGuide }, "How Agents Work"))
+        : null));
+}
+
+/** The bundled "How Agents Work" page in Buzz, drawn solely with the Buzz UI kit. */
+function agentGuidePage(React, { openReviews, openSettings } = {}) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const { Page, PanelHeader, PanelBody, Stack, SectionTitle, Group, Row, Badge, Notice, Disclosure, Tabs, Paragraph, Button, Actions } = ui;
+  return function AgentGuidePage() {
+    const [topic, setTopic] = React.useState("all");
+    const sections = topic === "all"
+      ? AGENT_GUIDE_SECTIONS
+      : AGENT_GUIDE_SECTIONS.filter((section) => section.id === topic);
+    const headerActions = [
+      openReviews ? h(Button, { key: "reviews", size: "sm", variant: "subtle", onClick: openReviews }, "Open Reviews") : null,
+      openSettings ? h(Button, { key: "settings", size: "sm", variant: "outline", onClick: openSettings }, "Black 4 Settings") : null,
+    ].filter(Boolean);
+    return h(Page, {
+      label: "How Agents Work",
+      header: h(PanelHeader, { title: "How Agents Work", glyph: "robot", actions: headerActions }),
+    },
+      h(PanelBody, null,
+        h(Stack, { gap: "section" },
+          h(Tabs, {
+            label: "Guide topics",
+            value: topic,
+            onChange: setTopic,
+            items: [
+              { value: "all", label: "All topics" },
+              ...AGENT_GUIDE_SECTIONS.map((section) => ({ value: section.id, label: section.label })),
+            ],
+          }),
+          ...sections.map((section) => h("section", { key: section.id, "aria-label": section.title },
+            h(SectionTitle, { title: section.title, subtitle: section.subtitle }),
+            h(Stack, { gap: 4 },
+              section.notice
+                ? h(Notice, { title: section.notice.title }, Paragraph(section.notice.body))
+                : null,
+              h(Group, null,
+                ...section.items.map((item) => h(Row, {
+                  key: item.title,
+                  title: item.title,
+                  description: item.description,
+                  trailing: item.badge ? h(Badge, { tone: item.tone }, item.badge) : null,
+                }))),
+              section.example
+                ? h(Disclosure, { title: section.example.title, defaultOpen: true },
+                  h(Stack, { gap: 2 }, ...section.example.lines.map((line, index) => h("div", { key: String(index) }, Paragraph(line)))))
+                : null))),
+          (openReviews || openSettings) ? h(Actions, null,
+            openSettings ? h(Button, { key: "settings-cta", variant: "prominent", onClick: openSettings }, "Check your Black 4 settings") : null,
+            openReviews ? h(Button, { key: "reviews-cta", variant: "outline", onClick: openReviews }, "Go to Reviews") : null) : null)));
+  };
+}
+// ---- end guide ----
+export { AGENT_GUIDE_PAGE, AGENT_GUIDE_SECTIONS, agentSetupSummary, agentSetupSummaryView, agentGuidePage };
 
 /** buzz-acp's own conversation levers, by the names the machine lists them
  * under (`controls` in its models reply: the bounds or values of each, and
@@ -6967,7 +7377,7 @@ export const controlValue = (row, schema, id) => (id === "" ? null : Array.isArr
  * `sign` mints a door pass (the MCP's `sign_hardware_request`);
  * `access` is the Agent access link (`use()` reads it in a component, `link()`
  * asks for it), so the form can offer the one step it needs. */
-export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, hosts, account, builderlab } = {}) {
+export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, hosts, account, builderlab, openGuide } = {}) {
   const React = ctx.react;
   const h = React.createElement;
   const activeHosts = Array.isArray(hosts) && hosts.length ? hosts : MACHINES;
@@ -7344,7 +7754,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
   /** The Identity and Settings tabs (splitSettings): `settingsSection`
    * "identity" (harness, model, instructions), "runtime" (the machine, the
    * heartbeat, conversations), or both when unset. */
-  const Settings = ({ agent, settingsHost, settingsSection, settingsContent }) => {
+  const Settings = ({ agent, settingsHost, settingsSection, settingsContent, showSummary = true }) => {
     const pubkey = agent.pubkey;
     const [seen, setSeen] = React.useState(() => directory.peek(pubkey));
     const [machineId, setMachineId] = React.useState(() => resolveMachine(seen?.machine).id);
@@ -7477,9 +7887,21 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     if (signedOut && SignInPrompt) return h(Stack, null,
       identity && harnessRow && h(Group, null, harnessRow), h(SignInPrompt, null), runtime && settingsContent);
     const schema = controlSchema(models);
+    const agentLink = access?.use?.();
+    const setupSummary = agentSetupSummary({
+      machine,
+      respondTo,
+      businessRows,
+      createdBy: run.createdBy,
+      yours: run.yours,
+      account,
+      agentLink,
+      access: run.access,
+    });
     const actions = (...buttons) => h(Actions, null, ...buttons);
     return h(Stack, null,
       needsApproval && ApprovalPrompt && h(ApprovalPrompt, null),
+      runtime && showSummary && agentSetupSummaryView(React, { summary: setupSummary, onOpenGuide: openGuide }),
       identity && (harnessRow || run.model) && h(Group, null,
         harnessRow,
         run.model && (modelChoices(models, harness, run.model)
@@ -7568,6 +7990,19 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     const [tab, setTab] = React.useState("identity");
     const [naming, setNaming] = React.useState(null); // { draft, saving, error }
     const [picking, setPicking] = React.useState(null); // { picture, saving, error }
+    const businessRows = useBusinesses();
+    const agentLink = access?.use?.();
+    const seen = directory.peek(agent.pubkey);
+    const setupSummary = agentSetupSummary({
+      machine: agent.machine,
+      respondTo: audienceValue(agent.respondTo, agent.audience?.businessId) || seen?.respondTo,
+      businessRows,
+      createdBy: agent.createdBy,
+      yours: agent.yours,
+      account,
+      agentLink,
+      access: agent.access,
+    });
     const name = agent.name || agent.pubkey.slice(0, 8);
     const save = async (change, done) => {
       try {
@@ -7609,9 +8044,10 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
             h(Button, { disabled: picking.saving, onClick: () => setPicking(null) }, "Cancel"),
             h(Button, { variant: "prominent", loading: picking.saving, disabled: picking.picture === (agent.picture ?? null), onClick: savePicture }, "Save changes"))),
         h(Stack, null,
+          agentSetupSummaryView(React, { summary: setupSummary, onOpenGuide: openGuide }),
           h(Tabs, { label: `${name} sections`, value: tab, onChange: setTab,
             items: [{ value: "identity", label: "Identity" }, { value: "settings", label: "Settings" }] }),
-          h(GuardedSettings, { key: `${agent.pubkey}:${tab}`, agent: { pubkey: agent.pubkey }, settingsSection: tab === "identity" ? "identity" : "runtime" }))));
+          h(GuardedSettings, { key: `${agent.pubkey}:${tab}`, agent: { pubkey: agent.pubkey }, settingsSection: tab === "identity" ? "identity" : "runtime", showSummary: false }))));
   };
 
   /** The Black 4 team: every Black 4 hardware agent on every machine, for
@@ -7669,6 +8105,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           : !failures.length && h(EmptyState, { title: show === "yours" ? "You have not made a cloud agent yet" : `No ${label} agents yet`,
               description: createHint }));
     return h(AgentBrowse, { label, art: Mark(16), tabs,
+      action: openGuide ? h(Button, { size: "sm", variant: "subtle", onClick: openGuide }, "How Agents Work") : undefined,
       side: open ? h(TeamAgent, { key: open.pubkey, agent: open, onClose: () => setSelected(null), onChanged: refresh }) : null }, body);
   };
 
@@ -7747,7 +8184,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
  * to remove a registered agent type, but a registration lasts as long as the
  * scope that made it, so the types live in their own child scope (`ctx.plugin`),
  * disposed to withdraw or re-register when the authorized host list changes. */
-export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, builderlab, register = applyHardware, onChange } = {}) {
+export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, builderlab, openGuide, register = applyHardware, onChange } = {}) {
   let scope = null;
   let failed = false;
   let signature = null;
@@ -7761,7 +8198,7 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, bui
       if (typeof ctx.plugin !== "function") {
         // An older host: the type stays until the plugin stops.
         scope = { dispose() {} };
-        register(ctx, { report, access, sign, proxy, businesses, hosts, account, builderlab });
+        register(ctx, { report, access, sign, proxy, businesses, hosts, account, builderlab, openGuide });
         onChange?.();
         return;
       }
@@ -7769,7 +8206,7 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, bui
         name: "black4-hardware",
         inject: ["react", "host", "agents", "pages"],
         apply: (child) => {
-          try { register(child, { report, access, sign, proxy, businesses, hosts, account, builderlab }); } catch (error) { fail(error); }
+          try { register(child, { report, access, sign, proxy, businesses, hosts, account, builderlab, openGuide }); } catch (error) { fail(error); }
         },
       });
       onChange?.();
