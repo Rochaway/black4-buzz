@@ -2343,7 +2343,7 @@ export function apply(ctx) {
     primary: true,
     placement: "dock",
     layout: "workspace",
-    icon: BLACK4_MARK,
+    icon: ui.glyphImage(AGENT_GUIDE_GLYPH),
     component: AgentGuide,
   });
   ctx.conversation?.registerMessageAction?.({
@@ -3815,7 +3815,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     lock: ["M5 13a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v6a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-6z", "M11 16a1 1 0 1 0 2 0a1 1 0 1 0 -2 0", "M8 11v-4a4 4 0 1 1 8 0v4"],
     circleDot: ["M12 12m-1 0a1 1 0 1 0 2 0a1 1 0 1 0 -2 0", "M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0"],
     arrowRight: ["M5 12l14 0", "M13 18l6 -6", "M13 6l6 6"],
-    circleCheck: ["M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0", "M9 12l2 2l4 -4"] };
+    circleCheck: ["M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0", "M9 12l2 2l4 -4"],
+    // bulb (How Agents Work: "now I get it")
+    bulb: ["M3 12h1m8 -9v1m8 8h1m-15.4 -6.4l.7 .7m12.1 -.7l-.7 .7", "M9 16a5 5 0 1 1 6 0a3.5 3.5 0 0 0 -1 3a2 2 0 0 1 -4 0a3.5 3.5 0 0 0 -1 -3", "M9.7 17l4.6 0"] };
   const h = React.createElement;
   const Fragment = React.Fragment;
   /** The variants each part takes, all ones Buzz styles (kit/uses.json
@@ -4252,6 +4254,15 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("img", { src: picture, alt: "", width: 14, height: 14, style: { display: "block", width: "14px", height: "14px", objectFit: "contain" } }))
         : glyph && ICON[glyph] ? h("span", { className: "buzz-value-chip-icon", "aria-hidden": true }, icon(ICON[glyph], 12)) : null,
       h("span", { className: "buzz-value-chip-text", title: title ?? (typeof label === "string" ? label : undefined) }, label));
+  /** An explainer card in Diffs' card frame: a glyph on the inset tile, an
+   * eyebrow, a title and its body (a step in a flow, a question's answer). */
+  const InfoCard = ({ glyph, eyebrow, title, children }) =>
+    h("article", { "data-buzz-ui": "", style: { ...card, display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-4)" } },
+      glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", placeItems: "center", width: "var(--size-control)", height: "var(--size-control)",
+        borderRadius: "var(--radius-control)", background: "var(--surface-inset)", color: "var(--text-standard)" } }, icon(ICON[glyph], 18)) : null,
+      eyebrow ? h("span", { className: "text-caption text-subtle" }, eyebrow) : null,
+      title ? h("h3", { className: "m-0 text-label text-standard" }, title) : null,
+      ...each(children));
   /** Chips in a row that wraps. */
   const ChipRow = ({ children }) => h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } }, ...each(children));
 
@@ -4962,7 +4973,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   return { VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
-    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
     AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, glyphImage, COPIED, COPIED_FROM, AVATARS };
@@ -7050,129 +7061,70 @@ export { reviewScreens, reviewReplaces, reviewByline, reviewQueueOf, reviewCommu
 
 // ---- guide: stamped from src/guide/ by `npm run build`; edit it there ----
 // ---- How Agents Work: bundled explainer guide & setup summary ----------------
-// Drawn only with the Buzz UI kit. Explains agent types, audiences, Black 4
-// identity/permissions (NIP-OA attestation), and Reviews using fictional names.
+// Drawn only with the Buzz UI kit. Shows how a request becomes work (who can
+// ask, where it runs, whose access it uses, who decides), answers common
+// questions in plain words, and keeps the technical detail folded away.
 
 const AGENT_GUIDE_PAGE = "how-agents-work";
+/** The page's dock glyph: a light bulb, so it isn't a second Black 4 mark beside Black 4 team. */
+const AGENT_GUIDE_GLYPH = "bulb";
 
-/** Structured sections for the bundled "How Agents Work" guide. */
-const AGENT_GUIDE_SECTIONS = Object.freeze([
+/** The guide's four steps: how a request becomes work, in plain words. */
+const AGENT_GUIDE_STEPS = Object.freeze([
   {
-    id: "types",
-    label: "Agent types",
-    title: "Types of agents",
-    subtitle: "Where an agent runs determines when it is awake and what tools it can reach.",
-    items: [
-      {
-        title: "Local agents (this computer)",
-        badge: "Local",
-        tone: "neutral",
-        description: "Run on your Mac or PC inside Buzz (Claude Code, Codex, Gemini, Grok). They use your computer's files and your local sign-in, and pause when Buzz closes or your computer sleeps.",
-      },
-      {
-        title: "Cloud & hosted agents",
-        badge: "Cloud · 24/7",
-        tone: "success",
-        description: "Run continuously on Black 4 Cloud or a dedicated Black 4 machine, even when your laptop is closed. Ideal for heartbeats, scheduled jobs, and always-on channel support.",
-      },
-      {
-        title: "Shared team agents",
-        badge: "Team",
-        tone: "neutral",
-        description: "Hosted agents set up for a business or staff team. Teammates can @mention them in shared channels and view or update their instructions and settings together in Black 4 team.",
-      },
-    ],
+    glyph: "message",
+    eyebrow: "1 · You ask",
+    title: "@mention it, or let a job wake it",
+    body: "Each agent has an Audience setting for who's allowed to ask it.",
+    chips: ["Only me", "Staff", "One business", "Anyone in channel"],
   },
   {
-    id: "audience",
-    label: "Who they answer",
-    title: "Who agents respond to",
-    subtitle: "Audience controls who can wake an agent in channels. Direct messages always stay restricted to the agent's owner.",
-    items: [
-      {
-        title: "Only me (owner-only)",
-        badge: "Owner only",
-        tone: "neutral",
-        description: "Answers only the person who created the agent and their own agents. Best for personal drafts, private workspaces, or agents with broad local file access.",
-      },
-      {
-        title: "Staff (staff)",
-        badge: "Staff",
-        tone: "neutral",
-        description: "Answers verified Black 4 staff members in channels and threads. Default for new Black 4 hardware agents.",
-      },
-      {
-        title: "One business (business)",
-        badge: "Business",
-        tone: "neutral",
-        description: "Answers Black 4 staff plus people linked to that specific business. Customer-facing agents run with platform-only Black 4 tools (no shell or local files).",
-      },
-      {
-        title: "Anyone in channel (anyone)",
-        badge: "Anyone in channel",
-        tone: "neutral",
-        description: "Answers any member who @mentions the agent in a shared channel. Local agents on your computer can also receive channel @mentions while Buzz is open.",
-      },
-    ],
+    glyph: "clock",
+    eyebrow: "2 · It runs",
+    title: "On your computer, or 24/7",
+    body: "Local agents pause when Buzz closes or your computer sleeps. Cloud agents keep running.",
+    chips: ["Local", "Cloud · 24/7"],
   },
   {
-    id: "identity",
-    label: "Identity & permissions",
-    title: "How identity & permissions work",
-    subtitle: "Every Black 4 MCP request is signed with the agent's Buzz key and its owner's NIP-OA attestation.",
-    notice: {
-      title: "Black 4 authorizes the agent's linked account — not the person who tagged it",
-      body: "When someone @mentions an agent in chat, Platform Control checks which Black 4 account and Reviewer seat is linked to the agent's owner key. The agent acts with that linked account's permissions, regardless of who wrote the message.",
-    },
-    items: [
-      {
-        title: "Signed requests (NIP-OA attestation)",
-        badge: "Verified",
-        tone: "success",
-        description: "Each Black 4 tool call carries a cryptographic signature from the agent's key plus its owner's attestation. No passwords or static API keys are handed to the model.",
-      },
-      {
-        title: "Personal agents vs. shared team agents",
-        badge: "Key difference",
-        tone: "neutral",
-        description: "A personal agent inherits all businesses its owner can access. A shared team agent scoped to one business keeps customer work contained to that business.",
-      },
-    ],
-    example: {
-      title: "Example: Alex and Sam at Acme Co",
-      lines: [
-        "Alex links their Buzz identity to their Black 4 account, which has access to both Acme Co and Beta Labs.",
-        "If Alex leaves a personal agent open to Anyone in channel and Sam @mentions it in a shared channel, the agent calls Black 4 as Alex — using Alex's linked Black 4 account and permissions, not Sam's.",
-        "For shared channels, use a Shared team agent scoped to Acme Co, or set personal agents to Only me so private access stays personal.",
-      ],
-    },
+    glyph: "lock",
+    eyebrow: "3 · It acts as its owner",
+    title: "With its owner's access, never more",
+    body: "Not the access of whoever asked. A team agent set to one business sees only that business.",
   },
   {
-    id: "approvals",
-    label: "Setup & approvals",
-    title: "Connecting identities & approvals",
-    subtitle: "Three layers keep agents useful without giving up control.",
-    items: [
-      {
-        title: "1. Link your Buzz identity",
-        badge: "Settings → Black 4",
-        tone: "neutral",
-        description: "In Settings → Black 4 → Agent access, linking connects your Buzz key to your Black 4 account so your agents can authenticate to Black 4 MCP. You can remove the link at any time.",
-      },
-      {
-        title: "2. Tool access in Platform Control",
-        badge: "Platform Control",
-        tone: "neutral",
-        description: "Platform Control governs which businesses, connectors, and skills an account can reach. Buzz plugins never invent or widen permissions on their own.",
-      },
-      {
-        title: "3. Human decisions in Reviews",
-        badge: "Humans decide",
-        tone: "success",
-        description: "Agents can read data and draft work, while writes to customer systems (ads, storefronts, CRM, publishing) open a Review. Only a human reviewer can approve, ask for changes, or reject.",
-      },
-    ],
+    glyph: "circleCheck",
+    eyebrow: "4 · You decide",
+    title: "Changes wait in Reviews",
+    body: "Ads, emails, prices, storefront and CRM edits: a person approves before anything goes live.",
   },
+]);
+
+/** Common questions, answered in a sentence or two. Fictional names only. */
+const AGENT_GUIDE_QUESTIONS = Object.freeze([
+  {
+    question: "Can an agent spend money or email a customer on its own?",
+    answer: "Not by default. It drafts the change and opens a Review, and nothing goes out until a person approves it. A job runs on its own only if someone sets it to Autonomous actions, and those runs still show in Reviews.",
+  },
+  {
+    question: "If Sam asks my agent something, whose access does it use?",
+    answer: "Yours. An agent always works as its owner. For a shared channel, use a team agent set to one business, or set your own agent's Audience to Only me.",
+  },
+  {
+    question: "What happens when I close my laptop?",
+    answer: "Local agents stop until Buzz is open again. Cloud agents keep running, and so do their scheduled jobs.",
+  },
+  {
+    question: "What can a team agent for one business see?",
+    answer: "Only that business, through Black 4 tools. It has no files or terminal on anyone's computer.",
+  },
+]);
+
+/** The technical detail, kept out of the way until someone opens it. */
+const AGENT_GUIDE_DETAILS = Object.freeze([
+  "Every Black 4 request an agent makes is signed with its Buzz key and its owner's NIP-OA attestation. No passwords or API keys are handed to the model.",
+  "Settings → Black 4 → Agent access links your Buzz identity to your Black 4 account so your agents can use Black 4. You can remove the link at any time.",
+  "Platform Control decides which businesses, connections and skills an account can reach. A Buzz plugin never widens that.",
+  "Audience settings: Only me (owner-only), Staff (staff), One business (business), Anyone in channel (anyone). Direct messages always stay with the agent's owner.",
 ]);
 
 /** Structured setup summary for an agent, shown at the top of its view so
@@ -7283,55 +7235,41 @@ function agentSetupSummaryView(React, { summary, onOpenGuide }) {
 function agentGuidePage(React, { openReviews, openSettings } = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
-  const { Page, PanelHeader, PanelBody, Stack, SectionTitle, Group, Row, Badge, Notice, Disclosure, Tabs, Paragraph, Button, Actions } = ui;
+  const { Page, PanelHeader, PanelBody, Stack, Header, SectionTitle, Columns, InfoCard, ChipRow, Chip, Paragraph, Line, Disclosure, Button, Actions } = ui;
   return function AgentGuidePage() {
-    const [topic, setTopic] = React.useState("all");
-    const sections = topic === "all"
-      ? AGENT_GUIDE_SECTIONS
-      : AGENT_GUIDE_SECTIONS.filter((section) => section.id === topic);
     const headerActions = [
-      openReviews ? h(Button, { key: "reviews", size: "sm", variant: "subtle", onClick: openReviews }, "Open Reviews") : null,
-      openSettings ? h(Button, { key: "settings", size: "sm", variant: "outline", onClick: openSettings }, "Black 4 Settings") : null,
+      openReviews ? h(Button, { key: "reviews", size: "sm", variant: "outline", onClick: openReviews }, "Reviews") : null,
+      openSettings ? h(Button, { key: "settings", size: "sm", variant: "outline", onClick: openSettings }, "Settings") : null,
     ].filter(Boolean);
     return h(Page, {
       label: "How Agents Work",
-      header: h(PanelHeader, { title: "How Agents Work", glyph: "robot", actions: headerActions }),
+      header: h(PanelHeader, { title: "How Agents Work", glyph: AGENT_GUIDE_GLYPH, actions: headerActions }),
     },
       h(PanelBody, null,
         h(Stack, { gap: "section" },
-          h(Tabs, {
-            label: "Guide topics",
-            value: topic,
-            onChange: setTopic,
-            items: [
-              { value: "all", label: "All topics" },
-              ...AGENT_GUIDE_SECTIONS.map((section) => ({ value: section.id, label: section.label })),
-            ],
+          h(Header, {
+            level: 2,
+            title: "What your agents do, and what they can't",
+            subtitle: "Agents read your business, do the work and draft changes. Anything that touches a customer, money or a live system waits for a person to approve it.",
           }),
-          ...sections.map((section) => h("section", { key: section.id, "aria-label": section.title },
-            h(SectionTitle, { title: section.title, subtitle: section.subtitle }),
-            h(Stack, { gap: 4 },
-              section.notice
-                ? h(Notice, { title: section.notice.title }, Paragraph(section.notice.body))
-                : null,
-              h(Group, null,
-                ...section.items.map((item) => h(Row, {
-                  key: item.title,
-                  title: item.title,
-                  description: item.description,
-                  trailing: item.badge ? h(Badge, { tone: item.tone }, item.badge) : null,
-                }))),
-              section.example
-                ? h(Disclosure, { title: section.example.title, defaultOpen: true },
-                  h(Stack, { gap: 2 }, ...section.example.lines.map((line, index) => h("div", { key: String(index) }, Paragraph(line)))))
-                : null))),
+          h("section", { "aria-label": "How it works" },
+            h(Columns, { label: "How it works" },
+              ...AGENT_GUIDE_STEPS.map((step) => h(InfoCard, { key: step.eyebrow, glyph: step.glyph, eyebrow: step.eyebrow, title: step.title },
+                Line(step.body),
+                step.chips ? h(ChipRow, null, ...step.chips.map((chip) => h(Chip, { key: chip, label: chip }))) : null)))),
+          h("section", { "aria-label": "Common questions" },
+            h(SectionTitle, { title: "Common questions" }),
+            h(Columns, { label: "Common questions" },
+              ...AGENT_GUIDE_QUESTIONS.map((item) => h(InfoCard, { key: item.question, title: item.question }, Line(item.answer))))),
+          h(Disclosure, { title: "Technical details" },
+            h(Stack, { gap: 2 }, ...AGENT_GUIDE_DETAILS.map((line, index) => h("div", { key: String(index) }, Paragraph(line))))),
           (openReviews || openSettings) ? h(Actions, null,
             openSettings ? h(Button, { key: "settings-cta", variant: "prominent", onClick: openSettings }, "Check your Black 4 settings") : null,
             openReviews ? h(Button, { key: "reviews-cta", variant: "outline", onClick: openReviews }, "Go to Reviews") : null) : null)));
   };
 }
 // ---- end guide ----
-export { AGENT_GUIDE_PAGE, AGENT_GUIDE_SECTIONS, agentSetupSummary, agentSetupSummaryView, agentGuidePage };
+export { AGENT_GUIDE_PAGE, AGENT_GUIDE_STEPS, AGENT_GUIDE_QUESTIONS, AGENT_GUIDE_DETAILS, AGENT_GUIDE_GLYPH, agentSetupSummary, agentSetupSummaryView, agentGuidePage };
 
 /** buzz-acp's own conversation levers, by the names the machine lists them
  * under (`controls` in its models reply: the bounds or values of each, and
