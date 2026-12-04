@@ -29,7 +29,7 @@ async function app(t, options = {}) {
     react: React,
     agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.set(tool.name, tool); return () => tools.delete(tool.name); }, register() {} },
     settingsCards: { register() {} }, pages: { register: (value) => { if (value.id === "reviews") registered.page = value; } }, panels: { register: (value) => { registered.panel = value; } },
-    conversation: { registerLink() {}, registerAccessory: (value) => { registered.accessory = value; } },
+    conversation: { registerLink() {}, registerAccessory: (value) => { if (value.id === "review-decisions") registered.accessory = value; } },
     browser: options.browser ?? { available: false },
     ...(options.relay ? { relay: options.relay } : {}),
     effect: (fn) => { const off = fn(); if (off) cleanups.push(off); },

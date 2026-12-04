@@ -633,6 +633,78 @@ export function parseFeedbackDraft(content) {
   return { title, details, ...(kind ? { kind } : {}), ...(impact ? { impact } : {}) };
 }
 
+// ---- “Send to Black 4” typed under a draft -----------------------------------
+// The person's own whole-message reply is the same consent as choosing Send to
+// Black 4 on the draft: their Buzz sends the newest draft above it, as written,
+// with their own sign-in. Text that only discusses sending never matches.
+const FEEDBACK_HEX = /^[0-9a-f]{64}$/;
+const FEEDBACK_KINDS = [9, 40002];
+export const FEEDBACK_COMMAND_WINDOW_S = 900;
+const feedbackChannel = (event) => {
+  const tags = (event?.tags ?? []).filter(([name]) => name === "h");
+  return tags.length === 1 && typeof tags[0][1] === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(tags[0][1]) ? tags[0][1] : undefined;
+};
+const feedbackThread = (event) => {
+  const refs = (event?.tags ?? []).filter(([name, id]) => name === "e" && FEEDBACK_HEX.test(id));
+  const root = refs.find((ref) => ref[3] === "root")?.[1];
+  const parent = refs.find((ref) => ref[3] === "reply")?.[1];
+  if (root || parent) return { root: root || parent, parent: parent || root };
+  const unmarked = refs.filter((ref) => !ref[3]);
+  return { root: unmarked[0]?.[1], parent: unmarked.at(-1)?.[1] };
+};
+const feedbackMs = (event) => {
+  const ms = Number((event.tags ?? []).find(([name]) => name === "ms")?.[1]);
+  return Number.isSafeInteger(ms) && Math.floor(ms / 1000) === event.created_at ? ms : event.created_at * 1000;
+};
+export function feedbackEventText(event) {
+  if (event?.kind === 9) return String(event.content ?? "");
+  try {
+    const content = JSON.parse(event?.content)?.content;
+    return typeof content === "string" ? content : "";
+  } catch { return ""; }
+}
+
+export function feedbackCommandOf(event) {
+  if (event?.kind !== 9 || !FEEDBACK_HEX.test(event.id ?? "") || !feedbackChannel(event)
+    || typeof event.content !== "string" || event.content.length > 400) return null;
+  const command = event.content.trim().match(
+    /^(@[^\r\n]{1,160}?(?:[,:]\s*|\s+))?(?:(?:ok(?:ay)?|yes|yep|sure|great|perfect|looks good)[,.!]?\s+)?(?:please\s+)?(?:go\s+ahead\s+(?:and\s+)?)?send\s+(?:(?:it|that|this|the\s+draft|the\s+feedback|my\s+feedback)\s+)?to\s+black\s?4(?:\s+please)?[.!]*$/i,
+  );
+  if (!command) return null;
+  if (command[1] && !event.tags.some(([type, id]) => type === "p" && FEEDBACK_HEX.test(id))) return null;
+  return {};
+}
+
+/** The draft the command answers: the message it replies to when that is a draft,
+ * otherwise the newest draft before it in the same thread (or, outside a thread,
+ * among the conversation's recent top-level messages). */
+export async function findFeedbackDraft(session, command, signal) {
+  const channel = feedbackChannel(command);
+  const { root, parent } = feedbackThread(command);
+  const filters = [];
+  if (parent && parent !== root) filters.push({ kinds: FEEDBACK_KINDS, ids: [parent], "#h": [channel], limit: 1 });
+  if (root) filters.push({ kinds: FEEDBACK_KINDS, ids: [root], "#h": [channel], limit: 1 });
+  filters.push({ kinds: FEEDBACK_KINDS, "#h": [channel], ...(root ? { "#e": [root] } : { top_level: true }), until: command.created_at, limit: 50 });
+  const drafts = (await session.readRemote(filters, { signal })).filter((event) =>
+    event && event.id !== command.id && FEEDBACK_KINDS.includes(event.kind) && feedbackChannel(event) === channel
+    && feedbackMs(event) <= feedbackMs(command) && parseFeedbackDraft(feedbackEventText(event))?.details);
+  const replied = drafts.find((event) => event.id === parent && parent !== root);
+  if (replied) return replied;
+  return drafts.filter((event) => event.id === root || (root ? feedbackThread(event).root === root : !feedbackThread(event).root))
+    .sort((a, b) => feedbackMs(b) - feedbackMs(a) || a.id.localeCompare(b.id))[0];
+}
+
+/** One report per person and draft: a retry, a second device or the agent's tool
+ * all send the same ID, and Black 4 answers a repeated ID with the first receipt. */
+export async function feedbackReportId(viewer, draftId) {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256",
+    new TextEncoder().encode(`black4.feedback.v1:${viewer}:${draftId}`)));
+  digest[6] = (digest[6] & 0x0f) | 0x40;
+  digest[8] = (digest[8] & 0x3f) | 0x80;
+  const hex = [...digest.slice(0, 16)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
 // ---- updates: stamped from src/updates/ by `npm run build`; edit it there ----
 // ---- Updates nobody can miss ---------------------------------------------------
 // Everyone works on the released plugin (Joey, 2026-11-28: "We can't have
@@ -872,6 +944,7 @@ export function apply(ctx) {
   let generation = 0;
   let linkOnConnect = false; // set by an interactive sign-in: link this Buzz's key once connected
   const registered = new Map(); // tool name -> disposer (if the host returns one)
+  let feedbackToolSpec = null; // black4_send_feedback_draft, offered only while feedback can be sent
   const clearTools = () => {
     for (const dispose of registered.values()) {
       try {
@@ -1493,6 +1566,12 @@ export function apply(ctx) {
       clearTools();
       listedNames = new Set((listed?.tools ?? []).map((tool) => tool.name));
       register(listed?.tools ?? [], init?.instructions ?? "");
+      if (feedbackToolSpec && listedNames.has("submit_product_feedback") && !registered.has(feedbackToolSpec.name)) {
+        try {
+          const handle = ctx.agents.addTool(feedbackToolSpec);
+          registered.set(feedbackToolSpec.name, typeof handle === "function" ? handle : handle?.dispose?.bind(handle) ?? null);
+        } catch (error) { note(`Buzz refused ${feedbackToolSpec.name}: ${error?.message ?? error}`); }
+      }
       let account = null;
       try {
         // whoami answers { data: { kind, email, … } }; older servers answered the fields bare.
@@ -1916,6 +1995,91 @@ export function apply(ctx) {
   function FeedbackFromMessage({ message, close }) {
     const initial = parseFeedbackDraft(message?.content);
     return h(FeedbackDialog, { key: generation, close, initial });
+  }
+
+  // ---- “Send to Black 4” typed under a draft: sent by the person's own Buzz ----
+  const typedFeedback = new Map();
+  const typedSends = new Map();
+  const typedListeners = new Set();
+  const noteTyped = (id, value) => {
+    typedFeedback.set(id, value);
+    if (typedFeedback.size > 100) typedFeedback.delete(typedFeedback.keys().next().value);
+    for (const listener of [...typedListeners]) { try { listener(); } catch {} }
+  };
+  const sendTypedFeedback = (session, viewer, command, signal) => {
+    if (!session || command?.pubkey !== viewer || !feedbackCommandOf(command)) return null;
+    if (typedSends.has(command.id)) return typedSends.get(command.id);
+    noteTyped(command.id, { pending: true });
+    const run = (async () => {
+      if (Math.abs(Date.now() / 1000 - command.created_at) > FEEDBACK_COMMAND_WINDOW_S)
+        throw new Error("This request is too old to send. Choose Send to Black 4 on the draft instead.");
+      const message = await findFeedbackDraft(session, command, signal);
+      const draft = message ? parseFeedbackDraft(feedbackEventText(message)) : undefined;
+      if (!draft?.title || !draft.details) throw new Error("There is no Black 4 feedback draft above this message to send.");
+      if (!canSendFeedback()) throw Object.assign(new Error(state.status === "connected"
+        ? "Sending feedback is unavailable for this account." : "Sign in to Black 4 to send this feedback."), { draft });
+      const engaged = listedNames.has("vote_product_roadmap_card");
+      const receipt = readAnswer(await request("tools/call", { name: "submit_product_feedback", arguments: {
+        id: await feedbackReportId(viewer, message.id), title: draft.title, details: draft.details,
+        ...(engaged && draft.kind ? { kind: draft.kind } : {}), ...(engaged && draft.impact ? { impact: draft.impact } : {}),
+      } }, { timeoutMs: CALL_TIMEOUT_MS }));
+      return { receipt, draft };
+    })().then((sent) => {
+      noteTyped(command.id, sent);
+      return sent;
+    }, (error) => {
+      noteTyped(command.id, { error: String(error?.message ?? error), ...(error?.draft ? { draft: error.draft } : {}) });
+      typedSends.delete(command.id);
+      throw error;
+    });
+    typedSends.set(command.id, run);
+    return run;
+  };
+  const relayNow = () => { try { const snap = ctx.relay?.snapshot?.(); return snap?.status === "ready" && snap.session && snap.viewer ? snap : null; } catch { return null; } };
+  if (ctx.relay?.subscribe) ctx.effect(() => {
+    let watched = null;
+    let stopWatching = () => {};
+    const watch = () => {
+      const snap = relayNow();
+      if ((snap?.session ?? null) === watched) return;
+      stopWatching();
+      stopWatching = () => {};
+      watched = snap?.session ?? null;
+      if (!snap) return;
+      const { session, viewer } = snap;
+      // The outbox calls back after the relay accepts the person's message, in any chat.
+      const stopSend = session.outbox?.observeSend?.((event) => feedbackCommandOf(event)
+        ? () => { sendTypedFeedback(session, viewer, event)?.catch(() => {}); } : undefined);
+      // The same person on another of their devices: the shared report ID keeps it one report.
+      const stopLive = session.subscribeLive?.(({ events } = {}) => {
+        for (const event of events ?? []) {
+          if (event?.pubkey === viewer && !typedFeedback.has(event.id) && feedbackCommandOf(event))
+            sendTypedFeedback(session, viewer, event)?.catch(() => {});
+        }
+      });
+      stopWatching = () => { try { stopSend?.(); } catch {} try { stopLive?.(); } catch {} };
+    };
+    const stop = ctx.relay.subscribe(watch);
+    watch();
+    return () => { try { stop?.(); } catch {} stopWatching(); };
+  });
+
+  function TypedFeedbackReceipt({ message }) {
+    const [, setTick] = React.useState(0);
+    const [editing, setEditing] = React.useState(false);
+    React.useEffect(() => {
+      const listener = () => setTick((tick) => tick + 1);
+      typedListeners.add(listener);
+      return () => typedListeners.delete(listener);
+    }, []);
+    const notice = message?.id ? typedFeedback.get(message.id) : undefined;
+    if (!notice) return null;
+    if (notice.pending) return ui.Status("Sending to Black 4");
+    if (notice.receipt) return ui.Line(`Sent to Black 4 · ${notice.draft.title}${notice.receipt?.id ? ` · Report ${String(notice.receipt.id).slice(0, 8)}` : ""}`, { role: "status" });
+    return h(ui.Actions, null,
+      ui.Line(notice.error, { role: "status" }),
+      notice.draft ? h(ui.Button, { size: "sm", onClick: () => setEditing(true) }, "Review & send") : null,
+      editing ? h(FeedbackDialog, { key: generation, close: () => setEditing(false), initial: notice.draft }) : null);
   }
 
   // ---- Reviews: its own scope, so a fault there never stops the MCP --------
@@ -2360,8 +2524,31 @@ export function apply(ctx) {
       return canSendFeedback() && !!state.account && state.account.kind !== "staff"
         && !!host && host !== BLACK4_COMMUNITY_HOST;
     },
-    text: "When a person asks to add something to the Black 4 roadmap, requests a Black 4 feature, or runs into a concrete Black 4 product problem, offer a reviewed draft in a separate reply starting with the plain line Black 4 feedback draft, then a short title on the next line, a blank line, and a concise description (for bugs, expected and observed behavior; for feature requests, the goal and context). Omit credentials, private conversation links and unrelated business information. Tell the person they can choose Send to Black 4 from the draft message’s menu to edit and send it. Never send feedback on their behalf.",
+    text: "When a person asks to add something to the Black 4 roadmap, requests a Black 4 feature, or runs into a concrete Black 4 product problem, offer a reviewed draft in a separate reply starting with the plain line Black 4 feedback draft, then a short title on the next line, a blank line, and a concise description (for bugs, expected and observed behavior; for feature requests, the goal and context). Omit credentials, private conversation links and unrelated business information. Tell the person they can reply “Send to Black 4” to send it as written, or choose Send to Black 4 from the draft message’s menu to edit it first. When the person replies “Send to Black 4” (or “send it to Black 4”), their own Buzz sends the newest draft above that reply with their sign-in: call black4_send_feedback_draft with that reply's Buzz event ID and report the result in one line; if you can't call it, tell them their Buzz is sending it and shows the receipt under their message. Never send feedback any other way, and never on anyone else's say-so.",
   });
+  ctx.conversation?.registerAccessory?.({ id: "typed-feedback-receipt", title: "Sent to Black 4", placement: "message", component: TypedFeedbackReceipt });
+  const feedbackRequestError = "Pass the Buzz event ID of your owner's own recent “Send to Black 4” reply in this conversation.";
+  feedbackToolSpec = {
+      name: PREFIX + "send_feedback_draft",
+      description: "Black 4: When your owner replies “Send to Black 4” under a Black 4 feedback draft, their Buzz sends the newest draft above that reply, as written, with their own Black 4 sign-in. Pass that reply's Buzz event ID; returns the receipt or what is missing. Sends at most one report per draft.",
+      inputSchema: {
+        type: "object", properties: { request_id: { type: "string", pattern: "^[0-9a-f]{64}$" } },
+        required: ["request_id"], additionalProperties: false,
+      },
+      call: async (client, context, args) => {
+        const snap = relayNow();
+        const agent = ctx.agents.snapshot?.()?.running?.find((item) => item.key === client?.key);
+        if (!snap || !agent || agent.owner !== snap.viewer || communityHost(agent.relay) !== communityHost(snap.origin))
+          throw new Error("Only your owner's Buzz, in its current community, can send their feedback.");
+        const id = String(args?.request_id ?? "");
+        if (!FEEDBACK_HEX.test(id) || typeof context?.channel !== "string") throw new Error(feedbackRequestError);
+        const [command] = (await snap.session.readRemote([{ kinds: [9], ids: [id], "#h": [context.channel], limit: 1 }], { signal: client?.signal }))
+          .filter((event) => event?.id === id && event.pubkey === snap.viewer && feedbackChannel(event) === context.channel);
+        if (!command || !feedbackCommandOf(command)) throw new Error(feedbackRequestError);
+        const sent = await (sendTypedFeedback(snap.session, snap.viewer, command, client?.signal) ?? Promise.reject(new Error(feedbackRequestError)));
+        return `Sent to Black 4: ${sent.draft.title}${sent.receipt?.id ? ` (report ${sent.receipt.id})` : ""}.`;
+      },
+  };
   // Who the owner's agents may answer when someone else @mentions them: the
   // linked Buzz keys Black 4 lists for the owner (get_buzz_audience), read at
   // most every 5 minutes. Not connected, the agent has no Black 4 tools, so
