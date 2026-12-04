@@ -69,7 +69,7 @@ export function collect() {
       h(ui.Disclosure, { title: "T", defaultOpen: true }, "x"), h(ui.Disclosure, { title: "T" }, "x"),
       h(ui.CountBadge, { count: 3, label: "3" }), h(ui.Dot, { label: "L" }), h(ui.LinkChip, { label: "L" }),
       h(ui.CodeColumn, null, h(ui.OneTimeCode, { code: "AB12" })), h(ui.Failure, { message: "m", retry() {} }), h(ui.Notice, { title: "T" }, "x"),
-      h(ui.Surface, { label: "S" }, "x"), h(ui.Subview, { header: "h", footer: "f" }, "x"), h(ui.Glyph, { name: "decisions" }),
+      h(ui.Surface, { label: "S" }, "x"), h(ui.Subview, { header: "h", footer: "f" }, "x"), h(ui.Glyph, { name: "decisions" }), h(ui.InfoCard, { glyph: "bulb", eyebrow: "E", title: "T" }, "x"), h(ui.InfoCard, null),
       h(ui.ChipRow, null, h(ui.Chip, { label: "C", glyph: "money" }), h(ui.Chip, { label: "C" }), h(ui.Chip, { label: "C", picture: "p" })),
       h(ui.DiffText, { label: "L", runs: [{ kind: "same", text: "a " }, { kind: "removed", text: "b" }, { kind: "added", text: "c" }] }), h(ui.DiffText, { runs: [] }),
       h(ui.ChangeTable, { rows: [{ label: "L", before: "a", after: "b", changed: true }, { label: "", before: "a", after: "a", changed: false }] }),

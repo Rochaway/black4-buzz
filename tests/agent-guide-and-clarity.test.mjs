@@ -7,7 +7,9 @@ import { freshPlugin, settle } from "./fakes.mjs";
 const {
   apply,
   AGENT_GUIDE_PAGE,
-  AGENT_GUIDE_SECTIONS,
+  AGENT_GUIDE_STEPS,
+  AGENT_GUIDE_QUESTIONS,
+  AGENT_GUIDE_GLYPH,
   agentSetupSummary,
   agentSetupSummaryView,
   agentGuidePage,
@@ -68,7 +70,7 @@ function fakeReact(initialStates = []) {
 
 // ---- Spec C: Bundled "How Agents Work" Explainer Guide ----------------------
 
-test("Spec C: How Agents Work page is registered unconditionally and renders all 4 sections", async (t) => {
+test("Spec C: How Agents Work is a bulb in the dock and explains agents in four steps and plain questions", async (t) => {
   const { React, expand, label, find } = fakeReact();
   const pages = [];
   const cleanups = [];
@@ -92,20 +94,31 @@ test("Spec C: How Agents Work page is registered unconditionally and renders all
   assert.equal(guide.primary, true);
   assert.equal(guide.placement, "dock");
   assert.equal(guide.layout, "workspace");
+  // Its own icon, not a second Black 4 mark beside Black 4 team.
+  assert.equal(AGENT_GUIDE_GLYPH, "bulb");
+  assert.match(guide.icon, /^data:image\/svg\+xml,/);
+  const team = pages.find((entry) => entry.id === "black4-agents");
+  if (team) assert.notEqual(guide.icon, team.icon);
+  assert.notEqual(guide.icon, pages.find((entry) => entry.icon?.startsWith("data:image/svg+xml;base64,"))?.icon);
 
   const tree = expand({ type: guide.component, props: {}, children: [] });
   const words = label(tree);
-  assert.match(words, /Types of agents/);
-  assert.match(words, /Who agents respond to/);
-  assert.match(words, /How identity & permissions work/);
-  assert.match(words, /Connecting identities & approvals/);
-  assert.match(words, /NIP-OA attestation/);
-  assert.match(words, /Acme Co/);
-  assert.match(words, /Alex/);
+  assert.match(words, /What your agents do, and what they can't/);
+  assert.equal(AGENT_GUIDE_STEPS.length, 4);
+  for (const step of AGENT_GUIDE_STEPS) {
+    assert.ok(words.includes(step.eyebrow), `step ${step.eyebrow} is shown`);
+    assert.ok(words.includes(step.title), `step ${step.title} is shown`);
+  }
+  for (const audience of ["Only me", "Staff", "One business", "Anyone in channel"]) assert.ok(words.includes(audience), `${audience} is shown`);
+  assert.match(words, /Common questions/);
+  for (const item of AGENT_GUIDE_QUESTIONS) assert.ok(words.includes(item.question), `question ${item.question} is shown`);
+  assert.match(words, /Autonomous actions/, "the Review promise names its one exception");
   assert.match(words, /Sam/);
-  assert.equal(AGENT_GUIDE_SECTIONS.length, 4);
+  // Jargon is folded away until someone opens Technical details.
+  assert.doesNotMatch(words, /NIP-OA/);
+  const details = find(tree, (node) => node.type === "button" && label(node) === "Technical details");
+  assert.ok(details, "Technical details is a closed section");
 
-  // Clicking a topic tab filters to that topic.
   let openedReviews = 0;
   let openedSettings = 0;
   const { React: R2, expand: expand2, label: label2, find: find2, reset } = fakeReact();
@@ -114,16 +127,11 @@ test("Spec C: How Agents Work page is registered unconditionally and renders all
     openSettings: () => { openedSettings += 1; },
   });
   const first = expand2({ type: Page, props: {}, children: [] });
-  const identityTab = find2(first, (node) => node.type === "button" && label2(node) === "Identity & permissions");
-  assert.ok(identityTab, "topic tab is rendered");
-  identityTab.props.onClick();
+  find2(first, (node) => node.type === "button" && label2(node) === "Technical details").props.onClick();
   reset();
-  const filtered = expand2({ type: Page, props: {}, children: [] });
-  assert.match(label2(filtered), /How identity & permissions work/);
-  assert.doesNotMatch(label2(filtered), /Types of agents/);
-
-  find2(first, (node) => node.type === "button" && label2(node) === "Open Reviews")?.props.onClick();
-  find2(first, (node) => node.type === "button" && label2(node) === "Black 4 Settings")?.props.onClick();
+  assert.match(label2(expand2({ type: Page, props: {}, children: [] })), /NIP-OA attestation/);
+  find2(first, (node) => node.type === "button" && label2(node) === "Reviews")?.props.onClick();
+  find2(first, (node) => node.type === "button" && label2(node) === "Check your Black 4 settings")?.props.onClick();
   assert.equal(openedReviews, 1);
   assert.equal(openedSettings, 1);
 });
