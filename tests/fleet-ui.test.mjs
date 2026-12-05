@@ -632,3 +632,40 @@ test("Runs on is one label, and grouping by community lists an agent under every
   const keys = groups.flatMap((g) => g.rows.map((r) => r.key ?? r.id));
   assert.equal(new Set(keys).size, keys.length, "row keys stay unique when an agent is in two groups");
 });
+
+test("agents nobody runs or has heard from in 30 days are retired: off the counts, tiles and alerts until asked for", () => {
+  const input = commandCenterInput();
+  const day = 24 * 60 * 60 * 1000;
+  const OLD = "1a".repeat(32), NEVER = "1b".repeat(32), FRESH_HOST = "1c".repeat(32);
+  input.members.push(
+    { communityId: A, pubkey: OLD, name: "Old Helper", bot: true, presence: "offline", activity: { at: new Date(input.now - 60 * day).toISOString(), channelId: "ch-o", summary: "Long ago", running: true } },
+    { communityId: A, pubkey: NEVER, name: "Never Used", bot: true, presence: "offline" },
+    { communityId: A, pubkey: FRESH_HOST, name: "New On Host", bot: true, presence: "offline" },
+  );
+  input.hosts.push({ id: "m1", label: "Machine One", kind: "hardware", healthy: true, checkedAt: new Date(input.now).toISOString(), agents: [{ pubkey: FRESH_HOST, name: "New On Host", running: true, relays: [A] }] });
+  const fleet = buildFleet(input);
+  const byName = (name) => fleet.agents.find((a) => a.name === name);
+  assert.ok(byName("Old Helper").retired, "60 days quiet, nothing running it");
+  assert.match(byName("Old Helper").retired.since, /T/);
+  assert.deepEqual(byName("Never Used").retired, { since: null }, "never heard from, nothing running it");
+  assert.equal(byName("New On Host").retired, undefined, "a host running it keeps it active, even with no turn yet");
+  assert.equal(byName("Ledger").retired, undefined);
+  assert.ok(!fleet.attention.some((i) => i.agentPubkey === OLD), "an ancient turn that never ended is not a call on anyone's time");
+  const alpha = fleet.communities.find((c) => c.id === A);
+  assert.equal(alpha.counts.agents, fleet.agents.filter((a) => !a.retired && a.deployments.some((d) => d.communityId === A)).length);
+
+  const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh() {} };
+  const render = statefulPage(store, { memory: { view: "agents" } });
+  const names = () => findNode(render(), (n) => n.props?.label === "Fleet agents").props.rows.map((r) => r.agent.name);
+  assert.ok(!names().includes("Old Helper") && !names().includes("Never Used"), "hidden by default");
+  assert.ok(names().includes("New On Host"));
+  const strip = findNode(render(), (n) => Array.isArray(n.props?.segments)).props;
+  assert.equal(strip.lead, `${fleet.agents.length - 2} agents`, "the strip leaves them out");
+  findButton(render(), "Show 2 retired").props.onClick();
+  assert.ok(names().includes("Old Helper"), "one switch brings them back");
+  const table = findNode(render(), (n) => n.props?.label === "Fleet agents");
+  const health = table.props.columns.find((c) => c.key === "health");
+  const old = fleetView(fleet).agents.find((a) => a.name === "Old Helper");
+  assert.ok(walkText(health.render({ agent: old })).includes("Retired"));
+  assert.ok(findButton(render(), "Hide 2 retired"));
+});
