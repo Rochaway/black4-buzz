@@ -268,8 +268,9 @@ function fleetScreens(React, store, bridge) {
     const setView = (value) => { memory.view = value; setViewState(value); };
     const [selectedPubkey, setSelectedPubkeyState] = React.useState(memory.selectedPubkey ?? null);
     const [addingFor, setAddingFor] = React.useState(memory.addingFor ?? null);
+    const [deployHostId, setDeployHostId] = React.useState(null);
     const [editDraft, setEditDraft] = React.useState(null); // { pubkey, name, instructions, model, loading, error }
-    const showDestinations = (value) => { memory.addingFor = value; setAddingFor(value); };
+    const showDestinations = (value) => { memory.addingFor = value; setAddingFor(value); setDeployHostId(null); };
     const setSelectedPubkey = (value) => {
       showDestinations(null);
       setEditDraft(null);
@@ -751,10 +752,10 @@ function fleetScreens(React, store, bridge) {
       }
       runAction(`edit:${agent.pubkey}`, () => bridge.editAgent?.(agent, d?.communityId ?? null));
     };
-    const deployAgent = (agent, communityId) => {
+    const deployAgent = (agent, communityId, targetHostId) => {
       const place = communitiesById.get(communityId)?.name ?? communityId;
-      runAction(`deploy:${agent.pubkey}:${communityId}`, () => bridge.deployAgent(agent, communityId), (result) => {
-        store.refresh?.();
+      runAction(`deploy:${agent.pubkey}:${communityId}`, () => bridge.deployAgent(agent, communityId, targetHostId), (result) => {
+        store.refresh?.({ remote: true });
         // Joined, but Buzz doesn't list it there yet: the row offers a check, never a second join.
         return result?.confirmed ? `${agent.name} joined ${place}.` : `Buzz accepted ${agent.name} into ${place}, but doesn't list it there yet.`;
       });
@@ -818,6 +819,10 @@ function fleetScreens(React, store, bridge) {
           notice ? (notice.tone === "danger" ? Alert(notice.text) : Caption(notice.text)) : null)));
       }
       if (addingFor === agent.pubkey && destinations) {
+        const isHostDeploy = agent.can?.deploy?.via === "host";
+        const deployHosts = isHostDeploy ? (snap?.hosts ?? []).filter((host) => host.healthy !== false) : [];
+        const defaultHostId = agent.can?.deploy?.hostId ?? agent.host?.id ?? deployHosts[0]?.id ?? null;
+        const activeHostId = deployHostId && deployHosts.some((host) => host.id === deployHostId) ? deployHostId : defaultHostId;
         // Membership can update while Buzz is showing the destination. Keep the result visible on return.
         const newlyListed = deployments.filter((d) => bridge.joinState?.(agent.pubkey, d.communityId));
         const choices = [...newlyListed, ...destinations.filter((d) => d.membership !== "unknown"),
@@ -840,7 +845,7 @@ function fleetScreens(React, store, bridge) {
             action = h(Button, { size: "sm", disabled: !bridge.openTarget, onClick: () => jumpTo({ communityId: id }) }, "Open");
           } else {
             action = h(Button, { size: "sm", variant: "outline", "aria-label": `Add ${agent.name} to ${place}`,
-              disabled: !!busy || typeof bridge.deployAgent !== "function", onClick: () => deployAgent(agent, id) }, "Add");
+              disabled: !!busy || typeof bridge.deployAgent !== "function", onClick: () => deployAgent(agent, id, isHostDeploy ? activeHostId : undefined) }, "Add");
           }
           return h(Row, { key: id, title: place, description, trailing: action });
         });
@@ -848,9 +853,20 @@ function fleetScreens(React, store, bridge) {
           title: `Add ${agent.name} to a community`,
           navigation: h(IconButton, { glyph: "back", label: `Back to ${agent.name}`, onClick: () => showDestinations(null) }),
         }) }, h(PanelBody, null, h(Stack, { gap: 4 },
-          Caption(agent.can?.deploy?.via === "host"
+          Caption(isHostDeploy
             ? "Add creates a dedicated agent in that community from this specialist's definition, with its own key, memory and permissions."
             : "Add opens the community in Buzz. The agent keeps its settings and starts there with fresh memory and Attention."),
+          isHostDeploy && deployHosts.length > 1 ? h(Group, { layout: "rows" },
+            h(Row, {
+              title: "Deploy on host",
+              description: "Choose the machine or customer VM that will run this community's agent.",
+              trailing: h(Pill, {
+                label: "Deploy on host",
+                value: activeHostId,
+                onChange: setDeployHostId,
+                options: deployHosts.map((host) => ({ id: host.id, label: host.label })),
+              }),
+            })) : null,
           rows.length ? h(Group, { layout: "rows" }, ...rows) : Caption("Already in all your communities."),
           destinations.some((dest) => dest.membership === "unknown") ? h(Button, {
             size: "sm", variant: "ghost", onClick: () => store.refresh?.({ remote: true }),

@@ -858,7 +858,17 @@ test("offline VM stays pending across full Buzz quit/reopen, waits on profilePen
   });
   const pendingReceipts = fleetRevisionReceipts(desiredAfterReopen, snapProfilePending, snapProfilePending.agents.find((a) => a.pubkey === alphaKey));
   assert.equal(pendingReceipts.find((r) => r.communityId === B).state, "pending");
-  assert.match(pendingReceipts.find((r) => r.communityId === B).text, /publishing profile/);
+  assert.match(pendingReceipts.find((r) => r.communityId === B).text, /Instructions updated · name pending/);
+
+  // 4b. When Bravo is stopped (saved revision 2, appliedRevision null), drawer says Saved for next start
+  const snapStopped = makeSnap({
+    bravoHealthy: true,
+    alphaDef: { id: "def-spec", revision: 2, appliedRevision: 2 },
+    bravoDef: { id: "def-spec", revision: 2, appliedRevision: null },
+  });
+  const stoppedReceipts = fleetRevisionReceipts(desiredAfterReopen, snapStopped, snapStopped.agents.find((a) => a.pubkey === alphaKey));
+  assert.equal(stoppedReceipts.find((r) => r.communityId === B).state, "pending");
+  assert.match(stoppedReceipts.find((r) => r.communityId === B).text, /Saved for next start/);
 
   // 5. Once profilePending clears -> Updated in Alpha Supply · Updated in Bravo Goods,
   // even if Buzz stayed open with a stale in-memory "Pending" receipt from the initial offline save.
@@ -883,4 +893,92 @@ test("offline VM stays pending across full Buzz quit/reopen, waits on profilePen
   assert.match(textDone, /Updated in Alpha Supply/);
   assert.match(textDone, /Updated in Bravo Goods/);
   assert.doesNotMatch(textDone, /Pending in Bravo Goods/);
+});
+
+test("host deploy refuses to create an agent when reading instructions fails, and supports targeting a second VM", async () => {
+  const alphaKey = "4".repeat(64);
+  const newBravoKey = "5".repeat(64);
+  const input = commandCenterInput();
+  input.hosts.push(
+    {
+      id: "vm-alpha", label: "Alpha Cloud VM", kind: "cloud", healthy: true, checkedAt: new Date(input.now - 10_000).toISOString(),
+      agents: [{ pubkey: alphaKey, name: "Specialist", harness: "claude", running: true, relays: [A] }],
+    },
+    {
+      id: "vm-bravo", label: "Bravo Cloud VM", kind: "cloud", healthy: true, checkedAt: new Date(input.now - 10_000).toISOString(),
+      agents: [],
+    },
+  );
+  const fleet = buildFleet(input);
+  const alphaAgent = fleet.agents.find((a) => a.pubkey === alphaKey);
+  const hosts = [
+    { id: "vm-alpha", label: "Alpha Cloud VM", kind: "cloud" },
+    { id: "vm-bravo", label: "Bravo Cloud VM", kind: "cloud" },
+  ];
+
+  // 1. Add to community subview offers a host picker when multiple healthy hosts exist
+  const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh() {} };
+  const addText = walkText(statefulPage(store, {
+    memory: { selectedPubkey: alphaKey, addingFor: alphaKey },
+    deployAgent: async () => ({ confirmed: true }),
+  })()).join(" ");
+  assert.match(addText, /Deploy on host/);
+  assert.match(addText, /Alpha Cloud VM/);
+  assert.match(addText, /Bravo Cloud VM/);
+
+  // 2. If instructions.get fails, fleetDeployHost rejects and NEVER creates an empty-instructions agent
+  let createdCalls = [];
+  const ctx = {
+    relay: { snapshot: () => ({ origin: B, viewer: VIEWER }) },
+    reflect: { get: (k) => k === "communityReader" ? { snapshot: () => ({ selected: B }) } : null },
+    navigation: { open: async () => ({ status: "opened" }) },
+    agents: {
+      types: () => [
+        { key: "ai.black4/cloud-vm-alpha" },
+        { key: "ai.black4/cloud-vm-bravo" },
+      ],
+      create: async (payload) => { createdCalls.push(payload); return { pubkey: newBravoKey }; },
+    },
+  };
+  await assert.rejects(
+    () => fleetDeployHost(ctx, {
+      hosts,
+      askMachine: async () => ({ ok: false, error: "Host timeout" }),
+      viewerKey: () => VIEWER,
+      joins: fleetJoins(),
+    }, alphaAgent, B, "vm-bravo"),
+    /Couldn't read Specialist's instructions/,
+  );
+  assert.equal(createdCalls.length, 0, "no agent is created when source instructions cannot be read");
+
+  // 3. When instructions.get succeeds, deploying Alpha to Bravo on vm-bravo creates the agent on vm-bravo with Alpha's instructions
+  const backing = new Map();
+  const storage = () => ({
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => backing.set(k, String(v)),
+    removeItem: (k) => backing.delete(k),
+  });
+  const desiredEdits = fleetDesiredEdits(() => VIEWER, storage);
+  const hostCalls = [];
+  const res = await fleetDeployHost(ctx, {
+    hosts,
+    askMachine: async (host, req) => {
+      hostCalls.push({ host: host.id, req });
+      if (req.op === "instructions.get") return { ok: true, instructions: "Always quote net price." };
+      return { ok: true, applied: "now" };
+    },
+    viewerKey: () => VIEWER,
+    joins: fleetJoins(),
+    desiredEdits,
+  }, alphaAgent, B, "vm-bravo");
+  assert.equal(res.hostId, "vm-bravo");
+  assert.equal(createdCalls.length, 1);
+  assert.equal(createdCalls[0].type, "ai.black4/cloud-vm-bravo");
+  assert.equal(createdCalls[0].config.machine, "vm-bravo");
+  assert.equal(createdCalls[0].config.instructions, "Always quote net price.");
+  assert.deepEqual(createdCalls[0].config.definition, { id: res.definitionId, revision: 1 });
+  assert.equal(hostCalls.find((c) => c.req.op === "definition.apply")?.host, "vm-alpha", "source agent on vm-alpha is stamped with the shared definition");
+  const stored = desiredEdits.get(alphaAgent);
+  assert.equal(stored.targets.find((t) => t.pubkey === alphaKey)?.hostId, "vm-alpha");
+  assert.equal(stored.targets.find((t) => t.pubkey === newBravoKey)?.hostId, "vm-bravo");
 });
