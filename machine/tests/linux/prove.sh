@@ -4,7 +4,7 @@ set -eu
 R="$HOME/workforce"; S="$R/.staging"
 sudo chown "$(id -u)" "$R"  # a fresh Docker volume is root's
 rm -rf "$S"; mkdir -p "$S"
-(cd /src && tar -cf - machine bridge/black4-agent-mcp/black4-agent-mcp.mjs bridge/black4-agent-mcp/package.json bridge/black4-agent-mcp/package-lock.json) | tar -xf - -C "$S"
+(cd /src && tar -cf - machine bridge/black4-agent-mcp/black4-agent-mcp.mjs bridge/black4-agent-mcp/fi-gate.mjs bridge/black4-agent-mcp/package.json bridge/black4-agent-mcp/package-lock.json) | tar -xf - -C "$S"
 echo "=== setup.sh on $(uname -s) $(uname -m), as $(id -un) (uid $(id -u))"
 rc=0
 BLACK4_WORKFORCE_ROOT="$R" sh "$S/machine/setup.sh" || rc=$?

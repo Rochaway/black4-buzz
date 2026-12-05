@@ -97,7 +97,7 @@ const ALL_TOOLS = [
  * `audience`, when given, is what get_buzz_audience answers (a function of
  * the verified { agent, owner }, or a value); without it the fake has no
  * such tool, like a server from before it. */
-export async function startFakeMcp({ linked = new Set(), audience, unseated = new Set() } = {}) {
+export async function startFakeMcp({ linked = new Set(), audience, unseated = new Set(), checkAsker } = {}) {
   const seen = new Set();
   const requests = [];
   const server = createServer(async (req, res) => {
@@ -119,11 +119,29 @@ export async function startFakeMcp({ linked = new Set(), audience, unseated = ne
     const core = full.searchParams.get("tools") === "core";
     switch (msg.method) {
       case "initialize":
-        return reply({ protocolVersion: msg.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fake-black4", version: "0" } });
+        return reply({ protocolVersion: msg.params.protocolVersion, capabilities: { tools: {}, resources: {} }, serverInfo: { name: "fake-black4", version: "0" } });
+      case "ping":
+        return reply({});
       case "tools/list":
         return reply({ tools: [...ALL_TOOLS, ...(audience ? [{ name: "get_buzz_audience", core: false, description: "audience", inputSchema: { type: "object" } }] : [])]
           .filter((t) => !core || t.core).map(({ core: _, ...t }) => t) });
+      case "resources/read": {
+        if (checkAsker) {
+          const refusal = checkAsker(msg, verdict);
+          if (refusal) return json(refusal.status ?? 403, refusal.body);
+        }
+        return reply({
+          contents: [{
+            uri: msg.params?.uri ?? "",
+            text: JSON.stringify({ uri: msg.params?.uri ?? "", asker: msg.params?._meta?.["ai.black4/asker"] ?? null }),
+          }],
+        });
+      }
       case "tools/call": {
+        if (checkAsker) {
+          const refusal = checkAsker(msg, verdict);
+          if (refusal) return json(refusal.status ?? 403, refusal.body);
+        }
         const { name, arguments: args = {} } = msg.params;
         if (name === "whoami") return reply({ content: [{ type: "text", text: JSON.stringify(verdict) }] });
         if (name === "echo") return reply({ content: [{ type: "text", text: JSON.stringify(args) }] });
