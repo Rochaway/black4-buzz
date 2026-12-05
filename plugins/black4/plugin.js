@@ -1490,16 +1490,40 @@ export function apply(ctx) {
   let resolvedHosts = [];
   // Whose team each agent is on (Black 4 staff or a customer's), for every Black 4 screen and Buzz's own
   // mention picker and bylines. Any signed-in person reads it: customers too, without Command Center.
-  const teams = fleetTeamDirectory({
-    call: (name, args) => {
-      if (state.status !== "connected") return Promise.reject(Object.assign(new Error("Black 4 is reconnecting."), { code: "offline" }));
-      return request("tools/call", { name, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });
-    },
-    hosts: () => resolvedHosts,
-    askMachine: hardwareProxy ? (host, req, opts = {}) => askMachine(hardwareProxy, host, req, { ...opts, hosts: resolvedHosts }) : undefined,
-    community: () => { try { return ctx.relay?.snapshot?.()?.origin ?? null; } catch { return null; } },
-    session: () => { try { return ctx.relay?.snapshot?.()?.session ?? null; } catch { return null; } },
-  });
+  const teams = fleetTeamSession();
+  let signingOut = false;
+  let hostAccount = null;
+  let teamScope = null;
+  const syncTeams = () => {
+    let relay;
+    try { relay = ctx.relay?.snapshot?.(); } catch {}
+    const account = !signingOut && state.status === "connected" && state.account === hostAccount ? hostAccount : null;
+    if (!account || !relay?.viewer || !relay?.session) {
+      teamScope = null;
+      teams.use(null);
+      return;
+    }
+    const hosts = resolvedHosts;
+    if (teamScope?.account === account && teamScope.hosts === hosts && teamScope.viewer === relay.viewer &&
+        teamScope.session === relay.session && teamScope.origin === relay.origin) return;
+    const scope = { account, hosts, viewer: relay.viewer, session: relay.session, origin: relay.origin };
+    teamScope = scope;
+    teams.use(fleetTeamDirectory({
+      call: (name, args) => {
+        if (teamScope !== scope) throw new Error("The account or community changed.");
+        return request("tools/call", { name, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });
+      },
+      hosts: () => hosts,
+      askMachine: hardwareProxy ? (host, req, opts = {}) => {
+        if (teamScope !== scope) throw new Error("The account or community changed.");
+        return askMachine(hardwareProxy, host, req, { ...opts, hosts });
+      } : undefined,
+      community: () => scope.origin,
+      session: () => scope.session,
+    }));
+  };
+  listeners.add(syncTeams);
+  if (ctx.relay?.subscribe) ctx.effect(() => ctx.relay.subscribe(syncTeams));
   try { fleetTeamMarks(ctx, teams); } catch (error) { console.warn("[black4] team labels failed:", error); }
   const hardware = hardwareSlot(ctx, {
     report: (error) => {
@@ -1532,7 +1556,7 @@ export function apply(ctx) {
     // registering the hardware child scope, so staff and customer hosts mount
     // in one clean pass without racing dispose/re-register.
     void fetchAgentHosts({ request: typeof ctx.host?.request === "function" ? hostRequest : undefined, session }).then((discovered) => {
-      if (stopped || mine !== hostSyncGen || state.status !== "connected") return;
+      if (stopped || mine !== hostSyncGen || state.status !== "connected" || state.account !== account) return;
       let resolved;
       if (account.kind === "staff") {
         const list = Array.isArray(discovered) ? discovered : [];
@@ -1541,7 +1565,9 @@ export function apply(ctx) {
       } else {
         resolved = Array.isArray(discovered) ? discovered.filter((entry) => entry.kind === "cloud") : [];
       }
+      hostAccount = account;
       resolvedHosts = resolved;
+      syncTeams();
       if (resolved.length || account.kind === "customer") hardware.offer(resolved, account);
       else hardware.withdraw();
       update({ hardware: hardware.offered ? "offered" : "hidden" });
@@ -1860,7 +1886,6 @@ export function apply(ctx) {
     session.cancel();
     update({ status: "signed-out", signIn: null, detail: "" });
   };
-  let signingOut = false; // the person's own Sign out: never a prompt
   const signOut = async () => {
     signInTicket += 1;
     generation += 1;
@@ -1869,6 +1894,9 @@ export function apply(ctx) {
     stopQueuePolling();
     clearTools();
     signingOut = true;
+    hostAccount = null;
+    ++hostSyncGen;
+    syncTeams();
     try { await session.signOut(); } finally { signingOut = false; }
     hardware.withdraw();
     fleet.withdraw();
@@ -9212,6 +9240,27 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
   };
 }
 
+/** Keep registered Buzz marks subscribed while replacing all evidence on a sign-in or relay change. */
+function fleetTeamSession() {
+  let current = null;
+  let unsubscribe;
+  const listeners = new Set();
+  const notify = () => { for (const listener of listeners) listener(); };
+  return {
+    use(directory) {
+      if (directory === current) return;
+      unsubscribe?.();
+      current = directory;
+      unsubscribe = current?.subscribe(notify);
+      notify();
+    },
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    teamOf: (...args) => current?.teamOf(...args) ?? null,
+    ownerOf: (...args) => current?.ownerOf(...args),
+    ownerTeam: (...args) => current?.ownerTeam(...args) ?? null,
+  };
+}
+
 /** Puts the team beside agents' names in Buzz itself: the mention picker (an identity mark) and every
  * message byline (a message action's marker, the one byline slot Buzz gives plug-ins). Its menu entry
  * says why. Draws nothing until the directory knows. */
@@ -9259,7 +9308,7 @@ function fleetTeamMarks(ctx, teams) {
   });
 }
 
-export { fleetTeamDirectory, fleetTeamMarks, fleetAgentOwner, fleetSchnorrVerify, FLEET_TEAM_MAX_AGE_MS };
+export { fleetTeamSession, fleetTeamDirectory, fleetTeamMarks, fleetAgentOwner, fleetSchnorrVerify, FLEET_TEAM_MAX_AGE_MS };
 
 // ---- Fleet Command Center: UI screens --------------------------------------
 // Drawn strictly with the Buzz UI kit (kit/buzz-ui.js). Zero homemade CSS or
