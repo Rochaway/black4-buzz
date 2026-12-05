@@ -1,9 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
 
-const pluginUrl = pathToFileURL(new URL("../../plugins/subscriptions/plugin.js", import.meta.url).pathname).href;
+const pluginUrl = new URL("../../plugins/subscriptions/plugin.js", import.meta.url).href;
 const manifest = JSON.parse(readFileSync(new URL("../../plugins/subscriptions/manifest.json", import.meta.url), "utf8"));
 
 function makeFakeCtx({ platform = "MacIntel" } = {}) {
