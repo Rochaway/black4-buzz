@@ -98,16 +98,22 @@ function fleetCommunityMembers(communityId, session, { now, follow, viewer, moun
     if (!profile?.isAgent || !FLEET_KEY.test(pubkey)) return;
     let ownerKey = null;
     try { ownerKey = session.profiles.owner?.(pubkey) ?? profile.ownerPubkey ?? null; } catch { ownerKey = profile.ownerPubkey ?? null; }
-    const channels = roster.filter((channel) => Array.isArray(channel.members) && channel.members.includes(pubkey));
+    const channels = roster
+      .filter((channel) => Array.isArray(channel.members) && channel.members.includes(pubkey))
+      .sort((a, b) => (fleetMs(b.lastActivityAt) ?? 0) - (fleetMs(a.lastActivityAt) ?? 0) || String(a.name ?? a.id ?? "").localeCompare(String(b.name ?? b.id ?? "")));
     const lastChannelActivity = channels.reduce((latest, channel) => Math.max(latest, fleetMs(channel.lastActivityAt) ?? 0), 0);
     const typed = typing.get(pubkey);
     const turn = activity.get(pubkey);
     if (!typed) follow.typingStopped(communityId, pubkey);
+    const about = typeof profile.about === "string" && profile.about.trim() ? profile.about.trim() : undefined;
+    const answerChannels = channels.filter((channel) => channel?.id).map((channel) => ({ id: channel.id, name: channel.name || channel.id }));
     members.push({
       communityId, pubkey, bot: true,
       name: profile.nameIsFallback ? undefined : profile.name, picture: profile.picture,
+      ...(about ? { about } : {}),
       owner: ownerKey ? { pubkey: ownerKey, name: profiles.get(ownerKey)?.name ?? (ownerKey === viewer ? "You" : undefined) } : undefined,
       channels: channels.length,
+      ...(answerChannels.length ? { answerChannels } : {}),
       status: statuses?.get?.(pubkey)?.text || undefined,
       typing: typed ? { channelId: typed.channelId, threadId: typed.threadRootId, at: follow.typingSince(communityId, pubkey, now) } : undefined,
       activity: turn,

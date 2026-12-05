@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { buildFleet, fleetView, fleetScreens, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetOpenTarget, fleetDeploy, fleetJoins, fleetMember, fleetPart, FLEET_PAGE, FLEET_TITLE } from "../plugins/black4/plugin.js";
+import { buildFleet, fleetView, fleetScreens, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetOpenTarget, fleetDeploy, fleetJoins, fleetMember, fleetPart, fleetCreateAskHandoff, fleetMatchesAskTarget, FLEET_PAGE, FLEET_TITLE } from "../plugins/black4/plugin.js";
 import { fleetReviewInput } from "../src/fleet/fixtures.js";
 
 const VIEWER = "1".repeat(64);
@@ -294,4 +294,96 @@ test("a stuck turn Buzz couldn't place offers Open in the community, never Open 
   assert.match(text, /Needs a look in Cedar Goods/);
   assert.equal(findButton(page, "Open the conversation"), null);
   assert.ok(findButton(page, "Open in Cedar Goods"));
+});
+
+test("Ask in #channel opens the scoped conversation, pre-addresses via insertMention({pubkey,name}), checks return value, matches existing recipients by pubkey, focuses, and never sends", async () => {
+  let clock = 1_000_000;
+  let openStatus = "opened";
+  const openedTargets = [];
+  const registeredTools = [];
+  const ctx = {
+    react: stubReact(),
+    relay: { snapshot: () => ({ viewer: VIEWER, origin: A, session: null }) },
+    navigation: {
+      open: async (target) => {
+        openedTargets.push(target);
+        return { status: openStatus };
+      },
+    },
+    conversation: {
+      registerTool: (tool) => {
+        registeredTools.push(tool);
+        return () => {};
+      },
+    },
+  };
+  const handoff = fleetCreateAskHandoff(ctx, { ttlMs: 15_000, now: () => clock });
+  assert.equal(registeredTools.length, 1);
+  assert.equal(registeredTools[0].id, "black4-ask-agent");
+
+  // 1. Happy path: opens conversation, inserts mention, focuses, never sends, consumes once.
+  const res = await handoff.ask({ agent: { pubkey: SCOUT, name: "Scout" }, target: { communityId: A, channelId: "ch-sales", channelName: "#sales" } });
+  assert.equal(res.ok, true);
+  assert.deepEqual(openedTargets[0], { version: 1, kind: "conversation", scope: { viewer: VIEWER, communityOrigin: A }, channelId: "ch-sales" });
+
+  // Wrong channel / thread / viewer / community fail closed.
+  assert.equal(handoff.tryConsume({ channelId: "ch-other", threadRootId: null, viewer: VIEWER, communityOrigin: A, recipients: [], insertMention: () => true, focus: () => {} }), false);
+  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: "t1", viewer: VIEWER, communityOrigin: A, recipients: [], insertMention: () => true, focus: () => {} }), false);
+  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: null, viewer: "2".repeat(64), communityOrigin: A, recipients: [], insertMention: () => true, focus: () => {} }), false);
+  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: null, viewer: VIEWER, communityOrigin: B, recipients: [], insertMention: () => true, focus: () => {} }), false);
+
+  // If insertMention returns false or { ok: false }, do NOT consume or focus.
+  let focused = 0;
+  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: null, viewer: VIEWER, communityOrigin: A, recipients: [], insertMention: () => false, focus: () => { focused += 1; } }), false);
+  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: null, viewer: VIEWER, communityOrigin: A, recipients: [], insertMention: () => ({ ok: false }), focus: () => { focused += 1; } }), false);
+  assert.equal(focused, 0);
+  assert.ok(handoff.peek(), "still pending after rejected insertMention");
+
+  // Accepted insertMention inserts { pubkey, name }, focuses, never calls send, and consumes once.
+  const inserted = [];
+  let sent = 0;
+  const ok = handoff.tryConsume({
+    channelId: "ch-sales",
+    threadRootId: null,
+    viewer: VIEWER,
+    communityOrigin: A,
+    recipients: [],
+    insertMention: (arg) => { inserted.push(arg); return true; },
+    focus: () => { focused += 1; },
+    send: () => { sent += 1; },
+  });
+  assert.equal(ok, true);
+  assert.deepEqual(inserted, [{ pubkey: SCOUT, name: "Scout" }]);
+  assert.equal(focused, 1);
+  assert.equal(sent, 0, "never sends on the customer's behalf");
+  assert.equal(handoff.peek(), null, "consumed once");
+
+  // 2. Existing recipient matched by pubkey (case-insensitive): skip insertMention, still focus.
+  await handoff.ask({ agent: { pubkey: SCOUT, name: "Scout" }, target: { communityId: A, channelId: "ch-sales" } });
+  let duplicateCalls = 0;
+  const deduped = handoff.tryConsume({
+    channelId: "ch-sales",
+    threadRootId: null,
+    viewer: VIEWER,
+    communityOrigin: A,
+    recipients: [{ pubkey: SCOUT.toUpperCase(), name: "Scout" }],
+    insertMention: () => { duplicateCalls += 1; return true; },
+    focus: () => { focused += 1; },
+  });
+  assert.equal(deduped, true);
+  assert.equal(duplicateCalls, 0);
+  assert.equal(focused, 2);
+
+  // 3. Cancelled open clears pending immediately so later visits never inject a stale mention.
+  openStatus = "cancelled";
+  await assert.rejects(() => handoff.ask({ agent: { pubkey: SCOUT, name: "Scout" }, target: { communityId: A, channelId: "ch-sales" } }), /cancelled/i);
+  assert.equal(handoff.peek(), null);
+
+  // 4. TTL expiry fails closed.
+  openStatus = "opened";
+  await handoff.ask({ agent: { pubkey: SCOUT, name: "Scout" }, target: { communityId: A, channelId: "ch-sales" } });
+  clock += 20_000;
+  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: null, viewer: VIEWER, communityOrigin: A, recipients: [], insertMention: () => true, focus: () => {} }), false);
+  assert.equal(fleetMatchesAskTarget(null, null, null), false);
+  handoff.dispose();
 });

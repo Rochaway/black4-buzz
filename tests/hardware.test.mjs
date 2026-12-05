@@ -358,7 +358,7 @@ const pillsIn = (tree) => rowsIn(tree).filter((row) => row.options);
 const buttonsIn = (tree) => all(tree, (node) => has(node, "buzz-button")).map((button) => ({ label: textIn(button).trim(), disabled: button.props.disabled, click: () => button.props.onClick?.({ preventDefault() {} }) }));
 
 /** The hardware type registered on a test host whose machine answers `reply`. */
-function hardwareOn(reply, { businesses, builderlab } = {}) {
+function hardwareOn(reply, { businesses, builderlab, hosts, account, hostCtx, proxy } = {}) {
   const { React, settle, unmount } = testReact();
   const asked = [];
   const pages = {};
@@ -369,7 +369,7 @@ function hardwareOn(reply, { businesses, builderlab } = {}) {
     agents: { register: (registered) => { type = registered; } },
     pages: { register: (page) => { pages[page.id] = page; } },
   };
-  applyHardware(ctx, { sign: async () => ({ pass: "test-pass" }), businesses, builderlab });
+  applyHardware(ctx, { sign: async () => ({ pass: "test-pass" }), businesses, builderlab, hosts, account, hostCtx, proxy });
   return { type, pages, React, settle, unmount, asked };
 }
 
@@ -1733,4 +1733,84 @@ test("summaryOf says when an agent still needs its Builderlab sign-in", () => {
   assert.match(summaryOf({ pubkey: PUBKEY }, directory), /Needs Builderlab sign-in$/);
   const fine = { peek: () => ({ machine: MACHINES[0].id, harness: "claude", signin: { required: true, expiresAt: Date.now() / 1000 + 10 * 86400 } }) };
   assert.doesNotMatch(summaryOf({ pubkey: PUBKEY }, fine), /Builderlab/);
+});
+
+test("customer Agents in [community]: shows each agent's job, carries 4-logo shared cloud agents forward, and wires Ask in #channel", async (t) => {
+  const cloudKey = "a".repeat(64);
+  const peerKey = "b".repeat(64);
+  const viewerKey = "9".repeat(64);
+  const origin = "wss://northwind.communities.example.org";
+  const profiles = new Map([
+    [cloudKey, { isAgent: true, name: "Northwind Ops", about: "Daily inventory and order triage", ownerPubkey: viewerKey }],
+    [peerKey, { isAgent: true, name: "Field Helper", about: "Answers store-floor questions", ownerPubkey: "8".repeat(64) }],
+    ["8".repeat(64), { isAgent: false, name: "Pat" }],
+  ]);
+  const channels = [
+    { id: "ch-sales", name: "sales", members: [cloudKey, peerKey], lastActivityAt: Date.now() },
+    { id: "ch-ops", name: "ops", members: [cloudKey], lastActivityAt: Date.now() - 10_000 },
+  ];
+  const session = {
+    community: { name: "Northwind" },
+    profiles: { snapshot: () => profiles, subscribe: () => () => {} },
+    channels: { list: () => ({ channels }), subscribe: () => () => {} },
+    typing: { snapshot: () => [] },
+    statuses: { snapshot: () => new Map([[peerKey, { text: "Ready in #sales" }]]) },
+  };
+  const opened = [];
+  const registeredTools = [];
+  const hostCtx = {
+    relay: { snapshot: () => ({ viewer: viewerKey, origin, session }), subscribe: () => () => {} },
+    navigation: { open: async (target) => { opened.push(target); return { status: "opened" }; } },
+    conversation: { registerTool: (tool) => { registeredTools.push(tool); return () => {}; } },
+  };
+  const cloudHosts = [{ id: "northwind", label: "Northwind Cloud", kind: "cloud", businessId: "biz-northwind", canManage: true }];
+  const reply = (request) => {
+    if (request.op === "list") {
+      return { ok: true, agents: [{ pubkey: cloudKey, name: "Northwind Ops", harness: "claude", createdBy: "alex@northwind.example", running: true, activated: true, yours: true }] };
+    }
+    return fleet(request);
+  };
+  const { pages, React, settle, unmount } = hardwareOn(reply, {
+    hosts: cloudHosts,
+    account: { kind: "customer", email: "alex@northwind.example" },
+    hostCtx,
+    proxy: async (_machine, request) => reply(request),
+  });
+  t.after(unmount);
+
+  const page = pages["black4-agents"];
+  assert.equal(page.primary, true);
+  assert.equal(page.icon, BLACK4_MARK);
+
+  const tree = await settle(React.createElement(page.component));
+  assert.match(textIn(tree), /Agents in Northwind/);
+  const cards = all(tree, (node) => node.props?.role === "gridcell");
+  assert.deepEqual(cards.map((card) => card.props["aria-label"]), ["Northwind Ops", "Field Helper"]);
+  // Both agents show their job (`about`); shared cloud agent carries its 4-logo badge.
+  assert.match(textIn(cards[0]), /Daily inventory and order triage/);
+  assert.match(textIn(cards[0]), /Northwind Cloud/);
+  assert.match(textIn(cards[1]), /Answers store-floor questions/);
+  assert.doesNotMatch(textIn(cards[1]), /Northwind Cloud/);
+
+  // Clicking the non-cloud community agent opens a read-only panel with Ask in #sales and NO Settings/Edit.
+  cards[1].props.onClick({ target: { closest: () => null } });
+  const peerOpen = await settle(React.createElement(page.component));
+  const peerPanel = find(peerOpen, (node) => node.props?.["aria-label"] === "Agent profile");
+  assert.ok(peerPanel);
+  assert.match(textIn(peerPanel), /Answers store-floor questions/);
+  assert.doesNotMatch(textIn(peerPanel), /Settings|Change name|Change avatar/);
+  const askBtn = buttonsIn(peerPanel).find((b) => b.label === "Ask in #sales");
+  assert.ok(askBtn, "community agent panel exposes Ask in #sales");
+  askBtn.click();
+  await settle(React.createElement(page.component));
+  assert.deepEqual(opened, [{ version: 1, kind: "conversation", scope: { viewer: viewerKey, communityOrigin: origin }, channelId: "ch-sales" }]);
+
+  // Clicking the 4-logo shared cloud agent still exposes Ask in #sales AND its full Identity/Settings panel.
+  all(peerOpen, (node) => node.props?.role === "gridcell")[0].props.onClick({ target: { closest: () => null } });
+  const cloudOpen = await settle(React.createElement(page.component));
+  const cloudPanel = find(cloudOpen, (node) => node.props?.["aria-label"] === "Agent profile");
+  assert.ok(cloudPanel);
+  assert.ok(buttonsIn(cloudPanel).some((b) => b.label === "Ask in #sales"));
+  assert.match(textIn(cloudPanel), /Identity/);
+  assert.match(textIn(cloudPanel), /Settings/);
 });
