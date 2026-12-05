@@ -63,12 +63,12 @@ function buildFleet(input) {
   const agents = new Map();
   const agentFor = (pubkey) => {
     const key = String(pubkey).toLowerCase();
-    if (!agents.has(key)) agents.set(key, { pubkey: key, name: null, picture: null, about: null, owner: null, harness: null, model: null, black4: null,
+    if (!agents.has(key)) agents.set(key, { pubkey: key, name: null, localName: null, picture: null, about: null, owner: null, harness: null, model: null, black4: null,
       runtime: null, editable: false, joinable: false, deployments: new Map(), identityEvidence: [] });
     return agents.get(key);
   };
   const deploymentFor = (agent, communityId) => {
-    if (!agent.deployments.has(communityId)) agent.deployments.set(communityId, { communityId, runs: null, host: null, channels: null, status: null, answerChannels: [], evidence: [], signals: [], flags: {} });
+    if (!agent.deployments.has(communityId)) agent.deployments.set(communityId, { communityId, runs: null, host: null, channels: null, status: null, publishedName: null, sync: null, answerChannels: [], evidence: [], signals: [], flags: {} });
     return agent.deployments.get(communityId);
   };
   const named = (agent, name, picture) => { if (!agent.name && name) agent.name = name; if (!agent.picture && picture) agent.picture = picture; };
@@ -82,6 +82,7 @@ function buildFleet(input) {
     if (!agent.owner && m.owner) agent.owner = { ...m.owner };
     const d = deploymentFor(agent, m.communityId);
     d.flags.member = true;
+    if (typeof m.name === "string" && m.name.trim()) d.publishedName = m.name.trim();
     if (typeof m.channels === "number") d.channels = m.channels;
     if (typeof m.status === "string" && m.status.trim()) d.status = m.status.trim();
     if (Array.isArray(m.answerChannels) && m.answerChannels.length) d.answerChannels = m.answerChannels.map((c) => ({ id: c.id, name: c.name || c.id }));
@@ -101,7 +102,14 @@ function buildFleet(input) {
   // Agents this computer runs or knows are hosted: their runtime applies to every community they are in.
   for (const dev of input.device ?? []) {
     const agent = agentFor(dev.pubkey);
-    named(agent, dev.name, dev.picture);
+    const devName = typeof dev.name === "string" ? dev.name.trim() : "";
+    if (dev.place === "here" && devName) {
+      agent.localName = devName;
+      agent.name = devName;
+      if (dev.picture && !agent.picture) agent.picture = dev.picture;
+    } else {
+      named(agent, dev.name, dev.picture);
+    }
     if (!agent.owner && dev.owner) agent.owner = { ...dev.owner };
     agent.harness ??= dev.harness ?? null;
     agent.model ??= dev.model ?? null;
@@ -194,6 +202,18 @@ function finishAgent(agent, now, communities) {
     const placed = d.signals.filter((s) => s.where).sort((a, b) => (b.ms ?? 0) - (a.ms ?? 0));
     const where = placed[0];
     const summary = placed.find((s) => s.where.summary)?.where.summary ?? null;
+    let sync = d.sync;
+    if (!sync && agent.runtime === "this-mac" && agent.editable && agent.localName) {
+      if (session === "live") {
+        if (d.publishedName === agent.localName) sync = { state: "confirmed", text: "Profile confirmed" };
+        else if (d.publishedName) sync = { state: "drift", publishedName: d.publishedName, text: `Shows "${d.publishedName}" instead of "${agent.localName}"` };
+        else sync = { state: "pending", text: "Waiting for profile to publish" };
+      } else if (session === "offline") {
+        sync = { state: "unverified", text: "Offline — can't confirm profile" };
+      } else {
+        sync = { state: "unverified", text: "Open community to confirm profile" };
+      }
+    }
     return {
       communityId: d.communityId,
       runs: d.host ? (d.host.kind === "cloud" ? "cloud" : "machine") : agent.runtime ?? "unknown",
@@ -202,6 +222,7 @@ function finishAgent(agent, now, communities) {
       ...(d.channels != null ? { channels: d.channels } : {}),
       ...(d.status ? { status: d.status } : {}),
       ...(d.answerChannels?.length ? { answerChannels: d.answerChannels } : {}),
+      ...(sync ? { sync } : {}),
       state, health,
       evidence: evidence.map(({ health: h, source, at, text, where }) => ({ health: h, source, at, text, ...(where ? { where } : {}) })),
       lastSeen: last ? { at: fleetIso(last.ms), source: last.source } : null,

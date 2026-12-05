@@ -833,7 +833,18 @@ function fleetScreens(React, store, bridge) {
           destinations === null ? Caption(agent.can?.deploy?.reason ?? "Add this agent from the computer that runs it.")
             : !destinations.length ? Caption("Already in all your communities.") : null,
           !focusBad && !canEdit && agent.can?.edit?.reason ? Caption(agent.can.edit.reason) : null,
-          canEdit && deployments.length > 1 ? Caption(`Name, instructions and model changes apply in all ${deployments.length} communities it is in. Picture, memory and Attention are set per community.`) : null,
+          (() => {
+            const synced = ordered.filter((d) => d.sync);
+            if (!synced.length) return null;
+            const summary = synced.map((d) => {
+              if (d.sync.state === "confirmed") return `Confirmed in ${d.name}`;
+              if (d.sync.state === "drift") return `Still shows "${d.sync.publishedName}" in ${d.name}`;
+              if (d.sync.state === "pending") return `Publishing in ${d.name}`;
+              return `Open ${d.name} to confirm`;
+            }).join(" · ");
+            return synced.some((d) => d.sync.state === "drift") ? Alert(summary) : Caption(summary);
+          })(),
+          canEdit && deployments.length > 1 ? Caption("Instructions and model are shared on this Mac; profile name publishes per community. Picture, memory and Attention stay per community.") : null,
 
           h(Group, { layout: "rows" },
             ...(ordered.length ? ordered.map((d) => h(Row, {
@@ -841,6 +852,7 @@ function fleetScreens(React, store, bridge) {
               title: d.name,
               description: [
                 d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text : d.current?.summary ?? null,
+                d.sync?.text ?? null,
                 d.host ? `${d.host.label}${d.host.healthy === false ? " (not answering)" : ""}` : fleetRunsLabel(d.runs),
                 d.lastSeen ? `seen ${fleetAgo(d.lastSeen.at, now)}` : d.health === "unknown" ? (d.evidence.find((e) => e.health === "unknown")?.text ?? "No observation from this community yet") : null,
               ].filter(Boolean).join(" · "),

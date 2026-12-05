@@ -172,3 +172,23 @@ test("about, status, and answerChannels forward cleanly through buildFleet for c
     { id: "ch-general", name: "general" },
   ]);
 });
+
+test("this-mac edits report per-community profile confirmation, drift, pending and unverified", () => {
+  const input = fleetReviewInput();
+  const scoutDev = input.device.find((d) => d.name === "Scout");
+  scoutDev.name = "Scout v2";
+  scoutDev.relays.push("wss://charlie.communities.example.org");
+  // Alpha published the new name; Bravo still shows the old name; Charlie is offline/not-live.
+  const alphaMember = input.members.find((m) => m.pubkey === scoutDev.pubkey && short(m.communityId) === "alpha");
+  const bravoMember = input.members.find((m) => m.pubkey === scoutDev.pubkey && short(m.communityId) === "bravo");
+  alphaMember.name = "Scout v2";
+  bravoMember.name = "Scout";
+  const scout = agent(buildFleet(input), "Scout v2");
+  assert.equal(scout.name, "Scout v2", "local device name wins over stale community profile names");
+  const byShort = new Map(scout.deployments.map((d) => [short(d.communityId), d]));
+  assert.equal(byShort.get("alpha").sync.state, "confirmed");
+  assert.equal(byShort.get("bravo").sync.state, "drift");
+  assert.equal(byShort.get("bravo").sync.publishedName, "Scout");
+  assert.match(byShort.get("bravo").sync.text, /Scout.*Scout v2/);
+  assert.equal(byShort.get("charlie").sync.state, "unverified");
+});

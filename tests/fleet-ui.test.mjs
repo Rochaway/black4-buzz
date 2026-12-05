@@ -669,3 +669,21 @@ test("agents nobody runs or has heard from in 30 days are retired: off the count
   assert.ok(walkText(health.render({ agent: old })).includes("Retired"));
   assert.ok(findButton(render(), "Hide 2 retired"));
 });
+
+test("agent drawer shows per-community edit confirmation and flags stale community profiles", () => {
+  const input = commandCenterInput();
+  const scoutDev = input.device.find((d) => d.pubkey === SCOUT);
+  scoutDev.name = "Scout v2";
+  scoutDev.relays.push("wss://charlie.communities.example.org");
+  input.members.find((m) => m.pubkey === SCOUT && /alpha/.test(m.communityId)).name = "Scout v2";
+  input.members.find((m) => m.pubkey === SCOUT && /bravo/.test(m.communityId)).name = "Scout";
+  const fleet = buildFleet(input);
+  const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh() {} };
+  const render = statefulPage(store, { memory: { selectedPubkey: SCOUT }, editAgent: () => {} });
+  const text = walkText(render()).join(" ");
+  assert.match(text, /Confirmed in Alpha Supply/);
+  assert.match(text, /Still shows "Scout" in Bravo Goods/);
+  assert.match(text, /Open Charlie Farms to confirm/);
+  assert.match(text, /Profile confirmed/);
+  assert.match(text, /Shows "Scout" instead of "Scout v2"/);
+});
