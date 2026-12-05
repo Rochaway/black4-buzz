@@ -786,16 +786,16 @@ function fleetScreens(React, store, bridge) {
       const where = focus ? (focus.evidence.find((e) => e.where?.channelId)?.where ?? (focus.current?.channelId ? { channelId: focus.current.channelId, threadId: focus.current.threadId } : null)) : null;
       const destinations = agent.can?.deploy?.destinations ?? null;
       if (editDraft && editDraft.pubkey === agent.pubkey) {
-        const peerCount = agent.templatePeers?.length ?? 1;
+        const peerCount = agent.definitionPeers?.length ?? 1;
         const totalCommunities = peerCount > 1
-          ? new Set(agent.templatePeers.flatMap((p) => p.communities ?? [])).size
+          ? new Set(agent.definitionPeers.flatMap((p) => p.communities ?? [])).size
           : deployments.length;
         return h(Subview, { header: h(PanelHeader, {
           title: `Edit ${agent.name}`,
           navigation: h(IconButton, { glyph: "back", label: `Back to ${agent.name}`, onClick: () => setEditDraft(null) }),
         }) }, h(PanelBody, null, h(Stack, { gap: 4 },
-          peerCount > 1 ? h(Notice, { title: `Shared template (${agent.templateId})` },
-            Caption(`Saving updates ${peerCount} hosts across ${totalCommunities} communities and reports a receipt from each.`))
+          peerCount > 1 ? h(Notice, { title: `Shared definition (${agent.definition?.id})` },
+            Caption(`Saving updates ${peerCount} deployed agents across ${totalCommunities} communities and confirms each revision.`))
             : Caption(`Saving updates ${agent.name} across ${deployments.length === 1 ? "its community" : `all ${deployments.length} communities`} on ${agent.host?.label ?? "its host"}.`),
           editDraft.error ? Alert(editDraft.error) : null,
           h(Group, { layout: "rows" },
@@ -849,7 +849,7 @@ function fleetScreens(React, store, bridge) {
           navigation: h(IconButton, { glyph: "back", label: `Back to ${agent.name}`, onClick: () => showDestinations(null) }),
         }) }, h(PanelBody, null, h(Stack, { gap: 4 },
           Caption(agent.can?.deploy?.via === "host"
-            ? "Add connects this agent to the community on its host with its own process, memory and permissions."
+            ? "Add creates a dedicated agent in that community from this specialist's definition, with its own key, memory and permissions."
             : "Add opens the community in Buzz. The agent keeps its settings and starts there with fresh memory and Attention."),
           rows.length ? h(Group, { layout: "rows" }, ...rows) : Caption("Already in all your communities."),
           destinations.some((dest) => dest.membership === "unknown") ? h(Button, {
@@ -916,9 +916,9 @@ function fleetScreens(React, store, bridge) {
             return receiptItems.some((i) => i.state === "drift" || i.state === "error") ? Alert(summary) : Caption(summary);
           })(),
           canEdit && agent.can?.edit?.via === "buzz" && deployments.length > 1 ? Caption("Instructions and model are shared on this Mac; profile name publishes per community. Picture, memory and Attention stay per community.") : null,
-          canEdit && agent.can?.edit?.via === "host" && (deployments.length > 1 || (agent.templatePeers?.length ?? 0) > 1)
-            ? Caption(agent.templatePeers?.length > 1
-              ? `Shared template (${agent.templateId}) across ${agent.templatePeers.length} hosts. Edits apply everywhere with per-community receipts.`
+          canEdit && agent.can?.edit?.via === "host" && (deployments.length > 1 || (agent.definitionPeers?.length ?? 0) > 1)
+            ? Caption(agent.definitionPeers?.length > 1
+              ? `Shared definition (${agent.definition?.id}) across ${agent.definitionPeers.length} deployed agents. Edits apply everywhere with per-community revision confirmation.`
               : `Name, instructions and model are shared across all ${deployments.length} communities on ${agent.host?.label ?? "this host"}; memory and permissions stay per community.`)
             : null,
 

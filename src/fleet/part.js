@@ -191,9 +191,32 @@ function fleetResolveHost(hosts, hostId) {
   return Array.isArray(list) ? list.find((h) => h && h.id === hostId) ?? null : null;
 }
 
-/** Adds a machine or cloud agent to another community through its Black 4 host (`agentctl community.add`). */
-async function fleetDeployHost(ctx, { hosts, askMachine, viewerKey, joins } = {}, agent, communityId) {
+/** Stable definition id for a specialist, valid for agentctl (1..80 of [A-Za-z0-9_.:-]). */
+function fleetDefinitionId(agent) {
+  if (agent?.definition?.id) return agent.definition.id;
+  if (agent?.pubkey) return `def-${String(agent.pubkey).toLowerCase().slice(0, 12)}`;
+  return null;
+}
+
+/** Resolves Buzz's registered agent type key for a Black 4 hardware or cloud host. */
+function fleetHostTypeKey(ctx, host) {
+  let types = [];
+  try { types = ctx.agents?.types?.() ?? ctx.agents?.snapshot?.()?.types ?? []; } catch { types = []; }
+  const suffix = host?.kind === "cloud" ? `cloud-${host.id}` : "hardware";
+  const found = Array.isArray(types)
+    ? types.find((t) => {
+      const key = String(t?.key ?? t?.id ?? "");
+      return key === suffix || key.endsWith(`/${suffix}`);
+    })
+    : null;
+  return found?.key ?? `black4/${suffix}`;
+}
+
+/** Deploys a specialist to another community as its own per-community agent (own key, folder, memory and audience)
+ * under the same definition id and revision via Buzz's `agents.create` (which calls provision + NIP-OA activate). */
+async function fleetDeployHost(ctx, { hosts, askMachine, viewerKey, joins, desiredEdits, wait, switchMs } = {}, agent, communityId) {
   if (typeof askMachine !== "function") throw new Error("This Buzz can't reach Black 4 hosts from the plugin");
+  if (typeof ctx.agents?.create !== "function") throw new Error("This Buzz can't create host agents from a plugin");
   const hostId = agent.can?.deploy?.hostId ?? agent.host?.id;
   const host = fleetResolveHost(hosts, hostId);
   if (!host) throw new Error(`Can't find host ${hostId ?? "for this agent"} right now`);
@@ -202,14 +225,74 @@ async function fleetDeployHost(ctx, { hosts, askMachine, viewerKey, joins } = {}
   if (prior === "adding") throw new Error(`${agent.name} is already being added there`);
   joins?.set(viewer, agent.pubkey, communityId, "adding");
   try {
+    const definitionId = fleetDefinitionId(agent);
+    const saved = desiredEdits?.get?.(agent);
+    const revision = Math.max(
+      1,
+      Number.isInteger(saved?.revision) ? saved.revision : 0,
+      Number.isInteger(agent.definition?.revision) ? agent.definition.revision : 0,
+      Number.isInteger(agent.definition?.appliedRevision) ? agent.definition.appliedRevision : 0,
+    );
+    let instructions = typeof saved?.changes?.instructions === "string" ? saved.changes.instructions : "";
+    if (!instructions) {
+      try { instructions = await fleetReadHostInstructions({ hosts, askMachine }, agent); } catch { instructions = ""; }
+    }
+    // Stamp the source agent with the shared definition id if it wasn't linked to one yet.
+    if (!agent.definition?.id && definitionId) {
+      const stamp = await askMachine(host, {
+        op: "definition.apply",
+        pubkey: agent.pubkey,
+        definition: { id: definitionId, revision },
+        name: agent.name,
+        ...(instructions ? { instructions } : {}),
+      });
+      if (stamp?.ok === false) throw new Error(stamp.error || `${host.label ?? host.id} couldn't link ${agent.name} to a definition`);
+    }
+    if (fleetSelected(ctx) !== communityId) {
+      await fleetOpen(ctx, fleetOpenTarget({ communityId, agentPubkey: agent.pubkey }, viewer), { strict: true });
+      await fleetAwaitSelected(ctx, communityId, { wait, ...(switchMs ? { ms: switchMs } : {}) });
+    }
     const dest = (agent.can?.deploy?.destinations ?? []).find((d) => d.communityId === communityId);
-    const req = { op: "community.add", pubkey: agent.pubkey, community: communityId,
-      ...(dest?.businessId ? { respondTo: "business", businessId: dest.businessId } : {}) };
-    const res = await askMachine(host, req);
-    if (res?.ok === false) throw new Error(res.error || `${host.label ?? host.id} refused to add ${agent.name} there`);
-    const confirmed = res?.started !== false;
-    joins?.set(viewer, agent.pubkey, communityId, confirmed ? "confirmed" : "pending");
-    return { agent: agent.pubkey, communityId, confirmed };
+    const created = await ctx.agents.create({
+      type: fleetHostTypeKey(ctx, host),
+      name: agent.name,
+      ...(agent.picture ? { picture: agent.picture } : {}),
+      config: {
+        machine: host.id,
+        harness: agent.harness || "claude",
+        ...(agent.model ? { model: agent.model } : {}),
+        ...(instructions ? { instructions } : {}),
+        ...(dest?.businessId ? { respondTo: "business", businessId: dest.businessId } : {}),
+        definition: { id: definitionId, revision },
+      },
+    });
+    const newPubkey = typeof created?.pubkey === "string" ? created.pubkey.toLowerCase() : null;
+    if (desiredEdits && definitionId) {
+      const scopeKey = `def:${definitionId}`;
+      const existingTargets = Array.isArray(saved?.targets) ? [...saved.targets] : [{
+        pubkey: agent.pubkey,
+        hostId: host.id,
+        hostLabel: host.label ?? host.id,
+        communityIds: (agent.deployments ?? []).map((d) => d.communityId),
+      }];
+      if (newPubkey && !existingTargets.some((t) => t.pubkey === newPubkey)) {
+        existingTargets.push({ pubkey: newPubkey, hostId: host.id, hostLabel: host.label ?? host.id, communityIds: [communityId] });
+      }
+      desiredEdits.put({
+        scopeKey,
+        definitionId,
+        revision,
+        changes: {
+          name: agent.name,
+          ...(instructions ? { instructions } : {}),
+          ...(agent.model ? { model: agent.model } : {}),
+        },
+        targets: existingTargets,
+        savedAt: Date.now(),
+      });
+    }
+    joins?.set(viewer, agent.pubkey, communityId, "confirmed");
+    return { agent: newPubkey ?? agent.pubkey, sourceAgent: agent.pubkey, definitionId, revision, communityId, confirmed: true };
   } catch (error) {
     joins?.set(viewer, agent.pubkey, communityId, null);
     throw error;
@@ -227,21 +310,30 @@ async function fleetReadHostInstructions({ hosts, askMachine } = {}, agent) {
   return String(res?.instructions ?? "");
 }
 
-function fleetNormalizeReceipt(raw, target, host) {
-  const communityId = raw.community ?? target.deployments?.[0]?.communityId ?? "";
-  if (raw.error) {
-    return { communityId, hostLabel: host.label ?? host.id, state: "error", error: String(raw.error), text: `Failed: ${raw.error}` };
+function fleetNormalizeDefinitionReply(reply, communityId, host, revision) {
+  const hostLabel = host?.label ?? host?.id ?? "host";
+  if (reply?.ok === false || reply?.error) {
+    const err = String(reply?.error ?? "Update failed");
+    return { communityId, hostLabel, state: "error", error: err, text: `Failed: ${err}` };
   }
-  if (raw.applied === "after-turn") {
-    return { communityId, hostLabel: host.label ?? host.id, state: "after-turn", applied: "after-turn", restarted: !!raw.restarted, text: "Applies after its current turn" };
+  const applied = reply?.applied ?? "now";
+  const profilePending = reply?.profilePublished === false || reply?.definition?.profilePending === true;
+  if (applied === "after-turn") {
+    return { communityId, hostLabel, state: "after-turn", applied: "after-turn", text: `Applies after its current turn (r${revision})` };
   }
-  return { communityId, hostLabel: host.label ?? host.id, state: "confirmed", applied: "now", restarted: raw.restarted !== false, text: "Updated" };
+  if (applied === "saved") {
+    return { communityId, hostLabel, state: "pending", applied: "saved", text: reply?.applies ? `Saved — ${reply.applies} (r${revision})` : `Saved — applies on next start (r${revision})` };
+  }
+  if (profilePending) {
+    return { communityId, hostLabel, state: "pending", applied, text: `Running r${revision} — publishing profile` };
+  }
+  return { communityId, hostLabel, state: "confirmed", applied, text: `Updated (r${revision})` };
 }
 
-/** Durable desired edits per viewer, persisted in localStorage so offline VMs show as pending across Buzz reopens
- * and automatically catch up when they come back online without re-entering the edit. */
+/** Durable desired edits per viewer, persisted in localStorage so offline hosts show as pending across Buzz reopens
+ * and automatically catch up via `definition.apply` when they come back online without re-entering the edit. */
 function fleetDesiredEdits(viewer, storage = () => globalThis.localStorage) {
-  const key = () => { const who = typeof viewer === "function" ? viewer() : viewer; return who ? `black4.fleet.edits.v1:${who}` : null; };
+  const key = () => { const who = typeof viewer === "function" ? viewer() : viewer; return who ? `black4.fleet.definitions.v1:${who}` : null; };
   const listeners = new Set();
   const emit = () => { for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const readAll = () => {
@@ -256,10 +348,20 @@ function fleetDesiredEdits(viewer, storage = () => globalThis.localStorage) {
     } catch {}
     emit();
   };
-  const scopeOf = (agent) => agent?.templateId ? `template:${agent.templateId}` : agent?.pubkey ? `agent:${String(agent.pubkey).toLowerCase()}` : null;
+  const scopeOf = (agent) => {
+    const defId = fleetDefinitionId(agent);
+    return defId ? `def:${defId}` : null;
+  };
   return {
     scopeOf,
-    get: (agent) => { const s = scopeOf(agent); return s ? readAll()[s] ?? null : null; },
+    get: (agent) => {
+      const map = readAll();
+      const s = scopeOf(agent);
+      if (s && map[s]) return map[s];
+      const pk = agent?.pubkey ? String(agent.pubkey).toLowerCase() : null;
+      if (!pk) return null;
+      return Object.values(map).find((rec) => Array.isArray(rec?.targets) && rec.targets.some((t) => t.pubkey === pk)) ?? null;
+    },
     all: () => Object.values(readAll()),
     put: (record) => {
       if (!record?.scopeKey) return;
@@ -277,56 +379,101 @@ function fleetDesiredEdits(viewer, storage = () => globalThis.localStorage) {
   };
 }
 
-function fleetMakeRevision(changes, now = Date.now()) {
-  const payload = JSON.stringify({ n: changes?.name ?? "", i: changes?.instructions ?? "", m: changes?.model ?? "" });
-  let h = 2166136261;
-  for (let i = 0; i < payload.length; i += 1) { h ^= payload.charCodeAt(i); h = Math.imul(h, 16777619); }
-  return `rev-${now.toString(36)}-${(h >>> 0).toString(36)}`;
-}
-
-/** Compares a persisted desired edit against each target's live `appliedRevision` from `list`, so reopening Buzz
- * immediately proves which communities applied the edit and which are still pending. */
+/** Compares a persisted desired definition revision against each target's live `definition` from `list`,
+ * so reopening Buzz immediately proves which communities are current, which are publishing profiles,
+ * and which are still pending (e.g. offline host). */
 function fleetRevisionReceipts(desiredEdits, snapshot, agent) {
   const desired = desiredEdits?.get?.(agent);
-  if (!desired?.revision || !Array.isArray(desired.targets)) return [];
+  if (!desired?.definitionId || !Number.isInteger(desired.revision) || !Array.isArray(desired.targets)) return [];
   const byPubkey = new Map((snapshot?.agents ?? []).map((a) => [a.pubkey, a]));
+  const targets = new Map(desired.targets.map((t) => [t.pubkey, t]));
+  // Include any live peers sharing this definition id that weren't in the stored list yet.
+  for (const live of snapshot?.agents ?? []) {
+    if (live.definition?.id === desired.definitionId && !targets.has(live.pubkey)) {
+      targets.set(live.pubkey, {
+        pubkey: live.pubkey,
+        hostId: live.host?.id ?? null,
+        hostLabel: live.host?.label ?? null,
+        communityIds: (live.deployments ?? []).map((d) => d.communityId),
+      });
+    }
+  }
   const out = [];
-  for (const target of desired.targets) {
+  for (const target of targets.values()) {
     const live = byPubkey.get(target.pubkey);
     const ids = target.communityIds?.length ? target.communityIds : (live?.deployments ?? []).map((d) => d.communityId);
     for (const communityId of ids) {
       const dep = (live?.deployments ?? []).find((d) => d.communityId === communityId);
-      const applied = dep?.appliedRevision ?? live?.templateRevision ?? null;
-      if (applied === desired.revision) {
-        out.push({ communityId, hostLabel: target.hostLabel ?? target.hostId, state: "confirmed", applied: "now", text: "Updated" });
+      const liveDef = dep?.definition ?? live?.definition ?? null;
+      const sameDef = liveDef?.id === desired.definitionId;
+      const applied = sameDef && Number.isInteger(liveDef?.appliedRevision) ? liveDef.appliedRevision : null;
+      const savedRev = sameDef && Number.isInteger(liveDef?.revision) ? liveDef.revision : null;
+      const profilePending = sameDef && liveDef?.profilePending === true;
+      const hostLabel = target.hostLabel ?? live?.host?.label ?? target.hostId ?? "host";
+      if (!live || live.host?.healthy === false) {
+        out.push({ communityId, hostLabel, state: "pending", text: applied != null ? `Pending — host offline (r${applied} of r${desired.revision})` : `Pending — host offline (r${desired.revision})` });
+      } else if (applied != null && applied >= desired.revision && !profilePending) {
+        out.push({ communityId, hostLabel, state: "confirmed", applied: "now", text: `Updated (r${applied})` });
+      } else if (applied != null && applied >= desired.revision && profilePending) {
+        out.push({ communityId, hostLabel, state: "pending", text: `Running r${applied} — publishing profile` });
+      } else if (savedRev != null && savedRev >= desired.revision && applied !== desired.revision) {
+        out.push({ communityId, hostLabel, state: applied != null ? "after-turn" : "pending",
+          text: applied != null ? `Applies after its turn (r${applied} → r${desired.revision})` : `Saved — applies on next start (r${desired.revision})` });
       } else {
-        out.push({ communityId, hostLabel: target.hostLabel ?? target.hostId, state: "pending", text: live?.host?.healthy === false ? "Pending — host offline" : "Pending update" });
+        out.push({ communityId, hostLabel, state: "pending", text: applied != null ? `Pending (r${applied} of r${desired.revision})` : `Pending (r${desired.revision})` });
       }
     }
   }
   return out;
 }
 
-/** Edits a machine or cloud agent's name, instructions and/or model through its Black 4 host.
- * Retains the intended destinations and revision in `desiredEdits` so offline hosts show as pending across Buzz
- * reopens and automatically catch up when they reconnect. */
+/** Edits a machine or cloud specialist via `agentctl definition.apply` across every peer sharing its definition id.
+ * Increments the integer revision and persists `{definitionId, revision, changes, targets}` in `desiredEdits` so
+ * offline hosts show as pending across Buzz reopens and automatically catch up when they reconnect. */
 async function fleetSaveHostEdit({ hosts, askMachine, receipts, desiredEdits, snapshot, revision: forcedRevision, onlyPubkeys } = {}, agent, changes = {}) {
   if (typeof askMachine !== "function") throw new Error("This Buzz can't reach Black 4 hosts from the plugin");
   const snap = typeof snapshot === "function" ? snapshot() : snapshot;
-  const peers = agent.templateId && Array.isArray(snap?.agents)
-    ? snap.agents.filter((a) => a.templateId === agent.templateId && (a.can?.edit?.hostId ?? a.host?.id))
+  const prior = desiredEdits?.get?.(agent) ?? null;
+  const definitionId = prior?.definitionId ?? fleetDefinitionId(agent);
+  const byPubkey = new Map((snap?.agents ?? []).map((a) => [a.pubkey, a]));
+  const livePeers = definitionId && Array.isArray(snap?.agents)
+    ? snap.agents.filter((a) => a.definition?.id === definitionId && (a.can?.edit?.hostId ?? a.host?.id))
     : [];
-  const allTargets = peers.length ? peers : [agent];
-  const revision = forcedRevision ?? fleetMakeRevision(changes);
-  const scopeKey = desiredEdits?.scopeOf?.(agent) ?? null;
+  const merged = new Map();
+  for (const t of livePeers.length ? livePeers : [agent]) merged.set(t.pubkey, t);
+  for (const remembered of prior?.targets ?? []) {
+    if (!merged.has(remembered.pubkey)) {
+      const live = byPubkey.get(remembered.pubkey);
+      merged.set(remembered.pubkey, live ?? {
+        pubkey: remembered.pubkey,
+        name: agent.name,
+        host: { id: remembered.hostId, label: remembered.hostLabel ?? remembered.hostId, healthy: false },
+        deployments: (remembered.communityIds ?? []).map((communityId) => ({ communityId })),
+      });
+    }
+  }
+  const allTargets = [...merged.values()];
+  const maxKnown = Math.max(
+    0,
+    Number.isInteger(prior?.revision) ? prior.revision : 0,
+    ...allTargets.map((t) => Math.max(
+      Number.isInteger(t.definition?.revision) ? t.definition.revision : 0,
+      Number.isInteger(t.definition?.appliedRevision) ? t.definition.appliedRevision : 0,
+    )),
+  );
+  const revision = Number.isInteger(forcedRevision) ? forcedRevision : (maxKnown + 1);
+  const scopeKey = definitionId ? `def:${definitionId}` : null;
+  const nextName = typeof changes.name === "string" ? changes.name.trim() : "";
+  const nextModel = typeof changes.model === "string" ? changes.model.trim() : undefined;
   if (desiredEdits && scopeKey && !onlyPubkeys) {
     desiredEdits.put({
       scopeKey,
+      definitionId,
       revision,
       changes: {
-        ...(typeof changes.name === "string" ? { name: changes.name } : {}),
+        ...(nextName ? { name: nextName } : {}),
         ...(typeof changes.instructions === "string" ? { instructions: changes.instructions } : {}),
-        ...(typeof changes.model === "string" ? { model: changes.model } : {}),
+        ...(nextModel !== undefined ? { model: nextModel } : {}),
       },
       targets: allTargets.map((t) => ({
         pubkey: t.pubkey,
@@ -344,70 +491,51 @@ async function fleetSaveHostEdit({ hosts, askMachine, receipts, desiredEdits, sn
     const hostId = target.can?.edit?.hostId ?? target.host?.id;
     const host = fleetResolveHost(hosts, hostId);
     const offline = !host || target.host?.healthy === false;
+    const targetCommunities = (target.deployments ?? []).map((d) => d.communityId);
     if (offline) {
-      const pending = (target.deployments ?? []).map((d) => ({
-        communityId: d.communityId, hostLabel: target.host?.label ?? hostId ?? "host",
-        state: "pending", text: "Pending — host offline, will catch up automatically",
+      const applied = Number.isInteger(target.definition?.appliedRevision) ? target.definition.appliedRevision : null;
+      const pending = targetCommunities.map((communityId) => ({
+        communityId, hostLabel: target.host?.label ?? hostId ?? "host",
+        state: "pending", text: applied != null ? `Pending — host offline (r${applied} of r${revision})` : `Pending — host offline (r${revision})`,
       }));
       receipts?.record(target.pubkey, pending);
       allReceipts.push(...pending);
       continue;
     }
-    const perCommunity = new Map();
-    const mergeReply = (reply) => {
-      const list = Array.isArray(reply?.receipts) && reply.receipts.length
-        ? reply.receipts
-        : (target.deployments ?? []).map((d) => ({
-          community: d.communityId,
-          applied: reply?.applies === "after this turn" ? "after-turn" : "now",
-          restarted: reply?.restarted !== false,
-          ...(reply?.ok === false ? { error: reply.error || "Update failed" } : {}),
-        }));
-      for (const item of list) {
-        const norm = fleetNormalizeReceipt(item, target, host);
-        const prev = perCommunity.get(norm.communityId);
-        // Keep the worst state across ops for the same community: error > after-turn > confirmed.
-        if (!prev || norm.state === "error" || (norm.state === "after-turn" && prev.state === "confirmed")) perCommunity.set(norm.communityId, norm);
-      }
+    const req = {
+      op: "definition.apply",
+      pubkey: target.pubkey,
+      definition: { id: definitionId, revision },
+      ...(nextName ? { name: nextName } : {}),
+      ...(typeof changes.instructions === "string" ? { instructions: changes.instructions } : {}),
+      ...(nextModel !== undefined ? { model: nextModel } : {}),
     };
-    const ops = [];
-    const nextName = typeof changes.name === "string" ? changes.name.trim() : "";
-    if (nextName && nextName !== target.name) ops.push({ op: "profile", pubkey: target.pubkey, name: nextName, templateRevision: revision });
-    if (typeof changes.instructions === "string") ops.push({ op: "instructions.set", pubkey: target.pubkey, instructions: changes.instructions, templateRevision: revision });
-    const nextModel = typeof changes.model === "string" ? changes.model.trim() : undefined;
-    if (nextModel !== undefined && nextModel !== (target.model ?? "")) ops.push({ op: "settings.set", pubkey: target.pubkey, model: nextModel, templateRevision: revision });
-    if (!ops.length) continue;
-    for (const req of ops) {
-      try {
-        const res = await askMachine(host, req);
-        mergeReply(res);
-      } catch (error) {
-        const msg = String(error?.message ?? error ?? "Host request failed");
-        const unreachable = /unreachable|offline|timeout|econn|fetch|answer/i.test(msg);
-        if (unreachable) {
-          for (const d of target.deployments ?? []) {
-            perCommunity.set(d.communityId, { communityId: d.communityId, hostLabel: host.label ?? host.id, state: "pending", text: "Pending — host offline, will catch up automatically" });
-          }
-        } else {
-          mergeReply({ ok: false, error: msg });
-        }
-      }
+    let list;
+    try {
+      const res = await askMachine(host, req);
+      list = targetCommunities.map((communityId) => fleetNormalizeDefinitionReply(res, communityId, host, revision));
+    } catch (error) {
+      const msg = String(error?.message ?? error ?? "Host request failed");
+      const unreachable = /unreachable|offline|timeout|econn|fetch|answer/i.test(msg);
+      list = targetCommunities.map((communityId) => unreachable
+        ? { communityId, hostLabel: host.label ?? host.id, state: "pending", text: `Pending — host offline (r${revision})` }
+        : { communityId, hostLabel: host.label ?? host.id, state: "error", error: msg, text: `Failed: ${msg}` });
     }
-    const list = [...perCommunity.values()];
     receipts?.record(target.pubkey, list);
     allReceipts.push(...list);
   }
   if (targets.length > 1 && !onlyPubkeys) receipts?.record(agent.pubkey, allReceipts);
-  return { revision, receipts: allReceipts, targetCount: targets.length };
+  return { definitionId, revision, receipts: allReceipts, targetCount: targets.length };
 }
 
-/** Automatically replays any pending desired edit onto a host that has come back healthy with a lagging revision. */
+/** Automatically replays `definition.apply` onto any host that has come back healthy with a lagging revision.
+ * Safe to repeat because agentctl's `definition.apply` is idempotent (`already` when at or above `revision`). */
 async function fleetReconcilePendingEdits({ hosts, askMachine, receipts, desiredEdits, snapshot, inFlight = new Set(), onReconciled } = {}) {
   if (!desiredEdits || typeof askMachine !== "function" || !snapshot?.agents?.length) return [];
   const byPubkey = new Map(snapshot.agents.map((a) => [a.pubkey, a]));
   const caughtUp = [];
   for (const desired of desiredEdits.all()) {
-    if (!desired?.revision || !Array.isArray(desired.targets)) continue;
+    if (!desired?.definitionId || !Number.isInteger(desired.revision) || !Array.isArray(desired.targets)) continue;
     const lagging = new Set();
     let sampleAgent = null;
     for (const target of desired.targets) {
@@ -415,12 +543,13 @@ async function fleetReconcilePendingEdits({ hosts, askMachine, receipts, desired
       if (!live) continue;
       sampleAgent ??= live;
       if (live.host?.healthy === false) continue;
-      const deps = live.deployments ?? [];
-      const behind = deps.length
-        ? deps.some((d) => (d.appliedRevision ?? live.templateRevision ?? null) !== desired.revision)
-        : (live.templateRevision ?? null) !== desired.revision;
-      if (!behind) continue;
-      const key = `${desired.revision}|${target.pubkey}`;
+      const liveDef = live.definition ?? null;
+      const sameDef = liveDef?.id === desired.definitionId;
+      const savedRev = sameDef && Number.isInteger(liveDef?.revision) ? liveDef.revision : 0;
+      const appliedRev = sameDef && Number.isInteger(liveDef?.appliedRevision) ? liveDef.appliedRevision : 0;
+      // Already saved at desired.revision (e.g. waiting for turn or next start) or already running it: nothing to resend.
+      if (sameDef && (appliedRev >= desired.revision || savedRev >= desired.revision)) continue;
+      const key = `${desired.definitionId}@${desired.revision}|${target.pubkey}`;
       if (inFlight.has(key)) continue;
       inFlight.add(key);
       lagging.add(target.pubkey);
@@ -428,24 +557,46 @@ async function fleetReconcilePendingEdits({ hosts, askMachine, receipts, desired
     if (!lagging.size || !sampleAgent) continue;
     try {
       const res = await fleetSaveHostEdit({ hosts, askMachine, receipts, desiredEdits, snapshot, revision: desired.revision, onlyPubkeys: lagging }, sampleAgent, desired.changes);
-      caughtUp.push({ scopeKey: desired.scopeKey, revision: desired.revision, receipts: res.receipts });
+      caughtUp.push({ scopeKey: desired.scopeKey, definitionId: desired.definitionId, revision: desired.revision, receipts: res.receipts });
       onReconciled?.();
     } finally {
-      for (const pk of lagging) inFlight.delete(`${desired.revision}|${pk}`);
+      for (const pk of lagging) inFlight.delete(`${desired.definitionId}@${desired.revision}|${pk}`);
     }
   }
   return caughtUp;
 }
 
+/** Combines live revision-vs-applied status from `desiredEdits` + `snapshot` with in-memory `receipts`,
+ * so catching up while Buzz stays open immediately supersedes stale pending receipts while keeping
+ * immediate transient error details until the host catches up. */
+function fleetEffectiveReceipts(receipts, desiredEdits, snapshot, pubkey, agent) {
+  const fromRevisions = agent ? fleetRevisionReceipts(desiredEdits, snapshot, agent) : [];
+  const inMemory = receipts?.get?.(pubkey) ?? [];
+  if (!fromRevisions.length) return inMemory;
+  if (!inMemory.length) return fromRevisions;
+  const byCommunity = new Map(inMemory.map((r) => [r.communityId, r]));
+  return fromRevisions.map((rev) => {
+    const mem = byCommunity.get(rev.communityId);
+    if (!mem) return rev;
+    if (rev.state === "confirmed") return rev;
+    if (mem.state === "error") return mem;
+    return rev;
+  });
+}
+
 /** The collector as the screens read it: the last real fleet, never a sample. */
-function fleetStore(collector, joins, receipts) {
+function fleetStore(collector, joins, receipts, desiredEdits, onSnapshot) {
   return {
     snapshot: () => ({ snapshot: collector.snapshot(), loading: !collector.snapshot(), error: null }),
     subscribe: (fn) => {
-      const off = collector.subscribe(() => fn());
+      const off = collector.subscribe((nextSnap) => {
+        try { onSnapshot?.(nextSnap); } catch {}
+        fn();
+      });
       const offJoins = joins?.subscribe?.(fn);
       const offReceipts = receipts?.subscribe?.(fn);
-      return () => { off(); offJoins?.(); offReceipts?.(); };
+      const offDesired = desiredEdits?.subscribe?.(fn);
+      return () => { off(); offJoins?.(); offReceipts?.(); offDesired?.(); };
     },
     refresh: (options) => collector.refresh(options),
     approve: () => collector.approve?.() ?? Promise.resolve(false),
@@ -477,9 +628,8 @@ function fleetPart(child, bridge = {}) {
   const receipts = bridge.receipts ?? fleetReceipts();
   const viewer = () => fleetViewer(ctx, bridge.viewerKey);
   const desiredEdits = bridge.desiredEdits ?? fleetDesiredEdits(viewer);
-  const store = fleetStore(collector, joins, receipts);
   const reconcileInFlight = new Set();
-  const offReconcile = collector.subscribe((nextSnap) => {
+  const store = fleetStore(collector, joins, receipts, desiredEdits, (nextSnap) => {
     void fleetReconcilePendingEdits({
       hosts: bridge.hosts, askMachine: bridge.askMachine, receipts, desiredEdits,
       snapshot: nextSnap, inFlight: reconcileInFlight, onReconciled: () => collector.refresh({ remote: true }),
@@ -494,19 +644,11 @@ function fleetPart(child, bridge = {}) {
     editAgent: (agent, communityId) => fleetEdit(ctx, bridge, agent, communityId),
     readHostInstructions: (agent) => fleetReadHostInstructions(bridge, agent),
     saveHostEdit: (agent, changes) => fleetSaveHostEdit({ ...bridge, receipts, desiredEdits, snapshot: () => collector.snapshot() }, agent, changes),
-    syncReceipts: (pubkey, agent) => {
-      const live = receipts.get(pubkey);
-      if (live.length) return live;
-      return agent ? fleetRevisionReceipts(desiredEdits, collector.snapshot(), agent) : [];
-    },
-    receiptFor: (pubkey, communityId, agent) => {
-      const live = receipts.forCommunity(pubkey, communityId);
-      if (live) return live;
-      if (!agent) return null;
-      return fleetRevisionReceipts(desiredEdits, collector.snapshot(), agent).find((r) => r.communityId === communityId) ?? null;
-    },
+    syncReceipts: (pubkey, agent) => fleetEffectiveReceipts(receipts, desiredEdits, collector.snapshot(), pubkey, agent),
+    receiptFor: (pubkey, communityId, agent) => fleetEffectiveReceipts(receipts, desiredEdits, collector.snapshot(), pubkey, agent)
+      .find((r) => r.communityId === communityId) ?? null,
     deployAgent: (agent, communityId) => agent.can?.deploy?.via === "host"
-      ? fleetDeployHost(ctx, { ...bridge, joins }, agent, communityId)
+      ? fleetDeployHost(ctx, { ...bridge, joins, desiredEdits }, agent, communityId)
       : fleetDeploy(ctx, { ...bridge, joins }, agent, communityId),
     joinState: (pubkey, communityId) => joins.get(viewer(), pubkey, communityId),
     checkJoin: (pubkey, communityId) => {
@@ -542,7 +684,6 @@ function fleetPart(child, bridge = {}) {
     store,
     CommandCenterPage,
     dispose() {
-      try { offReconcile?.(); } catch {}
       for (const fn of disposers.splice(0)) { try { fn(); } catch {} }
       try { store.dispose(); } catch {}
     },
@@ -843,4 +984,4 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
   };
 }
 
-export { fleetOpenTarget, fleetOpen, fleetJoins, fleetReceipts, fleetDesiredEdits, fleetRevisionReceipts, fleetReconcilePendingEdits, fleetPins, fleetDeploy, fleetDeployHost, fleetReadHostInstructions, fleetSaveHostEdit, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, fleetMatchesAskTarget, fleetCreateAskHandoff, FLEET_PAGE, FLEET_TITLE };
+export { fleetOpenTarget, fleetOpen, fleetJoins, fleetReceipts, fleetDesiredEdits, fleetRevisionReceipts, fleetEffectiveReceipts, fleetReconcilePendingEdits, fleetPins, fleetDeploy, fleetDeployHost, fleetReadHostInstructions, fleetSaveHostEdit, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, fleetMatchesAskTarget, fleetCreateAskHandoff, FLEET_PAGE, FLEET_TITLE };

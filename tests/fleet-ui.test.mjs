@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { buildFleet, fleetView, fleetScreens, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetOpenTarget, fleetDeploy, fleetDeployHost, fleetSaveHostEdit, fleetDesiredEdits, fleetRevisionReceipts, fleetReconcilePendingEdits, fleetJoins, fleetReceipts, fleetMember, fleetPart, fleetCreateAskHandoff, fleetMatchesAskTarget, fleetPins, FLEET_PAGE, FLEET_TITLE } from "../plugins/black4/plugin.js";
+import { buildFleet, fleetView, fleetScreens, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetOpenTarget, fleetDeploy, fleetDeployHost, fleetSaveHostEdit, fleetDesiredEdits, fleetRevisionReceipts, fleetEffectiveReceipts, fleetReconcilePendingEdits, fleetJoins, fleetReceipts, fleetMember, fleetPart, fleetCreateAskHandoff, fleetMatchesAskTarget, fleetPins, FLEET_PAGE, FLEET_TITLE } from "../plugins/black4/plugin.js";
 import { fleetReviewInput } from "../src/fleet/fixtures.js";
 
 const VIEWER = "1".repeat(64);
@@ -688,9 +688,10 @@ test("agent drawer shows per-community edit confirmation and flags stale communi
   assert.match(text, /Shows "Scout" instead of "Scout v2"/);
 });
 
-test("host deploy sends community.add and template edit fans out across separate VMs with per-community receipts", async () => {
+test("host deploy creates a per-community agent with config.definition and definition.apply fans out across separate VMs", async () => {
   const alphaKey = "d".repeat(64);
   const bravoKey = "e".repeat(64);
+  const charlieKey = "f".repeat(64);
   const C = "wss://charlie.communities.example.org";
   const hosts = [
     { id: "vm-alpha", label: "Alpha Cloud VM", kind: "cloud" },
@@ -700,43 +701,57 @@ test("host deploy sends community.add and template edit fans out across separate
   input.hosts.push(
     {
       id: "vm-alpha", label: "Alpha Cloud VM", kind: "cloud", healthy: true, checkedAt: new Date(input.now - 10_000).toISOString(),
-      agents: [{ pubkey: alphaKey, name: "Specialist", harness: "claude", model: "claude-opus-5-5", running: true, templateId: "tpl-spec",
-        communities: [{ community: A, running: true, respondTo: "business", businessId: "biz-alpha", lastTurnAt: new Date(input.now - 30_000).toISOString() }] }],
+      agents: [{ pubkey: alphaKey, name: "Specialist", harness: "claude", model: "claude-opus-5-5", running: true, relays: [A],
+        definition: { id: "def-spec", revision: 1, appliedRevision: 1 } }],
     },
     {
       id: "vm-bravo", label: "Bravo Cloud VM", kind: "cloud", healthy: true, checkedAt: new Date(input.now - 10_000).toISOString(),
-      agents: [{ pubkey: bravoKey, name: "Specialist", harness: "claude", model: "claude-opus-5-5", running: true, templateId: "tpl-spec",
-        communities: [{ community: B, running: true, respondTo: "business", businessId: "biz-bravo", lastTurnAt: new Date(input.now - 30_000).toISOString() }] }],
+      agents: [{ pubkey: bravoKey, name: "Specialist", harness: "claude", model: "claude-opus-5-5", running: true, relays: [B],
+        definition: { id: "def-spec", revision: 1, appliedRevision: 1 } }],
     },
   );
   const fleet = buildFleet(input);
   const alphaAgent = fleet.agents.find((a) => a.pubkey === alphaKey);
   const calls = [];
+  const createdCalls = [];
+  let selected = A;
+  const ctx = {
+    reflect: { get: (name) => name === "communityReader" ? { snapshot: () => ({ selected, viewer: VIEWER }) } : name === "navigation" ? { open: async (target) => { selected = target.scope.communityOrigin; return { status: "opened" }; } } : null },
+    agents: {
+      types: () => [{ key: "black4/cloud-vm-alpha" }],
+      create: async (args) => { createdCalls.push(args); return { pubkey: charlieKey }; },
+    },
+  };
   const askMachine = async (host, req) => {
     calls.push({ host: host.id, req });
-    if (req.op === "community.add") return { ok: true, community: req.community, started: true };
-    if (req.op === "instructions.set") {
+    if (req.op === "instructions.get") return { ok: true, instructions: "Initial instructions" };
+    if (req.op === "definition.apply") {
       return host.id === "vm-alpha"
-        ? { ok: true, receipts: [{ community: A, applied: "now", restarted: true }] }
-        : { ok: true, receipts: [{ community: B, applied: "after-turn", restarted: false }] };
+        ? { ok: true, applied: "now", profilePublished: true, definition: { ...req.definition, appliedRevision: req.definition.revision } }
+        : { ok: true, applied: "after-turn", definition: { ...req.definition, appliedRevision: 1 } };
     }
     return { ok: true };
   };
 
-  // 1. Deploy alphaAgent to Charlie via its host
+  // 1. Deploy alphaAgent to Charlie -> creates a new per-community agent with config.definition (never community.add)
   const joins = fleetJoins();
-  const deployed = await fleetDeployHost({}, { hosts, askMachine, viewerKey: () => VIEWER, joins }, alphaAgent, C);
+  const deployed = await fleetDeployHost(ctx, { hosts, askMachine, viewerKey: () => VIEWER, joins }, alphaAgent, C);
   assert.equal(deployed.confirmed, true);
-  assert.equal(joins.get(VIEWER, alphaKey, C), "confirmed");
-  assert.equal(calls[0].host, "vm-alpha");
-  assert.equal(calls[0].req.op, "community.add");
-  assert.equal(calls[0].req.community, C);
+  assert.equal(deployed.agent, charlieKey, "new community gets its own agent key");
+  assert.equal(createdCalls.length, 1);
+  assert.equal(createdCalls[0].type, "black4/cloud-vm-alpha");
+  assert.deepEqual(createdCalls[0].config.definition, { id: "def-spec", revision: 1 });
+  assert.equal(createdCalls[0].config.instructions, "Initial instructions");
+  assert.ok(!calls.some((c) => c.req.op === "community.add"), "never uses legacy community.add");
 
-  // 2. Edit instructions once on alphaAgent -> fans out to BOTH separate VMs via templateId
+  // 2. Edit instructions once on alphaAgent -> calls definition.apply with integer revision 2 on BOTH separate VMs
   const receipts = fleetReceipts();
   const saved = await fleetSaveHostEdit({ hosts, askMachine, receipts, snapshot: fleet }, alphaAgent, { instructions: "Always verify inventory first." });
-  assert.equal(saved.targetCount, 2, "separate VMs sharing templateId both receive the edit");
-  assert.equal(calls.filter((c) => c.req.op === "instructions.set").length, 2);
+  assert.equal(saved.revision, 2, "integer revision increments from 1 to 2");
+  assert.equal(saved.targetCount, 2, "separate VMs sharing definition.id both receive definition.apply");
+  const applyCalls = calls.filter((c) => c.req.op === "definition.apply");
+  assert.equal(applyCalls.length, 2);
+  assert.deepEqual(applyCalls[0].req.definition, { id: "def-spec", revision: 2 });
   assert.equal(receipts.forCommunity(alphaKey, A).state, "confirmed");
   assert.equal(receipts.forCommunity(alphaKey, B).state, "after-turn");
 
@@ -753,7 +768,7 @@ test("host deploy sends community.add and template edit fans out across separate
   assert.match(text, /After its turn in Bravo Goods/);
 });
 
-test("offline VM stays pending across Buzz reopen and catches up automatically when it returns", async () => {
+test("offline VM stays pending across full Buzz quit/reopen, waits on profilePending, and catches up automatically when it returns", async () => {
   const alphaKey = "8".repeat(64);
   const bravoKey = "9".repeat(64);
   const hosts = [
@@ -767,43 +782,50 @@ test("offline VM stays pending across Buzz reopen and catches up automatically w
     removeItem: (k) => backing.delete(k),
   });
 
-  const makeSnap = ({ bravoHealthy, alphaRev = null, bravoRev = null }) => {
+  const makeSnap = ({ bravoHealthy, alphaDef, bravoDef }) => {
     const input = commandCenterInput();
     input.hosts.push(
       {
         id: "vm-alpha", label: "Alpha Cloud VM", kind: "cloud", healthy: true, checkedAt: new Date(input.now - 10_000).toISOString(),
-        agents: [{ pubkey: alphaKey, name: "Specialist", harness: "claude", running: true, templateId: "tpl-spec", ...(alphaRev ? { templateRevision: alphaRev } : {}),
-          communities: [{ community: A, running: true, respondTo: "business", businessId: "biz-alpha", ...(alphaRev ? { templateRevision: alphaRev } : {}) }] }],
+        agents: [{ pubkey: alphaKey, name: "Specialist", harness: "claude", running: true, relays: [A], definition: alphaDef }],
       },
       {
         id: "vm-bravo", label: "Bravo Cloud VM", kind: "cloud", healthy: bravoHealthy, checkedAt: new Date(input.now - 10_000).toISOString(),
         ...(bravoHealthy ? {} : { error: "Host offline" }),
-        agents: [{ pubkey: bravoKey, name: "Specialist", harness: "claude", running: bravoHealthy, templateId: "tpl-spec", ...(bravoRev ? { templateRevision: bravoRev } : {}),
-          communities: [{ community: B, running: bravoHealthy, respondTo: "business", businessId: "biz-bravo", ...(bravoRev ? { templateRevision: bravoRev } : {}) }] }],
+        agents: [{ pubkey: bravoKey, name: "Specialist", harness: "claude", running: bravoHealthy, relays: [B], definition: bravoDef }],
       },
     );
     return buildFleet(input);
   };
 
-  // 1. Bravo is offline when Joey edits once
-  const snapOffline = makeSnap({ bravoHealthy: false });
+  // 1. Bravo is offline when Joey edits once (r1 -> r2)
+  const snapOffline = makeSnap({
+    bravoHealthy: false,
+    alphaDef: { id: "def-spec", revision: 1, appliedRevision: 1 },
+    bravoDef: { id: "def-spec", revision: 1, appliedRevision: 1 },
+  });
   const alphaAgent = snapOffline.agents.find((a) => a.pubkey === alphaKey);
   const appliedByHost = new Map();
   const askMachine = async (host, req) => {
-    if (req.op === "instructions.set") {
-      appliedByHost.set(host.id, { instructions: req.instructions, revision: req.templateRevision });
-      return { ok: true, receipts: [{ community: host.id === "vm-alpha" ? A : B, applied: "now", restarted: true }] };
+    if (req.op === "definition.apply") {
+      appliedByHost.set(host.id, { instructions: req.instructions, definition: req.definition });
+      return { ok: true, applied: "now", profilePublished: true, definition: { ...req.definition, appliedRevision: req.definition.revision } };
     }
     return { ok: true };
   };
   const desiredBeforeReopen = fleetDesiredEdits(() => VIEWER, storage);
   const saved = await fleetSaveHostEdit({ hosts, askMachine, receipts: fleetReceipts(), desiredEdits: desiredBeforeReopen, snapshot: snapOffline }, alphaAgent, { instructions: "Always check stock first." });
-  assert.equal(appliedByHost.get("vm-alpha")?.revision, saved.revision);
+  assert.equal(saved.revision, 2);
+  assert.deepEqual(appliedByHost.get("vm-alpha")?.definition, { id: "def-spec", revision: 2 });
   assert.equal(appliedByHost.has("vm-bravo"), false, "offline Bravo was not called yet");
 
-  // 2. Reopen Buzz: fresh desiredEdits + fresh empty receipts read back Alpha updated · Bravo pending
+  // 2. Full quit & reopen: fresh desiredEdits + fresh empty receipts read back Alpha updated · Bravo pending
   const desiredAfterReopen = fleetDesiredEdits(() => VIEWER, storage);
-  const snapReopen = makeSnap({ bravoHealthy: false, alphaRev: saved.revision, bravoRev: null });
+  const snapReopen = makeSnap({
+    bravoHealthy: false,
+    alphaDef: { id: "def-spec", revision: 2, appliedRevision: 2 },
+    bravoDef: { id: "def-spec", revision: 1, appliedRevision: 1 },
+  });
   const reopenedAlpha = snapReopen.agents.find((a) => a.pubkey === alphaKey);
   const reopenedReceipts = fleetRevisionReceipts(desiredAfterReopen, snapReopen, reopenedAlpha);
   assert.equal(reopenedReceipts.find((r) => r.communityId === A).state, "confirmed");
@@ -817,20 +839,46 @@ test("offline VM stays pending across Buzz reopen and catches up automatically w
   assert.match(textReopen, /Updated in Alpha Supply/);
   assert.match(textReopen, /Pending in Bravo Goods/);
 
-  // 3. Bring Bravo back online: reconciler catches Bravo up without re-entering the edit
-  const snapBravoBack = makeSnap({ bravoHealthy: true, alphaRev: saved.revision, bravoRev: null });
+  // 3. Bring Bravo back online: reconciler sends definition.apply(r2) without re-entering the edit
+  const snapBravoBack = makeSnap({
+    bravoHealthy: true,
+    alphaDef: { id: "def-spec", revision: 2, appliedRevision: 2 },
+    bravoDef: { id: "def-spec", revision: 1, appliedRevision: 1 },
+  });
   const caughtUp = await fleetReconcilePendingEdits({ hosts, askMachine, receipts: fleetReceipts(), desiredEdits: desiredAfterReopen, snapshot: snapBravoBack });
   assert.equal(caughtUp.length, 1);
   assert.equal(appliedByHost.get("vm-bravo")?.instructions, "Always check stock first.");
-  assert.equal(appliedByHost.get("vm-bravo")?.revision, saved.revision);
+  assert.deepEqual(appliedByHost.get("vm-bravo")?.definition, { id: "def-spec", revision: 2 });
 
-  // 4. Next list read shows both hosts at saved.revision -> Updated in Alpha Supply · Updated in Bravo Goods
-  const snapCaughtUp = makeSnap({ bravoHealthy: true, alphaRev: saved.revision, bravoRev: saved.revision });
+  // 4. While Bravo is running r2 with profilePending: true, drawer does NOT call Bravo current yet
+  const snapProfilePending = makeSnap({
+    bravoHealthy: true,
+    alphaDef: { id: "def-spec", revision: 2, appliedRevision: 2 },
+    bravoDef: { id: "def-spec", revision: 2, appliedRevision: 2, profilePending: true },
+  });
+  const pendingReceipts = fleetRevisionReceipts(desiredAfterReopen, snapProfilePending, snapProfilePending.agents.find((a) => a.pubkey === alphaKey));
+  assert.equal(pendingReceipts.find((r) => r.communityId === B).state, "pending");
+  assert.match(pendingReceipts.find((r) => r.communityId === B).text, /publishing profile/);
+
+  // 5. Once profilePending clears -> Updated in Alpha Supply · Updated in Bravo Goods,
+  // even if Buzz stayed open with a stale in-memory "Pending" receipt from the initial offline save.
+  const snapCaughtUp = makeSnap({
+    bravoHealthy: true,
+    alphaDef: { id: "def-spec", revision: 2, appliedRevision: 2 },
+    bravoDef: { id: "def-spec", revision: 2, appliedRevision: 2 },
+  });
+  const staleInMemory = fleetReceipts();
+  staleInMemory.record(alphaKey, [
+    { communityId: A, state: "confirmed", text: "Updated (r2)" },
+    { communityId: B, state: "pending", text: "Pending — host offline (r1 of r2)" },
+  ]);
+  const liveMerged = fleetEffectiveReceipts(staleInMemory, desiredAfterReopen, snapCaughtUp, alphaKey, snapCaughtUp.agents.find((a) => a.pubkey === alphaKey));
+  assert.equal(liveMerged.find((r) => r.communityId === B).state, "confirmed", "live appliedRevision supersedes stale in-memory pending receipt while Buzz stays open");
   const storeDone = { snapshot: () => ({ snapshot: snapCaughtUp, loading: false, error: null }), subscribe: () => () => {}, refresh() {} };
   const textDone = walkText(statefulPage(storeDone, {
     memory: { selectedPubkey: alphaKey },
-    syncReceipts: (pk, ag) => fleetRevisionReceipts(desiredAfterReopen, snapCaughtUp, ag),
-    receiptFor: (pk, cid, ag) => fleetRevisionReceipts(desiredAfterReopen, snapCaughtUp, ag).find((r) => r.communityId === cid) ?? null,
+    syncReceipts: (pk, ag) => fleetEffectiveReceipts(staleInMemory, desiredAfterReopen, snapCaughtUp, pk, ag),
+    receiptFor: (pk, cid, ag) => fleetEffectiveReceipts(staleInMemory, desiredAfterReopen, snapCaughtUp, pk, ag).find((r) => r.communityId === cid) ?? null,
   })()).join(" ");
   assert.match(textDone, /Updated in Alpha Supply/);
   assert.match(textDone, /Updated in Bravo Goods/);

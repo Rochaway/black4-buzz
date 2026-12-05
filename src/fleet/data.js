@@ -262,14 +262,20 @@ function fleetHostAgent(row) {
           ...(typeof c.businessId === "string" && c.businessId ? { businessId: c.businessId } : {}),
           ...(turn ? { lastTurnAt: fleetIsoAt(turn) } : {}),
           ...(typeof c.error === "string" && c.error ? { error: c.error } : {}),
-          ...(typeof c.templateRevision === "string" && c.templateRevision.trim() ? { templateRevision: c.templateRevision.trim() } : {}),
         };
       })
     : [];
   const rawRelays = Array.isArray(row.relays) ? row.relays.filter((r) => typeof r === "string") : typeof row.community === "string" ? [row.community] : [];
   const relays = [...new Set([...communities.map((c) => c.community), ...rawRelays])];
-  const templateId = typeof row.templateId === "string" && row.templateId.trim() ? row.templateId.trim() : undefined;
-  const templateRevision = typeof row.templateRevision === "string" && row.templateRevision.trim() ? row.templateRevision.trim() : undefined;
+  const rawDef = row.definition && typeof row.definition === "object" ? row.definition : null;
+  const definition = rawDef && typeof rawDef.id === "string" && rawDef.id.trim()
+    ? {
+      id: rawDef.id.trim(),
+      revision: Number.isInteger(rawDef.revision) ? rawDef.revision : null,
+      appliedRevision: Number.isInteger(rawDef.appliedRevision) ? rawDef.appliedRevision : null,
+      ...(rawDef.profilePending === true ? { profilePending: true } : {}),
+    }
+    : undefined;
   return {
     pubkey: row.pubkey.toLowerCase(), name: typeof row.name === "string" ? row.name : undefined, running: row.running === true,
     harness: typeof row.harness === "string" ? row.harness : undefined, model: typeof row.model === "string" && row.model ? row.model : undefined,
@@ -277,8 +283,7 @@ function fleetHostAgent(row) {
     ...(error ? { error } : {}),
     ...(relays.length ? { relays } : {}),
     ...(communities.length ? { communities } : {}),
-    ...(templateId ? { templateId } : {}),
-    ...(templateRevision ? { templateRevision } : {}),
+    ...(definition ? { definition } : {}),
   };
 }
 const fleetHostRow = (host) => ({ id: host.id, label: host.label ?? host.id, kind: host.kind === "hardware" ? "hardware" : "cloud",

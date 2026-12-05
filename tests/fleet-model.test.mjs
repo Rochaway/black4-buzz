@@ -193,7 +193,7 @@ test("this-mac edits report per-community profile confirmation, drift, pending a
   assert.equal(byShort.get("charlie").sync.state, "unverified");
 });
 
-test("machine and cloud agents expose per-community state, host edit/deploy, and templatePeers across separate VMs", () => {
+test("machine and cloud agents link definitionPeers across hosts and exclude peer communities from deploy destinations", () => {
   const input = fleetReviewInput();
   const alphaKey = "d".repeat(64);
   const bravoKey = "e".repeat(64);
@@ -201,30 +201,30 @@ test("machine and cloud agents expose per-community state, host edit/deploy, and
     {
       id: "vm-alpha", label: "Alpha Cloud VM", kind: "cloud", healthy: true, checkedAt: new Date(input.now - 10_000).toISOString(),
       agents: [{
-        pubkey: alphaKey, name: "Specialist", harness: "claude", model: "claude-opus-5-5", running: true, templateId: "tpl-specialist",
-        communities: [
-          { community: "wss://alpha.communities.example.org", running: true, respondTo: "business", businessId: "biz-alpha", lastTurnAt: new Date(input.now - 60_000).toISOString() },
-          { community: "wss://bravo.communities.example.org", running: false, respondTo: "business", businessId: "biz-bravo", error: "Turn timed out" },
-        ],
+        pubkey: alphaKey, name: "Specialist", harness: "claude", model: "claude-opus-5-5", running: true,
+        relays: ["wss://alpha.communities.example.org"],
+        definition: { id: "def-specialist", revision: 2, appliedRevision: 2 },
       }],
     },
     {
       id: "vm-bravo", label: "Bravo Cloud VM", kind: "cloud", healthy: true, checkedAt: new Date(input.now - 10_000).toISOString(),
       agents: [{
-        pubkey: bravoKey, name: "Specialist", harness: "claude", model: "claude-opus-5-5", running: true, templateId: "tpl-specialist",
-        communities: [
-          { community: "wss://charlie.communities.example.org", running: true, respondTo: "business", businessId: "biz-charlie", lastTurnAt: new Date(input.now - 60_000).toISOString() },
-        ],
+        pubkey: bravoKey, name: "Specialist", harness: "claude", model: "claude-opus-5-5", running: true,
+        relays: ["wss://bravo.communities.example.org"],
+        definition: { id: "def-specialist", revision: 2, appliedRevision: 1, profilePending: true },
       }],
     },
   );
   const fleet = buildFleet(input);
   const alphaAgent = fleet.agents.find((a) => a.pubkey === alphaKey);
+  const bravoAgent = fleet.agents.find((a) => a.pubkey === bravoKey);
   assert.equal(alphaAgent.can.edit.via, "host");
   assert.equal(alphaAgent.can.edit.hostId, "vm-alpha");
+  assert.equal(alphaAgent.can.edit.definitionId, "def-specialist");
   assert.equal(alphaAgent.can.deploy.via, "host");
+  assert.ok(!alphaAgent.can.deploy.destinations.some((d) => short(d.communityId) === "bravo"), "peer community is excluded from deploy destinations");
   assert.ok(alphaAgent.can.deploy.destinations.some((d) => short(d.communityId) === "charlie" && d.membership === "absent"));
-  assert.equal(alphaAgent.deployments.find((d) => short(d.communityId) === "alpha").health, "ok");
-  assert.equal(alphaAgent.deployments.find((d) => short(d.communityId) === "bravo").health, "down");
-  assert.equal(alphaAgent.templatePeers.length, 2, "separate-VM peers sharing templateId are linked");
+  assert.equal(alphaAgent.definitionPeers.length, 2, "separate-VM peers sharing definition.id are linked");
+  assert.equal(bravoAgent.deployments[0].definition.appliedRevision, 1);
+  assert.equal(bravoAgent.deployments[0].definition.profilePending, true);
 });
