@@ -2190,3 +2190,76 @@ test("customer Ask handoff: renders manual-mention guidance in the destination c
   assert.equal(insertCalls, 1, "second render must not retry insertion");
   assert.match(textIn(secondTree), /Channel opened\. Mention Scout to ask\./);
 });
+
+test("customer Agents in [community]: resolves saved community alias via reader.retained() through roster, Ask navigation, and exact composer scope", async (t) => {
+  const viewerKey = "9".repeat(64);
+  const scoutKey = "a".repeat(64);
+  const alias = "primary";
+  const resolvedOrigin = "https://harbor.example";
+  const session = {
+    community: { name: "Harbor Goods" },
+    profiles: { snapshot: () => new Map([[scoutKey, { isAgent: true, name: "Scout", about: "Tracks daily harbor orders" }]]), subscribe: () => () => {} },
+    channels: {
+      list: () => ({ channels: [{ id: "ch-sales", name: "sales", members: [viewerKey, scoutKey] }] }),
+      subscribeList: () => () => {},
+    },
+    typing: { snapshot: () => [] },
+    statuses: { snapshot: () => new Map() },
+  };
+  const opened = [];
+  const registeredTools = [];
+  const hostCtx = {
+    relay: { snapshot: () => ({ viewer: viewerKey, origin: resolvedOrigin, status: "ready", session }), subscribe: () => () => {} },
+    reflect: {
+      get: (name) => name === "communityReader"
+        ? {
+            snapshot: () => ({ status: "ready", viewer: viewerKey, selected: alias, memberships: [{ id: alias, localName: "Harbor Goods" }] }),
+            retained: ({ viewer, communityOrigin }) => (viewer === viewerKey && communityOrigin === alias)
+              ? { status: "ready", viewer: viewerKey, origin: resolvedOrigin, session }
+              : null,
+            subscribe: () => () => {},
+          }
+        : undefined,
+    },
+    navigation: { open: async (target) => { opened.push(target); return { status: "opened" }; } },
+    conversation: { registerTool: (tool) => { registeredTools.push(tool); return () => {}; } },
+  };
+  const { pages, React, settle, unmount } = hardwareOn(fleet, {
+    hosts: [],
+    account: { kind: "customer", email: "owner@harbor.example" },
+    hostCtx,
+  });
+  t.after(unmount);
+
+  const tree = await settle(React.createElement(pages["black4-agents"].component));
+  const text = textIn(tree);
+  assert.match(text, /Agents in Harbor Goods/);
+  assert.doesNotMatch(text, /Community agents unavailable/);
+  const cards = all(tree, (n) => n.props?.role === "gridcell");
+  assert.deepEqual(cards.map((c) => c.props["aria-label"]), ["Scout"]);
+
+  // Click Scout -> Ask in #sales -> opens with resolvedOrigin (not the raw alias) and matches exact composer scope.
+  cards[0].props.onClick({ target: { closest: () => null } });
+  const openTree = await settle(React.createElement(pages["black4-agents"].component));
+  buttonsIn(find(openTree, (n) => n.props?.["aria-label"] === "Agent profile")).find((b) => b.label === "Ask in #sales").click();
+  await settle(React.createElement(pages["black4-agents"].component));
+  assert.deepEqual(opened, [{
+    version: 1,
+    kind: "conversation",
+    scope: { viewer: viewerKey, communityOrigin: resolvedOrigin },
+    channelId: "ch-sales",
+  }]);
+
+  // Composer mounted with Buzz's exact `${resolvedOrigin}:${viewerKey}` scope inserts the mention once.
+  const inserted = [];
+  const ToolComp = registeredTools[0].component;
+  await settle(React.createElement(ToolComp, {
+    channelId: "ch-sales",
+    threadRootId: null,
+    scope: `${resolvedOrigin}:${viewerKey}`,
+    recipients: [],
+    insertMention: (m) => { inserted.push(m); return true; },
+    focus: () => {},
+  }));
+  assert.deepEqual(inserted, [{ pubkey: scoutKey, name: "Scout" }]);
+});

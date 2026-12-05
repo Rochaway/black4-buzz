@@ -10867,22 +10867,24 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     let readerSnap = null;
     try { readerSnap = reader?.snapshot?.() ?? null; } catch { readerSnap = null; }
     // Read selected membership first; fall back to relay origin only when communityReader is absent (older Buzz).
-    const origin = readerSnap ? (readerSnap.selected ?? null) : (relaySnap?.origin ?? null);
+    const selected = readerSnap ? (readerSnap.selected ?? null) : (relaySnap?.origin ?? null);
     const viewer = readerSnap?.viewer ?? relaySnap?.viewer ?? viewerKey() ?? null;
+    let retained = null;
+    if (selected && viewer && typeof reader?.retained === "function") {
+      try { retained = reader.retained({ viewer, communityOrigin: selected }) ?? null; } catch { retained = null; }
+    }
+    const retainedMatches = Boolean(
+      retained && (!retained.viewer || !viewer || retained.viewer === viewer),
+    );
+    // Buzz resolves saved community aliases (e.g. "primary" -> "https://harbor.example") inside reader.retained().
+    // Use that viewer's returned origin for relay comparison, navigation, and exact composer scope.
+    const origin = (retainedMatches && typeof retained?.origin === "string" && retained.origin) ? retained.origin : selected;
     const relayMatches = Boolean(
       relaySnap && origin && relaySnap.origin === origin
       && (!viewer || !relaySnap.viewer || relaySnap.viewer === viewer),
     );
-    let retained = null;
-    if (origin && viewer && typeof reader?.retained === "function") {
-      try { retained = reader.retained({ viewer, communityOrigin: origin }) ?? null; } catch { retained = null; }
-    }
-    const retainedMatches = Boolean(
-      retained && (!retained.origin || retained.origin === origin)
-      && (!retained.viewer || !viewer || retained.viewer === viewer),
-    );
-    const membershipEntry = origin && Array.isArray(readerSnap?.memberships)
-      ? readerSnap.memberships.find((m) => m?.id === origin)
+    const membershipEntry = selected && Array.isArray(readerSnap?.memberships)
+      ? readerSnap.memberships.find((m) => m?.id === selected || (origin && m?.id === origin))
       : null;
     const session = (relayMatches ? relaySnap?.session : null)
       ?? (retainedMatches ? retained?.session : null)
