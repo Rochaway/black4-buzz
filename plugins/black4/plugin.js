@@ -1474,6 +1474,20 @@ export function apply(ctx) {
       void navigation()?.open?.({ version: 1, kind: "page", pluginId: ctx.pluginOwner?.id ?? "ai.black4", pageId: AGENT_GUIDE_PAGE });
     } catch {}
   };
+  // One transport to Black 4 machines and cloud hosts, shared by the agent types and the Command Center.
+  const hardwareProxy = typeof ctx.host?.request === "function"
+    ? cloudTransport({
+        request: (input) => ctx.host.request(input),
+        session,
+        ownerKey: () => viewerKey(),
+        sign: signHardware,
+        onUnlinked: () => { void checkLink(); },
+        onApproval: () => { needApproval("hardware"); },
+        // A step the person started approves in place, then goes on by itself.
+        approve: () => approveFor("hardware"),
+      })
+    : undefined;
+  let resolvedHosts = [];
   const hardware = hardwareSlot(ctx, {
     report: (error) => {
       console.warn("[black4] Black 4 hardware failed:", error);
@@ -1492,18 +1506,7 @@ export function apply(ctx) {
     builderlab: { viewerKey: () => viewerKey(), open: openInBrowser },
     openGuide,
     sign: signHardware,
-    proxy: typeof ctx.host?.request === "function"
-      ? cloudTransport({
-          request: (input) => ctx.host.request(input),
-          session,
-          ownerKey: () => viewerKey(),
-          sign: signHardware,
-          onUnlinked: () => { void checkLink(); },
-          onApproval: () => { needApproval("hardware"); },
-          // A step the person started approves in place, then goes on by itself.
-          approve: () => approveFor("hardware"),
-        })
-      : undefined,
+    proxy: hardwareProxy,
     onChange: () => update({ hardware: hardware.offered ? "offered" : "hidden" }),
   });
   let hostSyncGen = 0;
@@ -1524,6 +1527,7 @@ export function apply(ctx) {
       } else {
         resolved = Array.isArray(discovered) ? discovered.filter((entry) => entry.kind === "cloud") : [];
       }
+      resolvedHosts = resolved;
       if (resolved.length) hardware.offer(resolved, account);
       else hardware.withdraw();
       update({ hardware: hardware.offered ? "offered" : "hidden" });
@@ -1584,6 +1588,7 @@ export function apply(ctx) {
       signInPrompt.connected = true; // from here, signed out means a sign-in ended
       update({ status: "connected", detail: "", account, instructions: init?.instructions ?? "" });
       syncHardware();
+      if (account?.kind === "staff") fleet.offer(); else fleet.withdraw();
       void pollQueue();
       const link = linkOnConnect;
       linkOnConnect = false;
@@ -1852,6 +1857,7 @@ export function apply(ctx) {
     signingOut = true;
     try { await session.signOut(); } finally { signingOut = false; }
     hardware.withdraw();
+    fleet.withdraw();
     update({ status: "signed-out", tools: 0, detail: "", account: null, hardware: "hidden" });
   };
 
@@ -1863,6 +1869,7 @@ export function apply(ctx) {
       generation += 1;
       stopQueuePolling();
       clearTools();
+      fleet.withdraw();
       update({ status: "signed-out", tools: 0, detail: view.detail ?? "" });
       if (view.ended) promptSignIn("ended"); // signed out in another window: no prompt
     }
@@ -1880,6 +1887,7 @@ export function apply(ctx) {
       session.cancel();
       clearTools();
       hardware.withdraw();
+      fleet.withdraw();
       update({ status: "stopped", tools: 0, hardware: "hidden" });
     };
   });
@@ -2130,6 +2138,20 @@ export function apply(ctx) {
     },
   });
   ctx.effect(() => () => reviews.dispose());
+
+  // ---- Command Center: staff-only fleet view in its own scope --------------
+  const fleet = fleetSlot(ctx, {
+    call: async (name, args, { timeoutMs = LINK_TIMEOUT_MS } = {}) => {
+      if (state.status !== "connected") throw Object.assign(new Error("Black 4 is reconnecting. Try again once connected."), { code: "offline" });
+      return request("tools/call", { name, arguments: args }, { timeoutMs });
+    },
+    hosts: () => resolvedHosts,
+    askMachine: hardwareProxy ? (host, req, opts = {}) => askMachine(hardwareProxy, host, req, { ...opts, hosts: resolvedHosts }) : undefined,
+    viewerKey: () => viewerKey(),
+    icon: BLACK4_MARK,
+    report: (error) => console.warn("[black4] Command Center failed:", error),
+  });
+  ctx.effect(() => () => fleet.dispose());
 
   // Roadmap reuses this person's sign-in. Only the Roadmap app operations
   // cross this bridge. The OAuth session and generic MCP client stay here.
@@ -4004,7 +4026,14 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     arrowRight: ["M5 12l14 0", "M13 18l6 -6", "M13 6l6 6"],
     circleCheck: ["M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0", "M9 12l2 2l4 -4"],
     // bulb (How Agents Work: "now I get it")
-    bulb: ["M3 12h1m8 -9v1m8 8h1m-15.4 -6.4l.7 .7m12.1 -.7l-.7 .7", "M9 16a5 5 0 1 1 6 0a3.5 3.5 0 0 0 -1 3a2 2 0 0 1 -4 0a3.5 3.5 0 0 0 -1 -3", "M9.7 17l4.6 0"] };
+    bulb: ["M3 12h1m8 -9v1m8 8h1m-15.4 -6.4l.7 .7m12.1 -.7l-.7 .7", "M9 16a5 5 0 1 1 6 0a3.5 3.5 0 0 0 -1 3a2 2 0 0 1 -4 0a3.5 3.5 0 0 0 -1 -3", "M9.7 17l4.6 0"],
+    // external-link, pin, server, radar (Command Center), terminal, copy
+    external: ["M12 6h-6a2 2 0 0 0 -2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-6", "M11 13l9 -9", "M15 4h5v5"],
+    pin: ["M15 4.5l-4 4l-4 1.5l-1.5 1.5l7 7l1.5 -1.5l1.5 -4l4 -4", "M9 15l-4.5 4.5", "M14.5 4l5.5 5.5"],
+    server: ["M3 4m0 3a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v2a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3z", "M3 12m0 3a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v2a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3z", "M7 8l0 .01", "M7 16l0 .01"],
+    radar: ["M21 12h-8a1 1 0 1 0 -1 1v8a9 9 0 0 0 9 -9", "M16 9a5 5 0 1 0 -7 7", "M20.486 9a9 9 0 1 0 -11.482 11.495"],
+    terminal: ["M5 7l5 5l-5 5", "M12 19l7 0"],
+    copy: ["M7 7m0 2.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z", "M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1"] };
   const h = React.createElement;
   const Fragment = React.Fragment;
   /** The variants each part takes, all ones Buzz styles (kit/uses.json
@@ -5158,10 +5187,425 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const Alert = (text) => h("span", { role: "alert", className: "text-danger" }, text);
   const Code = (text) => h("code", { className: "text-body tabular-nums", style: { letterSpacing: "0.08em" } }, text);
 
+  // ---- Fleet / Command Center primitives (status matrix, activity strip, data table, command palette, 3-pane workspace) ----
+  const TONE_DOT = {
+    ok: { background: "color-mix(in srgb, var(--affordance-success) 82%, var(--text-standard) 18%)" },
+    working: { background: "var(--text-navigation-unread)" },
+    warning: { background: "color-mix(in srgb, var(--affordance-danger) 55%, var(--affordance-success) 45%)" },
+    down: { background: "var(--affordance-danger)" },
+    stopped: { background: "var(--text-secondary)", opacity: 0.45 },
+    unknown: { background: "transparent", border: "1.5px solid var(--text-secondary)", boxSizing: "border-box" },
+  };
+  const TONE_BADGE = {
+    ok: { background: "var(--affordance-success)", color: "var(--text-standard)", border: "1px solid transparent" },
+    working: { background: "color-mix(in srgb, var(--text-navigation-unread) 16%, transparent)", color: "var(--text-standard)", border: "1px solid color-mix(in srgb, var(--text-navigation-unread) 32%, transparent)" },
+    warning: { background: "color-mix(in srgb, var(--affordance-danger) 14%, var(--affordance-success) 10%)", color: "var(--text-standard)", border: "1px solid color-mix(in srgb, var(--affordance-danger) 30%, var(--border-standard))" },
+    down: { background: "var(--affordance-danger)", color: "var(--text-standard)", border: "1px solid transparent" },
+    stopped: { background: "var(--surface-inset)", color: "var(--text-secondary)", border: "1px solid var(--border-standard)" },
+    unknown: { background: "transparent", color: "var(--text-secondary)", border: "1px dashed var(--border-prominent)" },
+  };
+
+  /** Compact semantic status indicator. `unknown` renders as a hollow ring so it is never confused with ok. */
+  const StatusDot = ({ tone = "unknown", label, size = 8 }) => {
+    const style = TONE_DOT[tone] ?? TONE_DOT.unknown;
+    return h("span", {
+      role: label ? "img" : undefined, "aria-label": label, "aria-hidden": label ? undefined : true, title: label,
+      style: { display: "inline-block", flex: "none", width: `${size}px`, height: `${size}px`, borderRadius: "var(--radius-pill)", ...style },
+    });
+  };
+
+  /** Semantic status pill (`ok | working | warning | down | stopped | unknown`). */
+  const StatusBadge = ({ tone = "unknown", children, title }) => {
+    const style = TONE_BADGE[tone] ?? TONE_BADGE.unknown;
+    return h("span", {
+      title, className: "text-caption whitespace-nowrap",
+      style: { display: "inline-flex", alignItems: "center", justifySelf: "start", width: "fit-content", gap: "var(--space-1)", padding: "1px var(--space-2)",
+        borderRadius: "var(--radius-pill)", fontWeight: 500, lineHeight: 1.5, ...style },
+    }, h(StatusDot, { tone, size: 7 }), children);
+  };
+
+  /** Keycap hint (⌘K, /, ↵). */
+  const Kbd = ({ children }) =>
+    h("kbd", {
+      className: "font-mono text-caption text-subtle whitespace-nowrap",
+      style: { display: "inline-flex", alignItems: "center", justifyContent: "center", padding: "0 var(--space-1)",
+        minWidth: "1.25rem", height: "1.25rem", borderRadius: "var(--radius-control)",
+        background: "var(--surface-inset)", border: "1px solid var(--border-standard)" },
+    }, children);
+
+  /** Fleet top strip: clickable KPI status matrix + proportional distribution bar + optional sparkline. */
+  const ActivityStrip = ({ label = "Fleet summary", segments = [], activeId = null, onSelect, sparkline = null, trailing = null }) => {
+    const total = segments.reduce((sum, seg) => sum + (Number(seg.count) || 0), 0);
+    const maxSpark = sparkline?.length ? Math.max(1, ...sparkline.map((b) => Number(b.value) || 0)) : 1;
+    return h("div", {
+      role: "region", "aria-label": label,
+      style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-2) var(--space-3)",
+        borderBottom: "1px solid var(--border-standard)", background: "var(--surface-panel)" },
+    },
+      h("div", { className: "flex flex-wrap items-center justify-between gap-2" },
+        h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } },
+          ...segments.map((seg) => {
+            const active = activeId === seg.id;
+            return h("button", {
+              key: seg.id, type: "button", title: seg.hint, "aria-pressed": active,
+              onClick: () => onSelect?.(active ? null : seg.id),
+              className: "text-caption whitespace-nowrap tabular-nums",
+              style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1)", padding: "var(--space-1) var(--space-2)",
+                borderRadius: "var(--radius-pill)", cursor: onSelect ? "pointer" : "default",
+                background: active ? "var(--interaction-selected)" : "var(--surface-inset)",
+                color: "var(--text-standard)",
+                border: active ? "1px solid var(--border-prominent)" : "1px solid var(--border-standard)" },
+            },
+              h(StatusDot, { tone: seg.tone, size: 7 }),
+              h("strong", { className: "tabular-nums", style: { fontWeight: 600 } }, String(seg.count ?? 0)),
+              h("span", { className: "text-subtle" }, seg.label));
+          })),
+        h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } },
+          sparkline?.length ? h("div", {
+            "aria-label": "Activity distribution", title: "Active agents across top communities",
+            style: { display: "inline-flex", alignItems: "flex-end", gap: "2px", height: "1.25rem", padding: "0 var(--space-1)" },
+          }, ...sparkline.map((bucket, idx) => {
+            const pct = Math.max(14, Math.round(((Number(bucket.value) || 0) / maxSpark) * 100));
+            const barStyle = TONE_DOT[bucket.tone ?? "working"] ?? TONE_DOT.working;
+            return h("span", {
+              key: bucket.id ?? idx, title: `${bucket.label}: ${bucket.value}`,
+              style: { width: "4px", height: `${pct}%`, borderRadius: "2px", ...barStyle },
+            });
+          })) : null,
+          trailing ?? null)),
+      total > 0 ? h("div", {
+        "aria-hidden": true,
+        style: { display: "flex", height: "4px", width: "100%", borderRadius: "var(--radius-pill)", overflow: "hidden",
+          background: "var(--surface-inset)", gap: "1px" },
+      }, ...segments.filter((s) => (Number(s.count) || 0) > 0).map((seg) => {
+        const fill = seg.tone === "unknown"
+          ? { background: "var(--border-prominent)" }
+          : (TONE_DOT[seg.tone] ?? TONE_DOT.stopped);
+        return h("span", {
+          key: seg.id, title: `${seg.label}: ${seg.count}`,
+          style: { flex: `${seg.count} 0 0`, minWidth: "3px", ...fill },
+        });
+      })) : null);
+  };
+
+  /** Compact "Needs you" attention lane above the fleet table. */
+  const AttentionLane = ({ title = "Needs you", items = [], onSelect, onJump, collapsed = false, onToggle, limit = 6 }) => {
+    const [all, setAll] = React.useState(false);
+    if (!items.length) return null;
+    const shown = collapsed ? [] : all ? items : items.slice(0, limit);
+    const overflow = items.length - shown.length;
+    return h("section", {
+      "aria-label": title,
+      style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-2) var(--space-3)",
+        borderBottom: "1px solid var(--border-standard)",
+        background: "color-mix(in srgb, var(--affordance-danger) 6%, var(--surface-panel))" },
+    },
+      h("div", { className: "flex items-center justify-between gap-2" },
+        h("div", { className: "flex items-center gap-2" },
+          h(StatusDot, { tone: items.some((i) => i.severity === "down") ? "down" : "warning", size: 8 }),
+          h("span", { className: "text-label-sm text-standard" }, title),
+          h("span", { className: "text-caption text-subtle tabular-nums" }, String(items.length))),
+        onToggle ? h(Button, { variant: "ghost", size: "sm", onClick: onToggle }, collapsed ? `Show (${items.length})` : "Hide") : null),
+      !collapsed ? h("div", {
+        style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(16.5rem, 1fr))", gap: "var(--space-2)" },
+      }, ...shown.map((item, idx) => h("div", {
+        key: item.id ?? `${item.title}-${idx}`,
+        style: { display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "var(--space-2)",
+          padding: "var(--space-2) var(--space-3)", borderRadius: "var(--radius-control)",
+          background: "var(--surface-panel)", border: "1px solid var(--border-standard)", minWidth: 0 },
+      },
+        h("button", {
+          type: "button", onClick: () => onSelect?.(item),
+          style: { display: "flex", flexDirection: "column", gap: "2px", minWidth: 0, flex: 1, textAlign: "left",
+            background: "transparent", border: 0, padding: 0, cursor: "pointer", color: "inherit" },
+        },
+          h("span", { className: "flex items-center gap-1 text-label-sm text-standard", style: { minWidth: 0 } },
+            h(StatusDot, { tone: item.severity === "down" ? "down" : "warning", size: 7 }),
+            h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.title)),
+          item.detail ? h("span", { className: "text-caption text-subtle",
+            style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.detail) : null),
+        item.jump && onJump ? h(IconButton, { label: `Open ${item.title}`, glyph: "external", onClick: () => onJump(item) }) : null))) : null,
+      !collapsed && (overflow > 0 || all) && items.length > limit
+        ? h("span", null, h(Button, { variant: "ghost", size: "sm", onClick: () => setAll((v) => !v) }, all ? "Show fewer" : `Show ${overflow} more`))
+        : null);
+  };
+
+  /** Dense sticky-header sortable & groupable DataTable for 100-500+ rows. */
+  const DataTable = ({ label = "Data table", columns = [], rows = [], groups = null, sort = null, onSort, selectedId = null, onSelect, onActivate, empty = null }) => {
+    const flatRows = groups ? groups.flatMap((g) => g.rows) : rows;
+    const onKeyDown = (event) => {
+      if (!flatRows.length) return;
+      const idx = flatRows.findIndex((r) => r.id === selectedId);
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        const next = flatRows[Math.min(idx + 1, flatRows.length - 1)] ?? flatRows[0];
+        if (next) onSelect?.(next);
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        const prev = flatRows[Math.max(idx - 1, 0)] ?? flatRows[0];
+        if (prev) onSelect?.(prev);
+      } else if (event.key === "Enter" && idx >= 0) {
+        event.preventDefault();
+        onActivate?.(flatRows[idx]);
+      }
+    };
+    if (!flatRows.length) return empty ?? h(EmptyState, { glyph: "inbox", title: "Nothing matches", frame: "none" });
+    const renderRow = (row) => {
+      const selected = row.id === selectedId;
+      return h("tr", {
+        key: row.id, "aria-selected": selected, tabIndex: selected ? 0 : -1,
+        onClick: () => onSelect?.(row), onDoubleClick: () => onActivate?.(row),
+        style: { height: "2.75rem", cursor: "pointer",
+          background: selected ? "var(--interaction-selected)" : "transparent",
+          borderBottom: "1px solid var(--border-standard)" },
+      }, ...columns.map((col) => h("td", {
+        key: col.key,
+        className: col.numeric ? "tabular-nums" : undefined,
+        style: { padding: "var(--space-1) var(--space-2)", verticalAlign: "middle",
+          textAlign: col.align ?? "left", width: col.width, maxWidth: col.maxWidth, minWidth: col.minWidth,
+          overflow: "hidden", textOverflow: "ellipsis", whiteSpace: col.wrap ? "normal" : "nowrap" },
+      }, col.render ? col.render(row) : (row[col.key] ?? ""))));
+    };
+    return h("div", {
+      role: "region", "aria-label": label, tabIndex: 0, onKeyDown,
+      style: { flex: 1, minHeight: 0, overflow: "auto", outline: "none" },
+    },
+      h("table", { style: { width: "100%", borderCollapse: "collapse", tableLayout: "fixed" } },
+        h("thead", null,
+          h("tr", { style: { borderBottom: "1px solid var(--border-standard)" } },
+            ...columns.map((col) => {
+              const sorted = sort?.key === col.key;
+              return h("th", {
+                key: col.key, scope: "col",
+                "aria-sort": sorted ? (sort.dir === "asc" ? "ascending" : "descending") : "none",
+                style: { position: "sticky", top: 0, zIndex: 1, background: "var(--surface-panel)",
+                  padding: "var(--space-2)", textAlign: col.align ?? "left", width: col.width,
+                  borderBottom: "1px solid var(--border-standard)", fontWeight: 500 },
+              }, col.sortable && onSort
+                ? h("button", {
+                  type: "button", onClick: () => onSort(col.key),
+                  className: "text-caption text-subtle whitespace-nowrap",
+                  style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1)", background: "transparent",
+                    border: 0, padding: 0, cursor: "pointer", color: sorted ? "var(--text-standard)" : undefined, fontWeight: sorted ? 600 : 500 },
+                }, col.label, sorted ? icon(sort.dir === "asc" ? ICON.up : ICON.down, 12) : null)
+                : h("span", { className: "text-caption text-subtle whitespace-nowrap" }, col.label));
+            }))),
+        h("tbody", null,
+          ...(groups
+            ? groups.flatMap((group) => [
+              h("tr", { key: `group-${group.id}`, style: { background: "var(--surface-inset)", borderBottom: "1px solid var(--border-standard)" } },
+                h("td", { colSpan: columns.length, style: { padding: "var(--space-1) var(--space-2)" } },
+                  h("div", { className: "flex items-center justify-between gap-2" },
+                    h("span", { className: "flex items-center gap-2 text-label-sm text-standard" },
+                      group.tone ? h(StatusDot, { tone: group.tone, size: 7 }) : null,
+                      group.label,
+                      h("span", { className: "text-caption text-subtle tabular-nums" }, String(group.count ?? group.rows.length))),
+                    group.meta ? h("span", { className: "text-caption text-subtle" }, group.meta) : null))),
+              ...group.rows.map(renderRow),
+            ])
+            : rows.map(renderRow)))));
+  };
+
+  /** ⌘K Quick Jump Command Palette using native popover="manual". */
+  const CommandPalette = ({ open = false, onClose, query = "", onQueryChange, placeholder = "Jump to agent, community, or host…", groups = [], empty = "No matches", onSelect, onJump }) => {
+    const popup = React.useRef(null);
+    const input = React.useRef(null);
+    const flat = groups.flatMap((g) => g.items.map((item) => ({ ...item, _group: g.label })));
+    const [activeIdx, setActiveIdx] = React.useState(0);
+    React.useEffect(() => { setActiveIdx(0); }, [query, open]);
+    React.useLayoutEffect(() => {
+      const node = popup.current;
+      if (!node || typeof document === "undefined") return undefined;
+      if (!open) { try { node.hidePopover?.(); } catch {} return undefined; }
+      Object.assign(node.style, {
+        position: "fixed", margin: "0", inset: "auto",
+        top: "min(14vh, 6.5rem)", left: "50%", transform: "translateX(-50%)",
+        width: "min(36rem, calc(100vw - 2rem))", maxHeight: "min(70vh, 32rem)",
+      });
+      try { node.showPopover?.(); } catch {}
+      input.current?.focus?.({ preventScroll: true });
+      const away = (event) => { if (!node.contains(event.target)) onClose?.(); };
+      const keys = (event) => { if (event.key === "Escape") { event.stopPropagation(); event.preventDefault(); onClose?.(); } };
+      document.addEventListener("pointerdown", away, true);
+      document.addEventListener("keydown", keys, true);
+      return () => { document.removeEventListener("pointerdown", away, true); document.removeEventListener("keydown", keys, true); };
+    }, [open]);
+    const handleKeyDown = (event) => {
+      if (event.key === "ArrowDown") { event.preventDefault(); setActiveIdx((i) => Math.min(i + 1, Math.max(0, flat.length - 1))); }
+      else if (event.key === "ArrowUp") { event.preventDefault(); setActiveIdx((i) => Math.max(i - 1, 0)); }
+      else if (event.key === "Enter" && flat[activeIdx]) {
+        event.preventDefault();
+        if (event.metaKey || event.ctrlKey) onJump?.(flat[activeIdx]);
+        else onSelect?.(flat[activeIdx]);
+        onClose?.();
+      }
+    };
+    let cursor = -1;
+    return h("div", {
+      ref: popup, popover: "manual", role: "dialog", "aria-label": "Command palette",
+      "data-buzz-ui": "",
+      style: { display: open ? "flex" : "none", flexDirection: "column", overflow: "hidden",
+        background: "var(--surface-panel)", color: "var(--text-standard)",
+        border: "1px solid var(--border-prominent)", borderRadius: "var(--radius-container)",
+        boxShadow: "var(--shadow-sm)" },
+      onKeyDown: handleKeyDown,
+    },
+      h("div", { style: { display: "flex", alignItems: "center", gap: "var(--space-2)", padding: "var(--space-2) var(--space-3)",
+        borderBottom: "1px solid var(--border-standard)" } },
+        icon(ICON.search, 16, { className: "text-subtle shrink-0" }),
+        h("input", {
+          ref: input, type: "search", value: query, placeholder, "aria-label": placeholder,
+          onChange: (event) => onQueryChange?.(event.target.value),
+          className: "text-body-sm text-standard",
+          style: { flex: 1, minWidth: 0, border: 0, outline: "none", background: "transparent", color: "var(--text-standard)" },
+        }),
+        h(Kbd, null, "Esc")),
+      h("div", { role: "listbox", style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-2)" } },
+        !flat.length
+          ? h("div", { className: "text-body-sm text-subtle text-center", style: { padding: "var(--space-6)" } }, empty)
+          : groups.filter((g) => g.items.length).map((group) => h("div", { key: group.label, style: { marginBlockEnd: "var(--space-2)" } },
+            h("div", { className: "text-caption text-subtle", style: { padding: "var(--space-1) var(--space-2)", fontWeight: 600 } }, group.label),
+            ...group.items.map((item) => {
+              cursor += 1;
+              const myIdx = cursor;
+              const active = myIdx === activeIdx;
+              return h("button", {
+                key: item.id, type: "button", role: "option", "aria-selected": active,
+                onMouseEnter: () => setActiveIdx(myIdx),
+                onClick: (event) => { if (event.metaKey || event.ctrlKey) onJump?.(item); else onSelect?.(item); onClose?.(); },
+                style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)",
+                  width: "100%", textAlign: "left", padding: "var(--space-2)", border: 0,
+                  borderRadius: "var(--radius-control)", cursor: "pointer",
+                  background: active ? "var(--interaction-selected)" : "transparent", color: "var(--text-standard)" },
+              },
+                h("span", { className: "flex items-center gap-2", style: { minWidth: 0, flex: 1 } },
+                  item.tone ? h(StatusDot, { tone: item.tone, size: 7 }) : null,
+                  h("span", { style: { display: "flex", flexDirection: "column", minWidth: 0 } },
+                    h("span", { className: "text-label-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.title),
+                    item.subtitle ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.subtitle) : null)),
+                item.meta ? h("span", { className: "text-caption text-subtle whitespace-nowrap" }, item.meta) : null);
+            })))),
+      h("div", { className: "flex flex-wrap items-center justify-between gap-2 text-caption text-subtle",
+        style: { padding: "var(--space-2) var(--space-3)", borderTop: "1px solid var(--border-standard)", background: "var(--surface-inset)" } },
+        h("span", { className: "flex items-center gap-2" }, h(Kbd, null, "↑↓"), "Navigate", h(Kbd, null, "↵"), "Focus", h(Kbd, null, "⌘↵"), "Open in Buzz"),
+        h("span", { className: "tabular-nums" }, `${flat.length} results`)));
+  };
+
+  /** Responsive 3-pane Command Center workspace (top strip, attention lane, left community rail, center main, right agent drawer). */
+  const CommandWorkspace = ({ label = "Command Center", strip = null, lane = null, rail = null, railHeader = null, railLabel = "Communities", main = null, mainHeader = null, drawer = null, drawerLabel = "Agent details" }) => {
+    const box = React.useRef(null);
+    const [width, setWidth] = React.useState(1280);
+    React.useLayoutEffect(() => {
+      const node = box.current;
+      if (!node || typeof ResizeObserver !== "function") return undefined;
+      const update = () => setWidth(node.clientWidth || 1280);
+      update();
+      const watch = new ResizeObserver(update);
+      watch.observe(node);
+      return () => watch.disconnect();
+    }, []);
+    const narrow = width < 760;
+    const compactRail = width < 1040;
+    const pane = { display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 };
+    return h("div", { ref: box, "data-buzz-ui": "", role: "region", "aria-label": label, style: { display: "flex", flexDirection: "column", flex: 1, minWidth: 0, minHeight: 0 } },
+      strip,
+      lane,
+      h("div", { style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },
+        rail && !compactRail && !(narrow && drawer) ? h("aside", {
+          "aria-label": railLabel,
+          style: { ...pane, flex: "0 0 17.5rem", borderRight: "1px solid var(--border-standard)", background: "var(--surface-panel)" },
+        },
+          railHeader ? h("div", { style: { flex: "0 0 auto", padding: "var(--space-2)", borderBottom: "1px solid var(--border-standard)" } }, railHeader) : null,
+          h("div", { style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-2)" } }, rail)) : null,
+        !(narrow && drawer) ? h("div", { style: { ...pane, flex: 1 } },
+          mainHeader ? h("div", { style: { flex: "0 0 auto" } }, mainHeader) : null,
+          h("div", { style: { ...pane, flex: 1 } }, main)) : null,
+        drawer ? h("aside", {
+          "aria-label": drawerLabel,
+          style: { ...pane, flex: narrow ? 1 : "0 0 min(25rem, 38%)", borderLeft: narrow ? undefined : "1px solid var(--border-standard)", background: "var(--surface-panel)" },
+        }, drawer) : null));
+  };
+
+  /** A compact rail row with a clickable main button and sibling trailing actions (never nests buttons). */
+  const RailRow = ({ label, subtitle, leading, meta, trailing, selected = false, onClick }) =>
+    h("div", {
+      "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
+      style: { display: "flex", alignItems: "center", gap: "var(--space-1)", paddingInlineEnd: "var(--space-1)",
+        borderRadius: "var(--radius-control)", background: selected ? "var(--interaction-selected)" : "transparent" },
+    },
+      h("button", {
+        type: "button", "data-variant": "row", "data-multiline": subtitle ? "" : undefined, "data-buzz-ui": "",
+        className: "navigation-item", "data-selected": selected ? "" : undefined, "aria-current": selected ? "true" : undefined,
+        onClick,
+        style: { flex: 1, minWidth: 0, display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)",
+          padding: "var(--space-1) var(--space-2)", background: "transparent", border: 0, textAlign: "left", cursor: "pointer" },
+      },
+        h("span", { className: "flex items-center gap-2", style: { minWidth: 0, flex: 1 } },
+          leading ?? null,
+          h("span", { style: { display: "flex", flexDirection: "column", minWidth: 0 } },
+            h("span", { className: "text-label-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, label),
+            subtitle ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, subtitle) : null)),
+        meta ? h("span", { className: "text-caption text-subtle tabular-nums whitespace-nowrap shrink-0" }, meta) : null),
+      trailing ? h("span", { className: "flex items-center gap-1 shrink-0" }, ...each(trailing)) : null);
+
+  /** A tone's ring color around an avatar: who is working, stuck or down, read at a glance. */
+  const TONE_RING = {
+    ok: "color-mix(in srgb, var(--affordance-success) 70%, var(--text-standard) 30%)",
+    working: "var(--text-navigation-unread)",
+    warning: "color-mix(in srgb, var(--affordance-danger) 60%, var(--text-standard) 25%)",
+    down: "var(--affordance-danger)",
+    stopped: "var(--border-prominent)",
+    unknown: "var(--border-standard)",
+  };
+  /** Agent avatars in a row, each ringed in its status tone (Buzz's squircle agent avatars), then "+N". They sit
+   * apart rather than overlapping so every ring and initial stays readable. */
+  const AvatarStack = ({ items = [], max = 10, label }) => {
+    const shown = items.slice(0, max);
+    const more = items.length - shown.length;
+    return h("span", { "data-buzz-ui": "", role: "img", "aria-label": label ?? items.map((i) => i.label ?? i.name).join(", "),
+      style: { display: "inline-flex", alignItems: "center", paddingInlineStart: "4px", minHeight: "28px" } },
+      ...shown.map((item, i) => h("span", {
+        key: item.key ?? `${item.name}-${i}`, title: item.label ?? item.name,
+        style: { display: "inline-flex", marginInlineStart: i ? "8px" : 0, borderRadius: "30%",
+          boxShadow: `0 0 0 2px var(--surface-panel), 0 0 0 4px ${TONE_RING[item.tone] ?? TONE_RING.unknown}`,
+          opacity: item.tone === "stopped" || item.tone === "unknown" ? 0.6 : 1 },
+      }, h(Avatar, { name: item.name, picture: item.picture, size: "tiny", shape: "squircle" }))),
+      more > 0 ? h("span", { className: "text-caption text-subtle tabular-nums", style: { marginInlineStart: "var(--space-2)" } }, `+${more}`) : null);
+  };
+  /** A community at a glance: name and status, a headline naming who needs a look and why, its agents as rings, and a way in. The whole card
+   * selects; `actions` sit beside it, never inside the button. */
+  const CommunityTile = ({ title, subtitle, status = null, headline = null, avatars = null, stats = null, actions = null, selected = false, onSelect, tone = "unknown" }) =>
+    h("div", {
+      "data-buzz-ui": "",
+      style: { display: "flex", alignItems: "stretch", minWidth: 0, borderRadius: "var(--radius-panel, 12px)",
+        border: `1px solid ${tone === "down" ? "color-mix(in srgb, var(--affordance-danger) 55%, var(--border-standard))" : "var(--border-standard)"}`,
+        background: selected ? "var(--interaction-selected)" : "var(--surface-panel)" },
+    },
+      h("button", {
+        type: "button", onClick: onSelect, "aria-pressed": selected ? "true" : undefined,
+        style: { flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-3)",
+          background: "transparent", border: 0, textAlign: "left", cursor: "pointer", color: "inherit" },
+      },
+        h("span", { className: "flex items-center justify-between gap-2", style: { minWidth: 0 } },
+          h("span", { style: { display: "flex", flexDirection: "column", minWidth: 0 } },
+            h("span", { className: "text-body-lg text-standard", style: { fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, title),
+            subtitle ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, subtitle) : null),
+          status),
+        headline ? h("span", { className: "text-body-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, title: headline }, headline) : null,
+        avatars ?? h("span", { className: "text-caption text-subtle", style: { minHeight: "28px", display: "flex", alignItems: "center" } }, "No agents seen"),
+        stats ? h("span", { className: "text-caption text-secondary", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, stats) : null),
+      actions ? h("span", { className: "flex flex-col items-center gap-1", style: { padding: "var(--space-2) var(--space-1)" } }, ...each(actions)) : null);
+  /** Tiles that fill the width and scale to dozens of communities. */
+  const TileGrid = ({ label, children }) =>
+    h("div", { role: "list", "aria-label": label, "data-buzz-ui": "",
+      style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(17.5rem, 1fr))", gap: "var(--space-3)", padding: "var(--space-3)", alignContent: "start" } },
+      ...each(children).map((child, i) => h("div", { role: "listitem", key: child?.key ?? i, style: { minWidth: 0 } }, child)));
+
   return { VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard,
+    StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
     AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, glyphImage, COPIED, COPIED_FROM, AVATARS };
 }
@@ -7454,6 +7898,2034 @@ function agentGuidePage(React, { openReviews, openSettings } = {}) {
   };
 }
 // ---- end guide ----
+
+// ---- fleet: stamped from src/fleet/ by `npm run build`; edit it there ----
+// ---- Command Center: the fleet model ------------------------------------------
+// One normalized picture of every agent Black 4 staff can see, across every Buzz
+// community they joined, every agent machine and every cloud host. The UI reads
+// only this shape (FleetSnapshot); collectors (data.js) fill its inputs.
+//
+// An agent is one identity (one row). Where it runs, whether it is healthy and
+// what it is doing belong to each of its deployments, one per community: an
+// agent can be working in one community while its deployment in another fails.
+//
+// Truth rules: unknown is never shown as healthy; every judgement carries its
+// evidence (source, time, text); a source that could not be read says so.
+
+/** How long without any sign of life before an agent expected to run is a warning. */
+const FLEET_QUIET_MS = 24 * 60 * 60 * 1000;
+/** A turn still running after this long is probably stuck. */
+const FLEET_STUCK_MS = 30 * 60 * 1000;
+/** Typing or a running turn seen this recently counts as working now. */
+const FLEET_WORKING_MS = 2 * 60 * 1000;
+
+const FLEET_HEALTH = Object.freeze(["down", "warning", "unknown", "ok"]);
+const FLEET_RUNS_LABEL = Object.freeze({ "this-mac": "This Mac", hosted: "Hosted", machine: "Agent machine", cloud: "Black 4 Cloud", "someone-else": "Someone's computer", unknown: "Unknown" });
+
+const fleetTime = (value) => {
+  const ms = typeof value === "number" ? value : Date.parse(value ?? "");
+  return Number.isFinite(ms) ? ms : null;
+};
+const fleetIso = (ms) => (ms == null ? null : new Date(ms).toISOString());
+const worstHealth = (list) => list.reduce((worst, next) => (FLEET_HEALTH.indexOf(next) < FLEET_HEALTH.indexOf(worst) ? next : worst), "ok");
+
+/**
+ * Merges what each source said into one FleetSnapshot.
+ * input = {
+ *   now, viewer?: pubkey,
+ *   communities: [{ id, name, icon?, session: live|cached|offline|not-open, selected?: bool, business?: {id,name} }],
+ *   members: [{ communityId, pubkey, name?, picture?, owner?: {pubkey,name}, bot: bool, presence?: online|away|offline,
+ *               typing?: {channelId, threadId?, at}, activity?: {at, channelId?, threadId?, summary?, running?: bool},
+ *               channels?: count, status?: text }],   // the last two are carried for the UI, not judged
+ *   device: [{ pubkey, name?, picture?, owner?, harness?, model?, place: here|hosted|elsewhere, relays?: string[],
+ *              editable?: bool, joinable?: bool, configProblem?, interrupted?: bool }],
+ *   links: [{ ownerEmail, ownerKey, linkId, staff: bool, agents: [{agentKey, label?, lastUsedAt, blocked}] }],
+ *   seats: [{ agentKey, businessId }],
+ *   hosts: [{ id, label, kind: cloud|hardware, communityHost?, healthy: bool|null, checkedAt?, error?,
+ *             agents?: [{ pubkey, name?, running: bool, lastTurnAt?, error?, harness?, model?, relays?: string[] }] }],
+ *   sources: { buzz, platform, hosts },
+ * }
+ */
+function buildFleet(input) {
+  const now = input.now ?? Date.now();
+  const communities = new Map((input.communities ?? []).map((c) => [c.id, { ...c, counts: { agents: 0, working: 0, unhealthy: 0, unknown: 0 } }]));
+  const byHost = new Map();
+  for (const community of communities.values()) {
+    try { byHost.set(new URL(community.id).host.toLowerCase(), community.id); } catch { /* not a URL */ }
+  }
+  const communityOf = (relay) => {
+    if (!relay) return null;
+    if (communities.has(relay)) return relay;
+    const text = String(relay).replace(/^relay:/, "");
+    try { return byHost.get(new URL(text.includes("://") ? text : `wss://${text}`).host.toLowerCase()) ?? null; } catch { return null; }
+  };
+
+  const agents = new Map();
+  const agentFor = (pubkey) => {
+    const key = String(pubkey).toLowerCase();
+    if (!agents.has(key)) agents.set(key, { pubkey: key, name: null, picture: null, owner: null, harness: null, model: null, black4: null,
+      runtime: null, editable: false, joinable: false, deployments: new Map(), identityEvidence: [] });
+    return agents.get(key);
+  };
+  const deploymentFor = (agent, communityId) => {
+    if (!agent.deployments.has(communityId)) agent.deployments.set(communityId, { communityId, runs: null, host: null, evidence: [], signals: [], flags: {} });
+    return agent.deployments.get(communityId);
+  };
+  const named = (agent, name, picture) => { if (!agent.name && name) agent.name = name; if (!agent.picture && picture) agent.picture = picture; };
+
+  // Community members: where each agent is a member, its presence, typing and recent turns there.
+  for (const m of input.members ?? []) {
+    if (!m.bot || !communities.has(m.communityId)) continue;
+    const agent = agentFor(m.pubkey);
+    named(agent, m.name, m.picture);
+    if (!agent.owner && m.owner) agent.owner = { ...m.owner };
+    const d = deploymentFor(agent, m.communityId);
+    d.flags.member = true;
+    if (m.presence === "online") d.flags.online = true;
+    if (m.typing) d.signals.push({ ms: fleetTime(m.typing.at), source: "buzz", working: true, where: { channelId: m.typing.channelId, threadId: m.typing.threadId } });
+    if (m.activity) {
+      const ms = fleetTime(m.activity.at);
+      d.signals.push({ ms, source: "buzz", working: !!m.activity.running, where: { channelId: m.activity.channelId, threadId: m.activity.threadId, summary: m.activity.summary } });
+      if (m.activity.running && ms && now - ms > FLEET_STUCK_MS) {
+        d.flags.stuck = true;
+        d.evidence.push({ health: "warning", source: "buzz", at: fleetIso(ms), text: `A turn has run for ${Math.round((now - ms) / 60000)} minutes`,
+          where: { channelId: m.activity.channelId ?? null, threadId: m.activity.threadId ?? null } });
+      }
+    }
+  }
+
+  // Agents this computer runs or knows are hosted: their runtime applies to every community they are in.
+  for (const dev of input.device ?? []) {
+    const agent = agentFor(dev.pubkey);
+    named(agent, dev.name, dev.picture);
+    if (!agent.owner && dev.owner) agent.owner = { ...dev.owner };
+    agent.harness ??= dev.harness ?? null;
+    agent.model ??= dev.model ?? null;
+    agent.runtime = dev.place === "here" ? "this-mac" : dev.place === "hosted" ? "hosted" : "someone-else";
+    agent.editable = !!dev.editable;
+    agent.joinable = !!dev.joinable;
+    for (const relay of dev.relays ?? []) { const where = communityOf(relay); if (where) deploymentFor(agent, where).flags.device = true; }
+    if (dev.configProblem) agent.identityEvidence.push({ health: "down", source: "device", at: fleetIso(now), text: `Can't start: ${dev.configProblem}` });
+    if (dev.interrupted) agent.identityEvidence.push({ health: "warning", source: "device", at: fleetIso(now), text: "Its last turn was interrupted" });
+  }
+
+  // Agent machines and cloud hosts: the host's health and each agent's own state there, per community it serves.
+  for (const h of input.hosts ?? []) {
+    for (const a of h.agents ?? []) {
+      const agent = agentFor(a.pubkey);
+      named(agent, a.name);
+      agent.runtime = h.kind === "cloud" ? "cloud" : "machine";
+      agent.harness ??= a.harness ?? null;
+      agent.model ??= a.model ?? null;
+      const relays = [...(a.relays ?? []), ...(h.communityHost ? [h.communityHost] : [])];
+      const targets = [...new Set(relays.map(communityOf).filter(Boolean))];
+      for (const where of targets) {
+        const d = deploymentFor(agent, where);
+        d.host = { id: h.id, label: h.label, kind: h.kind, healthy: h.healthy ?? null, checkedAt: h.checkedAt ?? null };
+        d.flags.hostRunning = a.running === true;
+        if (a.lastTurnAt) d.signals.push({ ms: fleetTime(a.lastTurnAt), source: "host", working: false });
+        if (h.healthy === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `${h.label} isn't answering${h.error ? `: ${h.error}` : ""}` });
+        else if (a.error) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: a.error });
+        else if (a.running === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `Stopped on ${h.label}`, stopped: true });
+      }
+    }
+  }
+
+  // Black 4: every agent key that called Platform Control, its owner and last call (not tied to a community).
+  const seats = new Map();
+  for (const s of input.seats ?? []) seats.set(s.agentKey, [...(seats.get(s.agentKey) ?? []), s.businessId]);
+  for (const link of input.links ?? []) {
+    for (const k of link.agents ?? []) {
+      const agent = agentFor(k.agentKey);
+      named(agent, k.label);
+      if (!agent.owner) agent.owner = { pubkey: link.ownerKey, email: link.ownerEmail, staff: !!link.staff };
+      else { agent.owner.email ??= link.ownerEmail; agent.owner.staff ??= !!link.staff; }
+      agent.black4 = { lastCalledAt: k.lastUsedAt ?? null, ownerEmail: link.ownerEmail, linkId: link.linkId, blocked: !!k.blocked, seats: seats.get(k.agentKey) ?? [] };
+      if (k.blocked) agent.identityEvidence.push({ health: "down", source: "platform", at: k.lastUsedAt ?? null, text: "Its key is blocked in Black 4" });
+    }
+  }
+
+  const out = [...agents.values()].map((agent) => finishAgent(agent, now, communities));
+  for (const agent of out) {
+    for (const d of agent.deployments) {
+      const community = communities.get(d.communityId);
+      if (!community) continue;
+      community.counts.agents += 1;
+      if (d.state === "working") community.counts.working += 1;
+      if (d.health === "down" || d.health === "warning") community.counts.unhealthy += 1;
+      if (d.health === "unknown") community.counts.unknown += 1;
+    }
+  }
+  out.sort((a, b) => FLEET_HEALTH.indexOf(a.health) - FLEET_HEALTH.indexOf(b.health)
+    || (b.lastSeen?.at ?? "").localeCompare(a.lastSeen?.at ?? "") || a.name.localeCompare(b.name));
+  return {
+    at: fleetIso(now),
+    sources: input.sources ?? {},
+    communities: [...communities.values()],
+    agents: out,
+    attention: fleetAttention(out, input.hosts ?? [], [...communities.values()]),
+  };
+}
+
+function finishAgent(agent, now, communities) {
+  const black4Ms = fleetTime(agent.black4?.lastCalledAt);
+  const deployments = [...agent.deployments.values()].map((d) => {
+    const session = communities.get(d.communityId)?.session ?? "not-open";
+    const last = d.signals.filter((s) => s.ms).sort((a, b) => b.ms - a.ms)[0] ?? null;
+    const working = d.signals.some((s) => s.working && s.ms && now - s.ms < FLEET_WORKING_MS);
+    const evidence = [...d.evidence, ...agent.identityEvidence];
+    const expectedOn = d.flags.hostRunning || d.flags.device;
+    // Only evidence from this community or its host counts here: a Black 4 call carries no community, so it can't make
+    // a deployment healthy (it stays on the identity as black4.lastCalledAt).
+    const lastAny = last?.ms ?? null;
+    if (expectedOn && lastAny && now - lastAny > FLEET_QUIET_MS) evidence.push({ health: "warning", source: last.source, at: fleetIso(lastAny), text: `No sign of life here for ${Math.round((now - lastAny) / 3600000)} hours` });
+    if (session === "offline") evidence.push({ health: "unknown", source: "buzz", at: null, text: "This community isn't connected on this computer" });
+    const seen = d.flags.hostRunning || d.flags.online || working || (lastAny && now - lastAny < FLEET_QUIET_MS);
+    const health = evidence.some((e) => e.health === "down") ? "down" : evidence.some((e) => e.health === "warning") ? "warning"
+      : session === "offline" || !seen ? "unknown" : "ok";
+    // stuck: a turn that never ended. The row says "Needs attention in <community>" and links its conversation.
+    const state = evidence.some((e) => e.stopped) ? "stopped" : health === "down" ? "error" : working ? "working" : d.flags.stuck ? "stuck" : seen || last ? "idle" : "unknown";
+    // Typing says where; a turn says what. The newest signal places the work, the newest with words names it.
+    const placed = d.signals.filter((s) => s.where).sort((a, b) => (b.ms ?? 0) - (a.ms ?? 0));
+    const where = placed[0];
+    const summary = placed.find((s) => s.where.summary)?.where.summary ?? null;
+    return {
+      communityId: d.communityId,
+      runs: d.host ? (d.host.kind === "cloud" ? "cloud" : "machine") : agent.runtime ?? "unknown",
+      host: d.host,
+      member: !!d.flags.member,
+      state, health,
+      evidence: evidence.map(({ health: h, source, at, text, where }) => ({ health: h, source, at, text, ...(where ? { where } : {}) })),
+      lastSeen: last ? { at: fleetIso(last.ms), source: last.source } : null,
+      current: where ? { channelId: where.where.channelId ?? null, threadId: where.where.threadId ?? null, summary, since: fleetIso(where.ms), working } : null,
+    };
+  });
+  // An agent seen only through Black 4 has no community yet: one placeholder deployment keeps it visible.
+  const health = deployments.length ? worstHealth(deployments.map((d) => d.health)) : agent.identityEvidence.some((e) => e.health === "down") ? "down" : black4Ms && now - black4Ms < FLEET_QUIET_MS ? "ok" : "unknown";
+  // The row's last seen is from communities; a Black 4 call only stands in when the agent is in none we can see.
+  const lastSeens = deployments.length ? deployments.map((d) => d.lastSeen).filter(Boolean) : black4Ms ? [{ at: fleetIso(black4Ms), source: "platform" }] : [];
+  const lastSeen = lastSeens.sort((a, b) => b.at.localeCompare(a.at))[0] ?? null;
+  const working = deployments.filter((d) => d.state === "working" && d.current).map((d) => ({ communityId: d.communityId, ...d.current }));
+  const runs = [...new Set(deployments.map((d) => d.runs))];
+  return {
+    pubkey: agent.pubkey,
+    name: agent.name ?? `${agent.pubkey.slice(0, 8)}…`,
+    picture: agent.picture,
+    owner: agent.owner ?? null,
+    harness: agent.harness,
+    model: agent.model,
+    runs: runs.length === 1 ? runs[0] : runs.length ? "mixed" : agent.runtime ?? "unknown",
+    health,
+    state: working.length ? "working" : deployments.some((d) => d.state === "idle") ? "idle" : deployments[0]?.state ?? (health === "ok" ? "idle" : "unknown"),
+    lastSeen,
+    working,
+    deployments,
+    issues: agent.identityEvidence.map(({ health: h, source, at, text }) => ({ health: h, source, at, text })),
+    black4: agent.black4,
+    // What this computer can do for it. Edits to a Buzz agent's name, instructions, model and workspace apply in every
+    // community it is in; picture, memory and Attention are per community.
+    can: {
+      edit: agent.editable ? { scope: "all-communities", communities: deployments.map((d) => d.communityId) } : { reason: editRefusal(agent) },
+      // Where it could go. Eligibility is Buzz's to decide, in the destination, right before joining: this only lists
+      // communities it isn't known to be in. Only a live community whose roster was read shows absence; cached, offline,
+      // unopened or unread is "unknown", never eligible.
+      deploy: agent.runtime === "this-mac" && agent.editable ? { destinations: [...communities.values()].filter((c) => !agent.deployments.has(c.id))
+        .map((c) => ({ communityId: c.id, membership: c.session === "live" && c.roster === "read" ? "absent" : "unknown" })) }
+        : { reason: deployRefusal(agent) },
+    },
+  };
+}
+
+function editRefusal(agent) {
+  if (agent.runtime === "machine" || agent.runtime === "cloud") return "Runs on a Black 4 machine: edit it through that machine's agent settings.";
+  if (agent.runtime === "hosted") return "Hosted agents are edited by their owner in Buzz.";
+  if (agent.runtime === "someone-else") return "Runs on someone else's computer: only its owner can edit it.";
+  return "This computer doesn't manage this agent.";
+}
+function deployRefusal(agent) {
+  if (agent.runtime === "machine" || agent.runtime === "cloud") return "Machine and cloud agents join communities from their host.";
+  if (agent.runtime === "hosted") return "Hosted agents join communities from their owner's Buzz.";
+  return "Only agents this computer runs can be added to another community from here.";
+}
+
+/** What needs a person, worst first: things that are broken or stuck, each once, at the level it happened.
+ * An unreachable host is one issue for all its agents; an agent that can't start is one issue, not one per community;
+ * a turn stuck in one community lands on that deployment with its conversation. Quiet agents aren't here: they show
+ * as warnings in the fleet, not as calls on a person's time. */
+function fleetAttention(agents, hosts, communities) {
+  const issues = [];
+  const communityNames = new Map(communities.map((c) => [c.id, c.name]));
+  for (const h of hosts) if (h.healthy === false) {
+    const affected = agents.filter((a) => a.deployments.some((d) => d.host?.id === h.id)).map((a) => a.pubkey);
+    issues.push({ severity: "down", hostId: h.id, title: `${h.label} isn't answering`, evidence: [{ health: "down", source: "host", at: h.checkedAt ?? null, text: h.error ?? "Its health check failed." }],
+      agents: affected, owner: null, actions: ["open-host"] });
+  }
+  for (const a of agents) {
+    const actions = [...(a.can.edit.scope ? ["edit"] : []), "open-conversation", "open-community"];
+    const identity = (a.issues ?? []).filter((e) => e.health === "down");
+    if (identity.length) {
+      // Its own problem (can't start, key blocked): one issue, wherever it is.
+      issues.push({ severity: "down", agentPubkey: a.pubkey, communityId: a.deployments[0]?.communityId ?? null,
+        communityName: a.deployments.length > 1 ? `${a.deployments.length} communities` : communityNames.get(a.deployments[0]?.communityId) ?? null,
+        communityIds: a.deployments.map((d) => d.communityId), title: `${a.name}: ${identity[0].text}`, where: null, evidence: identity, owner: a.owner, actions });
+      continue;
+    }
+    for (const d of a.deployments) {
+      if (d.host && d.host.healthy === false) continue; // reported once, on its host
+      const stuck = d.state === "stuck";
+      if (d.health !== "down" && !stuck) continue;
+      const place = communityNames.get(d.communityId) ?? d.communityId;
+      const lead = d.evidence.find((e) => e.health === d.health) ?? d.evidence[0];
+      issues.push({ severity: d.health === "down" ? "down" : "warning", agentPubkey: a.pubkey, communityId: d.communityId, communityName: place,
+        title: `${a.name} in ${place}: ${lead?.text ?? "needs a look"}`,
+        where: d.evidence.find((e) => e.where)?.where ?? (d.current?.channelId ? { channelId: d.current.channelId, threadId: d.current.threadId } : null),
+        evidence: d.evidence, owner: a.owner, actions });
+    }
+  }
+  const offline = communities.filter((c) => c.session === "offline");
+  if (offline.length) issues.push({ severity: "warning", communityId: offline.length === 1 ? offline[0].id : null, communityIds: offline.map((c) => c.id),
+    communityName: offline.length === 1 ? offline[0].name : `${offline.length} communities`,
+    title: offline.length === 1 ? `${offline[0].name} isn't connected` : `${offline.length} communities aren't connected`,
+    evidence: [{ health: "unknown", source: "buzz", at: null, text: `${offline.map((c) => c.name).join(", ")}: their agents can't be seen until Buzz reconnects.` }], owner: null, actions: ["open-community"] });
+  return issues.sort((a, b) => (a.severity === b.severity ? 0 : a.severity === "down" ? -1 : 1));
+}
+
+export { buildFleet, FLEET_HEALTH, FLEET_RUNS_LABEL, FLEET_QUIET_MS, FLEET_STUCK_MS, FLEET_WORKING_MS };
+
+// ---- Command Center: live collectors -------------------------------------------
+// Fills buildFleet's inputs from what this Buzz already holds and what Black 4
+// answers, then publishes one FleetSnapshot. Three sources, each on its own clock
+// and each failing on its own: Buzz (the communities this computer joined, their
+// agent members, presence, typing, this computer's own agents and their turns),
+// Platform Control (agent keys and owners, businesses) and the agent machines and
+// cloud hosts (agentctl `list` on each).
+//
+// Nothing here selects a community or opens a relay: communityReader.retained
+// answers only for sessions Buzz already keeps, and a community without one is
+// reported as not open. Nothing runs while nobody subscribes.
+//
+//   const fleet = fleetCollector(ctx, { call, hosts, askMachine, viewerKey });
+//   fleet.subscribe(render);      // the first subscriber starts the clocks
+//   fleet.snapshot();             // FleetSnapshot, or null before the first read
+//   fleet.refresh();              // read Buzz now; hosts and Black 4 too when stale
+//   fleet.dispose();
+
+/** Buzz is read again at most this often while mounted. */
+const FLEET_FAST_MS = 5 * 1000;
+/** Hosts and Black 4 are asked again this often while mounted. */
+const FLEET_SLOW_MS = 30 * 1000;
+/** Buzz presence follows at most this many subjects per session. */
+const FLEET_PRESENCE_CAP = 256;
+/** One host's `list` must answer within this. */
+const FLEET_HOST_TIMEOUT_MS = 12 * 1000;
+const FLEET_STAFF_DOMAIN = /@black4\.ai$/i;
+const FLEET_KEY = /^[0-9a-f]{64}$/;
+
+/** An MCP tools/call result's data (or data already unwrapped); throws its refusal. */
+function fleetAnswer(result) {
+  if (result && typeof result === "object" && !("content" in result) && !("structuredContent" in result) && !("isError" in result)) return result;
+  const text = (result?.content ?? []).filter((part) => part?.type === "text").map((part) => part.text).join("\n");
+  let body;
+  try { body = text ? JSON.parse(text) : undefined; } catch { body = undefined; }
+  if (result?.isError) {
+    const error = result.structuredContent?.error ?? body?.error;
+    throw Object.assign(new Error((typeof error === "string" ? error : error?.message) || text || "Black 4 refused the request."), { serverCode: typeof error === "object" ? error?.code : undefined });
+  }
+  return result?.structuredContent?.data ?? body;
+}
+/** A date string, or seconds or milliseconds since the epoch, as milliseconds; null otherwise. */
+function fleetMs(value) {
+  if (typeof value === "string") { const parsed = Date.parse(value); return Number.isFinite(parsed) ? parsed : null; }
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  return value < 1e12 ? value * 1000 : value;
+}
+const fleetHost = (value) => { try { return new URL(String(value ?? "").replace(/^relay:/, "")).host.toLowerCase(); } catch { return ""; } };
+const fleetSignedOut = (error) => error?.code === "offline" || /sign in|signed out|not connected|reconnecting/i.test(String(error?.message ?? error));
+const fleetText = (error) => String(error?.message ?? error ?? "").slice(0, 200);
+const fleetIsoAt = (ms) => new Date(ms).toISOString();
+
+/** How a retained session reads for the model: live, cached, offline or not-open. */
+function fleetSessionState(snapshot) {
+  if (!snapshot) return "not-open";
+  if (snapshot.status === "ready") return snapshot.cached ? "cached" : "live";
+  if (snapshot.cached || snapshot.restoring) return "cached";
+  return "offline";
+}
+
+/** This computer's own agents' turns in one session, by agent: the newest signal and what it is doing.
+ * Other owners' turns are encrypted to them, so this only ever names the viewer's agents. */
+function fleetActivity(session, now) {
+  const found = new Map();
+  let snapshot;
+  try { snapshot = session.agentActivity?.snapshot?.(); } catch { snapshot = undefined; }
+  if (!snapshot) return found;
+  const put = (agent, next) => {
+    const prior = found.get(agent);
+    if (!prior || (fleetMs(next.at) ?? 0) > (fleetMs(prior.at) ?? 0) || (next.running && !prior.running)) found.set(agent, next);
+  };
+  for (const work of snapshot.local ?? []) {
+    if (!FLEET_KEY.test(work?.agent ?? "")) continue;
+    const step = work.step ? [work.step.tool, work.step.target].filter(Boolean).join(" ") : undefined;
+    put(work.agent, { at: fleetIsoAt(fleetMs(work.lastAction?.occurredAt ?? work.startedAt) ?? now), channelId: work.channelId, threadId: work.threadRootId,
+      summary: step ?? (work.state === "error" ? work.error : undefined), running: work.state === "working" || work.state === "waiting" });
+  }
+  for (const turn of snapshot.turns ?? []) {
+    if (!FLEET_KEY.test(turn?.agent ?? "")) continue;
+    put(turn.agent, { at: fleetIsoAt(fleetMs(turn.timestamp) ?? now), channelId: turn.channelId ?? undefined, threadId: turn.threadRootId, running: turn.state === "working" });
+  }
+  return found;
+}
+
+/** Reads one retained community session: its agent members with owner, channel count, status line,
+ * typing, presence and (for this computer's own agents) their turns. `follow` keeps the presence
+ * subscriptions and typing clocks; `mounted` false reads without subscribing to anything. */
+function fleetCommunityMembers(communityId, session, { now, follow, viewer, mounted = true }) {
+  const profiles = session.profiles?.snapshot?.();
+  if (!profiles?.forEach) return [];
+  const roster = session.channels?.list?.()?.channels ?? [];
+  const typing = new Map();
+  for (const entry of session.typing?.snapshot?.() ?? []) if (entry?.pubkey && !typing.has(entry.pubkey)) typing.set(entry.pubkey, entry);
+  const statuses = session.statuses?.snapshot?.();
+  const activity = fleetActivity(session, now);
+  const members = [];
+  profiles.forEach((profile, pubkey) => {
+    if (!profile?.isAgent || !FLEET_KEY.test(pubkey)) return;
+    let ownerKey = null;
+    try { ownerKey = session.profiles.owner?.(pubkey) ?? profile.ownerPubkey ?? null; } catch { ownerKey = profile.ownerPubkey ?? null; }
+    const channels = roster.filter((channel) => Array.isArray(channel.members) && channel.members.includes(pubkey));
+    const lastChannelActivity = channels.reduce((latest, channel) => Math.max(latest, fleetMs(channel.lastActivityAt) ?? 0), 0);
+    const typed = typing.get(pubkey);
+    const turn = activity.get(pubkey);
+    if (!typed) follow.typingStopped(communityId, pubkey);
+    members.push({
+      communityId, pubkey, bot: true,
+      name: profile.nameIsFallback ? undefined : profile.name, picture: profile.picture,
+      owner: ownerKey ? { pubkey: ownerKey, name: profiles.get(ownerKey)?.name ?? (ownerKey === viewer ? "You" : undefined) } : undefined,
+      channels: channels.length,
+      status: statuses?.get?.(pubkey)?.text || undefined,
+      typing: typed ? { channelId: typed.channelId, threadId: typed.threadRootId, at: follow.typingSince(communityId, pubkey, now) } : undefined,
+      activity: turn,
+      // Most recently active first, for the presence window.
+      recent: Math.max(typed ? now : 0, turn ? fleetMs(turn.at) ?? 0 : 0, lastChannelActivity),
+    });
+  });
+  const presence = session.presence;
+  if (presence?.status) {
+    if (mounted && presence.subscribe) {
+      const wanted = [...members].sort((a, b) => b.recent - a.recent).slice(0, FLEET_PRESENCE_CAP).map((m) => m.pubkey);
+      follow.presence(communityId, presence, wanted);
+    }
+    for (const member of members) {
+      let status;
+      try { status = presence.status(member.pubkey); } catch { status = undefined; }
+      if (status === "online" || status === "away" || status === "offline") member.presence = status;
+    }
+  }
+  for (const member of members) delete member.recent;
+  return members;
+}
+
+/** Presence subscriptions and typing clocks across sessions, released together. */
+function fleetFollowers(notify) {
+  const presence = new Map(); // communityId -> Map(pubkey -> off)
+  const typing = new Map(); // `${communityId}|${pubkey}` -> first seen ms
+  return {
+    typingSince(communityId, pubkey, now) {
+      const key = `${communityId}|${pubkey}`;
+      if (!typing.has(key)) typing.set(key, now);
+      return fleetIsoAt(typing.get(key));
+    },
+    typingStopped(communityId, pubkey) { typing.delete(`${communityId}|${pubkey}`); },
+    presence(communityId, source, wanted) {
+      const held = presence.get(communityId) ?? new Map();
+      presence.set(communityId, held);
+      const keep = new Set(wanted);
+      for (const [pubkey, off] of held) if (!keep.has(pubkey)) { held.delete(pubkey); try { off(); } catch {} }
+      for (const pubkey of wanted) if (!held.has(pubkey)) {
+        let off;
+        try { off = source.subscribe(pubkey, notify); } catch { off = undefined; }
+        held.set(pubkey, typeof off === "function" ? off : () => {});
+      }
+    },
+    drop(communityId) {
+      for (const off of presence.get(communityId)?.values() ?? []) { try { off(); } catch {} }
+      presence.delete(communityId);
+      for (const key of [...typing.keys()]) if (key.startsWith(`${communityId}|`)) typing.delete(key);
+    },
+    dispose() { for (const id of [...presence.keys()]) this.drop(id); typing.clear(); },
+  };
+}
+
+/** This computer's own agents, as the model's `device` rows: one per identity, every community it is in. */
+function fleetDevice(agents, viewer) {
+  let snapshot;
+  try { snapshot = agents?.snapshot?.(); } catch { snapshot = undefined; }
+  if (!snapshot) return { device: [], state: "error", note: "Buzz's agents aren't readable here" };
+  let joinable = new Set();
+  try { joinable = new Set((agents.joinable?.() ?? []).map((agent) => agent.pubkey)); } catch {}
+  const interrupted = new Set((snapshot.interrupted ?? []).map((agent) => agent.pubkey));
+  const rows = new Map();
+  for (const agent of snapshot.running ?? []) {
+    if (!FLEET_KEY.test(agent?.pubkey ?? "")) continue;
+    const row = rows.get(agent.pubkey) ?? {
+      pubkey: agent.pubkey, name: agent.name, picture: agent.picture,
+      owner: agent.owner ? { pubkey: agent.owner, name: agent.owner === viewer ? "You" : undefined } : undefined,
+      harness: typeof agent.type === "string" ? agent.type.split("/").pop() : undefined,
+      model: typeof agent.config?.model === "string" ? agent.config.model : undefined,
+      place: agent.place ?? "here", relays: [],
+      editable: !!viewer && agent.owner === viewer && agent.place !== "elsewhere", joinable: joinable.has(agent.pubkey),
+      interrupted: interrupted.has(agent.pubkey),
+    };
+    if (agent.relay && !row.relays.includes(agent.relay)) row.relays.push(agent.relay);
+    if (agent.configProblem && !row.configProblem) row.configProblem = agent.configProblem;
+    if (agent.place === "here") row.place = "here";
+    rows.set(agent.pubkey, row);
+  }
+  return { device: [...rows.values()], state: snapshot.status === "ready" ? "live" : snapshot.status === "error" ? "error" : "partial", note: snapshot.error };
+}
+
+/** list_agent_owner_keys as the model's `links`; staff is the owner's @black4.ai address. */
+function fleetLinks(data) {
+  return (data?.links ?? []).filter((link) => link && !link.revokedAt && typeof link.ownerKey === "string").map((link) => ({
+    ownerEmail: typeof link.email === "string" ? link.email : null, ownerKey: link.ownerKey.toLowerCase(), linkId: link.linkId ?? null,
+    staff: typeof link.email === "string" && FLEET_STAFF_DOMAIN.test(link.email.trim()),
+    agents: (link.agents ?? []).filter((row) => FLEET_KEY.test(row?.agentKey ?? "")).map((row) => ({
+      agentKey: row.agentKey.toLowerCase(), label: typeof row.agentLabel === "string" ? row.agentLabel : typeof row.label === "string" ? row.label : undefined,
+      lastUsedAt: row.lastUsedAt ?? null, blocked: !!row.blocked })),
+  }));
+}
+/** list_businesses as community host -> { id, name }, only where one business holds the community. */
+function fleetBusinesses(data) {
+  const byHost = new Map();
+  for (const row of data?.businesses ?? []) {
+    if (typeof row?.businessId !== "string" || row.status === "retired") continue;
+    const host = fleetHost(row.buzzCommunity?.communityId ?? row.buzzCommunity?.host);
+    if (!host) continue;
+    byHost.set(host, byHost.has(host) ? null : { id: row.businessId, name: typeof row.name === "string" && row.name.trim() ? row.name.trim() : row.businessId });
+  }
+  for (const [host, business] of byHost) if (!business) byHost.delete(host);
+  return byHost;
+}
+/** One agentctl `list` row as the model's host agent. `heartbeat` is minutes between wakes, never a
+ * time: a last turn comes only from a field that is one. `respondTo` is an audience, not a relay. */
+function fleetHostAgent(row) {
+  const signin = row.signin && typeof row.signin === "object" ? row.signin : null;
+  const error = row.keepsStopping ? "Keeps stopping" : signin?.required && !signin.renews ? "Needs its sign-in renewed" : typeof row.modelProblem === "string" && row.modelProblem ? row.modelProblem : undefined;
+  const lastTurnAt = fleetMs(row.lastTurnAt ?? row.lastActiveAt ?? row.heartbeatAt ?? (typeof row.heartbeat === "string" ? row.heartbeat : null));
+  const relays = Array.isArray(row.relays) ? row.relays.filter((r) => typeof r === "string") : typeof row.community === "string" ? [row.community] : [];
+  return {
+    pubkey: row.pubkey.toLowerCase(), name: typeof row.name === "string" ? row.name : undefined, running: row.running === true,
+    harness: typeof row.harness === "string" ? row.harness : undefined, model: typeof row.model === "string" && row.model ? row.model : undefined,
+    ...(lastTurnAt ? { lastTurnAt: fleetIsoAt(lastTurnAt) } : {}),
+    ...(error ? { error } : {}),
+    ...(relays.length ? { relays } : {}),
+  };
+}
+const fleetHostRow = (host) => ({ id: host.id, label: host.label ?? host.id, kind: host.kind === "hardware" ? "hardware" : "cloud",
+  communityHost: host.communityHost ?? undefined, businessId: host.businessId ?? undefined });
+
+/**
+ * The collector. `call(name, args)` answers a raw MCP tools/call result (bridge.call); `hosts` is the
+ * authorized host list, or a function giving it; `askMachine(host, request, { timeoutMs })` resolves one
+ * host's agentctl reply (bind the plugin's askMachine with its `ask` and host list); `viewerKey()` is this
+ * Buzz's pubkey. Clocks are injectable for tests.
+ */
+function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = () => Date.now(),
+  setTimer = setTimeout, clearTimer = clearTimeout, setRepeat = setInterval, clearRepeat = clearInterval } = {}) {
+  const listeners = new Set();
+  let snapshot = null;
+  let disposed = false;
+  let mounted = false;
+  let buildTimer = null;
+  let buildDue = 0;
+  let lastBuilt = 0;
+  let tick = null;
+  let readerOff = null;
+  let agentsOff = null;
+  const sessionOffs = new Map(); // session -> () => void
+  const leases = new Map(); // session -> release its agentActivity
+  const follow = fleetFollowers(() => queue());
+  const waiting = (note) => ({ state: "partial", at: null, note });
+  let remote = { at: 0, inFlight: null, links: [], businesses: new Map(), hostRows: [],
+    platform: waiting("Asking Black 4…"), hostsSource: waiting("Asking the hosts…") };
+
+  // An optional service, read the way Buzz's guide says, never injected.
+  const reader = () => { try { return ctx.reflect?.get?.("communityReader") ?? null; } catch { return null; } };
+  const hostList = () => { try { const list = typeof hosts === "function" ? hosts() : hosts; return Array.isArray(list) ? list : []; } catch { return []; } };
+  const publish = () => { for (const listener of [...listeners]) { try { listener(snapshot); } catch {} } };
+  const noted = (source, note) => ({ ...source, state: source.state === "error" ? "error" : "partial", note: [source.note, note].filter(Boolean).join("; ") });
+
+  /** Follows one session's changes while mounted, holding its agent-activity lease. */
+  const watch = (session) => {
+    if (!mounted || sessionOffs.has(session)) return;
+    const offs = [];
+    const on = (subscribe) => { try { const off = subscribe?.(() => queue()); if (typeof off === "function") offs.push(off); } catch {} };
+    on(session.profiles?.subscribe);
+    on(session.channels?.subscribeList);
+    on(session.typing?.subscribe);
+    on(session.statuses?.subscribe);
+    on((fn) => session.agentActivity?.subscribe?.(fn));
+    try { session.channels?.ensureList?.(); } catch {}
+    try { const release = session.agentActivity?.activate?.(); if (typeof release === "function") leases.set(session, release); } catch {}
+    sessionOffs.set(session, () => { for (const off of offs) { try { off(); } catch {} } });
+  };
+  const unwatch = (session) => {
+    sessionOffs.get(session)?.(); sessionOffs.delete(session);
+    try { leases.get(session)?.(); } catch {} leases.delete(session);
+  };
+
+  /** Reads Buzz now and publishes. */
+  const build = () => {
+    if (disposed) return;
+    const at = now();
+    lastBuilt = at;
+    let viewer = null;
+    try { viewer = viewerKey?.() ?? null; } catch { viewer = null; }
+    const source = reader();
+    let inventory;
+    try { inventory = source?.snapshot?.(); } catch { inventory = undefined; }
+    viewer ||= inventory?.viewer ?? null;
+    let buzz = { state: "live", at: fleetIsoAt(at) };
+    if (!source || !inventory) buzz = { state: "error", at: buzz.at, note: "Buzz's communities aren't readable here" };
+    else if (inventory.status !== "ready") buzz = noted(buzz, inventory.status === "unavailable" ? (inventory.error || "Buzz has no relay here") : "Buzz is still loading its communities");
+    const communities = [];
+    const members = [];
+    const seen = new Set();
+    const notOpen = [];
+    const offline = [];
+    for (const membership of inventory?.memberships ?? []) {
+      if (!membership?.id) continue;
+      let retained;
+      try { retained = inventory.viewer ? source.retained({ viewer: inventory.viewer, communityOrigin: membership.id }) : undefined; } catch { retained = undefined; }
+      const session = fleetSessionState(retained);
+      const name = membership.localName || membership.publishedName || membership.name || fleetHost(membership.id) || membership.id;
+      const business = remote.businesses.get(fleetHost(membership.id));
+      const community = { id: membership.id, name, icon: membership.icon, session, roster: "unread", selected: inventory.selected === membership.id, ...(business ? { business } : {}) };
+      communities.push(community);
+      if (session === "not-open") notOpen.push(name);
+      if (session === "offline") offline.push(name);
+      if (session === "not-open" || session === "offline" || !retained?.session) { follow.drop(membership.id); continue; }
+      seen.add(retained.session);
+      watch(retained.session);
+      // Absence in a community is only known from a roster that was actually read.
+      let readable = false;
+      try { readable = typeof retained.session.profiles?.snapshot?.()?.forEach === "function"; } catch { readable = false; }
+      try { members.push(...fleetCommunityMembers(membership.id, retained.session, { now: at, follow, viewer: inventory.viewer, mounted })); community.roster = readable ? "read" : "unread"; }
+      catch (error) { community.roster = "unread"; buzz = noted(buzz, `${name}: ${fleetText(error)}`); }
+    }
+    for (const session of [...sessionOffs.keys()]) if (!seen.has(session)) unwatch(session);
+    if (notOpen.length) buzz = noted(buzz, `${notOpen.length} ${notOpen.length === 1 ? "community isn't" : "communities aren't"} open on this computer`);
+    if (offline.length) buzz = noted(buzz, `${offline.join(", ")} ${offline.length === 1 ? "isn't" : "aren't"} connected`);
+    const device = fleetDevice(ctx.agents, viewer);
+    if (device.state !== "live") buzz = noted(buzz, device.note ?? "Buzz's agents are still loading");
+    snapshot = buildFleet({
+      now: at, viewer, communities, members, device: device.device, links: remote.links, seats: [], hosts: remote.hostRows,
+      sources: { buzz, platform: remote.platform, hosts: remote.hostsSource },
+    });
+    publish();
+  };
+
+  /** Asks for a Buzz read soon: at once when the last one is old enough, else when it is. */
+  const queue = () => {
+    if (disposed || !mounted || buildTimer) return;
+    const wait = Math.max(0, lastBuilt + FLEET_FAST_MS - now());
+    buildDue = now() + wait;
+    buildTimer = setTimer(() => { buildTimer = null; build(); }, wait);
+  };
+
+  /** Black 4's keys and businesses: one read, each failure in its source. */
+  const readPlatform = async () => {
+    if (typeof call !== "function") return { platform: { state: "signed-out", at: null, note: "Sign in to Black 4 to see its agent keys" } };
+    const [linksRead, businessesRead] = await Promise.allSettled([call("list_agent_owner_keys", { everyone: true }), call("list_businesses", {})]);
+    const at = fleetIsoAt(now());
+    const failures = [];
+    const parsed = (read, map) => { try { if (read.status === "rejected") throw read.reason; return map(fleetAnswer(read.value)); } catch (error) { failures.push(error); return undefined; } };
+    const links = parsed(linksRead, fleetLinks);
+    const businesses = parsed(businessesRead, fleetBusinesses);
+    if (!failures.length) return { links, businesses, platform: { state: "live", at } };
+    if (failures.every(fleetSignedOut)) return { links: [], businesses: new Map(), platform: { state: "signed-out", at, note: "Sign in to Black 4 to see its agent keys" } };
+    return { ...(links ? { links } : {}), ...(businesses ? { businesses } : {}),
+      platform: { state: failures.length === 2 ? "error" : "partial", at, note: `Black 4 didn't answer: ${fleetText(failures[0])}` } };
+  };
+  /** Every authorized host's `list`, in parallel; a host that fails keeps its last agents and says so. */
+  const readHosts = async () => {
+    const list = hostList();
+    const at = () => fleetIsoAt(now());
+    if (!list.length) return { hostRows: [], hostsSource: { state: "live", at: at(), note: "No agent machines or cloud hosts are authorized" } };
+    if (typeof askMachine !== "function") {
+      return { hostRows: list.map((host) => ({ ...fleetHostRow(host), healthy: null, agents: [] })), hostsSource: { state: "signed-out", at: at(), note: "Sign in to Black 4 to reach its machines" } };
+    }
+    const rows = await Promise.all(list.map(async (host) => {
+      const row = fleetHostRow(host);
+      try {
+        const reply = await askMachine(host, { op: "list" }, { timeoutMs: FLEET_HOST_TIMEOUT_MS });
+        if (reply && reply.ok === false) throw new Error(reply.error || "The host refused the request.");
+        const agents = (reply?.agents ?? []).filter((entry) => FLEET_KEY.test(entry?.pubkey ?? "")).map(fleetHostAgent);
+        return { ...row, healthy: true, checkedAt: at(), agents };
+      } catch (error) {
+        return { ...row, healthy: false, checkedAt: at(), error: fleetText(error), agents: remote.hostRows.find((prior) => prior.id === row.id)?.agents ?? [] };
+      }
+    }));
+    const down = rows.filter((row) => row.healthy === false).map((row) => row.label);
+    const hostsSource = !down.length ? { state: "live", at: at() } : { state: down.length === rows.length ? "error" : "partial", at: at(), note: `${down.join(", ")} didn't answer` };
+    return { hostRows: rows, hostsSource };
+  };
+  const readRemote = () => {
+    if (remote.inFlight) return remote.inFlight;
+    const started = now();
+    // An answer lands at once: these reads are already paced by the slow clock.
+    remote.inFlight = Promise.all([readPlatform(), readHosts()]).then(([platform, machines]) => {
+      remote = { ...remote, ...platform, ...machines, at: started, inFlight: null };
+      if (mounted) build();
+    }, (error) => {
+      remote = { ...remote, at: started, inFlight: null, platform: { state: "error", at: fleetIsoAt(now()), note: fleetText(error) } };
+      if (mounted) build();
+    });
+    return remote.inFlight;
+  };
+
+  const start = () => {
+    if (disposed || mounted) return;
+    mounted = true;
+    try { readerOff = reader()?.subscribe?.(() => queue()) ?? null; } catch { readerOff = null; }
+    try { agentsOff = ctx.agents?.subscribe?.(() => queue()) ?? null; } catch { agentsOff = null; }
+    // Retained readiness and presence can change without an event; hosts and Black 4 age on their own clock.
+    tick = setRepeat(() => {
+      if (now() - remote.at >= FLEET_SLOW_MS) void readRemote();
+      if (now() - lastBuilt >= FLEET_FAST_MS) queue();
+    }, FLEET_FAST_MS);
+    void readRemote();
+    build();
+  };
+  const stop = () => {
+    mounted = false;
+    if (tick !== null) { clearRepeat(tick); tick = null; }
+    if (buildTimer) { clearTimer(buildTimer); buildTimer = null; }
+    try { readerOff?.(); } catch {} readerOff = null;
+    try { agentsOff?.(); } catch {} agentsOff = null;
+    for (const session of [...sessionOffs.keys()]) unwatch(session);
+    follow.dispose();
+  };
+
+  return {
+    snapshot: () => snapshot,
+    subscribe(listener) {
+      if (disposed) return () => {};
+      listeners.add(listener);
+      if (listeners.size === 1) start();
+      return () => { if (listeners.delete(listener) && !listeners.size) stop(); };
+    },
+    /** Reads Buzz now (within the fast throttle) and, once they are older than the slow one or with
+     * `remote: true`, hosts and Black 4 too. Does nothing while nobody subscribes. */
+    refresh({ remote: force = false } = {}) {
+      if (disposed || !mounted) return Promise.resolve();
+      const wait = force || now() - remote.at >= FLEET_SLOW_MS ? readRemote() : Promise.resolve();
+      queue();
+      return wait;
+    },
+    /** When the next Buzz read is due, or null; for tests and an "Updated 3s ago" line. */
+    due: () => (buildTimer ? buildDue : null),
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      stop();
+      listeners.clear();
+    },
+  };
+}
+
+export { fleetCollector, fleetSessionState, fleetLinks, fleetBusinesses, fleetHostAgent, fleetActivity, fleetCommunityMembers, FLEET_FAST_MS, FLEET_SLOW_MS, FLEET_PRESENCE_CAP };
+
+// ---- Fleet Command Center: UI screens --------------------------------------
+// Drawn strictly with the Buzz UI kit (kit/buzz-ui.js). Zero homemade CSS or
+// raw HTML controls. Consumes the FleetSnapshot contract (src/fleet/model.js).
+
+function fleetFormatAge(ts, now = Date.now()) {
+  if (typeof ts !== "number" || !Number.isFinite(ts)) return "—";
+  const diff = Math.max(0, Math.round((now - ts) / 1000));
+  if (diff < 15) return "now";
+  if (diff < 60) return `${diff}s`;
+  const mins = Math.round(diff / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.round(mins / 60);
+  if (hrs < 48) return `${hrs}h`;
+  return `${Math.round(hrs / 24)}d`;
+}
+
+/** "just now", "6m ago": an age a person reads in a sentence. */
+function fleetAgo(ts, now = Date.now()) {
+  const age = fleetFormatAge(ts, now);
+  return age === "—" ? "at an unknown time" : age === "now" ? "just now" : `${age} ago`;
+}
+
+function fleetHealthLabel(health) {
+  if (health === "down") return "Down";
+  if (health === "warning") return "Warning";
+  if (health === "ok") return "Healthy";
+  return "Unknown";
+}
+
+function fleetHealthTone(health) {
+  if (health === "down") return "down";
+  if (health === "warning") return "warning";
+  if (health === "ok") return "ok";
+  return "unknown";
+}
+
+function fleetStateLabel(state) {
+  if (state === "working") return "Working";
+  if (state === "idle") return "Idle";
+  if (state === "stuck") return "Stuck";
+  if (state === "stopped") return "Stopped";
+  if (state === "error") return "Not running";
+  return "No signal";
+}
+
+function fleetSessionLabel(session) {
+  if (session === "live") return "Connected";
+  if (session === "cached") return "Catching up";
+  if (session === "offline") return "Not connected";
+  return "Not open on this computer";
+}
+
+function fleetSourceLabel(source) {
+  if (source === "buzz") return "in Buzz";
+  if (source === "host") return "from its host";
+  if (source === "platform") return "Black 4 call";
+  if (source === "device") return "this computer";
+  return "no signal";
+}
+
+function fleetStateTone(state) {
+  if (state === "working") return "working";
+  if (state === "error") return "down";
+  if (state === "stuck") return "warning";
+  if (state === "stopped") return "stopped";
+  if (state === "idle") return "ok";
+  return "unknown";
+}
+
+function fleetRunsLabel(runs) {
+  if (runs === "this-mac") return "This Mac";
+  if (runs === "hosted") return "Hosted";
+  if (runs === "machine") return "Machine";
+  if (runs === "cloud") return "Cloud";
+  if (runs === "someone-else") return "Someone else";
+  return "Unknown";
+}
+
+function fleetSourceTone(state) {
+  if (state === "live") return "ok";
+  if (state === "partial") return "warning";
+  if (state === "error") return "down";
+  return "unknown";
+}
+
+function fleetCommunityTone(comm) {
+  if (!comm) return "unknown";
+  if ((comm.counts?.unhealthy ?? 0) > 0) return "down";
+  if (comm.session === "offline") return "warning";
+  if (comm.session === "not-open") return "unknown";
+  if ((comm.counts?.working ?? 0) > 0) return "working";
+  if ((comm.counts?.agents ?? 0) > 0 && comm.counts?.unknown === comm.counts?.agents) return "unknown";
+  return "ok";
+}
+
+function fleetSeverityRank(agent) {
+  if (agent.health === "down") return 60;
+  if (agent.health === "warning") return 50;
+  if (agent.state === "error") return 45;
+  if (agent.state === "working") return 40;
+  if (agent.health === "unknown") return 30;
+  if (agent.state === "idle") return 20;
+  if (agent.state === "stopped") return 10;
+  return 0;
+}
+
+function fleetShortKey(pubkey) {
+  const s = String(pubkey ?? "");
+  return s.length > 12 ? `${s.slice(0, 8)}…${s.slice(-4)}` : s || "—";
+}
+
+function fleetMatchesQuery(text, query) {
+  if (!query) return true;
+  return String(text ?? "").toLowerCase().includes(query);
+}
+
+const FLEET_HEALTH_RANK = { down: 0, warning: 1, unknown: 2, ok: 3 };
+
+/** Where each issue happened, as "agent@community": an agent stuck in Bravo doesn't put Alpha on the Needs you list. */
+function fleetIssuePlaces(attention = []) {
+  const at = new Set();
+  for (const i of attention ?? []) {
+    const who = i.agentPubkey ? [i.agentPubkey] : i.agents ?? [];
+    const where = i.communityIds ?? (i.communityId ? [i.communityId] : []);
+    for (const p of who) for (const c of where) at.add(`${p}@${c}`);
+  }
+  return at;
+}
+/** A community tile's badge. Down and warnings are counted apart, and a deployment with no reading keeps the tile off
+ * green: "All quiet" only when every listed deployment reads healthy. `rows` are { agent, d } for that community. */
+function fleetTileStatus(c, rows) {
+  const down = rows.filter((r) => r.d.health === "down").length;
+  const warn = rows.filter((r) => r.d.health === "warning").length;
+  const unknown = rows.filter((r) => r.d.health === "unknown").length;
+  const working = rows.filter((r) => r.d.health === "ok" && r.d.state === "working").length;
+  if (down) return { tone: "down", text: `${down} down${warn ? ` · ${warn} warning${warn === 1 ? "" : "s"}` : ""}` };
+  if (warn) return { tone: "warning", text: `${warn} warning${warn === 1 ? "" : "s"}` };
+  if (c.session === "offline") return { tone: "warning", text: "Not connected" };
+  if (c.session === "not-open" && !rows.length) return { tone: "unknown", text: "Not open here" };
+  if (!rows.length) return { tone: "unknown", text: "No agents" };
+  if (unknown === rows.length) return { tone: "unknown", text: "No signal" };
+  if (unknown) return { tone: "unknown", text: `Health known for ${rows.length - unknown} of ${rows.length}` };
+  if (working) return { tone: "working", text: `${working} working` };
+  return { tone: "ok", text: "All quiet" };
+}
+/** A tile's headline: who needs a look and why, worst first; else who is working on what. */
+function fleetTileHeadline(rows) {
+  const worst = rows.filter((r) => r.d.health === "down" || r.d.health === "warning");
+  if (!worst.length) {
+    const busy = rows.find((r) => r.d.health === "ok" && r.d.state === "working");
+    return busy ? `${busy.agent.name}: ${busy.d.current?.summary ?? "Working"}` : null;
+  }
+  const [first] = worst;
+  const why = first.d.evidence?.find((e) => e.health === first.d.health)?.text ?? (first.d.health === "down" ? "Down" : "Needs a look");
+  return `${first.agent.name}: ${why}${worst.length > 1 ? ` (+${worst.length - 1} more)` : ""}`;
+}
+
+/** The model's fleet (ISO times, health per deployment) as the screens read it: times in ms, each agent with its
+ * deployments named, the conversation it's working in, and reasons that say which community they're from. */
+function fleetView(fleet) {
+  if (!fleet) return null;
+  const ms = (v) => { const t = typeof v === "number" ? v : Date.parse(v ?? ""); return Number.isFinite(t) ? t : null; };
+  const names = new Map((fleet.communities ?? []).map((c) => [c.id, c.name]));
+  const agents = (fleet.agents ?? []).map((a) => {
+    const identity = new Set((a.issues ?? []).map((e) => e.text));
+    const deployments = (a.deployments ?? []).map((d) => ({
+      ...d,
+      name: names.get(d.communityId) ?? d.communityId,
+      lastSeen: d.lastSeen ? { ...d.lastSeen, at: ms(d.lastSeen.at) } : null,
+      host: d.host ? { ...d.host, checkedAt: ms(d.host.checkedAt) } : null,
+      current: d.current ? { ...d.current, since: ms(d.current.since) } : null,
+    })).sort((x, y) => (FLEET_HEALTH_RANK[x.health] ?? 2) - (FLEET_HEALTH_RANK[y.health] ?? 2) || (x.state === "working" ? -1 : 0) - (y.state === "working" ? -1 : 0));
+    const busy = deployments.find((d) => d.state === "working" && d.current) ?? deployments.find((d) => d.current?.channelId);
+    const reasons = [...new Set([
+      ...deployments.flatMap((d) => d.evidence.filter((e) => (e.health === "down" || e.health === "warning") && !identity.has(e.text)).map((e) => `${d.name}: ${e.text}`)),
+      ...(a.issues ?? []).filter((e) => e.health === "down" || e.health === "warning").map((e) => e.text),
+    ])];
+    return {
+      ...a,
+      deployments,
+      communities: deployments.map((d) => ({ id: d.communityId, health: d.health, state: d.state })),
+      current: busy ? { communityId: busy.communityId, channelId: busy.current.channelId, threadId: busy.current.threadId, summary: busy.current.summary, since: busy.current.since, working: busy.state === "working" } : null,
+      reasons,
+      host: deployments.find((d) => d.host)?.host ?? null,
+      lastSeen: a.lastSeen ? { ...a.lastSeen, at: ms(a.lastSeen.at) } : null,
+      black4: a.black4 ? { ...a.black4, lastCalledAt: ms(a.black4.lastCalledAt) } : null,
+    };
+  });
+  const byKey = new Map(agents.map((a) => [a.pubkey, a]));
+  const attention = (fleet.attention ?? []).map((issue, i) => {
+    const agent = issue.agentPubkey ? byKey.get(issue.agentPubkey) : null;
+    const place = issue.communityName ?? names.get(issue.communityId) ?? null;
+    const first = issue.evidence?.find((e) => e.health === issue.severity) ?? issue.evidence?.[0];
+    return {
+      ...issue,
+      id: `${issue.hostId ?? ""}:${issue.agentPubkey ?? ""}:${issue.communityId ?? ""}:${i}`,
+      // The card's first line names who and where; the second says what.
+      title: agent ? `${agent.name}${place ? ` in ${place}` : ""}` : issue.title,
+      detail: agent ? first?.text ?? issue.title : first?.text ?? null,
+      jump: issue.communityId ? { communityId: issue.communityId, ...(issue.where?.channelId ? issue.where : {}) } : null,
+    };
+  });
+  const sources = Object.fromEntries(Object.entries(fleet.sources ?? {}).map(([k, v]) => [k, { ...v, at: ms(v?.at) }]));
+  return { ...fleet, at: ms(fleet.at), agents, attention, sources };
+}
+
+/** Command Center screens over a fleet snapshot store. */
+function fleetScreens(React, store, bridge) {
+  const h = React.createElement;
+  const Fragment = React.Fragment;
+  const ui = buzzUi(React);
+  const {
+    Page, PanelHeader, PanelBody, Subview, Toolbar, SearchField, Pill, Button, IconButton,
+    Group, Row, Stack, Actions, CountBadge, ChipRow, Avatar, Notice, Failure,
+    EmptyState, Skeleton, Disclosure, Lines, Line, Strong, Caption, Value, Alert,
+    StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow,
+    AvatarStack, CommunityTile, TileGrid, Tabs,
+  } = ui;
+
+  function useFleetStore() {
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
+    return store.snapshot();
+  }
+
+  function CommandCenterPage() {
+    const data = useFleetStore();
+    const snap = React.useMemo(() => fleetView(data.snapshot), [data.snapshot]);
+    const now = snap?.at ?? Date.now();
+    const memory = bridge.memory ?? {};
+    const [focusCommunity, setFocusCommunityState] = React.useState(memory.focusCommunity ?? null); // the deployment an issue pointed at
+    const setFocusCommunity = (value) => { memory.focusCommunity = value; setFocusCommunityState(value); };
+    const [notice, setNotice] = React.useState(null); // { tone, text } from a jump, edit or deploy
+    const [busy, setBusy] = React.useState(null);
+    const checkJoin = (agent, communityId, place) => {
+      if (bridge.checkJoin?.(agent.pubkey, communityId)) { say("ok", `${agent.name} is in ${place}.`); store.refresh?.(); }
+      else say("danger", `${agent.name} isn't listed in ${place} yet. Check again in a moment.`);
+    };
+
+    // Filters, sorting, grouping, selection, community rail & palette state
+    const [selectedCommunity, setSelectedCommunity] = React.useState(null);
+    const [communityQuery, setCommunityQuery] = React.useState("");
+    const [communitySort, setCommunitySort] = React.useState("attention");
+    const [pinnedCommunities, setPinnedCommunities] = React.useState(() => new Set());
+
+    const [query, setQuery] = React.useState("");
+    const [kpiFilter, setKpiFilter] = React.useState(null);
+    const [healthFilter, setHealthFilter] = React.useState("all");
+    const [stateFilter, setStateFilter] = React.useState("all");
+    const [runsFilter, setRunsFilter] = React.useState("all");
+    const [groupBy, setGroupBy] = React.useState("none");
+    const [sort, setSort] = React.useState({ key: "severity", dir: "desc" });
+
+    // Communities first: every community as a tile with its agents; Agents is the table.
+    const [view, setViewState] = React.useState(memory.view ?? "communities");
+    const setView = (value) => { memory.view = value; setViewState(value); };
+    const [selectedPubkey, setSelectedPubkeyState] = React.useState(memory.selectedPubkey ?? null);
+    const setSelectedPubkey = (value) => { memory.selectedPubkey = value; setSelectedPubkeyState(value); };
+    const [laneCollapsed, setLaneCollapsed] = React.useState(false);
+    const [sourcesOpen, setSourcesOpen] = React.useState(false);
+    const [paletteOpen, setPaletteOpen] = React.useState(false);
+    const [paletteQuery, setPaletteQuery] = React.useState("");
+    const [copiedKey, setCopiedKey] = React.useState(null);
+
+    const searchRef = React.useRef(null);
+    const focusedRef = React.useRef(false);
+
+    const communitiesById = React.useMemo(() => {
+      const map = new Map();
+      for (const c of snap?.communities ?? []) map.set(c.id, c);
+      return map;
+    }, [snap]);
+
+    const agentsByKey = React.useMemo(() => {
+      const map = new Map();
+      for (const a of snap?.agents ?? []) map.set(a.pubkey, a);
+      return map;
+    }, [snap]);
+
+    const selectedAgent = selectedPubkey ? agentsByKey.get(selectedPubkey) ?? null : null;
+
+    const say = (tone, text) => setNotice(text ? { tone, text } : null);
+    const jumpTo = (target) => {
+      if (!target || !bridge?.openTarget) return;
+      Promise.resolve().then(() => bridge.openTarget(target)).catch((error) => say("danger", `Couldn't open that in Buzz: ${error?.message ?? error}`));
+    };
+    const runAction = (id, work, done) => {
+      setBusy(id);
+      say(null, null);
+      Promise.resolve().then(work).then((result) => { setBusy(null); if (done) say("ok", done(result)); },
+        (error) => { setBusy(null); say("danger", String(error?.message ?? error)); });
+    };
+
+    const agentJumpTarget = (agent) => {
+      if (!agent) return null;
+      if (agent.current?.communityId) {
+        return {
+          communityId: agent.current.communityId,
+          channelId: agent.current.channelId,
+          threadId: agent.current.threadId,
+        };
+      }
+      const firstComm = agent.communities?.[0]?.id;
+      return firstComm ? { communityId: firstComm, agentPubkey: agent.pubkey } : null;
+    };
+
+    // Scoped keyboard shortcuts (never steal from inputs)
+    React.useEffect(() => {
+      if (typeof document === "undefined") return undefined;
+      const isEditable = (target) => {
+        if (!target) return false;
+        const tag = target.tagName;
+        return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+      };
+      const onKeyDown = (event) => {
+        if (!focusedRef.current && !paletteOpen) return;
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+          event.preventDefault();
+          setPaletteOpen((v) => !v);
+          return;
+        }
+        if (paletteOpen || isEditable(event.target)) return;
+        if (event.key === "/") {
+          event.preventDefault();
+          searchRef.current?.focus?.();
+        } else if (event.key === "Escape") {
+          if (selectedPubkey) setSelectedPubkey(null);
+        } else if (event.key === "o" && selectedAgent) {
+          const t = agentJumpTarget(selectedAgent);
+          if (t) { event.preventDefault(); jumpTo(t); }
+        }
+      };
+      document.addEventListener("keydown", onKeyDown);
+      return () => document.removeEventListener("keydown", onKeyDown);
+    }, [paletteOpen, selectedPubkey, selectedAgent]);
+
+    const togglePin = (communityId) => {
+      setPinnedCommunities((prev) => {
+        const next = new Set(prev);
+        if (next.has(communityId)) next.delete(communityId);
+        else next.add(communityId);
+        return next;
+      });
+    };
+
+    // Fleet KPI counts (Unknown is NEVER folded into Healthy)
+    const allAgents = snap?.agents ?? [];
+    // "Needs you" is exactly the agents in the lane: broken or stuck. Quiet agents are warnings, found by the filter.
+    const needsYou = React.useMemo(() => new Set((snap?.attention ?? []).flatMap((i) => (i.agentPubkey ? [i.agentPubkey] : i.agents ?? []))), [snap]);
+    // The same issues, kept in the community they happened in: an agent stuck in Bravo doesn't put Alpha on the list.
+    const needsYouAt = React.useMemo(() => fleetIssuePlaces(snap?.attention), [snap]);
+    const kpiCounts = React.useMemo(() => {
+      let attention = needsYou.size, working = 0, ok = 0, stopped = 0, unknown = 0, down = 0;
+      for (const a of allAgents) {
+        if (a.health === "down") down += 1;
+        if (a.state === "working") working += 1;
+        if (a.health === "unknown") unknown += 1;
+        else if (a.state === "stopped") stopped += 1;
+        else if (a.health === "ok") ok += 1;
+      }
+      return { total: allAgents.length, attention, down, working, ok, stopped, unknown };
+    }, [allAgents]);
+
+    const kpiSegments = [
+      { id: "attention", label: "Needs you", count: kpiCounts.attention, tone: kpiCounts.down > 0 ? "down" : "warning", hint: "Broken or stuck: the agents in Needs you" },
+      { id: "working", label: "Working", count: kpiCounts.working, tone: "working", hint: "Currently executing a turn" },
+      { id: "ok", label: "Healthy", count: kpiCounts.ok, tone: "ok", hint: "Verified healthy and idle/working" },
+      { id: "stopped", label: "Stopped", count: kpiCounts.stopped, tone: "stopped", hint: "Confirmed stopped" },
+      { id: "unknown", label: "Unknown", count: kpiCounts.unknown, tone: "unknown", hint: "Unopened community, unreachable host, or stale telemetry (never counted as healthy)" },
+    ];
+
+    // Sparkline: active/total across top 14 communities by activity
+    const sparkline = React.useMemo(() => {
+      return [...(snap?.communities ?? [])]
+        .sort((a, b) => (b.counts?.working ?? 0) - (a.counts?.working ?? 0) || (b.counts?.agents ?? 0) - (a.counts?.agents ?? 0))
+        .slice(0, 14)
+        .map((c) => ({
+          id: c.id,
+          label: c.name,
+          value: (c.counts?.working ?? 0) || (c.counts?.agents ?? 0),
+          tone: fleetCommunityTone(c),
+        }));
+    }, [snap]);
+
+    // Community rail ordering & filtering
+    const visibleCommunities = React.useMemo(() => {
+      const q = communityQuery.trim().toLowerCase();
+      const list = (snap?.communities ?? []).filter((c) => !q || fleetMatchesQuery(c.name, q) || fleetMatchesQuery(c.business?.name, q));
+      const cmp = (a, b) => {
+        if (communitySort === "name") return a.name.localeCompare(b.name);
+        if (communitySort === "active") return (b.counts?.working ?? 0) - (a.counts?.working ?? 0) || (b.counts?.agents ?? 0) - (a.counts?.agents ?? 0) || a.name.localeCompare(b.name);
+        return (b.counts?.unhealthy ?? 0) - (a.counts?.unhealthy ?? 0)
+          || (b.counts?.working ?? 0) - (a.counts?.working ?? 0)
+          || (b.counts?.unknown ?? 0) - (a.counts?.unknown ?? 0)
+          || a.name.localeCompare(b.name);
+      };
+      const pinned = list.filter((c) => pinnedCommunities.has(c.id)).sort(cmp);
+      const rest = list.filter((c) => !pinnedCommunities.has(c.id)).sort(cmp);
+      return { pinned, rest };
+    }, [snap, communityQuery, communitySort, pinnedCommunities]);
+
+    // Agent filtering & sorting
+    const filteredAgents = React.useMemo(() => {
+      const q = query.trim().toLowerCase();
+      return allAgents.filter((a) => {
+        if (selectedCommunity && !(a.communities ?? []).some((c) => c.id === selectedCommunity)) return false;
+        if (kpiFilter === "attention" && !needsYou.has(a.pubkey)) return false;
+        if (kpiFilter === "working" && a.state !== "working") return false;
+        if (kpiFilter === "ok" && (a.health !== "ok" || a.state === "stopped")) return false;
+        if (kpiFilter === "stopped" && a.state !== "stopped") return false;
+        if (kpiFilter === "unknown" && a.health !== "unknown") return false;
+        if (healthFilter === "attention" && a.health !== "down" && a.health !== "warning") return false;
+        if (healthFilter !== "all" && healthFilter !== "attention" && a.health !== healthFilter) return false;
+        if (stateFilter !== "all" && a.state !== stateFilter) return false;
+        if (runsFilter !== "all" && a.runs !== runsFilter) return false;
+        if (q) {
+          const commNames = (a.communities ?? []).map((c) => communitiesById.get(c.id)?.name ?? c.id).join(" ");
+          const hay = [a.name, a.pubkey, a.owner?.name, a.owner?.email, a.host?.label, a.runs, a.harness, a.model, a.current?.summary, commNames, ...(a.reasons ?? [])].join(" ");
+          if (!fleetMatchesQuery(hay, q)) return false;
+        }
+        return true;
+      });
+    }, [allAgents, selectedCommunity, kpiFilter, healthFilter, stateFilter, runsFilter, query, communitiesById, needsYou]);
+
+    const sortedAgents = React.useMemo(() => {
+      const dir = sort.dir === "asc" ? 1 : -1;
+      const list = [...filteredAgents];
+      list.sort((a, b) => {
+        let diff = 0;
+        if (sort.key === "name") diff = a.name.localeCompare(b.name);
+        else if (sort.key === "health") diff = fleetSeverityRank(a) - fleetSeverityRank(b);
+        else if (sort.key === "state") diff = fleetStateLabel(a.state).localeCompare(fleetStateLabel(b.state));
+        else if (sort.key === "runs") diff = (a.host?.label ?? fleetRunsLabel(a.runs)).localeCompare(b.host?.label ?? fleetRunsLabel(b.runs));
+        else if (sort.key === "communities") diff = (a.deployments?.length ?? 0) - (b.deployments?.length ?? 0);
+        else if (sort.key === "lastSeen") diff = (a.lastSeen?.at ?? 0) - (b.lastSeen?.at ?? 0);
+        else diff = fleetSeverityRank(a) - fleetSeverityRank(b);
+        if (diff !== 0) return diff * dir;
+        return ((b.lastSeen?.at ?? 0) - (a.lastSeen?.at ?? 0)) || a.name.localeCompare(b.name);
+      });
+      return list;
+    }, [filteredAgents, sort]);
+
+    const handleSort = (key) => {
+      setSort((prev) => prev.key === key
+        ? { key, dir: prev.dir === "desc" ? "asc" : "desc" }
+        : { key, dir: key === "name" || key === "runs" || key === "state" ? "asc" : "desc" });
+    };
+
+    const hasFilters = Boolean(selectedCommunity || kpiFilter || healthFilter !== "all" || stateFilter !== "all" || runsFilter !== "all" || query.trim());
+    const clearFilters = () => {
+      setSelectedCommunity(null);
+      setKpiFilter(null);
+      setHealthFilter("all");
+      setStateFilter("all");
+      setRunsFilter("all");
+      setQuery("");
+    };
+
+    // Table rows & optional grouping
+    const toTableRow = (agent) => ({ id: agent.pubkey, agent });
+    const tableGroups = React.useMemo(() => {
+      if (groupBy === "none") return null;
+      const buckets = new Map();
+      const add = (id, label, tone, meta, agent) => {
+        let entry = buckets.get(id);
+        if (!entry) { entry = { id, label, tone, meta, rows: [] }; buckets.set(id, entry); }
+        entry.rows.push(toTableRow(agent));
+      };
+      for (const agent of sortedAgents) {
+        if (groupBy === "community") {
+          const primaryId = selectedCommunity ?? agent.communities?.[0]?.id ?? "unassigned";
+          const comm = communitiesById.get(primaryId);
+          add(primaryId, comm?.name ?? "No community", fleetCommunityTone(comm), comm?.session ?? "", agent);
+        } else if (groupBy === "owner") {
+          const ownerKey = agent.owner?.pubkey ?? agent.owner?.email ?? agent.owner?.name ?? "unknown-owner";
+          const ownerLabel = agent.owner?.name ?? agent.owner?.email ?? "Unknown owner";
+          add(ownerKey, ownerLabel, agent.owner?.staff ? "working" : "ok", agent.owner?.staff ? "Staff" : "Customer", agent);
+        } else if (groupBy === "host") {
+          const hostKey = agent.host?.id ?? agent.runs ?? "unknown";
+          const hostLabel = agent.host?.label ?? fleetRunsLabel(agent.runs);
+          const hostTone = agent.host ? (agent.host.healthy === false ? "down" : agent.host.healthy === true ? "ok" : "unknown") : "unknown";
+          add(hostKey, hostLabel, hostTone, agent.host?.kind ?? agent.runs, agent);
+        }
+      }
+      return [...buckets.values()].map((g) => ({ ...g, count: g.rows.length }));
+    }, [groupBy, sortedAgents, selectedCommunity, communitiesById]);
+
+    const columns = [
+      {
+        key: "name", label: "Agent", sortable: true, width: "22%",
+        render: ({ agent }) => h(ChipRow, null,
+          h(Avatar, { name: agent.name, picture: agent.picture, size: "tiny", shape: "squircle" }),
+          Lines(
+            Strong(agent.name),
+            Caption(`${agent.owner?.name ?? agent.owner?.email ?? "Unknown owner"}${agent.owner?.staff ? " · Staff" : ""}`))),
+      },
+      {
+        key: "health", label: "Health", sortable: true, width: "14%",
+        render: ({ agent }) => Lines(
+          h(StatusBadge, { tone: fleetHealthTone(agent.health), title: agent.reasons?.join(" · ") || fleetHealthLabel(agent.health) }, fleetHealthLabel(agent.health)),
+          agent.reasons?.[0] ? Caption(agent.reasons[0]) : null),
+      },
+      {
+        key: "state", label: "Activity", sortable: true, width: "18%",
+        render: ({ agent }) => Lines(
+          h(StatusBadge, { tone: fleetStateTone(agent.state) }, fleetStateLabel(agent.state)),
+          agent.current?.summary ? Caption(agent.current.summary) : null),
+      },
+      {
+        key: "runs", label: "Runs on", sortable: true, width: "12%",
+        render: ({ agent }) => Lines(
+          Strong(agent.host?.label ?? fleetRunsLabel(agent.runs)),
+          Caption(agent.host ? `${fleetRunsLabel(agent.runs)}${agent.host.healthy === false ? " · Unreachable" : ""}` : fleetRunsLabel(agent.runs))),
+      },
+      {
+        key: "communities", label: "Communities", sortable: true, width: "21%",
+        render: ({ agent }) => {
+          const list = agent.deployments ?? [];
+          if (!list.length) return Caption(agent.black4 ? "Black 4 only" : "None");
+          // Worst first: "Bravo Goods · Needs a look" before "Alpha Supply · Working".
+          return h(ChipRow, null, ...list.slice(0, 2).map((d) => h(StatusBadge, {
+            key: d.communityId,
+            tone: d.health === "ok" ? fleetStateTone(d.state) : fleetHealthTone(d.health),
+            title: `${d.name}: ${d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text ?? "needs a look" : fleetStateLabel(d.state)}`,
+          }, d.name)),
+            list.length > 2 ? Caption(`+${list.length - 2}`) : null);
+        },
+      },
+      {
+        key: "lastSeen", label: "Last seen", sortable: true, numeric: true, width: "9%",
+        render: ({ agent }) => Lines(
+          Strong(agent.lastSeen ? fleetFormatAge(agent.lastSeen.at, now) : "—"),
+          Caption(fleetSourceLabel(agent.lastSeen?.source))),
+      },
+      {
+        key: "jump", label: "", align: "right", width: "2.5rem",
+        render: ({ agent }) => {
+          const target = agentJumpTarget(agent);
+          return h(IconButton, {
+            label: `Open ${agent.name} in Buzz`,
+            glyph: "external",
+            disabled: !target,
+            onClick: (event) => { event.stopPropagation(); jumpTo(target); },
+          });
+        },
+      },
+    ];
+
+    // Command palette groups
+    const paletteGroups = React.useMemo(() => {
+      const q = paletteQuery.trim().toLowerCase();
+      const attentionItems = (snap?.attention ?? [])
+        .filter((i) => !q || fleetMatchesQuery(`${i.title} ${i.detail}`, q))
+        .slice(0, 6)
+        .map((issue, idx) => ({
+          id: `issue-${idx}-${issue.agentPubkey ?? issue.communityId ?? idx}`,
+          kind: "issue",
+          issue,
+          title: issue.title,
+          subtitle: issue.detail,
+          meta: issue.severity === "down" ? "Down" : "Warning",
+          tone: issue.severity === "down" ? "down" : "warning",
+        }));
+      const agentItems = allAgents
+        .filter((a) => !q
+          ? a.state === "working" || a.health === "down" || a.health === "warning"
+          : fleetMatchesQuery(`${a.name} ${a.owner?.name ?? ""} ${a.host?.label ?? ""} ${a.pubkey}`, q))
+        .slice(0, 10)
+        .map((a) => ({
+          id: `agent-${a.pubkey}`,
+          kind: "agent",
+          agent: a,
+          title: a.name,
+          subtitle: `${a.owner?.name ?? "Unknown owner"} · ${a.host?.label ?? fleetRunsLabel(a.runs)}`,
+          meta: `${fleetHealthLabel(a.health)} · ${fleetStateLabel(a.state)}`,
+          tone: a.health === "down" || a.health === "warning" ? fleetHealthTone(a.health) : fleetStateTone(a.state),
+        }));
+      const commItems = (snap?.communities ?? [])
+        .filter((c) => !q || fleetMatchesQuery(`${c.name} ${c.business?.name ?? ""}`, q))
+        .slice(0, 8)
+        .map((c) => ({
+          id: `comm-${c.id}`,
+          kind: "community",
+          community: c,
+          title: c.name,
+          subtitle: `${fleetSessionLabel(c.session)} · ${c.counts?.agents ?? 0} agents`,
+          meta: (c.counts?.unhealthy ?? 0) > 0 ? `${c.counts.unhealthy} unhealthy` : `${c.counts?.working ?? 0} working`,
+          tone: fleetCommunityTone(c),
+        }));
+      return [
+        ...(attentionItems.length ? [{ label: "Needs you", items: attentionItems }] : []),
+        ...(agentItems.length ? [{ label: "Agents", items: agentItems }] : []),
+        ...(commItems.length ? [{ label: "Communities", items: commItems }] : []),
+      ];
+    }, [snap, allAgents, paletteQuery]);
+
+    const onPaletteSelect = (item) => {
+      if (item.kind === "agent") setSelectedPubkey(item.agent.pubkey);
+      else if (item.kind === "community") setSelectedCommunity(item.community.id);
+      else if (item.kind === "issue") {
+        if (item.issue.agentPubkey) { setSelectedPubkey(item.issue.agentPubkey); setFocusCommunity(item.issue.communityId ?? null); }
+        else if (item.issue.communityId) setSelectedCommunity(item.issue.communityId);
+      }
+    };
+
+    const onPaletteJump = (item) => {
+      if (item.kind === "agent") jumpTo(agentJumpTarget(item.agent));
+      else if (item.kind === "community") jumpTo({ communityId: item.community.id });
+      else if (item.kind === "issue" && item.issue.jump) jumpTo(item.issue.jump);
+      else onPaletteSelect(item);
+    };
+
+    // Source freshness pills
+    const sources = snap?.sources ?? {};
+    const sourceEntries = [
+      { id: "buzz", label: "Buzz", ...(sources.buzz ?? { state: "unknown", at: null }) },
+      { id: "platform", label: "Platform", ...(sources.platform ?? { state: "unknown", at: null }) },
+      { id: "hosts", label: "Hosts", ...(sources.hosts ?? { state: "unknown", at: null }) },
+    ];
+    const degradedSources = sourceEntries.filter((s) => s.state !== "live");
+
+    // Community rail row helper (uses RailRow so buttons never nest)
+    const renderCommunityRow = (comm) => {
+      const pinned = pinnedCommunities.has(comm.id);
+      const selected = selectedCommunity === comm.id;
+      const countText = comm.session === "not-open" && !comm.counts?.agents ? "—" : String(comm.counts?.agents ?? 0);
+      return h(RailRow, {
+        key: comm.id,
+        selected,
+        onClick: () => setSelectedCommunity(selected ? null : comm.id),
+        leading: h(StatusDot, { tone: fleetCommunityTone(comm), size: 7 }),
+        label: comm.name,
+        subtitle: [comm.business?.name && comm.business.name !== comm.name ? comm.business.name : null, fleetSessionLabel(comm.session),
+          comm.counts?.working ? `${comm.counts.working} working` : null,
+          comm.counts?.unhealthy ? `${comm.counts.unhealthy} need${comm.counts.unhealthy === 1 ? "s" : ""} a look` : null].filter(Boolean).join(" · "),
+        meta: countText,
+        trailing: [
+          h(IconButton, {
+            key: "pin",
+            label: pinned ? `Unpin ${comm.name}` : `Pin ${comm.name}`,
+            glyph: "pin",
+            onClick: (event) => { event.stopPropagation(); togglePin(comm.id); },
+          }),
+          h(IconButton, {
+            key: "open",
+            label: `Open ${comm.name}`,
+            glyph: "external",
+            onClick: (event) => { event.stopPropagation(); jumpTo({ communityId: comm.id }); },
+          }),
+        ],
+      });
+    };
+
+    const railHeader = h(Stack, { gap: 2 },
+      h(SearchField, { value: communityQuery, onChange: setCommunityQuery, label: "Filter communities", placeholder: "Filter communities…", width: "100%" }),
+      h(Pill, {
+        label: "Sort communities",
+        value: communitySort,
+        onChange: setCommunitySort,
+        options: [
+          { id: "attention", label: "Attention first" },
+          { id: "active", label: "Most active" },
+          { id: "name", label: "A–Z" },
+        ],
+      }));
+
+    const rail = h(Stack, { gap: 2 },
+      h(RailRow, {
+        selected: selectedCommunity === null,
+        onClick: () => setSelectedCommunity(null),
+        label: `All communities (${snap?.communities?.length ?? 0})`,
+        meta: kpiCounts.attention > 0
+          ? h(CountBadge, { count: kpiCounts.attention, label: `${kpiCounts.attention} agents need attention` })
+          : String(kpiCounts.total),
+      }),
+      visibleCommunities.pinned.length
+        ? h(Fragment, null,
+          Caption(`Pinned (${visibleCommunities.pinned.length})`),
+          ...visibleCommunities.pinned.map(renderCommunityRow))
+        : null,
+      visibleCommunities.rest.length
+        ? h(Fragment, null,
+          visibleCommunities.pinned.length ? Caption("Communities") : null,
+          ...visibleCommunities.rest.map(renderCommunityRow))
+        : Caption("No matching communities"));
+
+    // Agent detail drawer: the issue's deployment first, with its recovery action, then every community it is in.
+    const deploymentTarget = (agent, d) => d.current?.channelId
+      ? { communityId: d.communityId, channelId: d.current.channelId, threadId: d.current.threadId }
+      : { communityId: d.communityId, agentPubkey: agent.pubkey };
+    const editAgent = (agent, d) => runAction(`edit:${agent.pubkey}`, () => bridge.editAgent?.(agent, d?.communityId ?? null));
+    const deployAgent = (agent, communityId) => {
+      const place = communitiesById.get(communityId)?.name ?? communityId;
+      runAction(`deploy:${agent.pubkey}:${communityId}`, () => bridge.deployAgent(agent, communityId), (result) => {
+        store.refresh?.();
+        // Joined, but Buzz doesn't list it there yet: the row offers a check, never a second join.
+        return result?.confirmed ? `${agent.name} joined ${place}.` : `Buzz accepted ${agent.name} into ${place}, but doesn't list it there yet.`;
+      });
+    };
+    const drawer = selectedAgent ? (() => {
+      const agent = selectedAgent;
+      const deployments = agent.deployments ?? [];
+      const chosen = deployments.find((d) => d.communityId === focusCommunity) ?? null;
+      const focus = chosen ?? deployments.find((d) => d.health === "down" || d.health === "warning") ?? null;
+      const ordered = chosen ? [chosen, ...deployments.filter((d) => d !== chosen)] : deployments;
+      const focusBad = focus && (focus.health === "down" || focus.health === "warning");
+      const canEdit = !!agent.can?.edit?.scope && typeof bridge.editAgent === "function";
+      const where = focus ? (focus.evidence.find((e) => e.where)?.where ?? (focus.current?.channelId ? { channelId: focus.current.channelId, threadId: focus.current.threadId } : null)) : null;
+      const destinations = agent.can?.deploy?.destinations ?? null;
+      return h(Subview, {
+        header: h(PanelHeader, {
+          title: agent.name,
+          actions: [h(IconButton, { key: "close", label: "Close agent details", glyph: "x", onClick: () => { setSelectedPubkey(null); setFocusCommunity(null); } })],
+        }),
+      }, h(PanelBody, null,
+        h(Stack, { gap: 4 },
+          h(ChipRow, null,
+            h(Avatar, { name: agent.name, picture: agent.picture, size: "compact", shape: "squircle" }),
+            Lines(
+              Strong(`${agent.owner?.name ?? agent.owner?.email ?? "Unknown owner"}${agent.owner?.staff ? " · Staff" : ""}`),
+              Caption([fleetRunsLabel(agent.runs), agent.harness, agent.model].filter(Boolean).join(" · ")),
+              agent.black4?.blocked ? Alert("Its key is blocked in Black 4") : null)),
+
+          focusBad ? h(Notice, { title: `Needs a look in ${focus.name}` },
+            ...focus.evidence.filter((e) => e.health === "down" || e.health === "warning").map((e, i) =>
+              Line(`${e.text}${e.at ? ` · ${fleetAgo(Date.parse(e.at), now)}` : ""} · ${fleetSourceLabel(e.source)}`, { key: i, danger: e.health === "down" })),
+            h(Actions, null,
+              canEdit ? h(Button, { key: "edit", variant: "prominent", size: "sm", loading: busy === `edit:${agent.pubkey}`, onClick: () => editAgent(agent, focus) }, `Edit ${agent.name}`) : null,
+              where ? h(Button, { key: "conv", variant: canEdit ? "outline" : "prominent", size: "sm", onClick: () => jumpTo({ communityId: focus.communityId, ...where }) }, "Open the conversation") : null,
+              h(Button, { key: "comm", variant: "outline", size: "sm", onClick: () => jumpTo({ communityId: focus.communityId, agentPubkey: agent.pubkey }) }, `Open in ${focus.name}`)),
+            canEdit ? null : Caption(agent.can?.edit?.reason ?? "")) : null,
+
+          h(Actions, null,
+            !focusBad && chosen ? h(Button, { key: "jump", variant: "prominent", size: "sm", onClick: () => jumpTo(deploymentTarget(agent, chosen)) }, `Open in ${chosen.name}`)
+              : !focusBad && agent.current ? h(Button, { key: "jump", variant: "prominent", size: "sm", onClick: () => jumpTo(agentJumpTarget(agent)) },
+                `Open in ${communitiesById.get(agent.current.communityId)?.name ?? "Buzz"}`) : null,
+            !focusBad && canEdit ? h(Button, { key: "edit", variant: agent.current || chosen ? "outline" : "prominent", size: "sm", loading: busy === `edit:${agent.pubkey}`, onClick: () => editAgent(agent, chosen) }, "Edit") : null,
+            h(Button, {
+              key: "copy-key", variant: "ghost", size: "sm",
+              onClick: () => { try { globalThis.navigator?.clipboard?.writeText?.(agent.pubkey); } catch {} setCopiedKey(agent.pubkey); },
+            }, copiedKey === agent.pubkey ? "Copied key" : fleetShortKey(agent.pubkey))),
+          !focusBad && !canEdit && agent.can?.edit?.reason ? Caption(agent.can.edit.reason) : null,
+          canEdit && deployments.length > 1 ? Caption(`Name, instructions and model changes apply in all ${deployments.length} communities it is in. Picture, memory and Attention are set per community.`) : null,
+
+          h(Group, { layout: "rows" },
+            ...(ordered.length ? ordered.map((d) => h(Row, {
+              key: d.communityId,
+              title: d.name,
+              description: [
+                d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text : d.current?.summary ?? null,
+                d.host ? `${d.host.label}${d.host.healthy === false ? " (not answering)" : ""}` : fleetRunsLabel(d.runs),
+                d.lastSeen ? `seen ${fleetAgo(d.lastSeen.at, now)}` : d.health === "unknown" ? (d.evidence.find((e) => e.health === "unknown")?.text ?? "No observation from this community yet") : null,
+              ].filter(Boolean).join(" · "),
+              trailing: h(ChipRow, null,
+                h(StatusBadge, { tone: d.health === "ok" ? fleetStateTone(d.state) : fleetHealthTone(d.health) }, d.health === "ok" ? fleetStateLabel(d.state) : fleetHealthLabel(d.health)),
+                h(IconButton, { label: `Open ${agent.name} in ${d.name}`, glyph: "external", onClick: () => jumpTo(deploymentTarget(agent, d)) })),
+            })) : [h(Row, { key: "none", title: "Not in any community this computer can see", description: agent.black4?.lastCalledAt ? `Called Black 4 ${fleetAgo(agent.black4.lastCalledAt, now)}` : undefined })])),
+
+          agent.black4 ? h(Group, { layout: "rows" }, h(Row, {
+            title: "Black 4",
+            description: [agent.black4.ownerEmail, agent.black4.seats?.length ? `${agent.black4.seats.length} businesses` : null].filter(Boolean).join(" · ") || undefined,
+            trailing: agent.black4.blocked ? Alert("Key blocked")
+              : Value(agent.black4.lastCalledAt ? `Last call ${fleetAgo(agent.black4.lastCalledAt, now)}` : "Linked"),
+          })) : null,
+
+          h(Disclosure, { title: "Add to another community", defaultOpen: false },
+            destinations
+              ? (destinations.length ? h(Group, { layout: "rows" }, ...destinations.map((dest) => {
+                const place = communitiesById.get(dest.communityId)?.name ?? dest.communityId;
+                const id = `deploy:${agent.pubkey}:${dest.communityId}`;
+                const joined = bridge.joinState?.(agent.pubkey, dest.communityId) ?? null;
+                return h(Row, {
+                  key: dest.communityId,
+                  title: place,
+                  description: joined === "adding" ? `Adding ${agent.name} to ${place}…`
+                    : joined === "confirmed" ? `${agent.name} is in ${place}.`
+                    : joined === "pending" ? `Added. Waiting for ${place} to list it.`
+                    : dest.membership === "unknown" ? "Membership unknown: this computer can't read who is in it right now." : "Same key and settings; its memory and Attention there start fresh.",
+                  trailing: joined === "adding"
+                    ? h(Button, { size: "sm", variant: "outline", loading: true, disabled: true }, `Adding to ${place}…`)
+                    : joined === "confirmed"
+                    ? h(Button, { size: "sm", variant: "outline", onClick: () => jumpTo({ communityId: dest.communityId, agentPubkey: agent.pubkey }) }, `Open in ${place}`)
+                    : joined === "pending"
+                    ? h(Button, { size: "sm", variant: "outline", onClick: () => checkJoin(agent, dest.communityId, place) }, "Check membership")
+                    : dest.membership === "unknown"
+                    ? h(Button, { size: "sm", variant: "ghost", onClick: () => store.refresh?.({ remote: true }) }, "Retry")
+                    : h(Button, { size: "sm", variant: "outline", loading: busy === id, disabled: !!busy || typeof bridge.deployAgent !== "function", onClick: () => deployAgent(agent, dest.communityId) }, `Add to ${place}`),
+                });
+              })) : Caption("It's already in every community you're in."))
+              : Caption(agent.can?.deploy?.reason ?? "This computer can't add it to other communities.")))));
+    })() : null;
+
+    // Header actions
+    const headerActions = [
+      h(Button, {
+        key: "palette", size: "sm", variant: "outline",
+        onClick: () => setPaletteOpen(true),
+      }, h(ChipRow, null, "Jump", h(Kbd, null, "⌘K"))),
+      h(Button, {
+        key: "sources", size: "sm", variant: degradedSources.length ? "subtle" : "ghost",
+        onClick: () => setSourcesOpen((v) => !v),
+      }, h(ChipRow, null,
+        h(StatusDot, { tone: degradedSources.length ? "warning" : "ok", size: 7 }),
+        `${sourceEntries.length - degradedSources.length}/${sourceEntries.length} sources live`)),
+      h(IconButton, {
+        key: "refresh", label: "Refresh fleet", glyph: "refresh", large: true,
+        disabled: data.loading,
+        onClick: () => store.refresh?.(),
+      }),
+    ];
+
+    // Communities view: one tile per community, its agents as status rings, worst first.
+    const byCommunity = React.useMemo(() => {
+      const map = new Map();
+      for (const agent of allAgents) for (const d of agent.deployments ?? []) {
+        if (!map.has(d.communityId)) map.set(d.communityId, []);
+        map.get(d.communityId).push({ agent, d });
+      }
+      for (const list of map.values()) list.sort((x, y) => (FLEET_HEALTH_RANK[x.d.health] ?? 2) - (FLEET_HEALTH_RANK[y.d.health] ?? 2)
+        || (x.d.state === "working" ? -1 : 0) - (y.d.state === "working" ? -1 : 0) || x.agent.name.localeCompare(y.agent.name));
+      return map;
+    }, [allAgents]);
+    const viewTabs = h(Tabs, { key: "view", label: "View", value: view, onChange: setView,
+      items: [{ value: "communities", label: `Communities (${snap?.communities?.length ?? 0})` }, { value: "agents", label: `Agents (${allAgents.length})` }] });
+    const tileFor = (c) => {
+      const rows = byCommunity.get(c.id) ?? [];
+      const status = fleetTileStatus(c, rows);
+      const latest = rows.map((r) => r.d.lastSeen?.at).filter(Boolean).sort((a, b) => b - a)[0];
+      return h(CommunityTile, {
+        key: c.id,
+        title: c.name,
+        subtitle: [c.business?.name && c.business.name !== c.name ? c.business.name : null, fleetSessionLabel(c.session)].filter(Boolean).join(" · "),
+        tone: status.tone,
+        status: h(StatusBadge, { tone: status.tone }, status.text),
+        avatars: rows.length ? h(AvatarStack, { max: 8, label: `Agents in ${c.name}`, items: rows.map(({ agent, d }) => ({
+          key: agent.pubkey, name: agent.name, picture: agent.picture,
+          tone: d.health === "ok" ? fleetStateTone(d.state) : fleetHealthTone(d.health),
+          label: `${agent.name}: ${d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text ?? "needs a look" : d.current?.summary ?? fleetStateLabel(d.state)}`,
+        })) }) : null,
+        headline: fleetTileHeadline(rows),
+        stats: rows.length ? [`${rows.length} agent${rows.length === 1 ? "" : "s"}`, latest ? `last seen ${fleetAgo(latest, now)}` : "not seen yet"].join(" · ") : null,
+        selected: selectedCommunity === c.id,
+        onSelect: () => { setSelectedCommunity(c.id); setView("agents"); },
+        actions: [
+          h(IconButton, { key: "open", label: `Open ${c.name} in Buzz`, glyph: "external", onClick: () => jumpTo({ communityId: c.id }) }),
+          h(IconButton, { key: "pin", label: pinnedCommunities.has(c.id) ? `Unpin ${c.name}` : `Pin ${c.name}`, glyph: "pin", onClick: () => togglePin(c.id) }),
+        ],
+      });
+    };
+    const tileCommunities = (() => {
+      const q = query.trim().toLowerCase();
+      return [...visibleCommunities.pinned, ...visibleCommunities.rest].filter((c) => {
+        const rows = byCommunity.get(c.id) ?? [];
+        if (kpiFilter === "attention" && !rows.some((r) => needsYouAt.has(`${r.agent.pubkey}@${c.id}`))) return false;
+        if (kpiFilter === "working" && !c.counts?.working) return false;
+        if (kpiFilter === "unknown" && !c.counts?.unknown && c.session !== "not-open") return false;
+        if (kpiFilter === "stopped" && !rows.some((r) => r.d.state === "stopped")) return false;
+        if (kpiFilter === "ok" && !rows.some((r) => r.d.health === "ok")) return false;
+        if (q && !fleetMatchesQuery(`${c.name} ${c.business?.name ?? ""} ${rows.map((r) => r.agent.name).join(" ")}`, q)) return false;
+        return true;
+      });
+    })();
+
+    // Table toolbar
+    const communitiesHeader = h(Toolbar, {
+      trailing: [h(Fragment, { key: "count" }, Caption(`${tileCommunities.length} of ${snap?.communities?.length ?? 0} communities`)),
+        hasFilters ? h(Button, { key: "clear", size: "sm", variant: "ghost", onClick: clearFilters }, "Clear") : null].filter(Boolean),
+    },
+      viewTabs,
+      h(SearchField, { key: "q", value: query, onChange: setQuery, inputRef: searchRef, label: "Search communities and agents", placeholder: "Search a community or agent…  /", width: "18rem" }));
+    const mainHeader = view === "communities" ? communitiesHeader : h(Toolbar, {
+      trailing: [
+        h(Fragment, { key: "count" }, Caption(`Showing ${sortedAgents.length} of ${allAgents.length}`)),
+        hasFilters ? h(Button, { key: "clear", size: "sm", variant: "ghost", onClick: clearFilters }, "Clear") : null,
+      ].filter(Boolean),
+    },
+      viewTabs,
+      h(SearchField, { key: "q", value: query, onChange: setQuery, inputRef: searchRef, label: "Search agents", placeholder: "Search agent, owner, host, channel…  /", width: "16rem" }),
+      h(Pill, {
+        key: "group", label: "Group by", value: groupBy, onChange: setGroupBy,
+        options: [
+          { id: "none", label: "Group: None" },
+          { id: "community", label: "Group: Community" },
+          { id: "owner", label: "Group: Owner" },
+          { id: "host", label: "Group: Host" },
+        ],
+      }),
+      h(Pill, {
+        key: "health", label: "Health filter", value: healthFilter, onChange: setHealthFilter,
+        options: [
+          { id: "all", label: "Health: All" },
+          { id: "attention", label: "Needs attention" },
+          { id: "down", label: "Down" },
+          { id: "warning", label: "Warning" },
+          { id: "ok", label: "Healthy" },
+          { id: "unknown", label: "Unknown" },
+        ],
+      }),
+      h(Pill, {
+        key: "state", label: "State filter", value: stateFilter, onChange: setStateFilter,
+        options: [
+          { id: "all", label: "State: All" },
+          { id: "working", label: "Working" },
+          { id: "idle", label: "Idle" },
+          { id: "stopped", label: "Stopped" },
+          { id: "error", label: "Error" },
+          { id: "unknown", label: "Unknown" },
+        ],
+      }),
+      h(Pill, {
+        key: "runs", label: "Runs filter", value: runsFilter, onChange: setRunsFilter,
+        options: [
+          { id: "all", label: "Runs: All" },
+          { id: "this-mac", label: "This Mac" },
+          { id: "hosted", label: "Hosted" },
+          { id: "machine", label: "Machine" },
+          { id: "cloud", label: "Cloud" },
+          { id: "someone-else", label: "Someone else" },
+          { id: "unknown", label: "Unknown" },
+        ],
+      }));
+
+    // Body content
+    let content;
+    if (data.error && !snap) {
+      content = h(PanelBody, null, h(Failure, { message: String(data.error?.message ?? data.error), retry: () => store.refresh?.() }));
+    } else if (!snap) {
+      content = h(PanelBody, null, h(Skeleton, { layout: "list" }));
+    } else {
+      const strip = h(Fragment, null,
+        h(ActivityStrip, {
+          label: "Fleet status matrix",
+          segments: kpiSegments,
+          activeId: kpiFilter,
+          onSelect: setKpiFilter,
+          sparkline,
+          trailing: Caption(`Updated ${fleetFormatAge(snap.at, now)}`),
+        }),
+        notice ? h(ChipRow, null, notice.tone === "danger" ? Alert(notice.text) : Caption(notice.text),
+          h(IconButton, { label: "Dismiss", glyph: "x", onClick: () => setNotice(null) })) : null,
+        sourcesOpen ? h(Notice, { title: "Telemetry sources" },
+          ...sourceEntries.map((s) => h(ChipRow, { key: s.id },
+            h(StatusBadge, { tone: fleetSourceTone(s.state) }, `${s.label}: ${s.state}`),
+            Caption(`${s.at ? fleetFormatAge(s.at, now) : "never"}${s.note ? ` · ${s.note}` : ""}`)))) : null);
+
+      const lane = h(AttentionLane, {
+        title: "Needs you",
+        items: snap.attention ?? [],
+        collapsed: laneCollapsed,
+        onToggle: () => setLaneCollapsed((v) => !v),
+        onSelect: (issue) => {
+          if (issue.agentPubkey) { setSelectedPubkey(issue.agentPubkey); setFocusCommunity(issue.communityId ?? null); }
+          else if (issue.communityId) setSelectedCommunity(issue.communityId);
+        },
+        onJump: (issue) => jumpTo(issue.jump),
+      });
+
+      const table = h(DataTable, {
+        label: "Fleet agents",
+        columns,
+        rows: tableGroups ? [] : sortedAgents.map(toTableRow),
+        groups: tableGroups,
+        sort,
+        onSort: handleSort,
+        selectedId: selectedPubkey,
+        onSelect: (row) => { setSelectedPubkey(row.id); setFocusCommunity(selectedCommunity ?? null); },
+        onActivate: (row) => { setSelectedPubkey(row.id); setFocusCommunity(selectedCommunity ?? null); },
+        empty: h(EmptyState, {
+          glyph: "robot",
+          title: allAgents.length ? "No agents match these filters" : "No agents discovered yet",
+          description: allAgents.length ? "Try clearing a filter or searching across all communities." : "Open a community or connect an agent host to see fleet activity.",
+          action: hasFilters ? h(Button, { variant: "outline", size: "sm", onClick: clearFilters }, "Clear filters") : null,
+          frame: "none",
+        }),
+      });
+
+      content = h(CommandWorkspace, {
+        label: "Command Center",
+        strip,
+        lane,
+        rail: view === "agents" ? rail : null,
+        railHeader: view === "agents" ? railHeader : null,
+        main: view === "communities"
+          ? (tileCommunities.length ? h(TileGrid, { label: "Communities" }, ...tileCommunities.map(tileFor))
+            : h(EmptyState, { glyph: "robot", title: "No communities match", description: "Clear the filter or search to see every community.", frame: "none",
+              action: hasFilters ? h(Button, { variant: "outline", size: "sm", onClick: clearFilters }, "Clear filters") : null }))
+          : table,
+        mainHeader,
+        drawer,
+      });
+    }
+
+    return h(Page, {
+      label: "Black 4 Agents",
+      fill: true,
+      header: h(PanelHeader, { title: `Black 4 Agents · ${allAgents.length} in ${snap?.communities?.length ?? 0} communities`, actions: headerActions }),
+      onFocus: () => { focusedRef.current = true; },
+      onBlur: (event) => { if (!event?.currentTarget?.contains?.(event.relatedTarget)) focusedRef.current = false; },
+    },
+      content,
+      h(CommandPalette, {
+        open: paletteOpen,
+        onClose: () => { setPaletteOpen(false); setPaletteQuery(""); },
+        query: paletteQuery,
+        onQueryChange: setPaletteQuery,
+        groups: paletteGroups,
+        onSelect: onPaletteSelect,
+        onJump: onPaletteJump,
+      }));
+  }
+
+  return { CommandCenterPage };
+}
+
+export { fleetView, fleetScreens, fleetFormatAge, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline };
+
+// ---- Command Center: page, live data, navigation, edit and deploy -----------
+// Staff open "Black 4 Agents" in the dock and land here: every agent in every community, live. Data comes only from
+// fleetCollector (src/fleet/data.js); fixtures never ship. Opens use Buzz's own navigation contract and report failure.
+
+const FLEET_INJECT = Object.freeze(["react", "pages"]);
+const FLEET_PAGE = "black4-command-center";
+const FLEET_TITLE = "Black 4 Agents";
+const FLEET_SWITCH_MS = 8000;
+
+/** A Command Center target as a Buzz open target. Throws when it can't be expressed. */
+function fleetOpenTarget(target, viewer) {
+  if (!target?.communityId) throw new Error("No community to open");
+  if (!viewer) throw new Error("Buzz hasn't said who is signed in yet");
+  const scope = { viewer, communityOrigin: target.communityId };
+  if (target.channelId) {
+    // A thread opens by its root: Buzz wants the message to show and the root it belongs to.
+    return target.threadId
+      ? { version: 1, kind: "conversation", scope, channelId: target.channelId, messageId: target.threadId, threadRootId: target.threadId }
+      : { version: 1, kind: "conversation", scope, channelId: target.channelId };
+  }
+  // No conversation: Buzz's agent roster in that community, on this agent when there is one.
+  return { version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", scope,
+    ...(target.agentPubkey ? { route: { version: 1, params: { agent: target.agentPubkey } } } : {}) };
+}
+
+function fleetNavigation(ctx) {
+  let nav;
+  try { nav = ctx.reflect?.get?.("navigation") ?? ctx.navigation; } catch { nav = undefined; }
+  if (typeof nav?.open !== "function") throw new Error("This Buzz can't open other communities from a plugin");
+  return nav;
+}
+
+function fleetViewer(ctx, viewerKey) {
+  let viewer = null;
+  try { viewer = viewerKey?.() ?? null; } catch { viewer = null; }
+  if (!viewer) { try { viewer = ctx.reflect?.get?.("communityReader")?.snapshot?.()?.viewer ?? null; } catch { viewer = null; } }
+  return viewer;
+}
+
+const FLEET_OPEN_REASONS = Object.freeze({
+  "invalid-target": "Buzz couldn't read that address", unavailable: "it isn't available right now", denied: "this account can't open it",
+  "not-found": "it wasn't found", timeout: "Buzz took too long", "host-error": "Buzz hit an error",
+});
+
+/** Opens a Buzz target and resolves only when Buzz says it opened. Buzz resolves (not throws) failed, cancelled and
+ * superseded visits; each becomes an error with Buzz's reason. A host that reports nothing (older Buzz) counts as
+ * opened only for a plain Open; `strict` (before a change, like Deploy) needs Buzz's "opened". */
+async function fleetOpen(ctx, target, { strict = false } = {}) {
+  const result = await fleetNavigation(ctx).open(target);
+  if (result?.status === "opened") return result;
+  if (!result || typeof result !== "object" || result.status === undefined) {
+    if (strict) throw new Error("This Buzz didn't confirm it opened that community, so nothing was added");
+    return result;
+  }
+  if (result.status === "failed") throw Object.assign(new Error(`Buzz couldn't open it: ${FLEET_OPEN_REASONS[result.reason] ?? result.reason ?? "unknown reason"}`), { reason: result.reason });
+  throw new Error(result.status === "cancelled" ? "Opening was cancelled, so nothing changed" : "Something else opened first, so nothing changed");
+}
+
+/** Joins this page asked for, by viewer, agent and destination, kept across remounts and navigation: "pending" until
+ * Buzz lists the agent there, then "confirmed". A pending join is never repeated. */
+function fleetJoins() {
+  const joins = new Map();
+  const listeners = new Set();
+  const key = (viewer, pubkey, communityId) => `${viewer ?? ""}|${pubkey}|${communityId}`;
+  const emit = () => { for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  return {
+    get: (viewer, pubkey, communityId) => joins.get(key(viewer, pubkey, communityId)) ?? null,
+    set: (viewer, pubkey, communityId, state) => {
+      if (state) joins.set(key(viewer, pubkey, communityId), state); else joins.delete(key(viewer, pubkey, communityId));
+      emit();
+    },
+    subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+  };
+}
+
+const fleetSelected = (ctx) => { try { return ctx.reflect?.get?.("communityReader")?.snapshot?.()?.selected ?? null; } catch { return null; } };
+
+/** Resolves once Buzz's selected community is `origin`, or throws after `ms`. */
+function fleetAwaitSelected(ctx, origin, { ms = FLEET_SWITCH_MS, wait = (n) => new Promise((r) => setTimeout(r, n)) } = {}) {
+  const deadline = Date.now() + ms;
+  const step = async () => {
+    if (fleetSelected(ctx) === origin) return true;
+    if (Date.now() > deadline) throw new Error("Buzz didn't switch to that community, so nothing was added");
+    await wait(150);
+    return step();
+  };
+  return step();
+}
+
+/** Adds one of this computer's agents to another community, the way Buzz's Agents page does, and proves it.
+ * 1. switch Buzz to the destination and wait until it is selected; 2. ask Buzz there whether it can join, and use
+ * the key Buzz returns; 3. join once; 4. confirm (community, agent) membership. A join that succeeded without a
+ * confirmation reports `confirmed: false`, so the screen offers Check membership instead of joining again. */
+async function fleetDeploy(ctx, { viewerKey, wait, switchMs, joins } = {}, agent, communityId) {
+  const agents = ctx.agents;
+  if (typeof agents?.join !== "function" || typeof agents?.joinable !== "function") throw new Error("This Buzz can't add agents to communities from a plugin");
+  const viewer = fleetViewer(ctx, viewerKey);
+  const prior = joins?.get(viewer, agent.pubkey, communityId);
+  if (prior === "adding") throw new Error(`${agent.name} is already being added there`);
+  if (prior) throw new Error(`${agent.name} was already added there: check its membership instead`);
+  // Reserved before the first wait, so a second Add (another click, or a remounted page) can't reach Buzz.
+  joins?.set(viewer, agent.pubkey, communityId, "adding");
+  let joined = false;
+  try {
+    if (fleetSelected(ctx) !== communityId) {
+      await fleetOpen(ctx, fleetOpenTarget({ communityId, agentPubkey: agent.pubkey }, viewer), { strict: true });
+      await fleetAwaitSelected(ctx, communityId, { wait, ...(switchMs ? { ms: switchMs } : {}) });
+    }
+    const entry = (agents.joinable() ?? []).find((candidate) => candidate.pubkey === agent.pubkey);
+    if (!entry) throw new Error(`Buzz won't add ${agent.name} here: it may already be in it, or belong to another account`);
+    if (fleetSelected(ctx) !== communityId) throw new Error("Buzz switched away before joining, so nothing was added");
+    joined = true;
+    await agents.join(entry.key);
+  } catch (error) {
+    // Before Buzz was asked, nothing changed: release. After, Buzz may have joined and thrown anyway ("added but isn't
+    // shown yet"): listed there is confirmed; Add comes back only when Buzz, still in that community, offers the agent
+    // as joinable again (a refusal); anything else stays on Check membership.
+    let next = null;
+    if (joined) {
+      let eligible = false;
+      try { eligible = fleetSelected(ctx) === communityId && (agents.joinable() ?? []).some((c) => c.pubkey === agent.pubkey); } catch { eligible = false; }
+      // Buzz saying it added the agent outranks an eligibility list that may be stale after a failed refresh.
+      const added = /\bwas added\b/i.test(String(error?.message ?? ""));
+      next = fleetMember(ctx, agent.pubkey, communityId) ? "confirmed" : eligible && !added ? null : "pending";
+    }
+    joins?.set(viewer, agent.pubkey, communityId, next);
+    throw error;
+  }
+  const confirmed = fleetMember(ctx, agent.pubkey, communityId);
+  joins?.set(viewer, agent.pubkey, communityId, confirmed ? "confirmed" : "pending");
+  return { agent: agent.pubkey, communityId, confirmed };
+}
+
+/** Whether Buzz lists this agent as running in that community now. */
+function fleetMember(ctx, pubkey, communityId) {
+  try {
+    const running = ctx.agents?.snapshot?.()?.running ?? [];
+    const host = (value) => { const text = String(value ?? "").replace(/^relay:/, ""); try { return new URL(text.includes("://") ? text : `wss://${text}`).host.toLowerCase(); } catch { return null; } };
+    const want = host(communityId);
+    return !!want && running.some((row) => row.pubkey === pubkey && host(row.relay) === want);
+  } catch { return false; }
+}
+
+/** Opens Buzz's own agent editor for this agent (name, instructions, model, workspace), in the community picked. */
+function fleetEdit(ctx, { viewerKey } = {}, agent, communityId) {
+  const viewer = fleetViewer(ctx, viewerKey);
+  const where = communityId ?? agent.deployments?.[0]?.communityId ?? null;
+  const target = where
+    ? fleetOpenTarget({ communityId: where, agentPubkey: agent.pubkey }, viewer)
+    : { version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", route: { version: 1, params: { agent: agent.pubkey } } };
+  return fleetOpen(ctx, target);
+}
+
+/** The collector as the screens read it: the last real fleet, never a sample. */
+function fleetStore(collector, joins) {
+  return {
+    snapshot: () => ({ snapshot: collector.snapshot(), loading: !collector.snapshot(), error: null }),
+    subscribe: (fn) => {
+      const off = collector.subscribe(() => fn());
+      const offJoins = joins?.subscribe?.(fn);
+      return () => { off(); offJoins?.(); };
+    },
+    refresh: (options) => collector.refresh(options),
+    dispose: () => collector.dispose(),
+  };
+}
+
+function fleetPart(child, bridge = {}) {
+  const ctx = bridge.ctx ?? child; // data and navigation from the plugin; only the page lives in the child scope
+  const React = child.react;
+  const ui = buzzUi(React);
+  const collector = fleetCollector(ctx, { call: bridge.call, hosts: bridge.hosts ?? [], askMachine: bridge.askMachine, viewerKey: bridge.viewerKey });
+  const joins = bridge.joins ?? fleetJoins();
+  const store = fleetStore(collector, joins);
+  const viewer = () => fleetViewer(ctx, bridge.viewerKey);
+  // What the page had open, so leaving for Buzz and coming back lands on the same agent.
+  const memory = bridge.memory ?? { selectedPubkey: null, focusCommunity: null };
+  const screens = fleetScreens(React, store, {
+    memory,
+    openTarget: (target) => fleetOpen(ctx, fleetOpenTarget(target, viewer())),
+    editAgent: (agent, communityId) => fleetEdit(ctx, bridge, agent, communityId),
+    deployAgent: (agent, communityId) => fleetDeploy(ctx, { ...bridge, joins }, agent, communityId),
+    joinState: (pubkey, communityId) => joins.get(viewer(), pubkey, communityId),
+    checkJoin: (pubkey, communityId) => {
+      const member = fleetMember(ctx, pubkey, communityId);
+      if (member) joins.set(viewer(), pubkey, communityId, "confirmed");
+      return member;
+    },
+  });
+  const { CommandCenterPage } = screens;
+
+  function FleetBadge() {
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
+    const count = (store.snapshot()?.snapshot?.attention ?? []).filter((i) => i.severity === "down").length;
+    return count ? ui.CountBadge({ count, label: `${count} agents are down` }) : null;
+  }
+
+  const disposers = [];
+  const reg = child.pages?.register?.({
+    id: FLEET_PAGE,
+    title: FLEET_TITLE,
+    primary: true,
+    icon: bridge.icon ?? ui.glyphImage("radar"),
+    placement: "dock",
+    layout: "workspace",
+    badge: FleetBadge,
+    component: CommandCenterPage,
+  });
+  if (typeof reg === "function") disposers.push(reg);
+  else if (reg?.dispose) disposers.push(() => reg.dispose());
+
+  return {
+    store,
+    CommandCenterPage,
+    dispose() {
+      for (const fn of disposers.splice(0)) { try { fn(); } catch {} }
+      try { store.dispose(); } catch {}
+    },
+  };
+}
+
+/** Staff-gated slot for the Command Center: offered only while staff + connected. */
+function fleetSlot(ctx, bridge = {}) {
+  let scope = null;
+  let part = null;
+  let offered = false;
+  // Outlive the page and the scope: a join asked for stays pending until Buzz lists it, whatever remounts between.
+  const joins = fleetJoins();
+  const memory = { selectedPubkey: null, focusCommunity: null };
+  const start = (child) => {
+    try { part = fleetPart(child, { ...bridge, ctx, joins, memory }); } catch (error) { bridge.report?.(error); }
+  };
+  const withdraw = () => {
+    if (!offered && !scope && !part) return;
+    offered = false;
+    try { part?.dispose?.(); } catch {}
+    part = null;
+    const current = scope;
+    scope = null;
+    try { Promise.resolve(current?.dispose?.()).catch(() => {}); } catch {}
+  };
+  const offer = () => {
+    if (offered) return;
+    offered = true;
+    try {
+      if (typeof ctx.plugin === "function") {
+        scope = ctx.plugin({
+          name: "black4-command-center",
+          inject: FLEET_INJECT,
+          apply: (child) => {
+            start(child);
+            child.effect?.(() => () => { try { part?.dispose?.(); } catch {} part = null; });
+          },
+        });
+      } else {
+        start(ctx);
+      }
+    } catch (error) {
+      offered = false;
+      bridge.report?.(error);
+    }
+  };
+  return {
+    offer,
+    withdraw,
+    dispose: withdraw,
+    get offered() { return offered; },
+    get part() { return part; },
+  };
+}
+
+export { fleetOpenTarget, fleetOpen, fleetJoins, fleetDeploy, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, FLEET_PAGE, FLEET_TITLE };
+// ---- end fleet ----
 export { AGENT_GUIDE_PAGE, AGENT_GUIDE_STEPS, AGENT_GUIDE_QUESTIONS, AGENT_GUIDE_DETAILS, AGENT_GUIDE_GLYPH, agentSetupSummary, agentSetupSummaryView, agentGuidePage };
 
 /** buzz-acp's own conversation levers, by the names the machine lists them
@@ -8201,7 +10673,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
 
     const customerCloudOnly = account?.kind === "customer" && cloudHosts.length > 0 && hardwareHosts.length === 0;
     const primaryCloud = cloudHosts.length === 1 ? cloudHosts[0] : null;
-    const label = customerCloudOnly ? (primaryCloud?.label ?? "Black 4 Cloud") : "Black 4 team";
+    const label = customerCloudOnly ? (primaryCloud?.label ?? "Black 4 Cloud") : "Black 4 Agents";
     const all = rows.machines.flatMap(({ machine, agents }) => agents.map((agent) => ({ ...agent, machine })));
     const shown = show === "yours" ? all.filter((agent) => agent.yours) : all;
     const open = all.find((agent) => agent.pubkey === selected);
@@ -8298,9 +10770,11 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
 
   const pageTitle = account?.kind === "customer" && cloudHosts.length === 1 && hardwareHosts.length === 0
     ? cloudHosts[0].label
-    : "Black 4 team";
+    : "Black 4 Agents";
   // Primary in the dock: Buzz lists a plugin page only when it is primary.
-  ctx.pages?.register?.({ id: "black4-agents", title: pageTitle, primary: true, placement: "dock", layout: "workspace", icon: BLACK4_MARK, component: guarded(AllAgents, "agents") });
+  // One Black 4 entry in the dock. Staff get "Black 4 Agents" (the Command Center, every community); this page stays
+  // reachable for machine settings but leaves the dock. Customers keep it as their Black 4 Agents.
+  ctx.pages?.register?.({ id: "black4-agents", title: pageTitle, primary: account?.kind !== "staff", placement: "dock", layout: "workspace", icon: BLACK4_MARK, component: guarded(AllAgents, "agents") });
 }
 
 /** Offers the hardware/cloud agent types and takes them back. Buzz has no call

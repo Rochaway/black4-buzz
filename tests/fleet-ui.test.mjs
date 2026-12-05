@@ -1,0 +1,267 @@
+// Command Center screens and wiring: Buzz's real open-target contract, incidents that keep (agent, community),
+// a deploy that proves itself, and no sample data in the shipped plugin.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { buildFleet, fleetView, fleetScreens, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetOpenTarget, fleetDeploy, fleetJoins, fleetMember, fleetPart, FLEET_PAGE, FLEET_TITLE } from "../plugins/black4/plugin.js";
+import { fleetReviewInput } from "../src/fleet/fixtures.js";
+
+const VIEWER = "1".repeat(64);
+const A = "wss://alpha.communities.example.org", B = "wss://bravo.communities.example.org";
+const SCOUT = "a".repeat(64);
+
+function stubReact() {
+  return {
+    Fragment: "fragment",
+    createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children: children.flat() } }),
+    useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+    useMemo: (fn) => fn(),
+    useRef: (current) => ({ current }),
+    useId: () => "id",
+    useEffect: () => {},
+    useLayoutEffect: () => {},
+    useCallback: (fn) => fn,
+    Component: class {},
+  };
+}
+function walkText(node, out = []) {
+  if (node == null || typeof node === "boolean") return out;
+  if (typeof node === "string" || typeof node === "number") { out.push(String(node)); return out; }
+  if (Array.isArray(node)) { for (const c of node) walkText(c, out); return out; }
+  if (typeof node === "object") {
+    if (typeof node.type === "function") return walkText(node.type(node.props ?? {}), out);
+    for (const c of node.props?.children ?? []) walkText(c, out);
+  }
+  return out;
+}
+
+test("opens use Buzz's own targets: a scoped conversation, a thread by its root, and the agent roster for a community", () => {
+  assert.deepEqual(fleetOpenTarget({ communityId: B, channelId: "ch-b2" }, VIEWER),
+    { version: 1, kind: "conversation", scope: { viewer: VIEWER, communityOrigin: B }, channelId: "ch-b2" });
+  assert.deepEqual(fleetOpenTarget({ communityId: B, channelId: "ch-b1", threadId: "th-b1" }, VIEWER),
+    { version: 1, kind: "conversation", scope: { viewer: VIEWER, communityOrigin: B }, channelId: "ch-b1", messageId: "th-b1", threadRootId: "th-b1" });
+  assert.deepEqual(fleetOpenTarget({ communityId: B, agentPubkey: SCOUT }, VIEWER),
+    { version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", scope: { viewer: VIEWER, communityOrigin: B }, route: { version: 1, params: { agent: SCOUT } } });
+  assert.throws(() => fleetOpenTarget({ communityId: B }, null), /who is signed in/);
+  assert.throws(() => fleetOpenTarget({}, VIEWER), /No community/);
+});
+
+test("an incident names the agent and its community, and jumps to the affected conversation", () => {
+  const view = fleetView(buildFleet(fleetReviewInput()));
+  const issue = view.attention.find((i) => i.agentPubkey === SCOUT);
+  assert.equal(issue.title, "Scout in Bravo Goods");
+  assert.match(issue.detail, /turn has run for 50 minutes/);
+  assert.deepEqual(issue.jump, { communityId: B, channelId: "ch-b1", threadId: "th-b1" });
+  const scout = view.agents.find((a) => a.pubkey === SCOUT);
+  assert.deepEqual(scout.deployments.map((d) => d.name), ["Bravo Goods", "Alpha Supply"], "the deployment that needs a look comes first");
+  assert.equal(scout.current.communityId, A, "its work is where it is working");
+  assert.ok(scout.reasons.every((r) => /^(Bravo Goods|Alpha Supply|Charlie Farms): /.test(r)), "every reason says where it's from");
+});
+
+test("the page renders the live fleet: Needs you lists the incident with its community", () => {
+  const fleet = buildFleet(fleetReviewInput());
+  const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh: () => {} };
+  const { CommandCenterPage } = fleetScreens(stubReact(), store, {});
+  const text = walkText(CommandCenterPage({})).join(" ");
+  assert.match(text, /Needs you/);
+  assert.match(text, /Scout in Bravo Goods/);
+  assert.match(text, /Black 4 Agents · 2 in 3 communities/);
+});
+
+function deployCtx({ switches = true, joinable = true, listed = true, visit = { status: "opened" } } = {}) {
+  let selected = A;
+  const joined = [];
+  const running = [{ pubkey: SCOUT, relay: A }];
+  const ctx = {
+    reflect: { get: (name) => name === "navigation"
+      ? { open: async (target) => { ctx.opened = target; if (switches) selected = target.scope.communityOrigin; return visit ?? undefined; } }
+      : name === "communityReader" ? { snapshot: () => ({ viewer: VIEWER, selected }) } : undefined },
+    agents: {
+      joinable: () => (joinable && selected === B ? [{ pubkey: SCOUT, key: "buzz-key-1" }] : []),
+      join: async (key) => { joined.push(key); if (listed) running.push({ pubkey: SCOUT, relay: `${B}/` }); return { notes: [] }; },
+      list: () => running.push({ pubkey: SCOUT, relay: B }),
+      snapshot: () => ({ running }),
+    },
+  };
+  return { ctx, joined };
+}
+const scout = { pubkey: SCOUT, name: "Scout" };
+const opts = { viewerKey: () => VIEWER, wait: async () => {}, switchMs: 30 };
+
+test("deploy switches to the destination, joins once with Buzz's own key, and confirms the membership", async () => {
+  const { ctx, joined } = deployCtx();
+  const result = await fleetDeploy(ctx, opts, scout, B);
+  assert.equal(ctx.opened.scope.communityOrigin, B);
+  assert.deepEqual(joined, ["buzz-key-1"], "the key from joinable(), not the pubkey");
+  assert.deepEqual(result, { agent: SCOUT, communityId: B, confirmed: true });
+});
+
+test("deploy never joins when Buzz doesn't switch, or won't offer the agent there", async () => {
+  const still = deployCtx({ switches: false });
+  await assert.rejects(fleetDeploy(still.ctx, opts, scout, B), /didn't switch/);
+  assert.deepEqual(still.joined, []);
+  const refused = deployCtx({ joinable: false });
+  await assert.rejects(fleetDeploy(refused.ctx, opts, scout, B), /won't add Scout/);
+  assert.deepEqual(refused.joined, []);
+});
+
+test("a join Buzz accepted but doesn't list yet comes back unconfirmed, so the screen offers a check, not a second join", async () => {
+  const { ctx, joined } = deployCtx({ listed: false });
+  const result = await fleetDeploy(ctx, opts, scout, B);
+  assert.equal(result.confirmed, false);
+  assert.equal(joined.length, 1);
+});
+
+test("the dock entry is Black 4 Agents, and the shipped plugin carries no sample fleet", () => {
+  const pages = [];
+  const child = { react: stubReact(), pages: { register: (page) => { pages.push(page); return () => {}; } } };
+  const part = fleetPart(child, { ctx: { reflect: { get: () => undefined } } });
+  assert.equal(pages.length, 1);
+  assert.deepEqual([pages[0].id, pages[0].title, pages[0].primary, pages[0].placement], [FLEET_PAGE, FLEET_TITLE, true, "dock"]);
+  assert.equal(FLEET_TITLE, "Black 4 Agents");
+  assert.equal(part.store.snapshot().snapshot, null, "no data yet means loading, never samples");
+  part.dispose();
+  const shipped = readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8");
+  assert.ok(!/fleetFixture|fleetReviewInput|example\.org/.test(shipped.slice(shipped.indexOf("// ---- fleet:"), shipped.indexOf("// ---- end fleet ----"))));
+});
+
+test("Buzz resolving the visit as failed, cancelled or superseded stops deploy before it joins, even if the community switched", async () => {
+  for (const visit of [{ status: "failed", reason: "denied" }, { status: "cancelled" }, { status: "superseded" }]) {
+    const { ctx, joined } = deployCtx({ visit });
+    await assert.rejects(fleetDeploy(ctx, opts, scout, B), /couldn't open it: this account can't open it|cancelled|Something else opened first/);
+    assert.deepEqual(joined, [], visit.status);
+  }
+});
+
+test("a pending join survives leaving the page: no second join, and a later check confirms it", async () => {
+  const joins = fleetJoins();
+  const { ctx, joined } = deployCtx({ listed: false });
+  const first = await fleetDeploy(ctx, { ...opts, joins }, scout, B);
+  assert.equal(first.confirmed, false);
+  assert.equal(joins.get(VIEWER, SCOUT, B), "pending");
+  // The page remounts (a new screen, same slot): Add again is refused, nothing joins twice.
+  await assert.rejects(fleetDeploy(ctx, { ...opts, joins }, scout, B), /already added there/);
+  assert.equal(joined.length, 1);
+  ctx.agents.list(); // the roster catches up
+  assert.equal(fleetMember(ctx, SCOUT, B), true);
+});
+
+test("a second Add while Buzz is still joining never reaches Buzz, and the row reads Adding until it returns", async () => {
+  const joins = fleetJoins();
+  const { ctx, joined } = deployCtx({ listed: false });
+  let release;
+  const join = ctx.agents.join;
+  ctx.agents.join = (key) => new Promise((resolve) => { release = () => resolve(join(key)); });
+  const first = fleetDeploy(ctx, { ...opts, joins }, scout, B);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(joins.get(VIEWER, SCOUT, B), "adding");
+  await assert.rejects(fleetDeploy(ctx, { ...opts, joins }, scout, B), /already being added/);
+  release();
+  await first;
+  assert.equal(joined.length, 1);
+  assert.equal(joins.get(VIEWER, SCOUT, B), "pending");
+});
+
+test("deploy needs Buzz to say it opened the destination; a host that reports nothing adds nothing", async () => {
+  const joins = fleetJoins();
+  const { ctx, joined } = deployCtx({ visit: null });
+  await assert.rejects(fleetDeploy(ctx, { ...opts, joins }, scout, B), /didn't confirm it opened/);
+  assert.deepEqual(joined, []);
+  assert.equal(joins.get(VIEWER, SCOUT, B), null, "nothing reserved after a refusal: Add stays available");
+});
+
+test("Buzz joining then throwing \"added but isn't shown yet\" stays on Check membership: two clicks, one join, then confirmed", async () => {
+  const joins = fleetJoins();
+  const { ctx, joined } = deployCtx({ listed: false });
+  const join = ctx.agents.join;
+  ctx.agents.join = async (key) => { await join(key); throw new Error("Scout was added but isn't shown yet"); };
+  // Buzz's refresh failed, so its eligibility list is stale and still offers Scout across both clicks.
+  await assert.rejects(fleetDeploy(ctx, { ...opts, joins }, scout, B), /isn't shown yet/);
+  assert.equal(joins.get(VIEWER, SCOUT, B), "pending");
+  await assert.rejects(fleetDeploy(ctx, { ...opts, joins }, scout, B), /already added there/);
+  assert.equal(joined.length, 1);
+  ctx.agents.list();
+  assert.equal(fleetMember(ctx, SCOUT, B), true);
+});
+
+test("a join Buzz refuses, with the agent still offered there, brings Add back", async () => {
+  const joins = fleetJoins();
+  const { ctx } = deployCtx({ listed: false });
+  ctx.agents.join = async () => { throw new Error("Scout is being deleted"); };
+  await assert.rejects(fleetDeploy(ctx, { ...opts, joins }, scout, B), /being deleted/);
+  assert.equal(joins.get(VIEWER, SCOUT, B), null);
+});
+
+test("two communities that share a first word stay apart: full names, and each incident opens its own thread", () => {
+  const input = fleetReviewInput();
+  const HB = "wss://harbor-bakery.communities.example.org", HS = "wss://harbor-supply.communities.example.org";
+  input.communities.push({ id: HB, name: "Harbor Bakery", session: "live", roster: "read" }, { id: HS, name: "Harbor Supply", session: "live", roster: "read" });
+  const stuck = (communityId, ch, th) => ({ communityId, pubkey: SCOUT, name: "Scout", bot: true, activity: { at: new Date(input.now - 50 * 60000).toISOString(), channelId: ch, threadId: th, summary: "Stuck", running: true } });
+  input.members.push(stuck(HB, "ch-hb", "th-hb"), stuck(HS, "ch-hs", "th-hs"));
+  input.device[0].relays.push(HB, HS);
+  const view = fleetView(buildFleet(input));
+  const issues = view.attention.filter((i) => i.agentPubkey === SCOUT && /^Scout in Harbor/.test(i.title));
+  assert.deepEqual(issues.map((i) => i.title).sort(), ["Scout in Harbor Bakery", "Scout in Harbor Supply"]);
+  const supply = issues.find((i) => i.title === "Scout in Harbor Supply");
+  assert.deepEqual(supply.jump, { communityId: HS, channelId: "ch-hs", threadId: "th-hs" });
+  assert.deepEqual(fleetOpenTarget(supply.jump, VIEWER).threadRootId, "th-hs");
+});
+
+const tileRows = (view, communityId) => view.agents.flatMap((agent) => agent.deployments.filter((d) => d.communityId === communityId).map((d) => ({ agent, d })));
+
+test("Needs you keeps each incident in its community: Scout stuck in Bravo doesn't put Alpha on the list", () => {
+  const view = fleetView(buildFleet(fleetReviewInput()));
+  const places = fleetIssuePlaces(view.attention);
+  assert.ok(places.has(`${SCOUT}@${B}`));
+  assert.ok(!places.has(`${SCOUT}@${A}`), "Scout is working normally in Alpha");
+});
+
+test("a tile names who needs a look and why, counts down apart from warnings, and is never green with a missing reading", () => {
+  const view = fleetView(buildFleet(fleetReviewInput()));
+  const bravo = view.communities.find((c) => c.id === B);
+  const rows = tileRows(view, B);
+  assert.match(fleetTileHeadline(rows), /^Scout: .*50 minutes/);
+  const ok = (name, state = "idle") => ({ agent: { name }, d: { health: "ok", state, evidence: [] } });
+  const unknown = (name) => ({ agent: { name }, d: { health: "unknown", state: "unknown", evidence: [] } });
+  const down = (name, text) => ({ agent: { name }, d: { health: "down", state: "stopped", evidence: [{ health: "down", text }] } });
+  const warn = (name) => ({ agent: { name }, d: { health: "warning", state: "idle", evidence: [{ health: "warning", text: "Quiet for 3 hours" }] } });
+  const live = { session: "live" };
+  assert.deepEqual(fleetTileStatus(live, [ok("Ada"), unknown("Bo")]), { tone: "unknown", text: "Health known for 1 of 2" });
+  assert.deepEqual(fleetTileStatus(live, [ok("Ada"), ok("Bo")]), { tone: "ok", text: "All quiet" });
+  assert.deepEqual(fleetTileStatus(live, [down("Quarry Helper", "Stopped on Commerce Mac"), warn("Bo"), warn("Cy")]), { tone: "down", text: "1 down · 2 warnings" });
+  assert.deepEqual(fleetTileStatus(live, [warn("Bo")]), { tone: "warning", text: "1 warning" });
+  assert.equal(fleetTileHeadline([down("Quarry Helper", "Stopped on Commerce Mac"), warn("Bo")]), "Quarry Helper: Stopped on Commerce Mac (+1 more)");
+  assert.equal(fleetTileHeadline([ok("Ada")]), null);
+  assert.ok(bravo);
+});
+
+test("opening an agent from a community leads with its work there, not an incident elsewhere", () => {
+  const fleet = buildFleet(fleetReviewInput());
+  const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh: () => {} };
+  const fromAlpha = walkText(fleetScreens(stubReact(), store, { memory: { selectedPubkey: SCOUT, focusCommunity: A, view: "agents" } }).CommandCenterPage({})).join(" ");
+  assert.doesNotMatch(fromAlpha, /Needs a look in Bravo Goods/);
+  assert.match(fromAlpha, /Open in Alpha Supply/);
+  const fromIssue = walkText(fleetScreens(stubReact(), store, { memory: { selectedPubkey: SCOUT, focusCommunity: B, view: "agents" } }).CommandCenterPage({})).join(" ");
+  assert.match(fromIssue, /Needs a look in Bravo Goods/);
+});
+
+function findButton(node, label) {
+  if (node == null || typeof node !== "object") return null;
+  if (Array.isArray(node)) { for (const c of node) { const f = findButton(c, label); if (f) return f; } return null; }
+  if (typeof node.type === "function") {
+    if (node.props?.onClick && walkText(node.props.children ?? []).join("") === label) return node;
+    return findButton(node.type(node.props ?? {}), label);
+  }
+  return findButton(node.props?.children ?? [], label);
+}
+
+test("Edit from a community opens the editor in that community, not the agent's first deployment", async () => {
+  const fleet = buildFleet(fleetReviewInput());
+  const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh: () => {} };
+  const edits = [];
+  const page = fleetScreens(stubReact(), store, { memory: { selectedPubkey: SCOUT, focusCommunity: A, view: "agents" }, editAgent: async (agent, communityId) => { edits.push(communityId); } }).CommandCenterPage({});
+  const edit = findButton(page, "Edit");
+  assert.ok(edit, "Scout is editable from this computer");
+  await edit.props.onClick();
+  assert.deepEqual(edits, [A]);
+});

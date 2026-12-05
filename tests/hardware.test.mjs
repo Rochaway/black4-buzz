@@ -1306,7 +1306,7 @@ test("Black 4 team: a dock page with Black 4's mark draws every agent as Buzz's 
   t.after(unmount);
   const page = pages["black4-agents"];
   // Buzz lists a plugin page only when it is primary; the dock shows Black 4's own mark.
-  assert.deepEqual([page.title, page.primary, page.placement, page.icon], ["Black 4 team", true, "dock", BLACK4_MARK]);
+  assert.deepEqual([page.title, page.primary, page.placement, page.icon], ["Black 4 Agents", true, "dock", BLACK4_MARK]);
   assert.match(BLACK4_MARK, /^data:image\/svg\+xml;base64,/);
   const tree = await settle(React.createElement(page.component));
   const cards = all(tree, (node) => node.props?.role === "gridcell");

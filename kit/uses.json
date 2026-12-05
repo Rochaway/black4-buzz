@@ -372,6 +372,7 @@
     "--profile-content-inset",
     "--radius-container",
     "--radius-control",
+    "--radius-panel",
     "--radius-pill",
     "--secondary-panel-width",
     "--shadow-sm",
