@@ -212,7 +212,7 @@ function fleetScreens(React, store, bridge) {
   const {
     Page, PanelHeader, PanelBody, Subview, Toolbar, SearchField, Pill, Button, IconButton,
     Group, Row, Stack, Actions, CountBadge, ChipRow, Avatar, Notice, Failure,
-    EmptyState, Skeleton, Disclosure, Lines, Line, Strong, Caption, Value, Alert,
+    EmptyState, Skeleton, Lines, Line, Strong, Caption, Value, Alert,
     StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow,
     AvatarStack, CommunityTile, TileGrid, Tabs,
   } = ui;
@@ -260,7 +260,13 @@ function fleetScreens(React, store, bridge) {
     const [view, setViewState] = React.useState(memory.view ?? "communities");
     const setView = (value) => { memory.view = value; setViewState(value); };
     const [selectedPubkey, setSelectedPubkeyState] = React.useState(memory.selectedPubkey ?? null);
-    const setSelectedPubkey = (value) => { memory.selectedPubkey = value; setSelectedPubkeyState(value); };
+    const [addingFor, setAddingFor] = React.useState(memory.addingFor ?? null);
+    const showDestinations = (value) => { memory.addingFor = value; setAddingFor(value); };
+    const setSelectedPubkey = (value) => {
+      showDestinations(null);
+      memory.selectedPubkey = value;
+      setSelectedPubkeyState(value);
+    };
     const [laneCollapsed, setLaneCollapsed] = React.useState(false);
     const [sourcesOpen, setSourcesOpen] = React.useState(false);
     const [paletteOpen, setPaletteOpen] = React.useState(false);
@@ -715,6 +721,44 @@ function fleetScreens(React, store, bridge) {
       // Only a place with a channel is a conversation: a stuck turn Buzz couldn't place ({channelId: null}) keeps "Open in".
       const where = focus ? (focus.evidence.find((e) => e.where?.channelId)?.where ?? (focus.current?.channelId ? { channelId: focus.current.channelId, threadId: focus.current.threadId } : null)) : null;
       const destinations = agent.can?.deploy?.destinations ?? null;
+      if (addingFor === agent.pubkey && destinations) {
+        // Membership can update while Buzz is showing the destination. Keep the result visible on return.
+        const newlyListed = deployments.filter((d) => bridge.joinState?.(agent.pubkey, d.communityId));
+        const choices = [...newlyListed, ...destinations.filter((d) => d.membership !== "unknown"),
+          ...destinations.filter((d) => d.membership === "unknown")];
+        const rows = choices.map((dest) => {
+          const id = dest.communityId;
+          const place = communitiesById.get(id)?.name ?? id;
+          const joined = bridge.joinState?.(agent.pubkey, id);
+          let action, description;
+          if (joined === "adding") {
+            action = h(Button, { size: "sm", loading: true, disabled: true }, "Adding");
+          } else if (joined === "pending") {
+            description = "Buzz accepted the request. Waiting for membership confirmation.";
+            action = h(Button, { size: "sm", onClick: () => checkJoin(agent, id, place) }, "Check membership");
+          } else if (joined === "confirmed") {
+            description = "Joined";
+            action = h(Button, { size: "sm", onClick: () => jumpTo({ communityId: id, agentPubkey: agent.pubkey }) }, "Open");
+          } else if (dest.membership === "unknown") {
+            description = "Open this community to check its agent list.";
+            action = h(Button, { size: "sm", disabled: !bridge.openTarget, onClick: () => jumpTo({ communityId: id }) }, "Open");
+          } else {
+            action = h(Button, { size: "sm", variant: "outline", "aria-label": `Add ${agent.name} to ${place}`,
+              disabled: !!busy || typeof bridge.deployAgent !== "function", onClick: () => deployAgent(agent, id) }, "Add");
+          }
+          return h(Row, { key: id, title: place, description, trailing: action });
+        });
+        return h(Subview, { header: h(PanelHeader, {
+          title: `Add ${agent.name} to a community`,
+          navigation: h(IconButton, { glyph: "back", label: `Back to ${agent.name}`, onClick: () => showDestinations(null) }),
+        }) }, h(PanelBody, null, h(Stack, { gap: 4 },
+          Caption("Add opens the community in Buzz. The agent keeps its settings and starts there with fresh memory and Attention."),
+          rows.length ? h(Group, { layout: "rows" }, ...rows) : Caption("Already in all your communities."),
+          destinations.some((dest) => dest.membership === "unknown") ? h(Button, {
+            size: "sm", variant: "ghost", onClick: () => store.refresh?.({ remote: true }),
+          }, "Refresh community list") : null,
+          notice ? (notice.tone === "danger" ? Alert(notice.text) : Caption(notice.text)) : null)));
+      }
       return h(Subview, {
         header: h(PanelHeader, {
           title: agent.name,
@@ -743,10 +787,15 @@ function fleetScreens(React, store, bridge) {
               : !focusBad && agent.current ? h(Button, { key: "jump", variant: "prominent", size: "sm", onClick: () => jumpTo(agentJumpTarget(agent)) },
                 `Open in ${communitiesById.get(agent.current.communityId)?.name ?? "Buzz"}`) : null,
             !focusBad && canEdit ? h(Button, { key: "edit", variant: agent.current || chosen ? "outline" : "prominent", size: "sm", loading: busy === `edit:${agent.pubkey}`, onClick: () => editAgent(agent, chosen) }, "Edit") : null,
+            destinations?.length ? h(Button, {
+              key: "add", size: "sm", variant: "outline", onClick: () => { say(null, null); showDestinations(agent.pubkey); },
+            }, "Add to community") : null,
             h(Button, {
               key: "copy-key", variant: "ghost", size: "sm",
               onClick: () => { try { globalThis.navigator?.clipboard?.writeText?.(agent.pubkey); } catch {} setCopiedKey(agent.pubkey); },
             }, copiedKey === agent.pubkey ? "Copied key" : fleetShortKey(agent.pubkey))),
+          destinations === null ? Caption(agent.can?.deploy?.reason ?? "Add this agent from the computer that runs it.")
+            : !destinations.length ? Caption("Already in all your communities.") : null,
           !focusBad && !canEdit && agent.can?.edit?.reason ? Caption(agent.can.edit.reason) : null,
           canEdit && deployments.length > 1 ? Caption(`Name, instructions and model changes apply in all ${deployments.length} communities it is in. Picture, memory and Attention are set per community.`) : null,
 
@@ -769,33 +818,7 @@ function fleetScreens(React, store, bridge) {
             description: [agent.black4.ownerEmail, agent.black4.seats?.length ? `${agent.black4.seats.length} businesses` : null].filter(Boolean).join(" · ") || undefined,
             trailing: agent.black4.blocked ? Alert("Key blocked")
               : Value(agent.black4.lastCalledAt ? `Last call ${fleetAgo(agent.black4.lastCalledAt, now)}` : "Linked"),
-          })) : null,
-
-          h(Disclosure, { title: "Add to another community", defaultOpen: false },
-            destinations
-              ? (destinations.length ? h(Group, { layout: "rows" }, ...destinations.map((dest) => {
-                const place = communitiesById.get(dest.communityId)?.name ?? dest.communityId;
-                const id = `deploy:${agent.pubkey}:${dest.communityId}`;
-                const joined = bridge.joinState?.(agent.pubkey, dest.communityId) ?? null;
-                return h(Row, {
-                  key: dest.communityId,
-                  title: place,
-                  description: joined === "adding" ? `Adding ${agent.name} to ${place}…`
-                    : joined === "confirmed" ? `${agent.name} is in ${place}.`
-                    : joined === "pending" ? `Added. Waiting for ${place} to list it.`
-                    : dest.membership === "unknown" ? "Membership unknown: this computer can't read who is in it right now." : "Same key and settings; its memory and Attention there start fresh.",
-                  trailing: joined === "adding"
-                    ? h(Button, { size: "sm", variant: "outline", loading: true, disabled: true }, `Adding to ${place}…`)
-                    : joined === "confirmed"
-                    ? h(Button, { size: "sm", variant: "outline", onClick: () => jumpTo({ communityId: dest.communityId, agentPubkey: agent.pubkey }) }, `Open in ${place}`)
-                    : joined === "pending"
-                    ? h(Button, { size: "sm", variant: "outline", onClick: () => checkJoin(agent, dest.communityId, place) }, "Check membership")
-                    : dest.membership === "unknown"
-                    ? h(Button, { size: "sm", variant: "ghost", onClick: () => store.refresh?.({ remote: true }) }, "Retry")
-                    : h(Button, { size: "sm", variant: "outline", loading: busy === id, disabled: !!busy || typeof bridge.deployAgent !== "function", onClick: () => deployAgent(agent, dest.communityId) }, `Add to ${place}`),
-                });
-              })) : Caption("It's already in every community you're in."))
-              : Caption(agent.can?.deploy?.reason ?? "This computer can't add it to other communities.")))));
+          })) : null)));
     })() : null;
 
     // Header actions

@@ -249,9 +249,9 @@ function editRefusal(agent) {
   return "This computer doesn't manage this agent.";
 }
 function deployRefusal(agent) {
-  if (agent.runtime === "machine" || agent.runtime === "cloud") return "Machine and cloud agents join communities from their host.";
-  if (agent.runtime === "hosted") return "Hosted agents join communities from their owner's Buzz.";
-  return "Only agents this computer runs can be added to another community from here.";
+  if (agent.runtime === "machine" || agent.runtime === "cloud") return "Community access for this agent is managed on its Black 4 host.";
+  if (agent.runtime === "hosted") return "The owner manages community access for this hosted agent in Buzz.";
+  return "To add this agent to a community, open Buzz on the computer that runs it.";
 }
 
 /** What needs a person, worst first: things that are broken or stuck, each once, at the level it happened.

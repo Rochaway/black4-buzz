@@ -483,3 +483,34 @@ test("pins stay put: leaving the page keeps them, and a restart reads them back 
   assert.ok(findLabel(page({}, pinsFor(VIEWER)), "Pin Bravo Goods"), "unpinning is saved too");
   assert.equal(disk.size, 0, "no pins leaves nothing on disk");
 });
+
+test("Add to community names the destination before joining and explains unavailable agents in their drawer", async () => {
+  const input = fleetReviewInput();
+  const destination = "wss://delta.example.org";
+  input.communities.push({ id: destination, name: "Delta Market", session: "live", roster: "read" });
+  const fleet = buildFleet(input);
+  const store = { snapshot: () => ({ snapshot: fleet }), subscribe: () => () => {}, refresh() {} };
+  const memory = { selectedPubkey: SCOUT };
+  const requests = [];
+  const { CommandCenterPage } = fleetScreens(stubReact(), store, {
+    memory,
+    deployAgent: async (agent, communityId) => {
+      requests.push([agent.pubkey, communityId]);
+      return { confirmed: true };
+    },
+  });
+  const button = (label) => findButton(CommandCenterPage({}), label);
+  button("Add to community").props.onClick();
+  const picker = CommandCenterPage({});
+  assert.match(walkText(picker).join(" "), /Add Scout to a community/);
+  assert.equal(requests.length, 0, "opening the picker never joins a community");
+  const add = findButton(picker, "Add");
+  assert.equal(add.props["aria-label"], "Add Scout to Delta Market");
+  add.props.onClick();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(requests, [[SCOUT, destination]]);
+
+  memory.selectedPubkey = "b".repeat(64);
+  assert.equal(button("Add to community"), null);
+  assert.match(walkText(CommandCenterPage({})).join(" "), /owner manages community access/);
+});
