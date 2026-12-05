@@ -123,7 +123,7 @@ function buildFleet(input) {
       const targets = [...new Set(relays.map(communityOf).filter(Boolean))];
       for (const where of targets) {
         const d = deploymentFor(agent, where);
-        d.host = { id: h.id, label: h.label, kind: h.kind, healthy: h.healthy ?? null, checkedAt: h.checkedAt ?? null };
+        d.host = { id: h.id, label: h.label, kind: h.kind, healthy: h.healthy ?? null, checkedAt: h.checkedAt ?? null, ...(h.needsApproval ? { needsApproval: true } : {}) };
         d.flags.hostRunning = a.running === true;
         if (a.lastTurnAt) d.signals.push({ ms: fleetTime(a.lastTurnAt), source: "host", working: false });
         if (h.healthy === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `${h.label} isn't answering${h.error ? `: ${h.error}` : ""}` });
@@ -261,6 +261,17 @@ function deployRefusal(agent) {
 function fleetAttention(agents, hosts, communities) {
   const issues = [];
   const communityNames = new Map(communities.map((c) => [c.id, c.name]));
+  // Hosts Black 4 won't ask until the person approves their sign-in: one call to action, nothing called down.
+  const waiting = hosts.filter((h) => h.needsApproval && h.healthy !== false);
+  if (waiting.length) {
+    const labels = waiting.map((h) => h.label);
+    const affected = agents.filter((a) => a.deployments.some((d) => waiting.some((h) => d.host?.id === h.id))).map((a) => a.pubkey);
+    issues.push({ severity: "warning", hostId: waiting[0].id, hostIds: waiting.map((h) => h.id), approval: true,
+      title: labels.length === 1 ? `${labels[0]} needs your approval` : `${labels.length} hosts need your approval`,
+      evidence: [{ health: "unknown", source: "host", at: waiting[0].checkedAt ?? null,
+        text: `Approve your Black 4 sign-in in your browser so ${labels.length === 1 ? "it" : `${labels.join(" and ")}`} can be checked.` }],
+      agents: affected, owner: null, actions: ["approve"] });
+  }
   for (const h of hosts) if (h.healthy === false) {
     const affected = agents.filter((a) => a.deployments.some((d) => d.host?.id === h.id)).map((a) => a.pubkey);
     issues.push({ severity: "down", hostId: h.id, title: `${h.label} isn't answering`, evidence: [{ health: "down", source: "host", at: h.checkedAt ?? null, text: h.error ?? "Its health check failed." }],
@@ -292,7 +303,7 @@ function fleetAttention(agents, hosts, communities) {
   if (offline.length) issues.push({ severity: "warning", communityId: offline.length === 1 ? offline[0].id : null, communityIds: offline.map((c) => c.id),
     communityName: offline.length === 1 ? offline[0].name : `${offline.length} communities`,
     title: offline.length === 1 ? `${offline[0].name} isn't connected` : `${offline.length} communities aren't connected`,
-    evidence: [{ health: "unknown", source: "buzz", at: null, text: `${offline.map((c) => c.name).join(", ")}: their agents can't be seen until Buzz reconnects.` }], owner: null, actions: ["open-community"] });
+    evidence: [{ health: "unknown", source: "buzz", at: null, text: offline.length === 1 ? "Open it in Buzz to reconnect and see its agents." : `Open ${offline.map((c) => c.name).join(", ")} in Buzz to reconnect and see their agents.` }], owner: null, actions: ["open-community"] });
   return issues.sort((a, b) => (a.severity === b.severity ? 0 : a.severity === "down" ? -1 : 1));
 }
 

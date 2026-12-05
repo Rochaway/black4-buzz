@@ -46,6 +46,19 @@ function fleetMs(value) {
   return value < 1e12 ? value * 1000 : value;
 }
 const fleetHost = (value) => { try { return new URL(String(value ?? "").replace(/^relay:/, "")).host.toLowerCase(); } catch { return ""; } };
+/** A community's name as people say it. Buzz's own name wins (the person's rename, then the relay's published name),
+ * unless it is only the address; then the one business that holds it, then the first part of the address
+ * (a community at bravo-goods.… reads "Bravo Goods"). The full address stays on the community as `host`. */
+function fleetCommunityName(membership, business) {
+  const host = fleetHost(membership?.id);
+  const isAddress = (value) => !value || value.toLowerCase() === host || value === membership?.id || /^[a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?$/i.test(value);
+  const named = [membership?.localName, membership?.publishedName, membership?.name].map((v) => typeof v === "string" ? v.trim() : "").find((v) => v && !isAddress(v));
+  if (named) return named;
+  if (business?.name) return business.name;
+  const label = host.split(".")[0] ?? "";
+  if (label) return label.split(/[-_]+/).filter(Boolean).map((w) => w[0].toUpperCase() + w.slice(1)).join(" ");
+  return host || String(membership?.id ?? "");
+}
 const fleetSignedOut = (error) => error?.code === "offline" || /sign in|signed out|not connected|reconnecting/i.test(String(error?.message ?? error));
 const fleetText = (error) => String(error?.message ?? error ?? "").slice(0, 200);
 const fleetIsoAt = (ms) => new Date(ms).toISOString();
@@ -323,9 +336,9 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
       let retained;
       try { retained = inventory.viewer ? source.retained({ viewer: inventory.viewer, communityOrigin: membership.id }) : undefined; } catch { retained = undefined; }
       const session = fleetSessionState(retained);
-      const name = membership.localName || membership.publishedName || membership.name || fleetHost(membership.id) || membership.id;
       const business = remote.businesses.get(fleetHost(membership.id));
-      const community = { id: membership.id, name, icon: membership.icon, session, roster: "unread", selected: inventory.selected === membership.id, ...(business ? { business } : {}) };
+      const name = fleetCommunityName(membership, business);
+      const community = { id: membership.id, name, host: fleetHost(membership.id) || membership.id, icon: membership.icon, session, roster: "unread", selected: inventory.selected === membership.id, ...(business ? { business } : {}) };
       communities.push(community);
       if (session === "not-open") notOpen.push(name);
       if (session === "offline") offline.push(name);
@@ -388,11 +401,18 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
         const agents = (reply?.agents ?? []).filter((entry) => FLEET_KEY.test(entry?.pubkey ?? "")).map(fleetHostAgent);
         return { ...row, healthy: true, checkedAt: at(), agents };
       } catch (error) {
-        return { ...row, healthy: false, checkedAt: at(), error: fleetText(error), agents: remote.hostRows.find((prior) => prior.id === row.id)?.agents ?? [] };
+        const prior = remote.hostRows.find((p) => p.id === row.id)?.agents ?? [];
+        // Black 4 wants the person to approve this sign-in before it asks any host: nothing is known about the host yet,
+        // so it is never called down. The page offers Approve in browser instead.
+        if (error?.code === "approval") return { ...row, healthy: null, needsApproval: true, checkedAt: at(), error: fleetText(error), agents: prior };
+        return { ...row, healthy: false, checkedAt: at(), error: fleetText(error), agents: prior };
       }
     }));
     const down = rows.filter((row) => row.healthy === false).map((row) => row.label);
-    const hostsSource = !down.length ? { state: "live", at: at() } : { state: down.length === rows.length ? "error" : "partial", at: at(), note: `${down.join(", ")} didn't answer` };
+    const waiting = rows.filter((row) => row.needsApproval).map((row) => row.label);
+    const notes = [down.length ? `${down.join(", ")} didn't answer` : null, waiting.length ? `${waiting.join(", ")} ${waiting.length === 1 ? "waits" : "wait"} for your approval` : null].filter(Boolean);
+    const hostsSource = !notes.length ? { state: "live", at: at() }
+      : { state: down.length === rows.length ? "error" : "partial", at: at(), note: notes.join("; ") };
     return { hostRows: rows, hostsSource };
   };
   const readRemote = () => {
@@ -448,6 +468,18 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
       queue();
       return wait;
     },
+    /** Approve in browser for the hosts Black 4 won't ask yet: one host asked with approval in place (the sign-in is
+     * shared, so one approval covers all), then every host read again. False when none is waiting. */
+    async approve() {
+      if (disposed) return false;
+      const waiting = remote.hostRows.find((row) => row.needsApproval);
+      if (!waiting || typeof askMachine !== "function") return false;
+      const host = hostList().find((candidate) => candidate.id === waiting.id) ?? waiting;
+      await askMachine(host, { op: "list" }, { timeoutMs: FLEET_HOST_TIMEOUT_MS, approve: true });
+      if (remote.inFlight) await remote.inFlight; // a read started before the approval would still say "waiting"
+      await readRemote();
+      return true;
+    },
     /** When the next Buzz read is due, or null; for tests and an "Updated 3s ago" line. */
     due: () => (buildTimer ? buildDue : null),
     dispose() {
@@ -459,4 +491,4 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
   };
 }
 
-export { fleetCollector, fleetSessionState, fleetLinks, fleetBusinesses, fleetHostAgent, fleetActivity, fleetCommunityMembers, FLEET_FAST_MS, FLEET_SLOW_MS, FLEET_PRESENCE_CAP };
+export { fleetCollector, fleetCommunityName, fleetSessionState, fleetLinks, fleetBusinesses, fleetHostAgent, fleetActivity, fleetCommunityMembers, FLEET_FAST_MS, FLEET_SLOW_MS, FLEET_PRESENCE_CAP };

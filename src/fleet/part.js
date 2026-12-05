@@ -161,6 +161,7 @@ function fleetStore(collector, joins) {
       return () => { off(); offJoins?.(); };
     },
     refresh: (options) => collector.refresh(options),
+    approve: () => collector.approve?.() ?? Promise.resolve(false),
     dispose: () => collector.dispose(),
   };
 }
