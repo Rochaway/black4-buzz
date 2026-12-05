@@ -725,10 +725,13 @@ function fleetScreens(React, store, bridge) {
                 return h(Row, {
                   key: dest.communityId,
                   title: place,
-                  description: joined === "confirmed" ? `${agent.name} is in ${place}.`
+                  description: joined === "adding" ? `Adding ${agent.name} to ${place}…`
+                    : joined === "confirmed" ? `${agent.name} is in ${place}.`
                     : joined === "pending" ? `Added. Waiting for ${place} to list it.`
                     : dest.membership === "unknown" ? "Membership unknown: this computer can't read who is in it right now." : "Same key and settings; its memory and Attention there start fresh.",
-                  trailing: joined === "confirmed"
+                  trailing: joined === "adding"
+                    ? h(Button, { size: "sm", variant: "outline", loading: true, disabled: true }, `Adding to ${place}…`)
+                    : joined === "confirmed"
                     ? h(Button, { size: "sm", variant: "outline", onClick: () => jumpTo({ communityId: dest.communityId, agentPubkey: agent.pubkey }) }, `Open in ${place}`)
                     : joined === "pending"
                     ? h(Button, { size: "sm", variant: "outline", onClick: () => checkJoin(agent, dest.communityId, place) }, "Check membership")

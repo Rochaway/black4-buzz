@@ -306,14 +306,18 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
       const session = fleetSessionState(retained);
       const name = membership.localName || membership.publishedName || membership.name || fleetHost(membership.id) || membership.id;
       const business = remote.businesses.get(fleetHost(membership.id));
-      communities.push({ id: membership.id, name, icon: membership.icon, session, selected: inventory.selected === membership.id, ...(business ? { business } : {}) });
+      const community = { id: membership.id, name, icon: membership.icon, session, roster: "unread", selected: inventory.selected === membership.id, ...(business ? { business } : {}) };
+      communities.push(community);
       if (session === "not-open") notOpen.push(name);
       if (session === "offline") offline.push(name);
       if (session === "not-open" || session === "offline" || !retained?.session) { follow.drop(membership.id); continue; }
       seen.add(retained.session);
       watch(retained.session);
-      try { members.push(...fleetCommunityMembers(membership.id, retained.session, { now: at, follow, viewer: inventory.viewer, mounted })); }
-      catch (error) { buzz = noted(buzz, `${name}: ${fleetText(error)}`); }
+      // Absence in a community is only known from a roster that was actually read.
+      let readable = false;
+      try { readable = typeof retained.session.profiles?.snapshot?.()?.forEach === "function"; } catch { readable = false; }
+      try { members.push(...fleetCommunityMembers(membership.id, retained.session, { now: at, follow, viewer: inventory.viewer, mounted })); community.roster = readable ? "read" : "unread"; }
+      catch (error) { community.roster = "unread"; buzz = noted(buzz, `${name}: ${fleetText(error)}`); }
     }
     for (const session of [...sessionOffs.keys()]) if (!seen.has(session)) unwatch(session);
     if (notOpen.length) buzz = noted(buzz, `${notOpen.length} ${notOpen.length === 1 ? "community isn't" : "communities aren't"} open on this computer`);

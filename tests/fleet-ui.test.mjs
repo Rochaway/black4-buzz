@@ -74,7 +74,7 @@ function deployCtx({ switches = true, joinable = true, listed = true, visit = { 
   const running = [{ pubkey: SCOUT, relay: A }];
   const ctx = {
     reflect: { get: (name) => name === "navigation"
-      ? { open: async (target) => { ctx.opened = target; if (switches) selected = target.scope.communityOrigin; return visit; } }
+      ? { open: async (target) => { ctx.opened = target; if (switches) selected = target.scope.communityOrigin; return visit ?? undefined; } }
       : name === "communityReader" ? { snapshot: () => ({ viewer: VIEWER, selected }) } : undefined },
     agents: {
       joinable: () => (joinable && selected === B ? [{ pubkey: SCOUT, key: "buzz-key-1" }] : []),
@@ -144,4 +144,28 @@ test("a pending join survives leaving the page: no second join, and a later chec
   assert.equal(joined.length, 1);
   ctx.agents.list(); // the roster catches up
   assert.equal(fleetMember(ctx, SCOUT, B), true);
+});
+
+test("a second Add while Buzz is still joining never reaches Buzz, and the row reads Adding until it returns", async () => {
+  const joins = fleetJoins();
+  const { ctx, joined } = deployCtx({ listed: false });
+  let release;
+  const join = ctx.agents.join;
+  ctx.agents.join = (key) => new Promise((resolve) => { release = () => resolve(join(key)); });
+  const first = fleetDeploy(ctx, { ...opts, joins }, scout, B);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(joins.get(VIEWER, SCOUT, B), "adding");
+  await assert.rejects(fleetDeploy(ctx, { ...opts, joins }, scout, B), /already being added/);
+  release();
+  await first;
+  assert.equal(joined.length, 1);
+  assert.equal(joins.get(VIEWER, SCOUT, B), "pending");
+});
+
+test("deploy needs Buzz to say it opened the destination; a host that reports nothing adds nothing", async () => {
+  const joins = fleetJoins();
+  const { ctx, joined } = deployCtx({ visit: null });
+  await assert.rejects(fleetDeploy(ctx, { ...opts, joins }, scout, B), /didn't confirm it opened/);
+  assert.deepEqual(joined, []);
+  assert.equal(joins.get(VIEWER, SCOUT, B), null, "nothing reserved after a refusal: Add stays available");
 });

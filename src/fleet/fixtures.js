@@ -79,7 +79,7 @@ function fleetReviewInput() {
   const scout = "a".repeat(64), courier = "b".repeat(64);
   return {
     now,
-    communities: [{ id: A, name: "Alpha Supply", session: "live", selected: true }, { id: B, name: "Bravo Goods", session: "live" }, { id: C, name: "Charlie Farms", session: "offline" }],
+    communities: [{ id: A, name: "Alpha Supply", session: "live", roster: "read", selected: true }, { id: B, name: "Bravo Goods", session: "live", roster: "read" }, { id: C, name: "Charlie Farms", session: "offline" }],
     members: [
       { communityId: A, pubkey: scout, name: "Scout", bot: true, owner: { pubkey: "1".repeat(64), name: "Joey" }, presence: "online",
         typing: { channelId: "ch-a1", at: ago(0.5) }, activity: { at: ago(1), channelId: "ch-a1", summary: "Writing the weekly report", running: true } },

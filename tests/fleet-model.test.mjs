@@ -46,7 +46,7 @@ test("a disconnected community is unknown, never healthy, and a hosted agent say
 
 test("an agent this computer runs can be edited across every community it is in, and deployed only where it isn't yet", () => {
   const input = fleetReviewInput();
-  input.communities.push({ id: "wss://delta.communities.example.org", name: "Delta Works", session: "live" });
+  input.communities.push({ id: "wss://delta.communities.example.org", name: "Delta Works", session: "live", roster: "read" });
   const scout = agent(buildFleet(input), "Scout");
   assert.equal(scout.can.edit.scope, "all-communities");
   assert.deepEqual(scout.can.edit.communities.map(short), ["alpha", "bravo"]);
@@ -57,7 +57,7 @@ test("an agent this computer runs can be edited across every community it is in,
 test("deploy doesn't depend on the selected community: an agent Buzz won't offer to join here can still go elsewhere", () => {
   const input = fleetReviewInput();
   input.device[0].joinable = false; // joinable() is relative to the selected community, where Scout already is
-  input.communities.push({ id: "wss://delta.communities.example.org", name: "Delta Works", session: "live" });
+  input.communities.push({ id: "wss://delta.communities.example.org", name: "Delta Works", session: "live", roster: "read" });
   const scout = agent(buildFleet(input), "Scout");
   assert.ok(scout.can.deploy.destinations.some((d) => short(d.communityId) === "delta"));
 });
@@ -142,6 +142,13 @@ test("Needs you holds what's broken or stuck, each once: an agent that can't sta
 test("a cached community with no live roster can't show absence: membership stays unknown", () => {
   const input = fleetReviewInput();
   input.communities.push({ id: "wss://delta.communities.example.org", name: "Delta Works", session: "cached" });
+  const scout = agent(buildFleet(input), "Scout");
+  assert.equal(scout.can.deploy.destinations.find((d) => short(d.communityId) === "delta").membership, "unknown");
+});
+
+test("a live community whose roster couldn't be read can't show absence either", () => {
+  const input = fleetReviewInput();
+  input.communities.push({ id: "wss://delta.communities.example.org", name: "Delta Works", session: "live", roster: "unread" });
   const scout = agent(buildFleet(input), "Scout");
   assert.equal(scout.can.deploy.destinations.find((d) => short(d.communityId) === "delta").membership, "unknown");
 });

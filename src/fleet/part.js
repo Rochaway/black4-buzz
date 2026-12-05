@@ -43,10 +43,15 @@ const FLEET_OPEN_REASONS = Object.freeze({
 });
 
 /** Opens a Buzz target and resolves only when Buzz says it opened. Buzz resolves (not throws) failed, cancelled and
- * superseded visits; each becomes an error with Buzz's reason. A host without results (older Buzz) counts as opened. */
-async function fleetOpen(ctx, target) {
+ * superseded visits; each becomes an error with Buzz's reason. A host that reports nothing (older Buzz) counts as
+ * opened only for a plain Open; `strict` (before a change, like Deploy) needs Buzz's "opened". */
+async function fleetOpen(ctx, target, { strict = false } = {}) {
   const result = await fleetNavigation(ctx).open(target);
-  if (!result || typeof result !== "object" || result.status === undefined || result.status === "opened") return result;
+  if (result?.status === "opened") return result;
+  if (!result || typeof result !== "object" || result.status === undefined) {
+    if (strict) throw new Error("This Buzz didn't confirm it opened that community, so nothing was added");
+    return result;
+  }
   if (result.status === "failed") throw Object.assign(new Error(`Buzz couldn't open it: ${FLEET_OPEN_REASONS[result.reason] ?? result.reason ?? "unknown reason"}`), { reason: result.reason });
   throw new Error(result.status === "cancelled" ? "Opening was cancelled, so nothing changed" : "Something else opened first, so nothing changed");
 }
@@ -60,7 +65,10 @@ function fleetJoins() {
   const emit = () => { for (const fn of [...listeners]) { try { fn(); } catch {} } };
   return {
     get: (viewer, pubkey, communityId) => joins.get(key(viewer, pubkey, communityId)) ?? null,
-    set: (viewer, pubkey, communityId, state) => { joins.set(key(viewer, pubkey, communityId), state); emit(); },
+    set: (viewer, pubkey, communityId, state) => {
+      if (state) joins.set(key(viewer, pubkey, communityId), state); else joins.delete(key(viewer, pubkey, communityId));
+      emit();
+    },
     subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
   };
 }
@@ -87,15 +95,28 @@ async function fleetDeploy(ctx, { viewerKey, wait, switchMs, joins } = {}, agent
   const agents = ctx.agents;
   if (typeof agents?.join !== "function" || typeof agents?.joinable !== "function") throw new Error("This Buzz can't add agents to communities from a plugin");
   const viewer = fleetViewer(ctx, viewerKey);
-  if (joins?.get(viewer, agent.pubkey, communityId)) throw new Error(`${agent.name} was already added there: check its membership instead`);
-  if (fleetSelected(ctx) !== communityId) {
-    await fleetOpen(ctx, fleetOpenTarget({ communityId, agentPubkey: agent.pubkey }, viewer));
-    await fleetAwaitSelected(ctx, communityId, { wait, ...(switchMs ? { ms: switchMs } : {}) });
+  const prior = joins?.get(viewer, agent.pubkey, communityId);
+  if (prior === "adding") throw new Error(`${agent.name} is already being added there`);
+  if (prior) throw new Error(`${agent.name} was already added there: check its membership instead`);
+  // Reserved before the first wait, so a second Add (another click, or a remounted page) can't reach Buzz.
+  joins?.set(viewer, agent.pubkey, communityId, "adding");
+  let joined = false;
+  try {
+    if (fleetSelected(ctx) !== communityId) {
+      await fleetOpen(ctx, fleetOpenTarget({ communityId, agentPubkey: agent.pubkey }, viewer), { strict: true });
+      await fleetAwaitSelected(ctx, communityId, { wait, ...(switchMs ? { ms: switchMs } : {}) });
+    }
+    const entry = (agents.joinable() ?? []).find((candidate) => candidate.pubkey === agent.pubkey);
+    if (!entry) throw new Error(`Buzz won't add ${agent.name} here: it may already be in it, or belong to another account`);
+    if (fleetSelected(ctx) !== communityId) throw new Error("Buzz switched away before joining, so nothing was added");
+    joined = true;
+    await agents.join(entry.key);
+  } catch (error) {
+    // Before Buzz was asked, nothing changed: release. If Buzz's join failed, it stays reserved only when Buzz lists
+    // the agent there anyway; otherwise Buzz refused it and the person can try again.
+    joins?.set(viewer, agent.pubkey, communityId, joined && fleetMember(ctx, agent.pubkey, communityId) ? "confirmed" : null);
+    throw error;
   }
-  const entry = (agents.joinable() ?? []).find((candidate) => candidate.pubkey === agent.pubkey);
-  if (!entry) throw new Error(`Buzz won't add ${agent.name} here: it may already be in it, or belong to another account`);
-  if (fleetSelected(ctx) !== communityId) throw new Error("Buzz switched away before joining, so nothing was added");
-  await agents.join(entry.key);
   const confirmed = fleetMember(ctx, agent.pubkey, communityId);
   joins?.set(viewer, agent.pubkey, communityId, confirmed ? "confirmed" : "pending");
   return { agent: agent.pubkey, communityId, confirmed };
