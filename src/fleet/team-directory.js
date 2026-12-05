@@ -230,6 +230,27 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
   };
 }
 
+/** Keep registered Buzz marks subscribed while replacing all evidence on a sign-in or relay change. */
+function fleetTeamSession() {
+  let current = null;
+  let unsubscribe;
+  const listeners = new Set();
+  const notify = () => { for (const listener of listeners) listener(); };
+  return {
+    use(directory) {
+      if (directory === current) return;
+      unsubscribe?.();
+      current = directory;
+      unsubscribe = current?.subscribe(notify);
+      notify();
+    },
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    teamOf: (...args) => current?.teamOf(...args) ?? null,
+    ownerOf: (...args) => current?.ownerOf(...args),
+    ownerTeam: (...args) => current?.ownerTeam(...args) ?? null,
+  };
+}
+
 /** Puts the team beside agents' names in Buzz itself: the mention picker (an identity mark) and every
  * message byline (a message action's marker, the one byline slot Buzz gives plug-ins). Its menu entry
  * says why. Draws nothing until the directory knows. */
@@ -277,4 +298,4 @@ function fleetTeamMarks(ctx, teams) {
   });
 }
 
-export { fleetTeamDirectory, fleetTeamMarks, fleetAgentOwner, fleetSchnorrVerify, FLEET_TEAM_MAX_AGE_MS };
+export { fleetTeamSession, fleetTeamDirectory, fleetTeamMarks, fleetAgentOwner, fleetSchnorrVerify, FLEET_TEAM_MAX_AGE_MS };
