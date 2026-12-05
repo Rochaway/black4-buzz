@@ -51,6 +51,10 @@ function fleetTeamLabel(team) {
   if (team?.kind === "customer") return team.business?.name ? `${team.business.name} agent` : "Customer agent";
   return "Team unconfirmed";
 }
+/** Beside a message's sender: "Black 4 staff agent", "Bravo Goods agent", or "Team unconfirmed". */
+function fleetSenderTeamLabel(team) {
+  return team?.kind === "staff" ? "Black 4 staff agent" : fleetTeamLabel(team);
+}
 /** A section heading over agents of one team: "Black 4 staff", "Northwind agents" or "Team unconfirmed". */
 function fleetTeamHeading(team) {
   if (team?.kind === "staff") return "Black 4 staff";
@@ -64,4 +68,4 @@ const fleetTeamRank = (team) => (team?.kind === "customer" ? 0 : team?.kind === 
 /** Badge tone: staff in Black 4's working blue, customers in green, unconfirmed grey. */
 const fleetTeamTone = (team) => (team?.kind === "staff" ? "working" : team?.kind === "customer" ? "ok" : "unknown");
 
-export { fleetTeam, fleetTeamLabel, fleetTeamHeading, fleetTeamKey, fleetTeamRank, fleetTeamTone };
+export { fleetTeam, fleetTeamLabel, fleetSenderTeamLabel, fleetTeamHeading, fleetTeamKey, fleetTeamRank, fleetTeamTone };

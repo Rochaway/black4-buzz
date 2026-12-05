@@ -152,6 +152,31 @@ function fleetWaitingNote(notCounted = []) {
     .filter(Boolean).join("; ") || null;
 }
 
+const fleetPlural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+/** The Waiting on you header: "7 unread conversations across 3 communities", or what a filter shows. */
+function fleetWaitingCount(items = [], shown = items, { scopeId = null, scopeName = null, filtered = false, unavailable = false } = {}) {
+  if (scopeId && unavailable) return `Unread in ${scopeName ?? "this community"} can't be counted here`;
+  if (!items.length) return "No unread conversations";
+  if (scopeId) {
+    const inScope = items.filter((i) => i.communityId === scopeId).length;
+    return filtered && shown.length !== inScope
+      ? `Showing ${shown.length} of ${fleetPlural(inScope, "unread conversation", "unread conversations")} in ${scopeName}`
+      : `${fleetPlural(shown.length, "unread conversation", "unread conversations")} in ${scopeName}`;
+  }
+  if (filtered && shown.length !== items.length) return `Showing ${shown.length} of ${fleetPlural(items.length, "unread conversation", "unread conversations")}`;
+  const communities = new Set(items.map((i) => i.communityId)).size;
+  return `${fleetPlural(items.length, "unread conversation", "unread conversations")} across ${fleetPlural(communities, "community", "communities")}`;
+}
+/** Why a community's unread can't be read here, in a few words for the rail. */
+function fleetUnavailableReason(reason) {
+  return reason === "not-connected" ? "Not connected" : reason === "not-open" ? "Not open on this computer" : "Doesn't share unread with plugins";
+}
+/** The rail's count for one community on Waiting on you: "3 unread", or "Unavailable" when its unread can't be read. */
+function fleetWaitingRailCount(waiting, communityId) {
+  if ((waiting?.notCounted ?? []).some((c) => c.id === communityId)) return "Unavailable";
+  return `${(waiting?.items ?? []).filter((i) => i.communityId === communityId).length} unread`;
+}
+
 /** Where each issue happened, as "agent@community": an agent stuck in Bravo doesn't put Alpha on the Needs you list. */
 function fleetIssuePlaces(attention = []) {
   const at = new Set();
@@ -268,8 +293,8 @@ function fleetScreens(React, store, bridge) {
   } = ui;
 
   /** The team beside an agent's name, the same words on every Black 4 screen. */
-  function FleetTeamBadge({ team }) {
-    return h(StatusBadge, { tone: fleetTeamTone(team), title: team?.why ?? "Black 4 can't confirm whose computer runs it" }, fleetTeamLabel(team));
+  function FleetTeamBadge({ team, sender = false }) {
+    return h(StatusBadge, { tone: fleetTeamTone(team), title: team?.why ?? "Black 4 can't confirm whose computer runs it" }, sender ? fleetSenderTeamLabel(team) : fleetTeamLabel(team));
   }
 
   function useFleetStore() {
@@ -570,7 +595,7 @@ function fleetScreens(React, store, bridge) {
           const where = item.kind === "dm" ? "Direct message" : item.channelName ? `#${item.channelName}` : null;
           return h(AvatarCell, { avatar: h(Avatar, { name, picture: item.sender?.picture ?? agent?.picture, size: "tiny", shape: isAgent ? "squircle" : "circle" }) },
             Strong(name),
-            isAgent ? h(FleetTeamBadge, { team: agent?.team ?? null }) : null,
+            isAgent ? h(FleetTeamBadge, { team: agent?.team ?? null, sender: true }) : null,
             where ? Caption(where) : null);
         },
       },
@@ -777,16 +802,20 @@ function fleetScreens(React, store, bridge) {
     const renderCommunityRow = (comm) => {
       const pinned = pinnedCommunities.has(comm.id);
       const selected = selectedCommunity === comm.id;
-      const countText = comm.session === "not-open" && !comm.counts?.agents ? "—" : String(comm.counts?.agents ?? 0);
+      const unavailable = view === "waiting" ? waiting.notCounted.find((c) => c.id === comm.id) ?? null : null;
+      const countText = view === "waiting" ? fleetWaitingRailCount(waiting, comm.id)
+        : comm.session === "not-open" && !comm.counts?.agents ? "—" : String(comm.counts?.agents ?? 0);
       return h(RailRow, {
         key: comm.id,
         selected,
         onClick: () => setSelectedCommunity(selected ? null : comm.id),
         leading: h(StatusDot, { tone: fleetCommunityTone(comm), size: 7 }),
         label: comm.name,
-        subtitle: [comm.business?.name && comm.business.name !== comm.name ? comm.business.name : null, fleetSessionLabel(comm.session),
-          comm.counts?.working ? `${comm.counts.working} working` : null,
-          comm.counts?.unhealthy ? `${comm.counts.unhealthy} need${comm.counts.unhealthy === 1 ? "s" : ""} a look` : null].filter(Boolean).join(" · "),
+        subtitle: view === "waiting"
+          ? [comm.business?.name && comm.business.name !== comm.name ? comm.business.name : null, unavailable ? fleetUnavailableReason(unavailable.reason) : fleetSessionLabel(comm.session)].filter(Boolean).join(" · ")
+          : [comm.business?.name && comm.business.name !== comm.name ? comm.business.name : null, fleetSessionLabel(comm.session),
+            comm.counts?.working ? `${comm.counts.working} working` : null,
+            comm.counts?.unhealthy ? `${comm.counts.unhealthy} need${comm.counts.unhealthy === 1 ? "s" : ""} a look` : null].filter(Boolean).join(" · "),
         meta: countText,
         trailing: [
           h(IconButton, {
@@ -823,9 +852,10 @@ function fleetScreens(React, store, bridge) {
         selected: selectedCommunity === null,
         onClick: () => setSelectedCommunity(null),
         label: `All communities (${snap?.communities?.length ?? 0})`,
-        meta: needsYou.size > 0
-          ? h(CountBadge, { count: needsYou.size, label: `${needsYou.size} agents need attention` })
-          : String(allAgents.length),
+        meta: view === "waiting" ? `${waiting.items.length} unread`
+          : needsYou.size > 0
+            ? h(CountBadge, { count: needsYou.size, label: `${needsYou.size} agents need attention` })
+            : String(allAgents.length),
       }),
       visibleCommunities.pinned.length
         ? h(Fragment, null,
@@ -1165,8 +1195,10 @@ function fleetScreens(React, store, bridge) {
       h(SearchField, { key: "q", value: query, onChange: setQuery, inputRef: searchRef, label: "Search communities and agents", placeholder: "Search a community or agent…  /", width: "18rem" }));
     const waitingHeader = h(Toolbar, {
       trailing: [
-        h(Fragment, { key: "count" }, Caption(`${waitingItems.length} of ${waiting.items.length}${scopeName ? ` in ${scopeName}` : ""}`)),
-        waitingNote && waiting.items.length ? h(Fragment, { key: "note" }, Caption(waitingNote)) : null,
+        h(Fragment, { key: "count" }, Caption(fleetWaitingCount(waiting.items, waitingItems, { scopeId: selectedCommunity, scopeName, filtered: kindFilter !== "all" || Boolean(query.trim()),
+          unavailable: Boolean(selectedCommunity && waiting.notCounted.some((c) => c.id === selectedCommunity)) }))),
+        waitingNote && waiting.items.length && !(selectedCommunity && waiting.notCounted.some((c) => c.id === selectedCommunity))
+          ? h(Fragment, { key: "note" }, Caption(waitingNote)) : null,
         hasFilters ? h(Button, { key: "clear", size: "sm", variant: "ghost", onClick: clearFilters }, "Clear") : null,
       ].filter(Boolean),
     },
@@ -1301,13 +1333,22 @@ function fleetScreens(React, store, bridge) {
       });
 
       // Waiting on you: a row is one conversation; clicking it opens that conversation in its community.
+      const selectedUnavailable = selectedCommunity ? waiting.notCounted.find((c) => c.id === selectedCommunity) ?? null : null;
       const waitingTable = h(DataTable, {
         label: "Waiting on you",
         columns: waitingColumns,
         rows: waitingItems.map((item) => ({ id: item.id, item })),
         onSelect: (row) => jumpTo(waitingTarget(row.item)),
         onActivate: (row) => jumpTo(waitingTarget(row.item)),
-        empty: h(EmptyState, {
+        empty: selectedUnavailable ? h(EmptyState, {
+          glyph: "inbox",
+          title: `Open ${scopeName} in Buzz to see its unread conversations`,
+          description: selectedUnavailable.reason === "not-connected" ? "Buzz isn't connected to it right now, so its unread conversations can't be counted here."
+            : selectedUnavailable.reason === "not-open" ? "It isn't open on this computer, so its unread conversations can't be counted here."
+              : "Its Buzz doesn't share what's unread with plugins, so its unread conversations can't be counted here.",
+          action: h(Button, { variant: "prominent", size: "sm", onClick: () => jumpTo({ communityId: selectedUnavailable.id }) }, "Open in Buzz"),
+          frame: "none",
+        }) : h(EmptyState, {
           glyph: "inbox",
           title: waiting.items.length ? "No conversations match these filters"
             : waitingNote ? "Nothing is waiting on you in the communities Buzz can read" : "Nothing is waiting on you",
@@ -1356,4 +1397,4 @@ function fleetScreens(React, store, bridge) {
   return { CommandCenterPage };
 }
 
-export { fleetView, fleetScreens, fleetFormatAge, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetTeamCounts, fleetKindLabel, fleetPreviewText, fleetWaitingNote };
+export { fleetView, fleetScreens, fleetFormatAge, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetTeamCounts, fleetKindLabel, fleetPreviewText, fleetWaitingNote, fleetWaitingCount, fleetWaitingRailCount };
