@@ -7491,7 +7491,8 @@ const worstHealth = (list) => list.reduce((worst, next) => (FLEET_HEALTH.indexOf
  *   now, viewer?: pubkey,
  *   communities: [{ id, name, icon?, session: live|cached|offline|not-open, selected?: bool, business?: {id,name} }],
  *   members: [{ communityId, pubkey, name?, picture?, owner?: {pubkey,name}, bot: bool, presence?: online|away|offline,
- *               typing?: {channelId, at}, activity?: {at, channelId?, threadId?, summary?, running?: bool} }],
+ *               typing?: {channelId, threadId?, at}, activity?: {at, channelId?, threadId?, summary?, running?: bool},
+ *               channels?: count, status?: text }],   // the last two are carried for the UI, not judged
  *   device: [{ pubkey, name?, picture?, owner?, harness?, model?, place: here|hosted|elsewhere, relays?: string[],
  *              editable?: bool, joinable?: bool, configProblem?, interrupted?: bool }],
  *   links: [{ ownerEmail, ownerKey, linkId, staff: bool, agents: [{agentKey, label?, lastUsedAt, blocked}] }],
@@ -7537,7 +7538,7 @@ function buildFleet(input) {
     const d = deploymentFor(agent, m.communityId);
     d.flags.member = true;
     if (m.presence === "online") d.flags.online = true;
-    if (m.typing) d.signals.push({ ms: fleetTime(m.typing.at), source: "buzz", working: true, where: { channelId: m.typing.channelId } });
+    if (m.typing) d.signals.push({ ms: fleetTime(m.typing.at), source: "buzz", working: true, where: { channelId: m.typing.channelId, threadId: m.typing.threadId } });
     if (m.activity) {
       const ms = fleetTime(m.activity.at);
       d.signals.push({ ms, source: "buzz", working: !!m.activity.running, where: { channelId: m.activity.channelId, threadId: m.activity.threadId, summary: m.activity.summary } });
@@ -7638,7 +7639,10 @@ function finishAgent(agent, now, communities) {
       : session === "offline" || !seen ? "unknown" : "ok";
     // stuck: a turn that never ended. The row says "Needs attention in <community>" and links its conversation.
     const state = evidence.some((e) => e.stopped) ? "stopped" : health === "down" ? "error" : working ? "working" : d.flags.stuck ? "stuck" : seen || last ? "idle" : "unknown";
-    const where = d.signals.filter((s) => s.where).sort((a, b) => (b.ms ?? 0) - (a.ms ?? 0))[0];
+    // Typing says where; a turn says what. The newest signal places the work, the newest with words names it.
+    const placed = d.signals.filter((s) => s.where).sort((a, b) => (b.ms ?? 0) - (a.ms ?? 0));
+    const where = placed[0];
+    const summary = placed.find((s) => s.where.summary)?.where.summary ?? null;
     return {
       communityId: d.communityId,
       runs: d.host ? (d.host.kind === "cloud" ? "cloud" : "machine") : agent.runtime ?? "unknown",
@@ -7647,7 +7651,7 @@ function finishAgent(agent, now, communities) {
       state, health,
       evidence: evidence.map(({ health: h, source, at, text, where }) => ({ health: h, source, at, text, ...(where ? { where } : {}) })),
       lastSeen: last ? { at: fleetIso(last.ms), source: last.source } : null,
-      current: where ? { channelId: where.where.channelId ?? null, threadId: where.where.threadId ?? null, summary: where.where.summary ?? null, since: fleetIso(where.ms), working } : null,
+      current: where ? { channelId: where.where.channelId ?? null, threadId: where.where.threadId ?? null, summary, since: fleetIso(where.ms), working } : null,
     };
   });
   // An agent seen only through Black 4 has no community yet: one placeholder deployment keeps it visible.
@@ -7715,6 +7719,446 @@ function fleetAttention(agents, hosts, communities) {
 }
 
 export { buildFleet, FLEET_HEALTH, FLEET_RUNS_LABEL, FLEET_QUIET_MS, FLEET_STUCK_MS, FLEET_WORKING_MS };
+
+// ---- Command Center: live collectors -------------------------------------------
+// Fills buildFleet's inputs from what this Buzz already holds and what Black 4
+// answers, then publishes one FleetSnapshot. Three sources, each on its own clock
+// and each failing on its own: Buzz (the communities this computer joined, their
+// agent members, presence, typing, this computer's own agents and their turns),
+// Platform Control (agent keys and owners, businesses) and the agent machines and
+// cloud hosts (agentctl `list` on each).
+//
+// Nothing here selects a community or opens a relay: communityReader.retained
+// answers only for sessions Buzz already keeps, and a community without one is
+// reported as not open. Nothing runs while nobody subscribes.
+//
+//   const fleet = fleetCollector(ctx, { call, hosts, askMachine, viewerKey });
+//   fleet.subscribe(render);      // the first subscriber starts the clocks
+//   fleet.snapshot();             // FleetSnapshot, or null before the first read
+//   fleet.refresh();              // read Buzz now; hosts and Black 4 too when stale
+//   fleet.dispose();
+
+/** Buzz is read again at most this often while mounted. */
+const FLEET_FAST_MS = 5 * 1000;
+/** Hosts and Black 4 are asked again this often while mounted. */
+const FLEET_SLOW_MS = 30 * 1000;
+/** Buzz presence follows at most this many subjects per session. */
+const FLEET_PRESENCE_CAP = 256;
+/** One host's `list` must answer within this. */
+const FLEET_HOST_TIMEOUT_MS = 12 * 1000;
+const FLEET_STAFF_DOMAIN = /@black4\.ai$/i;
+const FLEET_KEY = /^[0-9a-f]{64}$/;
+
+/** An MCP tools/call result's data (or data already unwrapped); throws its refusal. */
+function fleetAnswer(result) {
+  if (result && typeof result === "object" && !("content" in result) && !("structuredContent" in result) && !("isError" in result)) return result;
+  const text = (result?.content ?? []).filter((part) => part?.type === "text").map((part) => part.text).join("\n");
+  let body;
+  try { body = text ? JSON.parse(text) : undefined; } catch { body = undefined; }
+  if (result?.isError) {
+    const error = result.structuredContent?.error ?? body?.error;
+    throw Object.assign(new Error((typeof error === "string" ? error : error?.message) || text || "Black 4 refused the request."), { serverCode: typeof error === "object" ? error?.code : undefined });
+  }
+  return result?.structuredContent?.data ?? body;
+}
+/** A date string, or seconds or milliseconds since the epoch, as milliseconds; null otherwise. */
+function fleetMs(value) {
+  if (typeof value === "string") { const parsed = Date.parse(value); return Number.isFinite(parsed) ? parsed : null; }
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  return value < 1e12 ? value * 1000 : value;
+}
+const fleetHost = (value) => { try { return new URL(String(value ?? "").replace(/^relay:/, "")).host.toLowerCase(); } catch { return ""; } };
+const fleetSignedOut = (error) => error?.code === "offline" || /sign in|signed out|not connected|reconnecting/i.test(String(error?.message ?? error));
+const fleetText = (error) => String(error?.message ?? error ?? "").slice(0, 200);
+const fleetIsoAt = (ms) => new Date(ms).toISOString();
+
+/** How a retained session reads for the model: live, cached, offline or not-open. */
+function fleetSessionState(snapshot) {
+  if (!snapshot) return "not-open";
+  if (snapshot.status === "ready") return snapshot.cached ? "cached" : "live";
+  if (snapshot.cached || snapshot.restoring) return "cached";
+  return "offline";
+}
+
+/** This computer's own agents' turns in one session, by agent: the newest signal and what it is doing.
+ * Other owners' turns are encrypted to them, so this only ever names the viewer's agents. */
+function fleetActivity(session, now) {
+  const found = new Map();
+  let snapshot;
+  try { snapshot = session.agentActivity?.snapshot?.(); } catch { snapshot = undefined; }
+  if (!snapshot) return found;
+  const put = (agent, next) => {
+    const prior = found.get(agent);
+    if (!prior || (fleetMs(next.at) ?? 0) > (fleetMs(prior.at) ?? 0) || (next.running && !prior.running)) found.set(agent, next);
+  };
+  for (const work of snapshot.local ?? []) {
+    if (!FLEET_KEY.test(work?.agent ?? "")) continue;
+    const step = work.step ? [work.step.tool, work.step.target].filter(Boolean).join(" ") : undefined;
+    put(work.agent, { at: fleetIsoAt(fleetMs(work.lastAction?.occurredAt ?? work.startedAt) ?? now), channelId: work.channelId, threadId: work.threadRootId,
+      summary: step ?? (work.state === "error" ? work.error : undefined), running: work.state === "working" || work.state === "waiting" });
+  }
+  for (const turn of snapshot.turns ?? []) {
+    if (!FLEET_KEY.test(turn?.agent ?? "")) continue;
+    put(turn.agent, { at: fleetIsoAt(fleetMs(turn.timestamp) ?? now), channelId: turn.channelId ?? undefined, threadId: turn.threadRootId, running: turn.state === "working" });
+  }
+  return found;
+}
+
+/** Reads one retained community session: its agent members with owner, channel count, status line,
+ * typing, presence and (for this computer's own agents) their turns. `follow` keeps the presence
+ * subscriptions and typing clocks; `mounted` false reads without subscribing to anything. */
+function fleetCommunityMembers(communityId, session, { now, follow, viewer, mounted = true }) {
+  const profiles = session.profiles?.snapshot?.();
+  if (!profiles?.forEach) return [];
+  const roster = session.channels?.list?.()?.channels ?? [];
+  const typing = new Map();
+  for (const entry of session.typing?.snapshot?.() ?? []) if (entry?.pubkey && !typing.has(entry.pubkey)) typing.set(entry.pubkey, entry);
+  const statuses = session.statuses?.snapshot?.();
+  const activity = fleetActivity(session, now);
+  const members = [];
+  profiles.forEach((profile, pubkey) => {
+    if (!profile?.isAgent || !FLEET_KEY.test(pubkey)) return;
+    let ownerKey = null;
+    try { ownerKey = session.profiles.owner?.(pubkey) ?? profile.ownerPubkey ?? null; } catch { ownerKey = profile.ownerPubkey ?? null; }
+    const channels = roster.filter((channel) => Array.isArray(channel.members) && channel.members.includes(pubkey));
+    const lastChannelActivity = channels.reduce((latest, channel) => Math.max(latest, fleetMs(channel.lastActivityAt) ?? 0), 0);
+    const typed = typing.get(pubkey);
+    const turn = activity.get(pubkey);
+    if (!typed) follow.typingStopped(communityId, pubkey);
+    members.push({
+      communityId, pubkey, bot: true,
+      name: profile.nameIsFallback ? undefined : profile.name, picture: profile.picture,
+      owner: ownerKey ? { pubkey: ownerKey, name: profiles.get(ownerKey)?.name ?? (ownerKey === viewer ? "You" : undefined) } : undefined,
+      channels: channels.length,
+      status: statuses?.get?.(pubkey)?.text || undefined,
+      typing: typed ? { channelId: typed.channelId, threadId: typed.threadRootId, at: follow.typingSince(communityId, pubkey, now) } : undefined,
+      activity: turn,
+      // Most recently active first, for the presence window.
+      recent: Math.max(typed ? now : 0, turn ? fleetMs(turn.at) ?? 0 : 0, lastChannelActivity),
+    });
+  });
+  const presence = session.presence;
+  if (presence?.status) {
+    if (mounted && presence.subscribe) {
+      const wanted = [...members].sort((a, b) => b.recent - a.recent).slice(0, FLEET_PRESENCE_CAP).map((m) => m.pubkey);
+      follow.presence(communityId, presence, wanted);
+    }
+    for (const member of members) {
+      let status;
+      try { status = presence.status(member.pubkey); } catch { status = undefined; }
+      if (status === "online" || status === "away" || status === "offline") member.presence = status;
+    }
+  }
+  for (const member of members) delete member.recent;
+  return members;
+}
+
+/** Presence subscriptions and typing clocks across sessions, released together. */
+function fleetFollowers(notify) {
+  const presence = new Map(); // communityId -> Map(pubkey -> off)
+  const typing = new Map(); // `${communityId}|${pubkey}` -> first seen ms
+  return {
+    typingSince(communityId, pubkey, now) {
+      const key = `${communityId}|${pubkey}`;
+      if (!typing.has(key)) typing.set(key, now);
+      return fleetIsoAt(typing.get(key));
+    },
+    typingStopped(communityId, pubkey) { typing.delete(`${communityId}|${pubkey}`); },
+    presence(communityId, source, wanted) {
+      const held = presence.get(communityId) ?? new Map();
+      presence.set(communityId, held);
+      const keep = new Set(wanted);
+      for (const [pubkey, off] of held) if (!keep.has(pubkey)) { held.delete(pubkey); try { off(); } catch {} }
+      for (const pubkey of wanted) if (!held.has(pubkey)) {
+        let off;
+        try { off = source.subscribe(pubkey, notify); } catch { off = undefined; }
+        held.set(pubkey, typeof off === "function" ? off : () => {});
+      }
+    },
+    drop(communityId) {
+      for (const off of presence.get(communityId)?.values() ?? []) { try { off(); } catch {} }
+      presence.delete(communityId);
+      for (const key of [...typing.keys()]) if (key.startsWith(`${communityId}|`)) typing.delete(key);
+    },
+    dispose() { for (const id of [...presence.keys()]) this.drop(id); typing.clear(); },
+  };
+}
+
+/** This computer's own agents, as the model's `device` rows: one per identity, every community it is in. */
+function fleetDevice(agents, viewer) {
+  let snapshot;
+  try { snapshot = agents?.snapshot?.(); } catch { snapshot = undefined; }
+  if (!snapshot) return { device: [], state: "error", note: "Buzz's agents aren't readable here" };
+  let joinable = new Set();
+  try { joinable = new Set((agents.joinable?.() ?? []).map((agent) => agent.pubkey)); } catch {}
+  const interrupted = new Set((snapshot.interrupted ?? []).map((agent) => agent.pubkey));
+  const rows = new Map();
+  for (const agent of snapshot.running ?? []) {
+    if (!FLEET_KEY.test(agent?.pubkey ?? "")) continue;
+    const row = rows.get(agent.pubkey) ?? {
+      pubkey: agent.pubkey, name: agent.name, picture: agent.picture,
+      owner: agent.owner ? { pubkey: agent.owner, name: agent.owner === viewer ? "You" : undefined } : undefined,
+      harness: typeof agent.type === "string" ? agent.type.split("/").pop() : undefined,
+      model: typeof agent.config?.model === "string" ? agent.config.model : undefined,
+      place: agent.place ?? "here", relays: [],
+      editable: !!viewer && agent.owner === viewer && agent.place !== "elsewhere", joinable: joinable.has(agent.pubkey),
+      interrupted: interrupted.has(agent.pubkey),
+    };
+    if (agent.relay && !row.relays.includes(agent.relay)) row.relays.push(agent.relay);
+    if (agent.configProblem && !row.configProblem) row.configProblem = agent.configProblem;
+    if (agent.place === "here") row.place = "here";
+    rows.set(agent.pubkey, row);
+  }
+  return { device: [...rows.values()], state: snapshot.status === "ready" ? "live" : snapshot.status === "error" ? "error" : "partial", note: snapshot.error };
+}
+
+/** list_agent_owner_keys as the model's `links`; staff is the owner's @black4.ai address. */
+function fleetLinks(data) {
+  return (data?.links ?? []).filter((link) => link && !link.revokedAt && typeof link.ownerKey === "string").map((link) => ({
+    ownerEmail: typeof link.email === "string" ? link.email : null, ownerKey: link.ownerKey.toLowerCase(), linkId: link.linkId ?? null,
+    staff: typeof link.email === "string" && FLEET_STAFF_DOMAIN.test(link.email.trim()),
+    agents: (link.agents ?? []).filter((row) => FLEET_KEY.test(row?.agentKey ?? "")).map((row) => ({
+      agentKey: row.agentKey.toLowerCase(), label: typeof row.agentLabel === "string" ? row.agentLabel : typeof row.label === "string" ? row.label : undefined,
+      lastUsedAt: row.lastUsedAt ?? null, blocked: !!row.blocked })),
+  }));
+}
+/** list_businesses as community host -> { id, name }, only where one business holds the community. */
+function fleetBusinesses(data) {
+  const byHost = new Map();
+  for (const row of data?.businesses ?? []) {
+    if (typeof row?.businessId !== "string" || row.status === "retired") continue;
+    const host = fleetHost(row.buzzCommunity?.communityId ?? row.buzzCommunity?.host);
+    if (!host) continue;
+    byHost.set(host, byHost.has(host) ? null : { id: row.businessId, name: typeof row.name === "string" && row.name.trim() ? row.name.trim() : row.businessId });
+  }
+  for (const [host, business] of byHost) if (!business) byHost.delete(host);
+  return byHost;
+}
+/** One agentctl `list` row as the model's host agent. `heartbeat` is minutes between wakes, never a
+ * time: a last turn comes only from a field that is one. `respondTo` is an audience, not a relay. */
+function fleetHostAgent(row) {
+  const signin = row.signin && typeof row.signin === "object" ? row.signin : null;
+  const error = row.keepsStopping ? "Keeps stopping" : signin?.required && !signin.renews ? "Needs its sign-in renewed" : typeof row.modelProblem === "string" && row.modelProblem ? row.modelProblem : undefined;
+  const lastTurnAt = fleetMs(row.lastTurnAt ?? row.lastActiveAt ?? row.heartbeatAt ?? (typeof row.heartbeat === "string" ? row.heartbeat : null));
+  const relays = Array.isArray(row.relays) ? row.relays.filter((r) => typeof r === "string") : typeof row.community === "string" ? [row.community] : [];
+  return {
+    pubkey: row.pubkey.toLowerCase(), name: typeof row.name === "string" ? row.name : undefined, running: row.running === true,
+    harness: typeof row.harness === "string" ? row.harness : undefined, model: typeof row.model === "string" && row.model ? row.model : undefined,
+    ...(lastTurnAt ? { lastTurnAt: fleetIsoAt(lastTurnAt) } : {}),
+    ...(error ? { error } : {}),
+    ...(relays.length ? { relays } : {}),
+  };
+}
+const fleetHostRow = (host) => ({ id: host.id, label: host.label ?? host.id, kind: host.kind === "hardware" ? "hardware" : "cloud",
+  communityHost: host.communityHost ?? undefined, businessId: host.businessId ?? undefined });
+
+/**
+ * The collector. `call(name, args)` answers a raw MCP tools/call result (bridge.call); `hosts` is the
+ * authorized host list, or a function giving it; `askMachine(host, request, { timeoutMs })` resolves one
+ * host's agentctl reply (bind the plugin's askMachine with its `ask` and host list); `viewerKey()` is this
+ * Buzz's pubkey. Clocks are injectable for tests.
+ */
+function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = () => Date.now(),
+  setTimer = setTimeout, clearTimer = clearTimeout, setRepeat = setInterval, clearRepeat = clearInterval } = {}) {
+  const listeners = new Set();
+  let snapshot = null;
+  let disposed = false;
+  let mounted = false;
+  let buildTimer = null;
+  let buildDue = 0;
+  let lastBuilt = 0;
+  let tick = null;
+  let readerOff = null;
+  let agentsOff = null;
+  const sessionOffs = new Map(); // session -> () => void
+  const leases = new Map(); // session -> release its agentActivity
+  const follow = fleetFollowers(() => queue());
+  const waiting = (note) => ({ state: "partial", at: null, note });
+  let remote = { at: 0, inFlight: null, links: [], businesses: new Map(), hostRows: [],
+    platform: waiting("Asking Black 4…"), hostsSource: waiting("Asking the hosts…") };
+
+  // An optional service, read the way Buzz's guide says, never injected.
+  const reader = () => { try { return ctx.reflect?.get?.("communityReader") ?? null; } catch { return null; } };
+  const hostList = () => { try { const list = typeof hosts === "function" ? hosts() : hosts; return Array.isArray(list) ? list : []; } catch { return []; } };
+  const publish = () => { for (const listener of [...listeners]) { try { listener(snapshot); } catch {} } };
+  const noted = (source, note) => ({ ...source, state: source.state === "error" ? "error" : "partial", note: [source.note, note].filter(Boolean).join("; ") });
+
+  /** Follows one session's changes while mounted, holding its agent-activity lease. */
+  const watch = (session) => {
+    if (!mounted || sessionOffs.has(session)) return;
+    const offs = [];
+    const on = (subscribe) => { try { const off = subscribe?.(() => queue()); if (typeof off === "function") offs.push(off); } catch {} };
+    on(session.profiles?.subscribe);
+    on(session.channels?.subscribeList);
+    on(session.typing?.subscribe);
+    on(session.statuses?.subscribe);
+    on((fn) => session.agentActivity?.subscribe?.(fn));
+    try { session.channels?.ensureList?.(); } catch {}
+    try { const release = session.agentActivity?.activate?.(); if (typeof release === "function") leases.set(session, release); } catch {}
+    sessionOffs.set(session, () => { for (const off of offs) { try { off(); } catch {} } });
+  };
+  const unwatch = (session) => {
+    sessionOffs.get(session)?.(); sessionOffs.delete(session);
+    try { leases.get(session)?.(); } catch {} leases.delete(session);
+  };
+
+  /** Reads Buzz now and publishes. */
+  const build = () => {
+    if (disposed) return;
+    const at = now();
+    lastBuilt = at;
+    let viewer = null;
+    try { viewer = viewerKey?.() ?? null; } catch { viewer = null; }
+    const source = reader();
+    let inventory;
+    try { inventory = source?.snapshot?.(); } catch { inventory = undefined; }
+    viewer ||= inventory?.viewer ?? null;
+    let buzz = { state: "live", at: fleetIsoAt(at) };
+    if (!source || !inventory) buzz = { state: "error", at: buzz.at, note: "Buzz's communities aren't readable here" };
+    else if (inventory.status !== "ready") buzz = noted(buzz, inventory.status === "unavailable" ? (inventory.error || "Buzz has no relay here") : "Buzz is still loading its communities");
+    const communities = [];
+    const members = [];
+    const seen = new Set();
+    const notOpen = [];
+    const offline = [];
+    for (const membership of inventory?.memberships ?? []) {
+      if (!membership?.id) continue;
+      let retained;
+      try { retained = inventory.viewer ? source.retained({ viewer: inventory.viewer, communityOrigin: membership.id }) : undefined; } catch { retained = undefined; }
+      const session = fleetSessionState(retained);
+      const name = membership.localName || membership.publishedName || membership.name || fleetHost(membership.id) || membership.id;
+      const business = remote.businesses.get(fleetHost(membership.id));
+      communities.push({ id: membership.id, name, icon: membership.icon, session, selected: inventory.selected === membership.id, ...(business ? { business } : {}) });
+      if (session === "not-open") notOpen.push(name);
+      if (session === "offline") offline.push(name);
+      if (session === "not-open" || session === "offline" || !retained?.session) { follow.drop(membership.id); continue; }
+      seen.add(retained.session);
+      watch(retained.session);
+      try { members.push(...fleetCommunityMembers(membership.id, retained.session, { now: at, follow, viewer: inventory.viewer, mounted })); }
+      catch (error) { buzz = noted(buzz, `${name}: ${fleetText(error)}`); }
+    }
+    for (const session of [...sessionOffs.keys()]) if (!seen.has(session)) unwatch(session);
+    if (notOpen.length) buzz = noted(buzz, `${notOpen.length} ${notOpen.length === 1 ? "community isn't" : "communities aren't"} open on this computer`);
+    if (offline.length) buzz = noted(buzz, `${offline.join(", ")} ${offline.length === 1 ? "isn't" : "aren't"} connected`);
+    const device = fleetDevice(ctx.agents, viewer);
+    if (device.state !== "live") buzz = noted(buzz, device.note ?? "Buzz's agents are still loading");
+    snapshot = buildFleet({
+      now: at, viewer, communities, members, device: device.device, links: remote.links, seats: [], hosts: remote.hostRows,
+      sources: { buzz, platform: remote.platform, hosts: remote.hostsSource },
+    });
+    publish();
+  };
+
+  /** Asks for a Buzz read soon: at once when the last one is old enough, else when it is. */
+  const queue = () => {
+    if (disposed || !mounted || buildTimer) return;
+    const wait = Math.max(0, lastBuilt + FLEET_FAST_MS - now());
+    buildDue = now() + wait;
+    buildTimer = setTimer(() => { buildTimer = null; build(); }, wait);
+  };
+
+  /** Black 4's keys and businesses: one read, each failure in its source. */
+  const readPlatform = async () => {
+    if (typeof call !== "function") return { platform: { state: "signed-out", at: null, note: "Sign in to Black 4 to see its agent keys" } };
+    const [linksRead, businessesRead] = await Promise.allSettled([call("list_agent_owner_keys", { everyone: true }), call("list_businesses", {})]);
+    const at = fleetIsoAt(now());
+    const failures = [];
+    const parsed = (read, map) => { try { if (read.status === "rejected") throw read.reason; return map(fleetAnswer(read.value)); } catch (error) { failures.push(error); return undefined; } };
+    const links = parsed(linksRead, fleetLinks);
+    const businesses = parsed(businessesRead, fleetBusinesses);
+    if (!failures.length) return { links, businesses, platform: { state: "live", at } };
+    if (failures.every(fleetSignedOut)) return { links: [], businesses: new Map(), platform: { state: "signed-out", at, note: "Sign in to Black 4 to see its agent keys" } };
+    return { ...(links ? { links } : {}), ...(businesses ? { businesses } : {}),
+      platform: { state: failures.length === 2 ? "error" : "partial", at, note: `Black 4 didn't answer: ${fleetText(failures[0])}` } };
+  };
+  /** Every authorized host's `list`, in parallel; a host that fails keeps its last agents and says so. */
+  const readHosts = async () => {
+    const list = hostList();
+    const at = () => fleetIsoAt(now());
+    if (!list.length) return { hostRows: [], hostsSource: { state: "live", at: at(), note: "No agent machines or cloud hosts are authorized" } };
+    if (typeof askMachine !== "function") {
+      return { hostRows: list.map((host) => ({ ...fleetHostRow(host), healthy: null, agents: [] })), hostsSource: { state: "signed-out", at: at(), note: "Sign in to Black 4 to reach its machines" } };
+    }
+    const rows = await Promise.all(list.map(async (host) => {
+      const row = fleetHostRow(host);
+      try {
+        const reply = await askMachine(host, { op: "list" }, { timeoutMs: FLEET_HOST_TIMEOUT_MS });
+        if (reply && reply.ok === false) throw new Error(reply.error || "The host refused the request.");
+        const agents = (reply?.agents ?? []).filter((entry) => FLEET_KEY.test(entry?.pubkey ?? "")).map(fleetHostAgent);
+        return { ...row, healthy: true, checkedAt: at(), agents };
+      } catch (error) {
+        return { ...row, healthy: false, checkedAt: at(), error: fleetText(error), agents: remote.hostRows.find((prior) => prior.id === row.id)?.agents ?? [] };
+      }
+    }));
+    const down = rows.filter((row) => row.healthy === false).map((row) => row.label);
+    const hostsSource = !down.length ? { state: "live", at: at() } : { state: down.length === rows.length ? "error" : "partial", at: at(), note: `${down.join(", ")} didn't answer` };
+    return { hostRows: rows, hostsSource };
+  };
+  const readRemote = () => {
+    if (remote.inFlight) return remote.inFlight;
+    const started = now();
+    // An answer lands at once: these reads are already paced by the slow clock.
+    remote.inFlight = Promise.all([readPlatform(), readHosts()]).then(([platform, machines]) => {
+      remote = { ...remote, ...platform, ...machines, at: started, inFlight: null };
+      if (mounted) build();
+    }, (error) => {
+      remote = { ...remote, at: started, inFlight: null, platform: { state: "error", at: fleetIsoAt(now()), note: fleetText(error) } };
+      if (mounted) build();
+    });
+    return remote.inFlight;
+  };
+
+  const start = () => {
+    if (disposed || mounted) return;
+    mounted = true;
+    try { readerOff = reader()?.subscribe?.(() => queue()) ?? null; } catch { readerOff = null; }
+    try { agentsOff = ctx.agents?.subscribe?.(() => queue()) ?? null; } catch { agentsOff = null; }
+    // Retained readiness and presence can change without an event; hosts and Black 4 age on their own clock.
+    tick = setRepeat(() => {
+      if (now() - remote.at >= FLEET_SLOW_MS) void readRemote();
+      if (now() - lastBuilt >= FLEET_FAST_MS) queue();
+    }, FLEET_FAST_MS);
+    void readRemote();
+    build();
+  };
+  const stop = () => {
+    mounted = false;
+    if (tick !== null) { clearRepeat(tick); tick = null; }
+    if (buildTimer) { clearTimer(buildTimer); buildTimer = null; }
+    try { readerOff?.(); } catch {} readerOff = null;
+    try { agentsOff?.(); } catch {} agentsOff = null;
+    for (const session of [...sessionOffs.keys()]) unwatch(session);
+    follow.dispose();
+  };
+
+  return {
+    snapshot: () => snapshot,
+    subscribe(listener) {
+      if (disposed) return () => {};
+      listeners.add(listener);
+      if (listeners.size === 1) start();
+      return () => { if (listeners.delete(listener) && !listeners.size) stop(); };
+    },
+    /** Reads Buzz now (within the fast throttle) and, once they are older than the slow one or with
+     * `remote: true`, hosts and Black 4 too. Does nothing while nobody subscribes. */
+    refresh({ remote: force = false } = {}) {
+      if (disposed || !mounted) return Promise.resolve();
+      const wait = force || now() - remote.at >= FLEET_SLOW_MS ? readRemote() : Promise.resolve();
+      queue();
+      return wait;
+    },
+    /** When the next Buzz read is due, or null; for tests and an "Updated 3s ago" line. */
+    due: () => (buildTimer ? buildDue : null),
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      stop();
+      listeners.clear();
+    },
+  };
+}
+
+export { fleetCollector, fleetSessionState, fleetLinks, fleetBusinesses, fleetHostAgent, fleetActivity, fleetCommunityMembers, FLEET_FAST_MS, FLEET_SLOW_MS, FLEET_PRESENCE_CAP };
 // ---- end fleet ----
 export { AGENT_GUIDE_PAGE, AGENT_GUIDE_STEPS, AGENT_GUIDE_QUESTIONS, AGENT_GUIDE_DETAILS, AGENT_GUIDE_GLYPH, agentSetupSummary, agentSetupSummaryView, agentGuidePage };
 

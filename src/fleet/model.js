@@ -33,7 +33,8 @@ const worstHealth = (list) => list.reduce((worst, next) => (FLEET_HEALTH.indexOf
  *   now, viewer?: pubkey,
  *   communities: [{ id, name, icon?, session: live|cached|offline|not-open, selected?: bool, business?: {id,name} }],
  *   members: [{ communityId, pubkey, name?, picture?, owner?: {pubkey,name}, bot: bool, presence?: online|away|offline,
- *               typing?: {channelId, at}, activity?: {at, channelId?, threadId?, summary?, running?: bool} }],
+ *               typing?: {channelId, threadId?, at}, activity?: {at, channelId?, threadId?, summary?, running?: bool},
+ *               channels?: count, status?: text }],   // the last two are carried for the UI, not judged
  *   device: [{ pubkey, name?, picture?, owner?, harness?, model?, place: here|hosted|elsewhere, relays?: string[],
  *              editable?: bool, joinable?: bool, configProblem?, interrupted?: bool }],
  *   links: [{ ownerEmail, ownerKey, linkId, staff: bool, agents: [{agentKey, label?, lastUsedAt, blocked}] }],
@@ -79,7 +80,7 @@ function buildFleet(input) {
     const d = deploymentFor(agent, m.communityId);
     d.flags.member = true;
     if (m.presence === "online") d.flags.online = true;
-    if (m.typing) d.signals.push({ ms: fleetTime(m.typing.at), source: "buzz", working: true, where: { channelId: m.typing.channelId } });
+    if (m.typing) d.signals.push({ ms: fleetTime(m.typing.at), source: "buzz", working: true, where: { channelId: m.typing.channelId, threadId: m.typing.threadId } });
     if (m.activity) {
       const ms = fleetTime(m.activity.at);
       d.signals.push({ ms, source: "buzz", working: !!m.activity.running, where: { channelId: m.activity.channelId, threadId: m.activity.threadId, summary: m.activity.summary } });
@@ -180,7 +181,10 @@ function finishAgent(agent, now, communities) {
       : session === "offline" || !seen ? "unknown" : "ok";
     // stuck: a turn that never ended. The row says "Needs attention in <community>" and links its conversation.
     const state = evidence.some((e) => e.stopped) ? "stopped" : health === "down" ? "error" : working ? "working" : d.flags.stuck ? "stuck" : seen || last ? "idle" : "unknown";
-    const where = d.signals.filter((s) => s.where).sort((a, b) => (b.ms ?? 0) - (a.ms ?? 0))[0];
+    // Typing says where; a turn says what. The newest signal places the work, the newest with words names it.
+    const placed = d.signals.filter((s) => s.where).sort((a, b) => (b.ms ?? 0) - (a.ms ?? 0));
+    const where = placed[0];
+    const summary = placed.find((s) => s.where.summary)?.where.summary ?? null;
     return {
       communityId: d.communityId,
       runs: d.host ? (d.host.kind === "cloud" ? "cloud" : "machine") : agent.runtime ?? "unknown",
@@ -189,7 +193,7 @@ function finishAgent(agent, now, communities) {
       state, health,
       evidence: evidence.map(({ health: h, source, at, text, where }) => ({ health: h, source, at, text, ...(where ? { where } : {}) })),
       lastSeen: last ? { at: fleetIso(last.ms), source: last.source } : null,
-      current: where ? { channelId: where.where.channelId ?? null, threadId: where.where.threadId ?? null, summary: where.where.summary ?? null, since: fleetIso(where.ms), working } : null,
+      current: where ? { channelId: where.where.channelId ?? null, threadId: where.where.threadId ?? null, summary, since: fleetIso(where.ms), working } : null,
     };
   });
   // An agent seen only through Black 4 has no community yet: one placeholder deployment keeps it visible.

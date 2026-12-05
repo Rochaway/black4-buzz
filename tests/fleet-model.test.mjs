@@ -23,6 +23,16 @@ test("one agent working in one community while its deployment in another needs a
   assert.equal(issue.owner.name, "Joey");
 });
 
+test("typing places the work and the turn names it: a fresher typing pulse keeps the turn's summary", () => {
+  const input = fleetReviewInput();
+  const scout = input.members[0];
+  scout.typing = { channelId: "ch-a1", at: new Date(input.now).toISOString() };
+  scout.activity = { at: new Date(input.now - 5000).toISOString(), channelId: "ch-a1", threadId: "th-a1", summary: "Reading the report", running: true };
+  const alpha = agent(buildFleet(input), "Scout").deployments[0];
+  assert.equal(alpha.current.summary, "Reading the report");
+  assert.equal(alpha.current.since, new Date(input.now).toISOString(), "the newest signal still dates it");
+});
+
 test("a disconnected community is unknown, never healthy, and a hosted agent says why it can't be edited here", () => {
   const fleet = review();
   const courier = agent(fleet, "Courier");
