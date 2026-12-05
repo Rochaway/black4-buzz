@@ -23,6 +23,9 @@ Requests: {"op": ...} with op one of
                                            prints it, deploy.sh runs that)
   login.start, login.finish, login.cancel, logout   (a harness's subscription
                                            sign-in, or with pays "key" its API key)
+  signin.grant, signin.forget             (an agent's grant at a community that
+                                           requires sign-in, from its owner's
+                                           Builderlab session; see "the sign-in gate")
 
 Not requests (run from cron or by agentctl itself):
   agentctl supervise          keeps activated agents running; cron starts it
@@ -30,6 +33,11 @@ Not requests (run from cron or by agentctl itself):
   agentctl audience <pubkey>  asks Platform Control for an agent's audience again
   agentctl dropped <pubkey>   handles the mentions an agent's gate dropped (see
                               "a mention the gate drops")
+  agentctl self-update [--now | --detach | --manual <label>]
+                              installs the machine's release channel when it
+                              has moved (see "self-update"); the door starts it
+  agentctl renew-signin <pubkey>   renews an agent's sign-in grant with its
+                              owner's kept session (see "the sign-in gate")
   agentctl tool-gate          a customer-facing agent's Claude Code hook (see
                               "the customer-facing profile")
   agentctl login-helper <id>  holds one sign-in open between SSH calls
@@ -74,7 +82,9 @@ to read and change its own heartbeat, model, effort, instructions and restart
 with agentctl from its shell. Such a request (from inside the agent's own
 process tree) is saved at once and applied after its current turn, by a
 detached waiter, so the turn that asked still finishes; see "an agent changing
-itself" below. Requests from people restart the agent at once.
+itself" below. Requests from people restart the agent at once when it is
+idle, and after the turn in flight when it is busy; a start hears again what a
+restart or a crash cut off (see "a restart never loses a mention").
 
 Black 4 MCP: when setup.sh has installed the connector (mcp/black4), every agent
 gets it as buzz-acp's MCP server. It signs each request with the agent's own key
@@ -339,6 +349,313 @@ def stop(d):
             try: os.killpg(pid, signal.SIGKILL)
             except OSError: pass
     (d / "pid").unlink(missing_ok=True)
+    stop_gate(d)
+
+
+# ---------------------------------------------------------------- the sign-in gate
+# A community that requires federated sign-in (NIP-FI, e.g. a Builderlab
+# community with "require sign-in" on) refuses buzz-acp and the buzz CLI: they
+# never send the assertion it asks for. When the owner has enrolled the agent
+# there (an agent grant from the owner's sign-in server, kept in fi-grant.json
+# in the agent's folder), the agent and agentctl's own CLI calls reach the
+# community through fi-gate.mjs (bridge/black4-agent-mcp) on 127.0.0.1, which
+# mints the assertions from the grant and logs in as the agent. Without a
+# grant nothing changes. The gate exits a minute after the agent's buzz-acp
+# is gone, so one started for a CLI call alone does not linger.
+GATE_WAIT = 10  # seconds a starting gate may take to write its port
+
+
+def gate_port(d):
+    """The port of this agent's live gate, or None."""
+    try: info = json.loads((d / "fi-gate.json").read_text())
+    except (OSError, ValueError): return None
+    pid, port = info.get("pid"), info.get("port")
+    if not isinstance(pid, int) or not isinstance(port, int): return None
+    try: os.kill(pid, 0)
+    except OSError: return None
+    return port if "fi-gate" in process_command(pid) else None
+
+
+def stop_gate(d):
+    try: pid = json.loads((d / "fi-gate.json").read_text()).get("pid")
+    except (OSError, ValueError): pid = None
+    if isinstance(pid, int) and "fi-gate" in process_command(pid):
+        try: os.kill(pid, signal.SIGTERM)
+        except OSError: pass
+    (d / "fi-gate.json").unlink(missing_ok=True)
+
+
+def ensure_gate(d, fresh=False):
+    """The port of this agent's sign-in gate, started when needed; None when
+    the agent has no grant (its community takes it directly)."""
+    if not (d / "fi-grant.json").exists(): return None
+    if fresh: stop_gate(d)
+    port = gate_port(d)
+    if port: return port
+    gate = VENDOR / "black4-agent-mcp" / "fi-gate.mjs"
+    node = BIN / "node"
+    if not gate.exists() or not os.access(node, os.X_OK): fail("This machine has no sign-in gate yet: run setup again.")
+    (d / "fi-gate.json").unlink(missing_ok=True)
+    subprocess.Popen([str(node), str(gate), str(d)], cwd=str(gate.parent), env=base_env(),
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    for _ in range(GATE_WAIT * 10):
+        port = gate_port(d)
+        if port: return port
+        time.sleep(0.1)
+    fail("The agent's sign-in gate did not start: " + tail_text(d / "fi-gate.log", 300))
+
+
+ENROLL_TIMEOUT = 30      # seconds the sign-in server may take to issue a grant
+SIGNIN_CHECK_EVERY = 3600  # seconds a community's "requires sign-in" answer is kept
+SIGNIN_RETRY = 300         # seconds before an unreadable answer is asked for again
+SESSION_RE = re.compile(r"^\S{1,4096}$")
+
+
+def run_enroll(d, session):
+    """fi-gate.mjs's answer to enrolling the agent with this session:
+    {"ok": True, "expiresAt"} or {"ok": False, "code", "error"}. The session
+    goes on the child's stdin only: never in a command line, the environment,
+    a log or a reply."""
+    s = read_settings(d)
+    if not s.get("auth"): return {"ok": False, "code": "no_attestation", "error": "the agent has no owner attestation yet"}
+    gate = VENDOR / "black4-agent-mcp" / "fi-gate.mjs"
+    node = BIN / "node"
+    if not gate.exists() or not os.access(node, os.X_OK):
+        return {"ok": False, "code": "no_gate", "error": "This machine has no sign-in gate yet: run setup again."}
+    try:
+        done = subprocess.run([str(node), str(gate), "enroll", str(d)], cwd=str(gate.parent), env=base_env(),
+                              input=session, capture_output=True, text=True, timeout=ENROLL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "code": "timeout", "error": "Builderlab did not answer in time; try again."}
+    try: reply = json.loads((done.stdout.strip().splitlines() or [""])[-1])
+    except ValueError: reply = None
+    if not isinstance(reply, dict): return {"ok": False, "code": "failed", "error": "the sign-in enrollment gave no answer"}
+    if reply.get("ok"): return {"ok": True, "expiresAt": int(reply.get("expiresAt") or 0)}
+    return {"ok": False, "code": str(reply.get("code") or "failed")[:40], "error": str(reply.get("error") or "enrollment failed")[:300]}
+
+
+def enroll(d, session):
+    """Enroll the agent with its owner's sign-in session (the plugin got it in
+    the owner's browser): fi-gate.mjs exchanges it for an agent grant and saves
+    fi-grant.json. An agent already running without a gate restarts so it goes
+    through one; a running gate picks the new grant up at its next assertion.
+    Returns (expiresAt, restarted)."""
+    if not isinstance(session, str) or not SESSION_RE.fullmatch(session): fail("the sign-in session is not valid")
+    reply = run_enroll(d, session)
+    if not reply["ok"]: raise Fail(f"{reply['error']} [{reply['code']}]")
+    restarted = False
+    with agent_lock(d):
+        if _running_ungated(d):
+            stop(d)
+            _start(d)
+            restarted = True
+    return reply["expiresAt"], restarted
+
+
+# The box renews grants itself. After a Connect, the owner's Builderlab session
+# is kept here (signins/builderlab/<owner pubkey>.json, this user only) until
+# it ends (about a month), and the supervisor renews each of that owner's
+# agent grants two days before it ends, at most once an hour per agent. The
+# session on its own signs nothing as the owner (that takes the owner's key,
+# which never comes here); Builderlab takes it only with a proof from the
+# agent's key. Anything running as this machine's user can read it, as it can
+# the agents' keys. Builderlab refusing the session drops it; refusing the
+# agent stops that agent's renewals until its owner connects it again.
+RENEW_BEFORE = 2 * 86400   # a grant is renewed this long before it ends
+RENEW_EVERY = 3600         # at most once an hour per agent ...
+RENEW_JITTER = 600         # ... spread over ten minutes
+SESSION_MAX_S = 90 * 86400  # no session claims to last longer than this
+SESSION_ENDED = {"invalid_request", "invalid_session", "session_required", "session_expired"}
+AGENT_REFUSED = {"invalid_grant", "agent_unsupported", "no_attestation"}
+
+
+def kept_session_file(owner):
+    return ROOT / "signins" / "builderlab" / f"{owner}.json"
+
+
+def keep_session(owner, session, expires_at, now=None):
+    """Keep the owner's session for renewals; False when its end is not a
+    plausible time to come."""
+    now = time.time() if now is None else now
+    if not isinstance(owner, str) or not HEX64.match(owner): return False
+    if not isinstance(session, str) or not SESSION_RE.fullmatch(session): return False
+    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)) or not now + 60 < expires_at <= now + SESSION_MAX_S: return False
+    private_dir(ROOT / "signins")
+    private_dir(ROOT / "signins" / "builderlab")
+    write_private(kept_session_file(owner), json.dumps({"session": session, "expiresAt": int(expires_at)}))
+    return True
+
+
+def kept_session(owner, now=None):
+    """The owner's kept session ({session, expiresAt}) while it lasts, else None."""
+    if not isinstance(owner, str) or not HEX64.match(owner): return None
+    kept = read_json(kept_session_file(owner), None)
+    now = time.time() if now is None else now
+    if not isinstance(kept, dict) or not isinstance(kept.get("session"), str) or not isinstance(kept.get("expiresAt"), (int, float)): return None
+    return kept if kept["expiresAt"] > now + 60 else None
+
+
+def forget_session(owner):
+    if isinstance(owner, str) and HEX64.match(owner): kept_session_file(owner).unlink(missing_ok=True)
+
+
+def renew_state(d):
+    state = read_json(d / "fi-renew.json", {})
+    return state if isinstance(state, dict) else {}
+
+
+def renew_due(d, s, now):
+    """Whether the supervisor should renew this agent's grant now."""
+    grant = read_json(d / "fi-grant.json", None)
+    expires = grant.get("expiresAt") if isinstance(grant, dict) else None
+    if not isinstance(expires, (int, float)) or expires >= now + RENEW_BEFORE: return False
+    state = renew_state(d)
+    if state.get("stopped") or now < state.get("next", 0): return False
+    return kept_session(owner_of(s), now) is not None
+
+
+def spawn_renew(d, now):
+    """Renew out of band (`agentctl renew-signin <pubkey>`), so a slow sign-in
+    server never holds up the supervisor. The next try is set first: one a
+    crash ends still waits its hour."""
+    write_private(d / "fi-renew.json", json.dumps({**renew_state(d), "next": int(now + RENEW_EVERY + secrets.randbelow(RENEW_JITTER + 1))}))
+    env = {**base_env(), **root_env()}
+    if os.environ.get("AGENTCTL_NO_CRON"): env["AGENTCTL_NO_CRON"] = "1"
+    try:
+        subprocess.Popen([PYTHON, str(SELF), "renew-signin", d.name], env=env, cwd=str(private_dir(RUN)),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def renew_signin(d, now=None):
+    """Renew one agent's grant with its owner's kept session."""
+    now = time.time() if now is None else now
+    s = read_settings(d)
+    owner = owner_of(s)
+    kept = kept_session(owner, now)
+    if not kept: return
+    reply = run_enroll(d, kept["session"])
+    if reply["ok"]:
+        log_line("supervisor", f"renewed the sign-in of {d.name[:8]} until {time.strftime('%Y-%m-%d', time.gmtime(reply['expiresAt']))}")
+    elif reply["code"] in SESSION_ENDED:
+        forget_session(owner)
+        log_line("supervisor", f"Builderlab ended the sign-in of owner {owner[:8]} [{reply['code']}]; renewals wait for them to connect again")
+    elif reply["code"] in AGENT_REFUSED:
+        write_private(d / "fi-renew.json", json.dumps({**renew_state(d), "stopped": reply["code"]}))
+        log_line("supervisor", f"Builderlab refused to renew {d.name[:8]} [{reply['code']}]; it waits for its owner to connect it again")
+    else:
+        log_line("supervisor", f"renewing {d.name[:8]} failed [{reply['code']}]; trying again within the hour")
+
+
+def _running_ungated(d):
+    return bool(running(d)) and gate_port(d) is None
+
+
+def fetch_requires_signin(host):
+    """The community's NIP-11 answer to "requires federated sign-in": True,
+    False, or None when it could not be read."""
+    status, body = http_get_json(f"https://{host}/", {"Accept": "application/nostr+json"}, timeout=3)
+    if status != 200 or not isinstance(body, dict) or not isinstance(body.get("requires_nip_fi"), bool): return None
+    return body["requires_nip_fi"]
+
+
+def requires_signin(community, now=None):
+    """Whether this community requires federated sign-in, kept an hour per
+    host in run/signin-required.json; None when unknown."""
+    try: host = community.split("://", 1)[1].split("/", 1)[0].lower()
+    except (AttributeError, IndexError): return None
+    if not re.fullmatch(r"[a-z0-9.-]+(:\d+)?", host): return None
+    now = time.time() if now is None else now
+    cache_file = RUN / "signin-required.json"
+    cache = read_json(cache_file, {})
+    if not isinstance(cache, dict): cache = {}
+    hit = cache.get(host)
+    if isinstance(hit, dict) and isinstance(hit.get("at"), (int, float)) and now - hit["at"] < SIGNIN_CHECK_EVERY:
+        return hit.get("required")
+    required = fetch_requires_signin(host)
+    if required is None:
+        # Unreadable: keep what was known, and ask again in five minutes, not
+        # on every list (each try may wait its full timeout).
+        required = hit.get("required") if isinstance(hit, dict) else None
+        cache[host] = {"required": required, "at": int(now) - SIGNIN_CHECK_EVERY + SIGNIN_RETRY}
+    else:
+        cache[host] = {"required": required, "at": int(now)}
+    try:
+        private_dir(RUN)
+        write_private(cache_file, json.dumps(cache))
+    except OSError: pass
+    return required
+
+
+def signin_view(d, s):
+    """For the plugin: whether the agent's community requires sign-in, and when
+    its agent grant ends (None without one). No secret leaves the folder."""
+    grant = read_json(d / "fi-grant.json", None)
+    expires = grant.get("expiresAt") if isinstance(grant, dict) else None
+    kept = kept_session(owner_of(s))
+    return {"required": requires_signin(s.get("community") or ""),
+            "expiresAt": int(expires) if isinstance(expires, (int, float)) else None,
+            # The box renews it itself while the owner's kept session lasts.
+            "renews": bool(kept) and not renew_state(d).get("stopped"),
+            "sessionEndsAt": int(kept["expiresAt"]) if kept else None}
+
+
+class NeedsSignin(Fail):
+    """An agent whose community admits it only with its owner's Builderlab
+    sign-in, and which has no grant and no kept session to get one: it is not
+    started into a refused connection. Not a failure of the agent: the
+    supervisor waits for a Connect instead of counting restarts."""
+
+
+NEEDS_SIGNIN = ("This community admits agents only with their owner's Builderlab sign-in. "
+                "Connect it in the agent's Settings (Builderlab sign-in); Black 4 keeps it renewed.")
+NEEDS_SIGNIN_WAIT = 300  # seconds the supervisor waits before looking again
+
+
+def waiting_for_signin(d, now=None):
+    """Mark the agent as waiting for its owner's Connect (restarts.json, with
+    no restart counted, looked at again in five minutes); the reply part
+    that tells the plugin."""
+    now = time.time() if now is None else now
+    write_private(d / "restarts.json", json.dumps({**restarts(d), "next": now + NEEDS_SIGNIN_WAIT, "signin": True}))
+    return {"needsSignin": True}
+
+
+def signin_ready(d, s, now=None):
+    """Before an agent starts: in a community that requires federated sign-in,
+    make sure it has a usable grant, enrolling it with its owner's kept session
+    when it has none. Raises NeedsSignin when neither is there. A community
+    whose answer is unknown starts as before."""
+    now = time.time() if now is None else now
+    grant = read_json(d / "fi-grant.json", None)
+    expires = grant.get("expiresAt") if isinstance(grant, dict) else None
+    if isinstance(expires, (int, float)) and expires > now + 60: return
+    if requires_signin(s.get("community") or "", now) is not True: return
+    owner = owner_of(s)
+    kept = kept_session(owner, now)
+    if kept:
+        reply = run_enroll(d, kept["session"])
+        if reply["ok"]:
+            (d / "fi-renew.json").unlink(missing_ok=True)
+            log_line("supervisor", f"connected the sign-in of {d.name[:8]} with its owner's kept session")
+            return
+        if reply["code"] in SESSION_ENDED: forget_session(owner)
+        log_line("supervisor", f"could not connect the sign-in of {d.name[:8]} [{reply['code']}]")
+    raise NeedsSignin(NEEDS_SIGNIN)
+
+
+def tail_text(path, n):
+    try: return path.read_text(errors="replace")[-n:].strip()
+    except OSError: return ""
+
+
+def relay_url(d, s, scheme):
+    """Where this agent reaches its community: `scheme` (wss or https) on the
+    community itself, or its gate on 127.0.0.1 (ws or http) when it has one."""
+    port = ensure_gate(d)
+    if port: return f"{'ws' if scheme == 'wss' else 'http'}://127.0.0.1:{port}"
+    return f"{scheme}://" + s["community"].split("://", 1)[1]
 
 
 class agent_lock:
@@ -1217,7 +1534,7 @@ def http_get_json(url, headers, timeout=20):
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs): return None
 
-    req = urllib.request.Request(url, headers={**headers, "Accept": "application/json", "User-Agent": "black4-agentctl"})
+    req = urllib.request.Request(url, headers={"Accept": "application/json", **headers, "User-Agent": "black4-agentctl"})
     try:
         with urllib.request.build_opener(NoRedirect).open(req, timeout=timeout) as r:
             status, body = r.status, r.read()
@@ -1440,7 +1757,7 @@ def machine_status():
     threads = [threading.Thread(target=check, args=(row,)) for row in rows if row["installed"]]
     for t in threads: t.start()
     for t in threads: t.join(100)
-    return {"ok": True, "machine": machine_name(), "harnesses": rows}
+    return {"ok": True, "machine": machine_name(), "harnesses": rows, "release": release_view()}
 
 
 def machine_name():
@@ -1785,7 +2102,7 @@ def audience_keys(s, entries):
     return sorted(set(keys))
 
 
-def ask_black4(d, s, tool):
+def ask_black4(d, s, tool, args=None):
     """One Black 4 tool call signed as this agent, through its connector
     (`mcp/black4 --call`): ("ok", result), ("missing", why) when the server
     has no such tool for it, or ("failed", why)."""
@@ -1794,8 +2111,9 @@ def ask_black4(d, s, tool):
     env = {**base_env(), "BUZZ_PRIVATE_KEY": (d / "key").read_text().strip(), "BUZZ_AUTH_TAG": json.dumps(s["auth"]),
            "BLACK4_MCP_TIMEOUT_MS": str(AUDIENCE_TIMEOUT * 1000)}
     if (s.get("name") or "").strip(): env["BUZZ_ACP_DISPLAY_NAME"] = s["name"].strip()
+    payload = json.dumps(args) if isinstance(args, dict) else "{}"
     try:
-        done = subprocess.run([str(BLACK4_MCP), "--call", tool], env=env, input="{}", capture_output=True,
+        done = subprocess.run([str(BLACK4_MCP), "--call", tool], env=env, input=payload, capture_output=True,
                               text=True, timeout=AUDIENCE_TIMEOUT + 10, cwd=str(d))
     except (OSError, subprocess.TimeoutExpired) as e:
         return "failed", f"the Black 4 connector did not answer ({type(e).__name__})"
@@ -1818,7 +2136,8 @@ def ask_audience(d, s):
     tool yet, ("unseated", None, why) when its business seat ended, or
     ("failed", None, why). Staff entries may come without an email; only the
     public key counts."""
-    status, value = ask_black4(d, s, AUDIENCE_TOOL)
+    args = {"businessId": s["businessId"]} if respond_to(s) == "business" and s.get("businessId") else {}
+    status, value = ask_black4(d, s, AUDIENCE_TOOL, args)
     if status != "ok": return status, None, value
     parsed = audience_entries(value)
     if parsed is None: return "failed", None, "Platform Control's audience was not a list of keys"
@@ -2050,7 +2369,7 @@ def runner_buzz(d, s, args, timeout=20):
     buzz = BIN / "buzz"
     if not os.access(buzz, os.X_OK) or not s.get("auth") or "://" not in (s.get("community") or ""): return None
     env = {**base_env(), "BUZZ_PRIVATE_KEY": (d / "key").read_text().strip(), "BUZZ_AUTH_TAG": json.dumps(s["auth"]),
-           "BUZZ_RELAY_URL": "https://" + s["community"].split("://", 1)[1], "BUZZ_OUTPUT_FORMAT": "json"}
+           "BUZZ_RELAY_URL": relay_url(d, s, "https"), "BUZZ_OUTPUT_FORMAT": "json"}
     try:
         done = subprocess.run([str(buzz), *args], env=env, capture_output=True, text=True, timeout=timeout, cwd=str(d))
     except (OSError, subprocess.TimeoutExpired):
@@ -2733,6 +3052,16 @@ def start(d):
         return _start(d)
 
 
+def start_unless_running(d):
+    """The supervisor's start. An op (activate, a saved change) may be starting
+    this agent at this moment, before its pid is written, so the supervisor saw
+    it down. Once the op's start holds no lock, the agent runs: a second start
+    would cut the first off, gate and all, along with anything the op still
+    sends through that gate (its profile). None when it is running."""
+    with agent_lock(d):
+        return None if running(d) else _start(d)
+
+
 def as_agent(d, s=None):
     """Point the sign-in paths at this agent's creator, for one agent's work
     (the supervisor's pass covers everyone's agents)."""
@@ -2745,6 +3074,7 @@ def _start(d):
     use_agent_account(s)
     if not ACCOUNT:
         fail("This agent has no creator on this machine, so it has no one's sign-in to run on. A Black 4 admin gives it one (agentctl adopt-signins).")
+    signin_ready(d, s)
     harness = s.get("harness") or "claude"
     if harness not in HARNESS: fail(f"unknown harness {harness!r}")
     if not installed(harness):
@@ -2810,6 +3140,7 @@ def _start(d):
     if picked.get("problem"): fail(picked["problem"])
     compact_at = s.get("compactAt") if isinstance(s.get("compactAt"), int) and not isinstance(s.get("compactAt"), bool) else None
     model_env, args = launch(harness, picked, pays, compact_at)
+    replay = replay_floor(d)  # before stop: whether the last run is up, and its log as it ended
     stop(d)
     (d / "launch.json").unlink(missing_ok=True)
     (d / "work").mkdir(exist_ok=True)
@@ -2820,11 +3151,18 @@ def _start(d):
     env.update({
         "BUZZ_PRIVATE_KEY": (d / "key").read_text().strip(),
         # The harness speaks WebSocket to the relay; the CLI below uses HTTPS.
-        "BUZZ_RELAY_URL": "wss://" + s["community"].split("://", 1)[1],
+        # A community that requires sign-in is reached through the agent's
+        # gate (see "the sign-in gate"), started fresh with each start.
+        "BUZZ_RELAY_URL": "ws://127.0.0.1:%d" % ensure_gate(d, fresh=True) if (d / "fi-grant.json").exists()
+                          else "wss://" + s["community"].split("://", 1)[1],
         "BUZZ_AUTH_TAG": json.dumps(s["auth"]),
         "BUZZ_ACP_AGENT_COMMAND": command,
         "BUZZ_ACP_LAZY_POOL": "true",
     })
+    if replay:
+        env["BUZZ_ACP_REPLAY_FLOOR"] = str(replay["floor"])
+        log_line("supervisor", f"{d.name[:8]} hears again what came since {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(replay['floor']))}"
+                               + (f", with {len(replay['cut'])} mention(s) its last run did not finish" if replay["cut"] else ""))
     # buzz-acp forwards this to the Black 4 connector, which sends it as the
     # agent's name: the agent and every worker it fans out log as this agent.
     if (s.get("name") or "").strip(): env["BUZZ_ACP_DISPLAY_NAME"] = s["name"].strip()
@@ -2879,7 +3217,8 @@ def _start(d):
     # BUZZ_ACP_MODEL only for Antigravity: see "model and effort" above.
     env.update(model_env)
     write_private(d / "launch.json", json.dumps({**{k: picked.get(k) for k in ("model", "effort", "note", "checked")}, "compactAt": compact_at,
-                                                 "audience": gate["fingerprint"], "gate": {"respondTo": gate["respondTo"], "keys": len(gate["keys"])}}))
+                                                 "audience": gate["fingerprint"], "gate": {"respondTo": gate["respondTo"], "keys": len(gate["keys"])},
+                                                 **({"definition": s["definition"]} if s.get("definition") else {})}))
     cap_log(d / "agent.log", AGENT_LOG_CAP)
     # buzz-acp writes to agent.raw.log; the log filter follows it into
     # agent.log (see "an agent changing itself"). The filter for the previous
@@ -2960,7 +3299,8 @@ def stop_harness_agents(harness, pays=None):
 # mid-turn does not wait (checked on 0.5.30: it cancels the turn after a few
 # seconds of silence), so nothing is signalled before that. A turn that has not
 # ended after APPLY_WAIT is stopped the hard way. Changes from people (the door,
-# SSH) restart at once, as before.
+# SSH) wait the same way, but only while a turn is in flight (see "a restart
+# never loses a mention").
 
 APPLY_WAIT = 10 * 60   # a self-change waits this long for the agent's turn to end
 TURN_SETTLE = 5        # then this long of a quiet log, for the reply to go out
@@ -3179,6 +3519,93 @@ def apply_later(d):
     finally:
         (d / APPLY_MARK).unlink(missing_ok=True)
         lock.close()
+
+
+# ---------------------------------------------------------------- a restart never loses a mention
+# buzz-acp hears only what the relay sends it while it is up: it subscribes
+# from the moment it starts, and a SIGTERM cancels the turns in flight. So a
+# restart lost two things: a mention whose turn it cut (the reply never came,
+# and nothing picks it up again), and anything said in the seconds it was
+# down. buzz-acp 0.5.30 takes BUZZ_ACP_REPLAY_FLOOR (unix seconds; at most 15
+# minutes back, crates/buzz-acp/src/lib.rs startup_watermark_with_floor): its
+# first subscription starts there instead of at its start. Each start sets it
+#   - to the moment the last run stopped, when this start stops it (a change,
+#     a sign-in, a supervisor restart), or to the last line it wrote, when it
+#     died on its own (a crash, the machine going down: its pid file is still
+#     there). Nothing said after that was heard.
+#   - further back, to the oldest mention a turn of the last run took and never
+#     finished: the prompts buzz-acp sent (each event in one as "Event ID: <id>
+#     ... Time: <when>", in agent.raw.log's wire lines) less the events its
+#     "turn delivered Buzz events" lines name. A mention queued behind a turn
+#     in flight came after that turn's own mention, so it is heard again too.
+# A first start, or one after a deliberate stop (no pid file), hears nothing
+# again. A mention answered between the oldest unfinished one and the stop
+# would be answered twice; restarts wait for the turns in flight (below), so
+# only a turn stopped the hard way or a crash can leave one unfinished.
+#
+# Changes from people (the door, SSH) used to restart at once, cutting the
+# turn in flight. They now restart at once only when no turn is in flight (or
+# the log cannot tell); otherwise the same detached waiter as a self-change
+# restarts the agent once nothing is in flight (APPLY_WAIT at most), and the
+# reply says "applies": "after the turn in flight". A start asked for in person
+# is still at once: someone restarting a stuck agent means now.
+REPLAY_MAX = 15 * 60  # buzz-acp clamps its replay floor to this far back
+CUT_EVENT = re.compile(rb"Event ID: ([0-9a-f]{64})\\n.{0,2000}?\\nTime: (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)")
+DELIVERED = re.compile(rb"turn delivered Buzz events for channel \S+: ([0-9a-f,]+)")
+
+
+def cut_off_events(d):
+    """The mentions the last run's turns took and never finished, oldest
+    first: [(event id, unix seconds)]."""
+    text = b""
+    for name in ("agent.raw.log.1", "agent.raw.log"):
+        try:
+            with open(d / name, "rb") as f: text += f.read()
+        except OSError:
+            pass
+    start = text.rfind(TURN_START)
+    if start < 0: return []
+    taken, delivered = {}, set()
+    for line in text[start:].split(b"\n"):
+        # A wire line is coloured as buzz-acp writes it ("acp::wire" split by escape codes).
+        if b"session/prompt" in line and WIRE in ANSI.sub(b"", line):
+            for m in CUT_EVENT.finditer(line):
+                when = log_stamp(m.group(2).decode())
+                if when is not None: taken.setdefault(m.group(1).decode(), when)
+        else:
+            m = DELIVERED.search(ANSI.sub(b"", line))
+            if m: delivered.update(x.decode() for x in m.group(1).split(b",") if x)
+    return sorted(((e, t) for e, t in taken.items() if e not in delivered), key=lambda x: x[1])
+
+
+def replay_floor(d, now=None):
+    """Where the next run's subscription starts (see "a restart never loses a
+    mention"): {"floor": unix seconds, "cut": [(event, when)]}, or None to
+    start from now. Called before the last run is stopped."""
+    now = now or time.time()
+    if running(d): base = now
+    elif (d / "pid").exists():
+        try: base = (d / "agent.raw.log").stat().st_mtime
+        except OSError: return None
+    else: return None
+    cut = cut_off_events(d)
+    floor = min([base] + [t for _, t in cut])
+    return {"floor": int(max(floor, now - REPLAY_MAX)) - 1, "cut": cut}
+
+
+def apply_change(d, me, locked=False):
+    """A saved change reaching an activated agent: after its turn when it asked
+    itself; from a person, at once when nothing is in flight, else after the
+    turn in flight. Returns what the reply adds."""
+    if me:
+        defer_apply(d)
+        return {"applies": "after this turn"}
+    if running(d) and (turns_in_flight(d) or 0) > 0:
+        log_line("supervisor", f"{d.name[:8]} changed mid-turn; restarting it once no turn is in flight")
+        defer_apply(d, audience=True)
+        return {"applies": "after the turn in flight"}
+    (_start if locked else start)(d)
+    return {}
 
 
 # ---------------------------------------------------------------- persistence
@@ -3412,6 +3839,7 @@ def recheck_launch(d, s):
 
 AUDIENCE_SPAWNED = {}  # pubkey -> when this supervisor last started its refresh
 DROPS_SPAWNED = {}     # pubkey -> when this supervisor last started `agentctl dropped`
+PROFILE_SPAWNED = {}   # pubkey -> when this supervisor last started `agentctl profile`
 
 
 def supervise_pass(now=None):
@@ -3429,12 +3857,18 @@ def supervise_pass(now=None):
         if running(d) and watch_drops(d, now) and now - DROPS_SPAWNED.get(d.name, 0) >= DROP_EVERY:
             DROPS_SPAWNED[d.name] = now
             spawn_dropped(d)
+        # Its sign-in grant, renewed with the owner's kept session, out of band.
+        if renew_due(d, s, now): spawn_renew(d, now)
         if applying(d): continue  # a self-change's waiter restarts it
         as_agent(d, s)
         r = restarts(d)
         if running(d):
             if r and now - r.get("at", now) > HEALTHY_AFTER: (d / "restarts.json").unlink(missing_ok=True)
             recheck_launch(d, s)
+            # Its name and picture again, when they did not go out, out of band.
+            if profile_pending(d) and now - PROFILE_SPAWNED.get(d.name, 0) >= PROFILE_RETRY:
+                PROFILE_SPAWNED[d.name] = now
+                spawn_profile(d)
             # Its list again about every 10 minutes (every minute while it has none), out of band.
             if respond_to(s) in AUDIENCE_MODES and audience_due(d, now) and now - AUDIENCE_SPAWNED.get(d.name, 0) >= AUDIENCE_RETRY:
                 AUDIENCE_SPAWNED[d.name] = now
@@ -3444,7 +3878,14 @@ def supervise_pass(now=None):
         if known_bad(slot_of(s.get("harness") or "claude", pays_of(s))): continue  # waits for a sign-in
         delay = min(max(r.get("delay", 0) * 2, 5), RESTART_MAX_DELAY)
         try:
-            log_line("supervisor", f"started {d.name[:8]} pid {start(d)}")
+            pid = start_unless_running(d)
+            if pid is None: continue  # an op started it meanwhile
+            log_line("supervisor", f"started {d.name[:8]} pid {pid}")
+        except NeedsSignin:
+            # Waiting for its owner's Connect is not stopping: no restart is
+            # counted; it is looked at again in five minutes.
+            if d.exists(): waiting_for_signin(d, now)
+            continue
         except Exception as e:  # Fail, or anything unexpected: back off all the same
             log_line("supervisor", f"start {d.name[:8]} failed: {str(e)[:200]}")
         if d.exists():
@@ -4125,16 +4566,79 @@ def logout(harness, pays="subscription"):
 def buzz(d, *args):
     s = read_settings(d)
     env = dict(base_env(), BUZZ_PRIVATE_KEY=(d / "key").read_text().strip(),
-               BUZZ_RELAY_URL=s["community"], BUZZ_AUTH_TAG=json.dumps(s["auth"]))
+               BUZZ_RELAY_URL=relay_url(d, s, "https"), BUZZ_AUTH_TAG=json.dumps(s["auth"]))
     return subprocess.run([str(BIN / "buzz"), *args], env=env, capture_output=True, text=True, timeout=30)
 
 
+# ---------------------------------------------------------------- definitions
+# A specialist is built once and deployed to many communities: one agent (one
+# key, one folder) per community, each made from the same definition. The
+# screen that keeps the definition (the Black 4 plugin, in its owner's Buzz)
+# numbers every save; the machine records which revision each agent has saved
+# and which it runs, so "who is current" is read back, never assumed, and a
+# save sent again (a host that was offline) changes nothing twice.
+
+DEFINITION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$")
+DEFINITION_FIELDS = ("name", "picture", "instructions", "model", "effort")
+
+
+def checked_definition(value):
+    """{id, revision}, or None for none."""
+    if value is None: return None
+    if not isinstance(value, dict): fail("definition is {id, revision}")
+    did, rev = value.get("id"), value.get("revision")
+    if not isinstance(did, str) or not DEFINITION_ID.match(did): fail("definition id is 1 to 80 letters, digits, _ . : or -")
+    if not isinstance(rev, int) or isinstance(rev, bool) or not 1 <= rev <= 2**53: fail("definition revision is a whole number from 1")
+    return {"id": did, "revision": rev}
+
+
+def definition_view(d, s):
+    """The definition an agent was made from: the revision it has saved, and
+    appliedRevision, the one it is running (what it was started with; null
+    while it is stopped or still runs an earlier one)."""
+    saved = s.get("definition")
+    if not isinstance(saved, dict): return None
+    ran = ((read_json(d / "launch.json") if running(d) else None) or {}).get("definition") or {}
+    applied = ran.get("revision") if ran.get("id") == saved.get("id") else None
+    # profilePending: its name and picture have not reached its community yet
+    # (the supervisor sends them again), so what people see may lag the revision.
+    return {"id": saved.get("id"), "revision": saved.get("revision"), "appliedRevision": applied, "profilePending": profile_pending(d)}
+
+
 def publish_profile(d):
+    """Sends the agent's name and picture to its community. How it went is kept
+    in profile.json: one that failed (a gate cut off by a restart, a relay that
+    did not answer) is sent again by the supervisor while the agent runs, since
+    without it Buzz shows the agent as a bare key and mentions of it as one."""
     s = read_settings(d)
     args = ["users", "set-profile", "--name", s["name"]]
     if s.get("picture"): args += ["--avatar", s["picture"]]
-    done = buzz(d, *args)
-    return done.returncode == 0, (done.stderr or done.stdout)[-300:]
+    try:
+        done = buzz(d, *args)
+        ok, detail = done.returncode == 0, (done.stderr or done.stdout)[-300:]
+    except (OSError, subprocess.TimeoutExpired, Fail) as e:
+        ok, detail = False, str(e)[-300:]
+    if d.exists(): write_private(d / "profile.json", json.dumps({"ok": ok, "at": int(time.time())}))
+    return ok, detail
+
+
+PROFILE_RETRY = 300  # seconds between the supervisor's tries at a profile that did not go out
+
+
+def profile_pending(d):
+    """True when the agent's last profile publish failed."""
+    return (read_json(d / "profile.json", {}) or {}).get("ok") is False
+
+
+def spawn_profile(d):
+    """Starts `agentctl profile <pubkey>` detached; it outlives the supervisor's pass."""
+    env = {**base_env(), **root_env()}
+    if os.environ.get("AGENTCTL_NO_CRON"): env["AGENTCTL_NO_CRON"] = "1"
+    try:
+        subprocess.Popen([PYTHON, str(SELF), "profile", d.name], env=env, cwd=str(private_dir(RUN)),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
 
 
 def owner_of(settings):
@@ -4204,6 +4708,14 @@ def runner():
 def platform_runner():
     """Whether this is the customer-facing runner."""
     return runner().get("profile") == "platform"
+
+
+def customer_vm_runner():
+    """Whether this runner is a dedicated single-customer cloud VM
+    (`runner.json {"profile": "customer-vm"}`). It holds zero Black 4 staff
+    secrets, so agents run with full harness capability (`access: "full"`)
+    while answering only that customer's business or their creator."""
+    return runner().get("profile") == "customer-vm"
 
 
 def platform_target():
@@ -4355,8 +4867,8 @@ def sync_platform_signin():
 
 # ---------------------------------------------------------------- requests
 
-CHANGES = {"remove", "activate", "profile", "instructions.set", "settings.set", "start", "heartbeat.set"}
-SELF_APPLY = {"profile", "instructions.set", "settings.set", "start", "heartbeat.set"}  # restart later when the agent asks
+CHANGES = {"remove", "activate", "profile", "instructions.set", "settings.set", "start", "heartbeat.set", "signin.grant", "signin.forget", "definition.apply"}
+SELF_APPLY = {"profile", "instructions.set", "settings.set", "start", "heartbeat.set", "definition.apply"}  # restart later when the agent asks
 
 
 def model_fields(s, cache=None, d=None):
@@ -4465,7 +4977,13 @@ def handle(req):
         audience, business = checked_audience(config.get("respondTo"), config.get("businessId"), explicit_anyone=False)
         access = config.get("access") or "full"
         if access not in ACCESS_PROFILES: fail("access is full or platform")
-        if access == "platform":
+        if customer_vm_runner():
+            if audience not in ("business", "owner-only"):
+                fail("A customer cloud VM agent answers its business or only its owner (respondTo business or owner-only).")
+            # Dedicated single-customer VMs run full-capability agents across all
+            # harnesses and billing modes (normalizing legacy "platform" requests).
+            access = "full"
+        elif access == "platform":
             if not platform_runner(): fail("This machine has no customer-facing runner yet. A Black 4 admin sets one up (machine/platform-user.sh).")
             if harness != "claude": fail("A customer-facing agent runs Claude Code: it is the harness whose tools Black 4 locks down.")
             if pays != "subscription": fail("A customer-facing agent pays with its creator's Claude subscription.")
@@ -4474,6 +4992,7 @@ def handle(req):
             fail("This runner is for customer-facing agents only (access platform).")
         elif audience == "business":
             fail(BUSINESS_NEEDS_PLATFORM)
+        definition = checked_definition(config.get("definition"))
         secret = secrets.token_hex(32)
         while not 0 < int(secret, 16) < N: secret = secrets.token_hex(32)
         pubkey = pubkey_of(secret)
@@ -4486,6 +5005,7 @@ def handle(req):
             "community": community,
             "harness": harness, "pays": pays, "model": model, "effort": effort, "compactAt": compact_at,
             "instructions": config.get("instructions") or "",
+            **({"definition": definition} if definition else {}),
             "respondTo": audience, **({"businessId": business} if business else {}), "access": access,
             "createdAt": int(time.time()), "createdBy": CALLER,
         })
@@ -4507,8 +5027,9 @@ def handle(req):
                          "respondTo": respond_to(s), "audience": audience_view(d, s), "activated": bool(s.get("auth")), "running": bool(running(d)),
                          "keepsStopping": keeps_stopping(d), "createdBy": s.get("createdBy"), "heartbeat": heartbeat_minutes(s),
                          "picture": s.get("picture"), "owner": owner_of(s), "yours": bool(CALLER) and s.get("createdBy") == CALLER,
-                         "access": access_of(s), **model_fields(s, cache.setdefault(ACCOUNT, {}), d)})
-        return {"ok": True, "agents": rows + platform_rows("list")}
+                         "access": access_of(s), "signin": signin_view(d, s), "community": s.get("community"),
+                         "definition": definition_view(d, s), **model_fields(s, cache.setdefault(ACCOUNT, {}), d)})
+        return {"ok": True, "agents": rows + platform_rows("list"), "release": release_view()}
 
     d = folder(req.get("pubkey"))
     if op in CHANGES and d.exists(): may_change(read_settings(d), op)
@@ -4516,7 +5037,7 @@ def handle(req):
     me = CALLER is None and op in SELF_APPLY and d.exists() and inside_agent(d)
     later = {"applies": "after this turn"} if me else {}
     # Asked for in person: the supervisor's backoff starts over.
-    if op in ("start", "activate", "instructions.set", "settings.set") and d.exists(): (d / "restarts.json").unlink(missing_ok=True)
+    if op in ("start", "activate", "instructions.set", "settings.set", "definition.apply") and d.exists(): (d / "restarts.json").unlink(missing_ok=True)
     if op == "remove":
         if d.exists():
             with agent_lock(d): stop(d)
@@ -4542,7 +5063,10 @@ def handle(req):
         if config.get("respondTo") is not None:
             # As at provision: "anyone" from the Create form is an older plugin's default.
             s["respondTo"], business = checked_audience(config["respondTo"], config.get("businessId", s.get("businessId")), explicit_anyone=False)
-            if (s["respondTo"] == "business") != (access_of(s) == "platform"):
+            if customer_vm_runner():
+                if s["respondTo"] not in ("business", "owner-only"):
+                    fail("A customer cloud VM agent answers its business or only its owner (respondTo business or owner-only).")
+            elif (s["respondTo"] == "business") != (access_of(s) == "platform"):
                 fail(BUSINESS_NEEDS_PLATFORM if s["respondTo"] == "business" else "A customer-facing agent answers one business.")
             if business: s["businessId"] = business
             else: s.pop("businessId", None)
@@ -4557,9 +5081,16 @@ def handle(req):
         s["model"], s["effort"] = checked_choice(harness, s.get("model"), s.get("effort"), s["pays"])
         if "compactAt" in s: s["compactAt"] = checked_compact(harness, s.get("compactAt"), s.get("model") or None)
         write_settings(d, s)
-        pid = start(d)
+        # In a community that admits agents only with their owner's Builderlab
+        # sign-in, an agent with none is activated but not started: the plugin
+        # connects it (needsSignin) and starts it then.
+        try: pid, needs = start(d), {}
+        except NeedsSignin: pid, needs = None, waiting_for_signin(d)
+        # Without a sign-in the community refuses the agent's profile too, so
+        # it is published when the owner connects (signin.grant) instead.
+        if needs: return {"ok": True, "pid": pid, **needs, "profilePublished": False}
         ok, detail = publish_profile(d)
-        return {"ok": True, "pid": pid, "profilePublished": ok, **({} if ok else {"profileError": detail})}
+        return {"ok": True, "pid": pid, **needs, "profilePublished": ok, **({} if ok else {"profileError": detail})}
 
     if op == "profile":
         renamed = bool(req.get("name")) and req["name"].strip() != (s.get("name") or "")
@@ -4569,8 +5100,8 @@ def handle(req):
         ok, detail = publish_profile(d)
         if not ok: fail("profile was not published: " + detail)
         # A new name reaches Black 4's records from the agent's next start.
-        if renamed and s.get("auth") and running(d): defer_apply(d) if me else start(d)
-        return {"ok": True, **(later if renamed else {})}
+        applied = apply_change(d, me) if renamed and s.get("auth") and running(d) else {}
+        return {"ok": True, **applied}
 
     if op == "heartbeat.get":
         return {"ok": True, **heartbeat_view(s)}
@@ -4587,8 +5118,8 @@ def handle(req):
             if prompt is not None and not isinstance(prompt, str): fail("prompt is text")
             s["heartbeatPrompt"] = (prompt or "").strip()[:HEARTBEAT_PROMPT_MAX]
         write_settings(d, s)
-        if s.get("auth"): defer_apply(d) if me else start(d)
-        return {"ok": True, **heartbeat_view(s), **later}
+        applied = apply_change(d, me) if s.get("auth") else {}
+        return {"ok": True, **heartbeat_view(s), **applied}
 
     if op == "instructions.get":
         return {"ok": True, "instructions": s.get("instructions") or ""}
@@ -4597,8 +5128,48 @@ def handle(req):
             s = read_settings(d)
             s["instructions"] = str(req.get("instructions") or "")[:20000]
             write_settings(d, s)
-            if s.get("auth"): defer_apply(d) if me else _start(d)
-        return {"ok": True, **later}
+            applied = apply_change(d, me, locked=True) if s.get("auth") else {}
+        return {"ok": True, **applied}
+
+    if op == "definition.apply":
+        # One save of the definition the agent is made from, all at once: the
+        # fields sent (name, picture, instructions, model, effort) and its
+        # revision. A revision it already has changes nothing, so the screen
+        # sends it again until it reads appliedRevision back.
+        wanted = checked_definition(req.get("definition"))
+        if not wanted: fail("definition is {id, revision}")
+        fields = {k: req[k] for k in DEFINITION_FIELDS if k in req}
+        if "name" in fields:
+            fields["name"] = str(fields["name"] or "").strip()
+            if not fields["name"] or len(fields["name"]) > 128: fail("name is required (128 characters at most)")
+        if "picture" in fields and fields["picture"] is not None and not isinstance(fields["picture"], str): fail("picture is a web address")
+        if "instructions" in fields: fields["instructions"] = str(fields["instructions"] or "")[:20000]
+        with agent_lock(d):
+            s = read_settings(d)
+            have = s.get("definition") if isinstance(s.get("definition"), dict) else {}
+            if have.get("id") == wanted["id"] and (have.get("revision") or 0) >= wanted["revision"]:
+                return {"ok": True, "applied": "already", "definition": definition_view(d, s)}
+            profile = any(k in fields and fields[k] != s.get(k) for k in ("name", "picture"))
+            if "model" in fields or "effort" in fields:
+                s["model"], s["effort"] = checked_choice(s.get("harness") or "claude", fields.get("model", s.get("model")),
+                                                         fields.get("effort", s.get("effort")), pays_of(s))
+            for k in ("name", "picture", "instructions"):
+                if k in fields: s[k] = fields[k]
+            s["definition"] = wanted
+            write_settings(d, s)
+            # applied: "now" (restarted on it), "after-turn" (once the turn in
+            # flight ends) or "saved" (from its next start).
+            if not s.get("auth"): label, applied = "saved", {"applies": "when it is activated"}
+            else:
+                try:
+                    applied = apply_change(d, me, locked=True)
+                    label = "after-turn" if applied else "now"
+                except NeedsSignin: label, applied = "saved", {"applies": "once its owner connects it", **waiting_for_signin(d)}
+        # Its name and picture go to its community now; one that does not go
+        # out is sent again by the supervisor (profile.json).
+        published = publish_profile(d)[0] if profile and s.get("auth") else None
+        return {"ok": True, "applied": label, **applied,
+                "definition": definition_view(d, read_settings(d)), **({} if published is None else {"profilePublished": published})}
 
     if op == "settings.set":
         # The agent's model and effort ("" is the harness's default here), how
@@ -4619,8 +5190,12 @@ def handle(req):
         current = read_settings(d)
         if "respondTo" in req or "businessId" in req:
             audience, business = checked_audience(req.get("respondTo", respond_to(current)), req.get("businessId", current.get("businessId")))
-            if access_of(current) == "platform" and audience != "business": fail("A customer-facing agent answers one business.")
-            if access_of(current) != "platform" and audience == "business": fail(BUSINESS_NEEDS_PLATFORM)
+            if customer_vm_runner():
+                if audience not in ("business", "owner-only"):
+                    fail("A customer cloud VM agent answers its business or only its owner (respondTo business or owner-only).")
+            else:
+                if access_of(current) == "platform" and audience != "business": fail("A customer-facing agent answers one business.")
+                if access_of(current) != "platform" and audience == "business": fail(BUSINESS_NEEDS_PLATFORM)
         if access_of(current) == "platform" and req.get("pays") not in (None, "", "subscription"):
             fail("A customer-facing agent pays with its creator's Claude subscription.")
         with agent_lock(d):
@@ -4642,14 +5217,38 @@ def handle(req):
                 else: s.pop("businessId", None)
             if "allow" in req: s["allow"] = list(dict.fromkeys(str(k) for k in req["allow"]))
             write_settings(d, s)
-            if s.get("auth"): defer_apply(d) if me else _start(d)
-        return {"ok": True, "pays": pays, "respondTo": respond_to(s), "audience": audience_view(d, s), "allow": s.get("allow") or [], **model_fields(s, d=d), **later}
+            applied = apply_change(d, me, locked=True) if s.get("auth") else {}
+        return {"ok": True, "pays": pays, "respondTo": respond_to(s), "audience": audience_view(d, s), "allow": s.get("allow") or [], **model_fields(s, d=d), **applied}
+
+    if op == "signin.grant":
+        # The owner's sign-in session, from the plugin: exchanged for the
+        # agent's grant, then kept for renewals when the plugin says when it ends.
+        expires, restarted = enroll(d, req.get("session"))
+        (d / "fi-renew.json").unlink(missing_ok=True)
+        renews = keep_session(owner_of(s), req.get("session"), req.get("sessionExpiresAt"))
+        # An agent that was waiting for this (needsSignin) starts now.
+        started = {}
+        if s.get("auth") and not running(d) and restarts(d).get("signin"):
+            (d / "restarts.json").unlink(missing_ok=True)
+            try: started = {"pid": start(d)}
+            except Fail as e: started = {"pid": None, "startError": str(e)[:300]}
+            # Its profile was refused while it had no sign-in (see activate):
+            # publish it now, or Buzz shows the agent as a bare key.
+            ok, detail = publish_profile(d)
+            started.update({"profilePublished": ok, **({} if ok else {"profileError": detail})})
+        return {"ok": True, "expiresAt": expires, "restarted": restarted, "renews": renews, **started}
+
+    if op == "signin.forget":
+        # The owner takes their kept session back; the grant runs out on its own.
+        forget_session(owner_of(s))
+        return {"ok": True}
 
     if op == "start":
         if me:
             defer_apply(d)
             return {"ok": True, "pid": running(d), **later}
-        return {"ok": True, "pid": start(d)}
+        try: return {"ok": True, "pid": start(d)}
+        except NeedsSignin: return {"ok": True, "pid": None, **waiting_for_signin(d)}
 
     if op == "status":
         r = restarts(d)
@@ -4657,6 +5256,7 @@ def handle(req):
                 "name": s.get("name"), "harness": s.get("harness"), "pays": pays_of(s), "respondTo": respond_to(s), "audience": audience_view(d, s), "allow": s.get("allow") or [],
                 "keepsStopping": keeps_stopping(d), "restarts": r.get("count", 0), "access": access_of(s), **model_fields(s, d=d),
                 "createdBy": s.get("createdBy"), "yours": bool(CALLER) and s.get("createdBy") == CALLER,
+                "owner": owner_of(s), "signin": signin_view(d, s), "community": s.get("community"), "definition": definition_view(d, s),
                 **({"nextRestart": int(r["next"])} if r.get("next") and not running(d) else {}),
                 "log": log_tail(d, 1500)}
 
@@ -4698,6 +5298,243 @@ def adopt_signins(who):
     print(json.dumps({"ok": True, "account": who, "agents": moved}))
 
 
+# ---------------------------------------------------------------- self-update
+# A machine keeps its own install current. The door (machine/door.mjs, always
+# up on a main runner) starts `agentctl self-update --detach` about every 10
+# minutes. That asks GitHub which commit the machine's release channel is at
+# (the black4-buzz branches `stable` or `staging`, which only the
+# promote-stable workflow moves) and, when it is not the installed one, takes
+# that exact commit's tarball, unpacks only the machine files the release
+# lists (machine/release-files.txt, the same list deploy.sh copies), and runs
+# its setup.sh as deploy.sh does. The commit is recorded only once setup.sh
+# succeeds; a release whose setup failed is tried again after 1, 4, then every
+# 12 hours, and a newer release at once. Running agents keep running, as with
+# deploy.sh: what applies at start reaches each agent at its next restart.
+#
+# <root>/release.json holds it all: channel ("stable" for ~/workforce,
+# "staging" for any other root; "off" stops it), installed (the commit, or
+# "manual <label>" after a hand deploy), the last check and error. A hand
+# deploy (deploy.sh) is kept until the channel moves past the commit it was at
+# then: the next release wins.
+
+RELEASE_REPO = "joeyblack4/black4-buzz"
+RELEASE_LIST = "machine/release-files.txt"
+RELEASE_CHECK_EVERY = 5 * 60          # a check this soon after the last one does nothing
+RELEASE_MAX_BYTES = 32 << 20          # a release tarball is about 1 MB
+RELEASE_SETUP_TIMEOUT = 30 * 60
+RELEASE_RETRY = (3600, 4 * 3600, 12 * 3600)  # a failed release, tried again after these
+COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+RELEASE_PATH_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$")
+MANUAL_LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+
+
+def release_file():
+    return ROOT / "release.json"
+
+
+def default_channel():
+    return "stable" if ROOT == HOME / "workforce" else "staging"
+
+
+def release_state():
+    st = read_json(release_file(), {})
+    st = st if isinstance(st, dict) else {}
+    if st.get("channel") not in ("stable", "staging", "off"): st["channel"] = default_channel()
+    return st
+
+
+def save_release(st):
+    ROOT.mkdir(parents=True, exist_ok=True)
+    write_private(release_file(), json.dumps(st, indent=1))
+
+
+def release_view():
+    """What list and machine.status report about this machine's install."""
+    st = release_state()
+    return {k: st.get(k) for k in ("channel", "installed", "lastCheck", "lastError")}
+
+
+def fetch_channel_head(channel, etag=None):
+    """The commit the channel's branch is at: (commit, etag), (None, etag)
+    when unchanged since `etag` (GitHub answers 304, which costs no rate
+    limit). Raises OSError when GitHub cannot say."""
+    import urllib.error, urllib.request
+    headers = {"Accept": "application/vnd.github.sha", "User-Agent": "black4-agentctl"}
+    if etag: headers["If-None-Match"] = etag
+    req = urllib.request.Request(f"https://api.github.com/repos/{RELEASE_REPO}/commits/{channel}", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.read(200).decode().strip(), r.headers.get("ETag")
+    except urllib.error.HTTPError as e:
+        if e.code == 304: return None, etag
+        raise OSError(f"GitHub answered {e.code}")
+    except ValueError as e:
+        raise OSError(str(e))
+
+
+def fetch_release(commit):
+    """That exact commit's tarball, at most RELEASE_MAX_BYTES."""
+    import urllib.request
+    req = urllib.request.Request(f"https://codeload.github.com/{RELEASE_REPO}/tar.gz/{commit}", headers={"User-Agent": "black4-agentctl"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        blob = r.read(RELEASE_MAX_BYTES + 1)
+    if len(blob) > RELEASE_MAX_BYTES: raise OSError("the release is larger than expected")
+    return blob
+
+
+def release_paths(text):
+    """The paths a release lists: one per line, # comments; each a plain
+    relative path (no .., no absolute paths)."""
+    paths = []
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line: continue
+        if not RELEASE_PATH_RE.match(line) or ".." in line.split("/"): raise ValueError(f"not a release path: {line[:80]!r}")
+        paths.append(line)
+    if RELEASE_LIST not in paths or "machine/setup.sh" not in paths: raise ValueError("the release list must name itself and machine/setup.sh")
+    return paths
+
+
+def unpack_release(blob, dest):
+    """The listed files out of a release tarball (GitHub's: everything under
+    one <repo>-<commit>/ folder) into dest, regular files only."""
+    import io as _io, tarfile
+    with tarfile.open(fileobj=_io.BytesIO(blob), mode="r:gz") as tar:
+        members = {}
+        for m in tar.getmembers():
+            parts = m.name.split("/", 1)
+            if len(parts) == 2 and m.isfile(): members[parts[1]] = m
+        if RELEASE_LIST not in members: raise ValueError("the release has no machine file list")
+        wanted = release_paths(tar.extractfile(members[RELEASE_LIST]).read().decode())
+        for rel in wanted:
+            if rel not in members: raise ValueError(f"the release lists {rel} but does not have it")
+            out = dest / rel
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(tar.extractfile(members[rel]).read())
+            out.chmod(0o755 if members[rel].mode & 0o111 else 0o644)
+    return wanted
+
+
+def run_setup(src):
+    """Run the release's setup.sh as deploy.sh does: (succeeded, the end of
+    its output). Its whole output is in run/self-update-setup.log."""
+    out_file = private_dir(RUN) / "self-update-setup.log"
+    env = {**os.environ, "BLACK4_WORKFORCE_ROOT": str(ROOT)}
+    env.pop("MACHINE_NAME", None)  # keep machine.json as it is
+    try:
+        with open(out_file, "w") as out:
+            done = subprocess.run(["/bin/sh", str(src / "machine" / "setup.sh")], cwd=str(ROOT), env=env,
+                                  stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, timeout=RELEASE_SETUP_TIMEOUT)
+        ok = done.returncode == 0
+    except subprocess.TimeoutExpired:
+        ok = False
+    return ok, tail_text(out_file, 400)
+
+
+def self_update(now=None, force=False):
+    """One check, and an install when the channel has moved. See above."""
+    if platform_runner(): return {"ok": True, "skipped": "the main runner installs this runner"}
+    now = int(time.time() if now is None else now)
+    private_dir(RUN)
+    lock = open(RUN / "self-update.lock", "a")
+    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        return {"ok": True, "skipped": "another update is running"}
+    try:
+        st = release_state()
+        if st["channel"] == "off": return {"ok": True, "skipped": "self-update is off"}
+        if not force and now - (st.get("lastCheck") or 0) < RELEASE_CHECK_EVERY: return {"ok": True, "skipped": "checked recently"}
+        st["lastCheck"] = now
+        try:
+            head, etag = fetch_channel_head(st["channel"], st.get("etag") if st.get("head") else None)
+        except OSError as e:
+            st["lastError"] = f"could not ask GitHub for {st['channel']}: {str(e)[:200]}"
+            save_release(st)
+            log_line("self-update", st["lastError"])
+            return {"ok": False, "error": st["lastError"]}
+        head = head or st.get("head")
+        if not isinstance(head, str) or not COMMIT_RE.match(head):
+            st["lastError"] = "GitHub did not name a commit"
+            st.pop("etag", None)
+            save_release(st)
+            return {"ok": False, "error": st["lastError"]}
+        st["head"], st["etag"] = head, etag
+        if head == st.get("installed"):
+            st["lastError"] = None
+            save_release(st)
+            return {"ok": True, "installed": head, "changed": False}
+        if st.get("heldAt") == head:
+            save_release(st)
+            return {"ok": True, "installed": st.get("installed"), "changed": False, "held": "a hand deploy stays until the next release"}
+        failed = st.get("failed") or {}
+        if failed.get("commit") == head and now < (failed.get("next") or 0):
+            save_release(st)
+            return {"ok": True, "installed": st.get("installed"), "changed": False, "waiting": failed.get("next")}
+        try: blob = fetch_release(head)
+        except OSError as e:  # GitHub out of reach: just the next check
+            st["lastError"] = f"could not download {head[:12]}: {str(e)[:200]}"
+            save_release(st)
+            log_line("self-update", st["lastError"])
+            return {"ok": False, "error": st["lastError"]}
+        staging = ROOT / ".release-staging"
+        shutil.rmtree(staging, ignore_errors=True)
+        try:
+            log_line("self-update", f"installing {st['channel']} {head}")
+            unpack_release(blob, staging)
+            ok, output = run_setup(staging)
+        except Exception as e:  # a bad download or archive: nothing was installed
+            ok, output = False, f"could not get the release: {type(e).__name__}: {str(e)[:200]}"
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        if ok:
+            st.update({"installed": head, "installedAt": now, "lastError": None})
+            for key in ("failed", "heldAt"): st.pop(key, None)
+            log_line("self-update", f"installed {head}")
+        else:
+            count = failed.get("count", 0) + 1 if failed.get("commit") == head else 1
+            st["failed"] = {"commit": head, "count": count, "next": now + RELEASE_RETRY[min(count, len(RELEASE_RETRY)) - 1]}
+            st["lastError"] = f"setup of {head[:12]} failed: {output.strip()[-300:]}"
+            log_line("self-update", f"setup of {head} failed (attempt {count}); see run/self-update-setup.log")
+        save_release(st)
+        return {"ok": ok, "installed": st.get("installed"), "changed": ok, **({} if ok else {"error": st["lastError"]})}
+    finally:
+        lock.close()
+
+
+def note_manual(label):
+    """After a hand deploy (deploy.sh): the machine runs `label`, and keeps it
+    until the channel moves past the commit it is at now."""
+    if not MANUAL_LABEL_RE.match(label or ""): fail("a deploy label is letters, digits, . _ -")
+    st = release_state()
+    held = None
+    if st["channel"] != "off":
+        try: held, _ = fetch_channel_head(st["channel"])
+        except OSError as e: log_line("self-update", f"hand deploy {label}: could not ask GitHub: {str(e)[:200]}")
+    st.update({"installed": f"manual {label}", "installedAt": int(time.time()), "lastError": None,
+               "heldAt": held if isinstance(held, str) and COMMIT_RE.match(held) else None})
+    st.pop("failed", None)
+    save_release(st)
+    return {"ok": True, "installed": st["installed"], "heldAt": st["heldAt"]}
+
+
+def spawn_self_update():
+    """Start a self-update apart from the caller (the door), so a door that
+    setup.sh restarts does not take it down: its own systemd --user unit on
+    Linux, a new session elsewhere."""
+    cmd = [PYTHON, str(BIN / "agentctl"), "self-update"]
+    if LINUX and shutil.which("systemd-run"):
+        envs = [f"--setenv={k}={v}" for k, v in runner_env().items()]
+        done = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", f"--unit={UNIT_NAME}-update", *envs, *cmd],
+                              capture_output=True, text=True)
+        if done.returncode == 0: return {"ok": True, "started": True}
+        if "already" in done.stderr: return {"ok": True, "started": False}
+        log_line("self-update", f"systemd-run: {done.stderr.strip()[-200:]}")
+    subprocess.Popen(cmd, env={**os.environ, **runner_env()}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True, cwd=str(HOME))
+    return {"ok": True, "started": True}
+
+
 def main(argv=None):
     global CALLER
     argv = sys.argv[1:] if argv is None else argv
@@ -4714,9 +5551,23 @@ def main(argv=None):
     if argv[:1] == ["supervise"]: return supervise()
     if argv[:1] == ["audience"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
         return refresh_audience(AGENTS / argv[1]) and None
+    if argv[:1] == ["renew-signin"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
+        return renew_signin(AGENTS / argv[1])
+    if argv[:1] == ["profile"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
+        d = AGENTS / argv[1]
+        as_agent(d)
+        ok, detail = publish_profile(d)
+        if not ok: log_line("supervisor", f"profile of {d.name[:8]} did not go out: {detail[:200]}")
+        return None
     if argv[:1] == ["dropped"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
         return handle_dropped(AGENTS / argv[1])
     if argv[:1] == ["list"] and len(argv) == 1: sys.exit(print_list())
+    if argv == ["self-update"]: return print(json.dumps(self_update()))
+    if argv == ["self-update", "--now"]: return print(json.dumps(self_update(force=True)))
+    if argv == ["self-update", "--detach"]: return print(json.dumps(spawn_self_update()))
+    if argv[:2] == ["self-update", "--manual"] and len(argv) == 3:
+        try: return print(json.dumps(note_manual(argv[2])))
+        except Fail as e: print(json.dumps({"ok": False, "error": str(e)})); sys.exit(1)
     if argv[:1] == ["doctor"]: sys.exit(print_doctor())
     if argv[:1] == ["login-helper"] and len(argv) == 2: return login_helper(argv[1])
     if argv[:1] == ["check"] and len(argv) == 2 and harness_of(argv[1]) in SIGN_IN: return run_check(argv[1])

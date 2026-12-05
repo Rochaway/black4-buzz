@@ -12,7 +12,7 @@ const uses = JSON.parse(read("kit/uses.json"));
 /** A className or style, or a raw control or <style>, drawn outside the kit. */
 const HOMEMADE = /\bclassName\s*:|\bstyle\s*:|\b(?:h|createElement)\(\s*["'](?:button|input|select|textarea|style)["']/g;
 /** Plugins built from subscriptions/src: their sources are what people edit. */
-const BUILT = new Set(["claude-subscription", "grok-subscription", "gemini-subscription"]);
+const BUILT = new Set(["claude-subscription", "grok-subscription", "gemini-subscription", "codex-subscription"]);
 
 function sources() {
   const out = [];
@@ -54,15 +54,18 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
   const React = { Fragment: "f", createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children: children.flat() } }),
     useState: (v) => [v, () => {}], useRef: (current) => ({ current }), useId: () => "id", useEffect() {}, useLayoutEffect() {} };
   const ui = loadKit()(React);
-  assert.deepEqual(Object.keys(ui).sort(), ["Actions", "Alert", "Button", "Caption", "Code", "CodeColumn", "Column", "CountBadge", "Disclosure", "Dot", "EmptyState",
+  assert.deepEqual(Object.keys(ui).sort(), ["Actions", "Alert", "Badge", "BoardCard", "BoardColumn", "BoardColumns", "BoardWorkspace", "Button", "Caption", "Code", "CodeColumn", "Column", "Columns", "CountBadge", "Disclosure", "Dot", "EmptyState",
     "ErrorLine", "Failure", "Fill", "Group", "Header", "Heading", "ICON", "IconButton", "Input", "Line", "Lines", "LinkChip", "Native", "NavItem", "Note", "Notice",
-    "OneTimeCode", "Page", "PanelBody", "PanelHeader", "Paragraph", "Pill", "Popup", "Pre", "Row", "SectionTitle", "Spinner", "Stack", "Status", "Strong", "Subview",
+    "OneTimeCode", "Page", "PanelBody", "PanelHeader", "Paragraph", "Pill", "Popup", "Pre", "Row", "SearchField", "SectionTitle", "Spinner", "Stack", "Status", "Strong", "Subview",
     "Switch", "SwitchRow", "Tabs", "TextField", "Title", "Toolbar", "VARIANTS", "Value",
     "AVATARS", "AgentBrowse", "AgentCard", "AgentGrid", "AgentPanel", "AgentPortrait", "AgentProfile", "AvatarChoices", "COPIED", "COPIED_FROM", "CardMark",
-    "Glyph", "HeaderTab", "Menu", "NameActions", "NameInput", "Picture",
+    "Glyph", "HeaderTab", "InfoCard", "Menu", "NameActions", "NameInput", "Picture", "glyphImage",
     // Reviews
     "ChangeTable", "Checkbox", "Chip", "ChipRow", "DecisionBar", "DiffText", "Frame", "ListGroup", "MediaPair", "MessageCard", "MessageRow", "SelectRow", "Skeleton",
-    "Split", "Surface", "Avatar", "Byline", "Canvas", "CanvasImage", "QuietLine", "Question", "Permits", "Article", "Layers"].sort());
+    "Split", "Surface", "Avatar", "Byline", "Canvas", "CanvasImage", "QuietLine", "Question", "Permits", "Article", "Layers",
+    // Fleet / Command Center
+    "StatusDot", "StatusBadge", "Kbd", "ActivityStrip", "AttentionLane", "DataTable", "CommandPalette", "CommandWorkspace", "RailRow",
+    "AvatarStack", "CommunityTile", "TileGrid", "AvatarCell"].sort());
   // A variant Buzz does not style draws the default, never an unstyled control.
   assert.equal(ui.Button({ variant: "glassy", size: "xl", shape: "round", children: "B" }).props["data-variant"], "subtle");
   assert.equal(ui.Button({ variant: "glassy", size: "xl", shape: "round", children: "B" }).props["data-size"], "md");
@@ -72,6 +75,7 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
   assert.equal(loadKit()(React, { nativeSelect: true }).Pill.name, "Native");
   assert.deepEqual(ui.Input({ width: "11rem" }).props.style, { width: "11rem" });
   assert.equal(ui.Stack({ as: "form", gap: 2, children: ["a"] }).type, "form");
+  assert.equal(ui.Columns({ label: "Roadmap columns", children: ["a"] }).props["aria-label"], "Roadmap columns");
 });
 
 test("kit: no plugin draws UI of its own; every screen uses the kit", () => {

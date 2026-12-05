@@ -36,13 +36,15 @@ function server({ listed = ["whoami", "find_tools", "call_tool"], links = [], re
       return ok({ link: entry, created });
     },
     invite_customer_admin: () => (self.approvalRequired ? refusal(...APPROVAL_REFUSAL) : ok({ invited: true })),
+    get_buzz_setup: () => ok({ setup: self.buzzSetup ?? null }),
+    finish_buzz_setup: (args) => { self.finished.push(args); return ok({ finished: true, businessId: "business-fictional" }); },
     revoke_agent_access: ({ linkId }) => {
       const entry = links.find((value) => value.linkId === linkId);
       entry.revokedAt = "2026-11-14T13:00:00.000Z";
       return ok({ revoked: "link", id: linkId, changed: true });
     },
   };
-  const self = { calls, links, kind, approvalRequired: false, renew: { polls: ["pending", "approved"], calls: [] } };
+  const self = { calls, links, kind, approvalRequired: false, renew: { polls: ["pending", "approved"], calls: [] }, buzzSetup: null, finished: [] };
   const answer = (message) => {
     if (message.method === "initialize") return { result: {} };
     if (message.method === "tools/list") return { result: { tools: listed.map((name) => ({ name, inputSchema: { type: "object" } })) } };
@@ -72,7 +74,7 @@ function server({ listed = ["whoami", "find_tools", "call_tool"], links = [], re
  * agents.register (to make it throw). `types` holds the registered agent types.
  * By default the person signed in earlier in this Buzz run (no automatic
  * link); `signedIn: false` starts signed out, to click Sign in. */
-async function harness(t, black4, { viewer = VIEWER, plugin = true, register, signedIn = true, authkit = fakeAuthKit(), agentctl } = {}) {
+async function harness(t, black4, { viewer = VIEWER, plugin = true, register, signedIn = true, authkit = fakeAuthKit(), agentctl, agents: moreAgents = {}, origin } = {}) {
   const { apply, signInStore } = await freshPlugin();
   const mcp = fakeMcp(authkit, { answer: (message) => black4.answer(message) });
   mcp.renew = null; // the server below answers renew_signin
@@ -88,22 +90,24 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
   const addType = register ?? ((type) => { types.add(type); return () => types.delete(type); });
   const cleanups = [];
   const relayListeners = new Set();
-  const relay = { viewer };
+  const relay = { viewer, origin, session: {} };
+  let teamMark;
   // Children sit in props as well, as React keeps them, for components that render their children.
   const h = (type, props, ...children) => { const kids = children.flat(); return { type, props: { ...(props ?? {}), children: kids }, children: kids }; };
   const ctx = {
     react: { createElement: h, useState: (v) => [typeof v === "function" ? v() : v, () => {}], useEffect: () => {}, useLayoutEffect: () => {}, useRef: (v) => ({ current: v }), useId: (() => { let n = 0; return () => `id-${++n}`; })(), Component: class { constructor(props) { this.props = props; } } },
-    agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.add(tool.name); toolMap.set(tool.name, tool); return () => { tools.delete(tool.name); toolMap.delete(tool.name); }; }, register: (type) => { addType(type); } },
+    agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.add(tool.name); toolMap.set(tool.name, tool); return () => { tools.delete(tool.name); toolMap.delete(tool.name); }; }, register: (type) => { addType(type); }, ...moreAgents },
     settingsCards: { register: (value) => { card = value; } },
     pages: { register() {} }, panels: { register() {} },
-    conversation: { registerLink() {}, registerLinkPreview() {} },
+    conversation: { registerLink() {}, registerLinkPreview() {}, registerIdentityMark(mark) { if (mark.id === "black4-team") teamMark = mark; } },
     browser: { available: false },
     relay: {
-      snapshot: () => ({ status: "ready", viewer: relay.viewer, session: {} }),
+      snapshot: () => ({ status: "ready", viewer: relay.viewer, origin: relay.origin, session: relay.session }),
       subscribe: (listener) => { relayListeners.add(listener); return () => relayListeners.delete(listener); },
     },
     effect: (fn) => { const off = fn(); if (off) cleanups.push(off); },
-    host: { request: net.request },
+    // Buzz's host service: request is a method that reads its own fields, so a caller must not detach it.
+    host: { net, request(input) { return this.net.request(input); } },
   };
   if (plugin) {
     // A child scope, as cordis gives one: its registrations end with it.
@@ -111,6 +115,11 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
       // Reviews runs in its own scope too; it injects only what it draws with.
       if (name === "black4-reviews") {
         assert.deepEqual(inject, ["react", "pages", "panels", "conversation"]);
+        start(Object.create(ctx));
+        return { dispose() {} };
+      }
+      if (name === "black4-command-center") {
+        assert.deepEqual(inject, ["react", "pages"]);
         start(Object.create(ctx));
         return { dispose() {} };
       }
@@ -128,6 +137,7 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
   const whole = () => expand(card.component());
   return {
     view,
+    teamMark,
     whole,
     types,
     tools,
@@ -148,6 +158,7 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
       await until(() => /Status Connected/.test(texts(whole()).join(" ")) && !/Checking…|Linking…/.test(texts(view()).join(" ")), { what: "the sign-in" });
     },
     switchViewer: async (key) => { relay.viewer = key; for (const listener of relayListeners) listener(); await settle(); },
+    switchCommunity: async (origin) => { relay.origin = origin; for (const listener of relayListeners) listener(); await settle(); },
   };
 }
 
@@ -430,6 +441,18 @@ test("a hardware component that throws while rendering shows one sentence and is
   warn.mock.restore();
 });
 
+test("signing out clears an already visible team mark in the installed plugin", async (t) => {
+  const pubkey = "cd".repeat(32);
+  const ui = await harness(t, server(), {
+    origin: "wss://fixture.example",
+    agentctl: () => ({ ok: true, agents: [{ pubkey, name: "Fixture agent" }] }),
+  });
+  const mark = () => ui.teamMark.component({ pubkey, profiles: { snapshot: () => new Map([[pubkey, { isAgent: true }]]) } });
+  await until(() => mark() !== null, { what: "the signed-in host agent's mark" });
+  await ui.clickAnywhere("Sign out");
+  assert.equal(mark(), null);
+});
+
 test("the hardware type reaches the Commerce Mac through its door, with a pass minted as the signed-in person", async (t) => {
   const AGENT = "e".repeat(64);
   const ui = await harness(t, server(), { agentctl: (request) => (request.op === "provision" ? { ok: true, pubkey: AGENT } : request.op === "list" ? { ok: true, agents: [] } : { ok: true }) });
@@ -465,6 +488,83 @@ test("a pass refused because this Buzz's key is not linked says so and brings ba
   const made = await remote.provision({ name: "Rock", community: "wss://example.test", config: {}, signal: new AbortController().signal }).catch((error) => error);
   assert.ok(ui.mcp.signed.some((entry) => entry.ownerKey === VIEWER && entry.op === "provision"), "after linking, the pass is minted");
   assert.ok(made);
+});
+
+// ---- a hardware step the person started that needs a recent approval: Approve runs in place ----
+
+const provisionArgs = () => ({ name: "Rock", community: "wss://example.test", config: { harness: "claude" }, signal: new AbortController().signal });
+const APPROVAL_WORDS = /^Error: Black 4 hardware needs your approval in your browser\.$/;
+
+test("Finish setup or Create refused for want of a recent approval: the browser approval starts by itself, and the step finishes once given", async (t) => {
+  const AGENT = "e".repeat(64);
+  const black4 = server({ links: [link(VIEWER)] });
+  const ui = await harness(t, black4, { agentctl: (request) => (request.op === "provision" ? { ok: true, pubkey: AGENT } : request.op === "list" ? { ok: true, agents: [] } : { ok: true }) });
+  await settle();
+  black4.approvalRequired = true;
+  black4.renew.polls = ["pending", "approved"];
+  const { remote } = hardwareType(ui);
+  const made = remote.provision(provisionArgs());
+  await until(() => black4.renew.calls.length > 0, { what: "the approval to start" });
+  assert.deepEqual(black4.renew.calls[0], {}, "renew_signin started with no click");
+  await until(() => /LINK-CODE/.test(ui.wholeText()), { what: "the code in Settings" });
+  assert.equal((await made).pubkey, AGENT, "the step finishes by itself once approved");
+  assert.equal(black4.approvalRequired, false);
+  assert.equal(ui.mcp.signed.filter((entry) => entry.op === "provision").length, 1, "the pass is minted after the approval");
+  assert.ok(ui.door.seen.some((request) => request.op === "provision" && request.name === "Rock"), "the provision reached the machine");
+  assert.equal(find(ui.whole(), "Approve in browser"), null, "nothing left to approve");
+  assert.doesNotMatch(ui.wholeText(), /LINK-CODE|Approving/);
+});
+
+test("a declined, expired or cancelled approval keeps today's words on the step the person started, and nothing is retried", async (t) => {
+  for (const step of ["denied", "expired"]) {
+    const black4 = server({ links: [link(VIEWER)] });
+    const ui = await harness(t, black4, { agentctl: () => ({ ok: true, agents: [] }) });
+    await settle();
+    black4.approvalRequired = true;
+    black4.renew.polls = [step];
+    const { remote } = hardwareType(ui);
+    await assert.rejects(remote.provision(provisionArgs()), APPROVAL_WORDS, step);
+    assert.ok(black4.renew.calls.length >= 2, `${step}: the approval was started and asked after`);
+    assert.equal(ui.mcp.signed.filter((entry) => entry.op === "provision").length, 0, `${step}: no pass minted, nothing retried`);
+    assert.equal(ui.door.seen.filter((request) => request.op === "provision").length, 0);
+    assert.ok(find(ui.whole(), "Approve in browser"), `${step}: Approve stays offered in Settings`);
+    assert.match(ui.wholeText(), step === "denied" ? /declined/ : /expired/, `${step}: and says why`);
+  }
+  // Cancel while the browser waits.
+  const black4 = server({ links: [link(VIEWER)] });
+  const ui = await harness(t, black4, { agentctl: () => ({ ok: true, agents: [] }) });
+  await settle();
+  black4.approvalRequired = true;
+  black4.renew.polls = ["pending"];
+  const { remote } = hardwareType(ui);
+  const made = remote.provision(provisionArgs());
+  await until(() => /LINK-CODE/.test(ui.wholeText()), { what: "the code" });
+  await ui.clickAnywhere("Cancel");
+  await assert.rejects(made, APPROVAL_WORDS, "cancelled");
+  assert.equal(ui.mcp.signed.filter((entry) => entry.op === "provision").length, 0, "cancelled: nothing retried");
+  assert.ok(find(ui.whole(), "Approve in browser"), "Approve stays offered");
+  // Approve again from Settings afterwards still works: one approval at a time, never two.
+  black4.renew.polls = ["approved"];
+  const started = black4.renew.calls.filter((call) => !call.approvalId).length;
+  await ui.clickAnywhere("Approve in browser");
+  await until(() => !find(ui.whole(), "Approve in browser"), { timeoutMs: 6000, what: "approved" });
+  assert.equal(black4.renew.calls.filter((call) => !call.approvalId).length, started, "the same approval resumed; no second one opened");
+});
+
+test("an agent's tool call refused for want of a recent approval never starts a browser approval", async (t) => {
+  const black4 = server({ listed: ["whoami", "call_tool", "invite_customer_admin"], links: [link(VIEWER)] });
+  const ui = await harness(t, black4);
+  await settle();
+  black4.approvalRequired = true;
+  const tool = ui.agentTool("black4_invite_customer_admin");
+  await assert.rejects(tool.call({}, {}, { email: "new@example.test" }), /Approve in browser in Buzz/);
+  await settle();
+  assert.equal(black4.renew.calls.length, 0, "no renew_signin: the agent is told, the person approves");
+  assert.doesNotMatch(ui.wholeText(), /LINK-CODE|Approving/, "no approval under way");
+  assert.ok(find(ui.whole(), "Approve in browser"), "Approve waits for the person's click");
+  // Nor when the agent asks for a hardware pass itself: refused outright.
+  await assert.rejects(ui.agentTool("black4_call_tool").call({ key: "agent" }, {}, { name: "sign_hardware_request", arguments: {} }), /Agents cannot mint Black 4 hardware passes/);
+  assert.equal(black4.renew.calls.length, 0);
 });
 
 // ---- a link that needs a recent approval (Platform Control's stored sign-in limits) ----
@@ -572,4 +672,58 @@ test("an agent's own link succeeding while the plugin's link waits: the prompt c
   black4.approvalRequired = false; // approved elsewhere
   await ui.agentTool("black4_link_agent_owner_key").call({}, {}, { ownerKey: OTHER, label: "An agent's own" });
   await until(() => /^Agent access Agents on Black 4 hardware Linked/.test(ui.text()), { timeoutMs: 6000, what: "linked by itself" });
+});
+
+test("a Buzz member with no Black 4 access sees why, can ask for it, and the plugin stops retrying loudly", async (t) => {
+  const ui = await harness(t, server(), { signedIn: false, origin: "wss://fictional.communities.buzz.xyz/" });
+  ui.mcp.noAccess = true;
+  await settle();
+  await ui.clickAnywhere("Sign in to Black 4");
+  await until(() => /No Black 4 access yet/.test(ui.wholeText()), { what: "the no-access screen" });
+  const text = ui.wholeText();
+  assert.match(text, /Being in this Buzz community doesn't give access by itself/);
+  assert.doesNotMatch(text, /refused your sign-in|Retrying in/);
+  assert.equal(ui.tools.size, 0, "no Black 4 tools offered");
+  await ui.clickAnywhere("Ask for access");
+  const [asked] = ui.mcp.access.calls.filter((call) => call.method === "POST");
+  assert.deepEqual(asked.body, { community: "wss://fictional.communities.buzz.xyz/", pubkey: VIEWER });
+  assert.ok(find(ui.whole(), "Use a different account"));
+});
+
+test("Finish setup: after sign-in, a setup made in Black 4 offers Join with the invite inside, and finishes once Buzz is in that community", async (t) => {
+  const black4 = server({ listed: ["whoami", "find_tools", "call_tool", "get_buzz_setup", "finish_buzz_setup"] });
+  black4.buzzSetup = { id: "bzs_1", businessId: "business-fictional", businessName: "Fictional Business", communityId: "relay:wss://fictional.communities.buzz.xyz/",
+    communityName: "Fictional Co", inviteUrl: "https://fictional.communities.buzz.xyz/invite/abc", expiresAt: new Date(Date.now() + 3_600_000).toISOString() };
+  const ui = await harness(t, black4, { origin: "wss://elsewhere.communities.buzz.xyz/" });
+  await until(() => /Finish setup for Fictional Co/.test(ui.wholeText()), { what: "the Finish setup screen" });
+  assert.match(ui.wholeText(), /Buzz asks you to confirm joining/);
+  assert.ok(find(ui.whole(), "Join Fictional Co"), "one Join button, no link to copy");
+  assert.deepEqual(black4.finished, [], "nothing finishes outside the community");
+  await ui.switchCommunity("wss://fictional.communities.buzz.xyz/");
+  await until(() => /You're set up in Fictional Co/.test(ui.wholeText()), { what: "the finished setup" });
+  assert.deepEqual(black4.finished, [{ setupId: "bzs_1", ownerKey: VIEWER }]);
+});
+
+test("Settings → Black 4: once signed in, Your first agent offers each local harness and Create makes the agent on a ready one", async (t) => {
+  const made = [];
+  const ready = (key, readiness) => ({ key, defaults: () => ({ config: { model: "m", instructions: "" } }), provider: { snapshot: () => ({ readiness, attentionLabel: readiness === "attention" ? "Install Claude integration" : undefined }) } });
+  const ui = await harness(t, server(), { agents: {
+    types: () => [ready("buzz.claude-code/claude-code", "attention"), ready("buzz.codex/codex", "ready")],
+    create: async (input) => { made.push(input); return { pubkey: "b".repeat(64) }; },
+  } });
+  await until(() => /Status Connected/.test(ui.wholeText()), { what: "the sign-in" });
+  const text = ui.wholeText();
+  assert.match(text, /Your first agent/);
+  assert.match(text, /Claude Install Claude integration Set up/);
+  assert.match(text, /Codex Ready on this computer\. Create/);
+  await ui.clickAnywhere("Create");
+  assert.deepEqual(made.map((input) => [input.type, input.name, input.config.model]), [["buzz.codex/codex", "Black 4 agent", "m"]]);
+});
+
+test("a cloud host Platform Control lists shows up as its own agent type (host.request is called as a method)", async (t) => {
+  const ui = await harness(t, server());
+  ui.mcp.agentHosts = [{ hostId: "northwind", label: "Northwind Cloud", kind: "cloud", transport: "vpc_proxy", businessId: "business-northwind", canManage: true }];
+  await until(() => /Status Connected/.test(ui.wholeText()), { what: "the sign-in" });
+  await until(() => [...ui.types].some((type) => type.id === "cloud-northwind"), { what: "the Northwind Cloud type" });
+  assert.equal([...ui.types].find((type) => type.id === "cloud-northwind").title, "Northwind Cloud");
 });

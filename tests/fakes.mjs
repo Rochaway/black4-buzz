@@ -102,12 +102,28 @@ export function fakeMcp(authkit, { answer = () => ({ result: {} }), sse = false,
     json(200, { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: JSON.stringify({ error: { code, message } }) }] } }, headers);
   const toolResult = (data) => ({ result: { structuredContent: { data }, content: [{ type: "text", text: JSON.stringify(data) }] } });
   const RENEW_STATES = new Set(["pending", "approved", "denied", "expired"]);
+  // `noAccess`: every MCP message gets HTTP 403 {"error":"no_black4_access"}, as for an
+  // account in no Black 4 company; `access` answers /api/v1/access-requests (POST and GET).
+  self.noAccess = false;
+  self.access = { answer: { email: "person@example.test", status: "requested", communityName: "Fictional", businesses: [{ status: "requested" }] }, calls: [] };
   self.handle = async (input) => {
     const url = new URL(input.url);
+    if (url.pathname === "/v1/agent-hosts" && input.method === "GET") {
+      const token = /^Bearer (.+)$/.exec(input.headers?.authorization ?? "")?.[1];
+      if (!authkit.valid(token)) return json(401, { error: "invalid_token" });
+      return json(200, { hosts: self.agentHosts ?? [] });
+    }
+    if (url.pathname === "/api/v1/access-requests") {
+      const token = /^Bearer (.+)$/.exec(input.headers?.authorization ?? "")?.[1];
+      if (!authkit.valid(token)) return json(401, { error: "invalid_token" });
+      self.access.calls.push({ method: input.method, query: Object.fromEntries(url.searchParams), body: input.body ? JSON.parse(input.body) : null });
+      return json(200, self.access.answer);
+    }
     if (url.pathname !== "/mcp" || input.method !== "POST") return json(404, { error: "not found" });
     const token = /^Bearer (.+)$/.exec(input.headers?.authorization ?? "")?.[1];
     self.tokens.push(token);
     if (!authkit.valid(token)) return json(401, { error: "invalid_token", error_description: "The access token expired." });
+    if (self.noAccess) return json(403, { error: "no_black4_access", message: "This account has no Black 4 staff or customer access in the organization it signed in with." });
     const message = JSON.parse(input.body);
     self.calls.push(message);
     const renewing = message.method === "tools/call" && message.params?.name === "renew_signin";

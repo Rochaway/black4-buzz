@@ -67,6 +67,12 @@
         "compact",
         "tiny"
       ]
+    },
+    "Badge": {
+      "tone": [
+        "neutral",
+        "success"
+      ]
     }
   },
   "classes": [
@@ -104,6 +110,9 @@
     "buzz-field-label",
     "buzz-field-optional",
     "buzz-input",
+    "buzz-input-group",
+    "buzz-input-leading",
+    "buzz-input-trailing",
     "buzz-menu-item",
     "buzz-menu-popup",
     "buzz-preference-row",
@@ -234,6 +243,7 @@
     "buzz-avatar[data-size=\"tiny\"]",
     "buzz-badge[data-buzz-ui]",
     "buzz-badge[data-size=\"xs\"]",
+    "buzz-badge[data-tone=\"neutral\"]",
     "buzz-badge[data-tone=\"success\"]",
     "buzz-button[data-button-shape=\"capsule\"]",
     "buzz-button[data-button-shape=\"control\"]",
@@ -270,6 +280,8 @@
     "buzz-empty-state[data-buzz-ui]",
     "buzz-empty-state[data-frame=\"none\"]",
     "buzz-field[data-buzz-ui]",
+    "buzz-input-group[data-buzz-ui]",
+    "buzz-input-group[data-surface=\"inset\"]",
     "buzz-input[data-appearance=\"heading\"]",
     "buzz-input[data-buzz-ui]",
     "buzz-input[data-size=\"md\"]",
@@ -360,6 +372,7 @@
     "--profile-content-inset",
     "--radius-container",
     "--radius-control",
+    "--radius-panel",
     "--radius-pill",
     "--secondary-panel-width",
     "--shadow-sm",
@@ -380,6 +393,7 @@
     "--surface-inset",
     "--surface-panel",
     "--text-body-sm-size",
+    "--text-danger",
     "--text-mono",
     "--text-mono--line-height",
     "--text-navigation-unread",
@@ -399,6 +413,7 @@
     "buzz-avatar[data-fallback-surface=\"subtle\"]",
     "buzz-badge[data-buzz-ui]",
     "buzz-badge[data-size=\"xs\"]",
+    "buzz-badge[data-tone=\"neutral\"]",
     "buzz-button[data-button-shape=\"capsule\"]",
     "buzz-button[data-buzz-ui]",
     "buzz-button[data-icon-shape=\"control\"]",
@@ -411,6 +426,8 @@
     "buzz-count-badge[data-buzz-ui]",
     "buzz-empty-state[data-buzz-ui]",
     "buzz-field[data-buzz-ui]",
+    "buzz-input-group[data-buzz-ui]",
+    "buzz-input-group[data-surface=\"inset\"]",
     "buzz-input[data-buzz-ui]",
     "buzz-input[data-size=\"md\"]",
     "buzz-menu-item[data-tone=\"default\"]",

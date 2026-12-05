@@ -11,17 +11,24 @@ a plugin in this repository, one folder each under `plugins/`:
 | Plugin | Folder | Who needs it |
 | --- | --- | --- |
 | **Black 4** (`ai.black4`) | `plugins/black4` | Everyone. Black 4 staff also get **Black 4 hardware** agents from it. |
+| **Roadmap** (`black4.roadmap`) | `plugins/roadmap` | Teams keeping a shared roadmap in Buzz. |
 | **Claude Sub Plugin** (`black4.claude-subscription`) | `plugins/claude-subscription` | A person who wants agents on their own Claude subscription. |
 | **Grok Sub Plugin** (`black4.grok-subscription`) | `plugins/grok-subscription` | A person who wants agents on their own Grok subscription. |
 | **Gemini Sub Plugin** (`black4.gemini-subscription`) | `plugins/gemini-subscription` | A person who wants agents on their own Google AI (Gemini) subscription, on Google's Antigravity. |
+| **Codex Sub Plugin** (`black4.codex-subscription`) | `plugins/codex-subscription` | A person who wants Codex agents on their own ChatGPT subscription, including on Windows, where Buzz's own Codex harness doesn't run. |
 
 ## Set up your Buzz
 
 **What you get:** one plugin, **Black 4**. Every agent in your Buzz can use
-Black 4 (goals, context, metrics, skills, Reviews) as you, and Reviews shows up
-in Buzz's dock. Black 4 staff also get **Black 4 hardware** in Buzz's New agent
-dialog, for agents that run on a Black 4 machine and keep working while your
-computer is off.
+Black 4 (goals, context, metrics, skills, Reviews) as you, Reviews shows up
+in Buzz's dock, and **Send to Black 4** (in message menus, Reviews, and
+Settings → Black 4) lets anyone send roadmap requests or product feedback
+straight to Black 4 without installing Roadmap. When an agent posts a
+**Black 4 feedback draft**, replying **Send to Black 4** sends that draft as
+written, with your own sign-in, and shows the receipt under your reply.
+Black 4 staff also get
+**Black 4 hardware** in Buzz's New agent dialog, for agents that run on a
+Black 4 machine and keep working while your computer is off.
 
 **What you need:** the Buzz desktop app with the Black 4 community open, and
 your Black 4 account (the one you use at app.black4.ai). You don't need
@@ -273,6 +280,19 @@ machine needs an entry in `MACHINES` in `plugins/black4/plugin.js` with its
 door's origin, and that origin in the manifest's `networkOrigins`. Existing
 installs then ask the person to review the update.
 
+After that first deploy the machine keeps itself current. About every 10
+minutes its door asks GitHub which commit its release channel is at (`stable`
+for `~/workforce`, `staging` for a second runner such as `~/workforce-dev`;
+the promote-stable workflow moves both). When the channel has moved, it takes
+that commit's machine files (the list in `machine/release-files.txt`, the same
+files deploy.sh copies) and runs their `setup.sh`, recording the commit in
+`<root>/release.json` only once setup succeeds. A failed release is retried
+after 1, 4 and then every 12 hours; a newer one at once. Running agents keep
+running, as with deploy.sh. A hand deploy stays until the channel's next
+release. `list` and `machine.status` report `release`: the channel, the
+installed commit, the last check and the last error. `{"channel": "off"}` in
+release.json stops it.
+
 Cron runs `agentctl supervise` at boot and every minute; it restarts an agent
 that stops, waiting 5, 10, 20 … up to 300 seconds while it keeps stopping, and
 `status` then says `keepsStopping` with the end of its log. Each agent's
@@ -324,10 +344,10 @@ agent's to change here: they live in Platform Control.
 
 The [Buzz canary](canary/README.md) checks every day that the latest Buzz still
 offers everything these plugins use; red on the release means do not update
-Buzz yet. Work lands on `main`. People install from `stable`, which only Joey
-moves, to a tested commit on `main`; installed plugins then offer **Update and
-reload**. Until a release, try `main` by installing from GitHub with ref
-`main`.
+Buzz yet. Work lands on `main`, staff test it on `staging`, and the tested
+commit is promoted to `stable` for customers. See the
+[managed release guide](docs/managed-plugin-releases.md) for publishing policy
+updates to each channel.
 
 ### Legacy: direct SSH to a machine's agentctl
 
@@ -401,9 +421,10 @@ until it is installed; at that moment, Buzz open or not, the notice becomes
 with any of **Update now** (the notice or Settings → Black 4) or **Update**
 next to Black 4 in Settings → Plugins; Buzz installs it in a few seconds.
 
-A Mac managed for Black 4 can list the plugin in Buzz's
-`managed-plugins.json` so Settings shows it as recommended, pinned to an exact
-commit. Buzz never installs it without the person's click.
+A managed Buzz desktop can install and update the core plugin from a signed
+policy. Compatible updates apply automatically. Use the staging desktop on
+its own test device or VM to test the same plugin bytes customers will get.
+See [managed plugin releases](docs/managed-plugin-releases.md).
 
 Updating **Buzz itself** is a separate question: its plugin API is a preview
 and can change. The [Buzz canary](canary/README.md) checks every day whether
@@ -425,6 +446,49 @@ yet.
 | `canary/` | The Buzz canary: the Buzz API each plugin uses (`contract.json`), checked against Buzz's source by `check.mjs` and by starting the plugins in Buzz's real services (`load.mjs`)., and the Buzz design the UI kit draws with (`design.mjs`). |
 | `kit/` | The Buzz UI kit: Buzz's own design-system primitives, which every plugin screen is drawn with. `npm run kit` stamps it into each plugin. Rules in [kit/README.md](kit/README.md). |
 | `machine/pins.json`, `scripts/check-machine-pins.mjs` | The buzz-acp harness and ACP adapter versions an agent machine runs together, and the check that `machine/setup.sh` agrees. |
+
+## Roadmap
+
+Install the standalone **Roadmap** plugin in Buzz desktop and join the
+community's `#roadmap` channel. The board uses that channel's Canvas, with
+four columns: **Now**, **Next**, **Later**, and **Done**. A second channel with
+the same name must be renamed before Roadmap can pick a destination.
+
+- Say **Add that to the roadmap** in a Buzz chat. The desktop plugin captures
+  your accepted send, links the preceding message or reply, and adds it to
+  **Later**. Use **Save to roadmap** in a message's menu to pick a specific
+  message and edit its title, context, and column.
+- From a private channel, DM, or Solo chat, the command adds a private-source
+  card with a generic title. The link to the private conversation stays on the
+  Buzz desktop where the command was handled. To share a title immediately,
+  say **Add that to the roadmap: your shareable title**. Add shareable context
+  in the card before starting a shared work chat.
+- Open a card and choose **Start work chat**. Buzz posts the card's shared
+  context in a dedicated `#roadmap` thread. Reopen the card to return to that
+  thread. If a send is pending, retry from the Buzz device that started it.
+
+The original Canvas stays readable without the plugin. Use the board to edit
+its Roadmap section and Canvas for the surrounding notes. Capture runs on a
+desktop with Roadmap enabled and the community connected. Agent hosts with
+the plugin can also capture a directed request. When the owner asks about the
+roadmap in its channel, agents can call `roadmap_search` with the request's
+message ID to find work by title, keywords, card ID, or column, including
+Done. Search before suggesting new work and reuse a card
+if it already covers the request. Saves return an existing card for a
+repeated request, source message, or matching title, including concurrent
+captures. Separately worded requests can still describe the same work.
+
+With both **Black 4** and **Roadmap** installed, signed-in customers can open
+the **Black 4 Roadmap** from their own community, or switch to **Community
+roadmap** to work on their own board. A customer can choose **Send to Black 4**
+from the board or a message. An agent's feedback draft can fill the form for
+the customer to edit and send.
+
+In Black 4's source community, staff with write access to `#roadmap` use
+**Publish board** to share every card's title, context and column with signed-in
+customers. Publish again after board changes. The **Feedback inbox** is visible
+to staff and keeps reports out of the customer board until staff add a
+shareable card and publish it.
 
 ## Reviews
 
@@ -601,7 +665,18 @@ Grok Build for Grok, Antigravity (`agy`) for Gemini. Install any from its folder
 buzz://plugin-install?repository=joeyblack4%2Fblack4-buzz&ref=stable&path=plugins%2Fclaude-subscription
 buzz://plugin-install?repository=joeyblack4%2Fblack4-buzz&ref=stable&path=plugins%2Fgrok-subscription
 buzz://plugin-install?repository=joeyblack4%2Fblack4-buzz&ref=stable&path=plugins%2Fgemini-subscription
+buzz://plugin-install?repository=joeyblack4%2Fblack4-buzz&ref=stable&path=plugins%2Fcodex-subscription
 ```
+
+Codex: each turn is one `codex exec --json` (resuming the conversation's
+thread), with Buzz's tools as Codex's `buzz` MCP server and Buzz's
+instructions on stdin. **Install** runs OpenAI's standalone installer
+(`chatgpt.com/codex/install.sh`, or `install.ps1` with PowerShell on Windows; no
+Node.js); on Windows, quit and reopen Buzz afterwards so it finds `codex.exe`.
+**Sign in with ChatGPT** runs `codex login`. The model list is the sign-in's
+own catalog (`codex debug models`). Buzz's built-in Codex harness is the better
+choice on macOS and Linux; this one exists because Buzz turns that one off on
+Windows.
 
 Gemini: **Install** runs Google's own installer (`antigravity.google/cli/install.sh`,
 which checks the download's SHA-512) into `~/.local/bin/agy`. **Sign in with
@@ -679,6 +754,13 @@ those in the app.
 
 Customer names never go in this repository: tests use fictional businesses and
 people.
+
+## Contributing and license
+
+Pull requests from users, teams, and their coding agents are welcome — see
+[CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for the local
+build, test, and Buzz reload workflow. Licensed under the
+[Apache License 2.0](LICENSE).
 
 ## Where the rest lives
 

@@ -57,13 +57,16 @@ is.
 | `Button` | `Button` | `variant` prominent, subtle, outline, destructive, ghost or link; `size` sm, md or text; `shape` capsule or control; `loading`; `href` for links. |
 | `Input` | `Input` | Short text; `controlSize`, `width`. |
 | `TextField` | `Field` + `Textarea` | Long text with a label, description and error. |
+| `Columns` | Agents page card grid tracks | Responsive columns for titled groups. |
 | `Stack`, `Actions` | Buzz's Settings layout | Space between sections (`gap` 4) or fields (`gap` 2), and a row of buttons. |
 | `Note`, `ErrorLine`, `Status`, `Spinner`, `Value`, `Alert`, `Code` | Buzz's own lines | A muted note, an error, progress, a read-only value, a broken state and a code. |
 | `Header` | `Header` | A settings card's or page's title, with eyebrow, subtitle and actions (GitHub's, Claude's cards). |
 | `Column` | Builderlab's sign-in | Lines and one button, left-aligned. |
 | `PanelHeader`, `IconButton` | `PanelHeader`, `IconButton` (ghost) | A page's or drill-in's bar: back, title, actions. Also a channel launcher. |
 | `Page`, `Subview`, `PanelBody`, `Toolbar`, `Fill` | `Panel` and Shared notes' page; `PanelSubview` | A dock page's surface; a drill-in whose bar stays put; a panel's inset body; a bar above a body; an embedded browser's space. |
-| `NavItem`, `CountBadge`, `Dot` | `NavigationItem`, `CountBadge`, Activity's unread dot | A row that opens something; a count; something waiting without a count. |
+| `NavItem`, `CountBadge`, `Dot`, `Badge` | `NavigationItem`, `CountBadge`, Activity's unread dot, `Badge` | A row that opens something; a count; something waiting without a count; a metadata pill (`neutral` or `success`). |
+| `SearchField` | `SearchField` (`InputGroup`) | Search icon, native search input and clear button. |
+| `BoardWorkspace`, `BoardColumns`, `BoardColumn`, `BoardCard` | Buzz's inset/panel surfaces and `NavigationCard` | A four-column Kanban board beside a card inspector, with raised cards and column counts. |
 | `EmptyState`, `Failure`, `Notice` | `EmptyState`, relay-staff's failure, `.notice` | Nothing here; something broke (with Retry); something needs a person. |
 | `Tabs`, `Disclosure` | `Tabs` (panel), `Accordion` (form) | Pick one of a few items; a section that opens. |
 | `OneTimeCode`, `CodeColumn` | Pairing's code | A code to confirm elsewhere, with its Copy button. |
@@ -77,6 +80,7 @@ is.
 | `Checkbox` | `Checkbox` | A checkbox the row names. |
 | `SelectRow`, `ListGroup`, `Split` | Activity's `MessageListRow` in a `NavigationCard`; Inbox's workspace | A list row with an optional Checkbox beside it; a titled list; the list beside the preview. |
 | `MessageCard`, `MessageRow`, `Surface` | Diffs' `DiffMessage` card | One card under a message, its rows; a panel surface that knows it has focus. |
+| `AvatarCell` | `MessageRow`'s avatar column | A table cell's identity: the avatar beside its lines, never wrapped above them. |
 | `Title`, `Heading`, `Paragraph`, `Caption`, `Strong`, `Lines`, `Line`, `Pre` | Buzz's type roles | Page title, section heading, body, muted small text, a row's emphasised line, stacked lines, a status or alert line, pre-formatted text. |
 | `AgentBrowse`, `AgentGrid`, `AgentCard`, `CardMark` | Agents page (`AgentsPage`, `AgentCard`, the Bestie mark) | A page of agents laid out as Buzz's Agents page: header tab, tabs, the card grid, a mark on a card. |
 | `AgentPanel`, `AgentProfile`, `NameInput`, `NameActions`, `AvatarChoices` | The agent panel (`PanelWorkspace`, `AgentDetails`, Change avatar's packs) | An open agent beside the grid: its hero, name editor and avatar choices. |

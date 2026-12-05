@@ -147,6 +147,13 @@ export const AUTHKIT = Object.freeze({
 // The same Black 4 MCP every agent uses, listing every tool: Buzz gets no
 // connection of its own (Joey, 2026-11-16).
 export const MCP_URL = "https://api.black4.ai/mcp";
+/** The MCP's answer to a sign-in that belongs to no Black 4 business. */
+export const NO_ACCESS_CODE = "no_black4_access";
+/** Where a person without access asks the business that owns their Buzz community for it. */
+export const ACCESS_REQUESTS_URL = new URL("/api/v1/access-requests", MCP_URL).href;
+/** How often the plugin checks again while it waits for an Admin to say yes. */
+export const NO_ACCESS_RECHECK_MS = 5 * 60_000;
+export const API_ORIGIN = new URL(MCP_URL).origin;
 const MCP_PROTOCOL = "2025-06-18";
 const REFRESH_EARLY_MS = 2 * 60 * 1000; // refresh this long before an access token ends
 const DEVICE_INTERVAL_S = 5; // RFC 8628's default poll interval
@@ -158,6 +165,22 @@ const headerOf = (response, name) => {
   for (const [key, value] of Object.entries(response?.headers ?? {})) if (key.toLowerCase() === name) return value;
   return undefined;
 };
+/** Opens a link in the default browser, as a click on it would: Buzz sends
+ * a link with target _blank to the system browser. */
+export function openLink(url) {
+  try {
+    const doc = globalThis.document;
+    if (!doc?.body?.appendChild) return;
+    const anchor = doc.createElement("a");
+    anchor.href = url;
+    anchor.target = "_blank";
+    anchor.rel = "noopener noreferrer";
+    anchor.style.display = "none";
+    doc.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  } catch {}
+}
 const plain = (text, max = 300) => String(text ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, max);
 const jsonOf = (text) => { try { return JSON.parse(text); } catch { return undefined; } };
 const form = (fields) => Object.entries(fields).filter(([, value]) => value != null && value !== "")
@@ -490,6 +513,12 @@ export function createMcp({ request, session, url = MCP_URL, clientInfo = { name
       const said = plain(jsonOf(response.body)?.message ?? "");
       throw Object.assign(new Error(said || "Approve your Black 4 sign-in again in your browser."), { code: "idle" });
     }
+    if (response.status === 403 && jsonOf(response.body)?.error === NO_ACCESS_CODE) {
+      // Signed in fine, but this account belongs to no Black 4 business yet (a
+      // Buzz community member nobody invited to Black 4): asking for access is
+      // the next step, not signing in again or retrying.
+      throw Object.assign(new Error("This account has no Black 4 access yet."), { code: "no_access" });
+    }
     if (response.status === 401 || response.status === 403) {
       const body = jsonOf(response.body);
       const said = plain(body?.error_description ?? body?.error?.message ?? body?.error ?? "");
@@ -507,7 +536,7 @@ export function createMcp({ request, session, url = MCP_URL, clientInfo = { name
     }
     if (response.status === 202 || response.status === 204) return undefined;
     if (response.status < 200 || response.status >= 300) {
-      throw Object.assign(new Error(`Black 4 answered HTTP ${response.status}${response.body ? `: ${plain(response.body, 200)}` : ""}.`), { code: "http" });
+      throw Object.assign(new Error(`Black 4 answered HTTP ${response.status}${response.body ? `: ${plain(response.body, 200)}` : ""}.`), { code: "http", status: response.status, retryAfter: headerOf(response, "retry-after") });
     }
     const type = headerOf(response, "content-type") ?? "";
     const messages = [];
@@ -578,6 +607,102 @@ export function reviewUrl(target) {
     if (!/^\/(?:reviews\/?|r\/[a-zA-Z0-9_-]+\/?)$/.test(url.pathname)) return null;
     return url.href;
   } catch { return null; }
+}
+
+const BLACK4_COMMUNITY_HOST = "black4.communities.buzz.xyz";
+const FEEDBACK_DRAFT_PATTERN = /^Black 4 feedback draft\r?\n([^\r\n]+)\r?\n([\s\S]+)$/;
+const cleanFeedbackTitle = (value) => String(value ?? "").replace(/\s+/g, " ").trim().slice(0, 160);
+const cleanFeedbackDetails = (value) => String(value ?? "").replace(/\r\n?/g, "\n").trim().slice(0, 1600);
+/** Only a deliberately formatted agent draft pre-fills the Send to Black 4 form. */
+export function parseFeedbackDraft(content) {
+  const match = String(content ?? "").slice(0, 4096).trim().match(FEEDBACK_DRAFT_PATTERN);
+  if (!match) return undefined;
+  const title = cleanFeedbackTitle(match[1]);
+  let rest = match[2].replace(/^\r?\n/, "");
+  let kind;
+  let impact;
+  for (let i = 0; i < 2; i++) {
+    const kindMatch = rest.match(/^(?:Category|Kind|Type)\s*:\s*(bug|feature|connector)\r?\n+/i);
+    if (kindMatch) { kind = kindMatch[1].toLowerCase(); rest = rest.slice(kindMatch[0].length); continue; }
+    const impactMatch = rest.match(/^(?:Impact|Severity|Priority)\s*:\s*(blocking|annoying|idea)\r?\n+/i);
+    if (impactMatch) { impact = impactMatch[1].toLowerCase(); rest = rest.slice(impactMatch[0].length); continue; }
+    break;
+  }
+  const details = cleanFeedbackDetails(rest);
+  if (!title && !details) return undefined;
+  return { title, details, ...(kind ? { kind } : {}), ...(impact ? { impact } : {}) };
+}
+
+// ---- “Send to Black 4” typed under a draft -----------------------------------
+// The person's own whole-message reply is the same consent as choosing Send to
+// Black 4 on the draft: their Buzz sends the newest draft above it, as written,
+// with their own sign-in. Text that only discusses sending never matches.
+const FEEDBACK_HEX = /^[0-9a-f]{64}$/;
+const FEEDBACK_KINDS = [9, 40002];
+export const FEEDBACK_COMMAND_WINDOW_S = 900;
+const feedbackChannel = (event) => {
+  const tags = (event?.tags ?? []).filter(([name]) => name === "h");
+  return tags.length === 1 && typeof tags[0][1] === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(tags[0][1]) ? tags[0][1] : undefined;
+};
+const feedbackThread = (event) => {
+  const refs = (event?.tags ?? []).filter(([name, id]) => name === "e" && FEEDBACK_HEX.test(id));
+  const root = refs.find((ref) => ref[3] === "root")?.[1];
+  const parent = refs.find((ref) => ref[3] === "reply")?.[1];
+  if (root || parent) return { root: root || parent, parent: parent || root };
+  const unmarked = refs.filter((ref) => !ref[3]);
+  return { root: unmarked[0]?.[1], parent: unmarked.at(-1)?.[1] };
+};
+const feedbackMs = (event) => {
+  const ms = Number((event.tags ?? []).find(([name]) => name === "ms")?.[1]);
+  return Number.isSafeInteger(ms) && Math.floor(ms / 1000) === event.created_at ? ms : event.created_at * 1000;
+};
+export function feedbackEventText(event) {
+  if (event?.kind === 9) return String(event.content ?? "");
+  try {
+    const content = JSON.parse(event?.content)?.content;
+    return typeof content === "string" ? content : "";
+  } catch { return ""; }
+}
+
+export function feedbackCommandOf(event) {
+  if (event?.kind !== 9 || !FEEDBACK_HEX.test(event.id ?? "") || !feedbackChannel(event)
+    || typeof event.content !== "string" || event.content.length > 400) return null;
+  const command = event.content.trim().match(
+    /^(@[^\r\n]{1,160}?(?:[,:]\s*|\s+))?(?:(?:ok(?:ay)?|yes|yep|sure|great|perfect|looks good)[,.!]?\s+)?(?:please\s+)?(?:go\s+ahead\s+(?:and\s+)?)?send\s+(?:(?:it|that|this|the\s+draft|the\s+feedback|my\s+feedback)\s+)?to\s+black\s?4(?:\s+please)?[.!]*$/i,
+  );
+  if (!command) return null;
+  if (command[1] && !event.tags.some(([type, id]) => type === "p" && FEEDBACK_HEX.test(id))) return null;
+  return {};
+}
+
+/** The draft the command answers: the message it replies to when that is a draft,
+ * otherwise the newest draft before it in the same thread (or, outside a thread,
+ * among the conversation's recent top-level messages). */
+export async function findFeedbackDraft(session, command, signal) {
+  const channel = feedbackChannel(command);
+  const { root, parent } = feedbackThread(command);
+  const filters = [];
+  if (parent && parent !== root) filters.push({ kinds: FEEDBACK_KINDS, ids: [parent], "#h": [channel], limit: 1 });
+  if (root) filters.push({ kinds: FEEDBACK_KINDS, ids: [root], "#h": [channel], limit: 1 });
+  filters.push({ kinds: FEEDBACK_KINDS, "#h": [channel], ...(root ? { "#e": [root] } : { top_level: true }), until: command.created_at, limit: 50 });
+  const drafts = (await session.readRemote(filters, { signal })).filter((event) =>
+    event && event.id !== command.id && FEEDBACK_KINDS.includes(event.kind) && feedbackChannel(event) === channel
+    && feedbackMs(event) <= feedbackMs(command) && parseFeedbackDraft(feedbackEventText(event))?.details);
+  const replied = drafts.find((event) => event.id === parent && parent !== root);
+  if (replied) return replied;
+  return drafts.filter((event) => event.id === root || (root ? feedbackThread(event).root === root : !feedbackThread(event).root))
+    .sort((a, b) => feedbackMs(b) - feedbackMs(a) || a.id.localeCompare(b.id))[0];
+}
+
+/** One report per person and draft: a retry, a second device or the agent's tool
+ * all send the same ID, and Black 4 answers a repeated ID with the first receipt. */
+export async function feedbackReportId(viewer, draftId) {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256",
+    new TextEncoder().encode(`black4.feedback.v1:${viewer}:${draftId}`)));
+  digest[6] = (digest[6] & 0x0f) | 0x40;
+  digest[8] = (digest[8] & 0x3f) | 0x80;
+  const hex = [...digest.slice(0, 16)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
 // ---- updates: stamped from src/updates/ by `npm run build`; edit it there ----
@@ -819,6 +944,7 @@ export function apply(ctx) {
   let generation = 0;
   let linkOnConnect = false; // set by an interactive sign-in: link this Buzz's key once connected
   const registered = new Map(); // tool name -> disposer (if the host returns one)
+  let feedbackToolSpec = null; // black4_send_feedback_draft, offered only while feedback can be sent
   const clearTools = () => {
     for (const dispose of registered.values()) {
       try {
@@ -881,22 +1007,7 @@ export function apply(ctx) {
     } catch {}
   };
   const signedOutWhy = () => (signInPrompt.connected ? "ended" : "installed");
-  /** Opens a sign-in link in the default browser, as a click on it would:
-   * Buzz sends a link with target _blank to the system browser. */
-  const openInBrowser = (url) => {
-    try {
-      const doc = globalThis.document;
-      if (!doc?.body?.appendChild) return;
-      const anchor = doc.createElement("a");
-      anchor.href = url;
-      anchor.target = "_blank";
-      anchor.rel = "noopener noreferrer";
-      anchor.style.display = "none";
-      doc.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-    } catch {}
-  };
+  const openInBrowser = openLink;
 
   // ---- agent tools --------------------------------------------------------
   const relayFor = (client) => {
@@ -930,7 +1041,9 @@ export function apply(ctx) {
         `Black 4 is not connected in Buzz (${state.status}${state.detail ? `: ${state.detail}` : ""}). ` +
           (state.status === "idle"
             ? "Ask the owner to choose Approve in browser in Settings → Black 4."
-            : "Ask the owner to open Settings → Black 4 and choose Sign in."),
+            : state.status === "no-access"
+              ? "The owner's account has no Black 4 access yet: they can ask for it in Settings → Black 4."
+              : "Ask the owner to open Settings → Black 4 and choose Sign in."),
       );
     }
     let input = args ?? {};
@@ -1031,14 +1144,31 @@ export function apply(ctx) {
               const t = `${tool.title ?? ""} ${tool.description ?? ""}`.toLowerCase();
               return words.reduce((sum, word) => sum + (n.includes(word) ? 3 : 0) + (t.includes(word) ? 1 : 0), 0);
             };
-            const matched = [...deferredTools.values()]
-              .map((tool) => ({ tool, score: scoreTool(tool) }))
-              .filter((entry) => entry.score > 0)
-              .sort((a, b) => b.score - a.score || a.tool.name.localeCompare(b.tool.name));
+            const local = [...deferredTools.values()]
+              .map((tool) => ({ tool, score: scoreTool(tool), rank: 0 }))
+              .filter((entry) => entry.score > 0);
+            // The connection lists only its toolset (core by default); the
+            // server's find_tools searches every other tool the sign-in may
+            // use. Its matches count even when no keyword is in their text.
+            const unlisted = [];
+            if (listedNames.has("find_tools")) {
+              try {
+                const answer = JSON.parse(await toolCall("find_tools")(client, context, { ...(rawQuery.trim() ? { query: String(args.query).slice(0, 200) } : {}), limit }));
+                for (const [rank, tool] of (Array.isArray(answer?.tools) ? answer.tools : []).entries()) {
+                  const name = String(tool?.name ?? "");
+                  if (!name || deferredTools.has(name) || mintsPass(name) || renews(name) || appOnlyNames.has(name.toLowerCase())) continue;
+                  unlisted.push({ tool, score: Math.max(1, scoreTool(tool)), rank: rank + 1 });
+                }
+              } catch (error) {
+                note(`Black 4 find_tools did not answer: ${error?.message ?? error}`);
+              }
+            }
+            const matched = [...local, ...unlisted]
+              .sort((a, b) => b.score - a.score || a.rank - b.rank || a.tool.name.localeCompare(b.tool.name));
             const out = matched.slice(0, limit).map(({ tool }) => ({
               name: tool.name,
               description: tool.description ?? tool.title ?? tool.name,
-              readOnly: tool.annotations?.readOnlyHint === true,
+              readOnly: tool.annotations?.readOnlyHint === true || tool.readOnly === true,
               inputSchema: tool.inputSchema && tool.inputSchema.type === "object" ? tool.inputSchema : { type: "object", properties: {} },
             }));
             return JSON.stringify({
@@ -1138,7 +1268,10 @@ export function apply(ctx) {
   const pollQueue = async () => {
     if (stopped || state.status !== "connected" || queueFlight) return;
     const attempt = generation;
-    const flight = queueFlight = request("tools/call", { name: "review_queue", arguments: {} }, { timeoutMs: QUEUE_TIMEOUT_MS });
+    const flight = queueFlight = retryReviewRead(
+      () => request("tools/call", { name: "review_queue", arguments: {} }, { timeoutMs: QUEUE_TIMEOUT_MS }),
+      () => attempt === generation && !stopped && state.status === "connected",
+    );
     let queue = null;
     try {
       const result = await flight;
@@ -1245,6 +1378,46 @@ export function apply(ctx) {
     if (!data?.link || String(data.link.ownerKey).toLowerCase() !== key) throw new Error("Black 4 did not confirm the link.");
     return { status: "linked", key, link: data.link };
   };
+  // ---- finish setup (see joinLinkOf) ----------------------------------------
+  let setupPrompted = null; // the setup id Settings was opened for, once per Buzz run
+  const relayOrigin = () => { try { return ctx.relay?.snapshot?.()?.origin ?? ""; } catch { return ""; } };
+  const checkBuzzSetup = async () => {
+    if (state.status !== "connected" || !listedNames.has("get_buzz_setup")) return update({ buzzSetup: null });
+    let setup = null;
+    try { setup = (await callBlack4("get_buzz_setup", {}))?.setup ?? null; } catch { return; }
+    if (state.status !== "connected") return;
+    update({ buzzSetup: setup ? { ...setup, status: state.buzzSetup?.id === setup.id ? state.buzzSetup.status ?? "pending" : "pending" } : null });
+    if (!setup) return;
+    if (inCommunity(relayOrigin(), setup.communityId)) return void finishBuzzSetup();
+    // Bring the one next step forward once: Settings → Black 4 shows Finish setup.
+    if (setupPrompted !== setup.id) {
+      setupPrompted = setup.id;
+      try { void navigation()?.open?.({ version: 1, kind: "settings", section: settingsSection }); } catch {}
+    }
+  };
+  let finishing = null;
+  const finishBuzzSetup = () => finishing ??= (async () => {
+    const setup = state.buzzSetup;
+    const key = viewerKey();
+    try {
+      if (!setup || state.status !== "connected" || !key || !inCommunity(relayOrigin(), setup.communityId)) return;
+      update({ buzzSetup: { ...setup, status: "finishing", error: "" } });
+      const finish = () => callBlack4("finish_buzz_setup", { setupId: setup.id, ownerKey: key });
+      try { await finish(); }
+      catch (error) {
+        // This Buzz's key is linked at sign-in; if that hasn't landed yet, link it, then finish once more.
+        if (!/owner_key_not_linked/.test(String(error?.serverCode ?? error?.message ?? ""))) throw error;
+        await checkLink({ link: true });
+        await finish();
+      }
+      update({ buzzSetup: { ...setup, status: "finished", error: "" } });
+    } catch (error) {
+      if (state.buzzSetup?.id === setup?.id) update({ buzzSetup: { ...setup, status: "pending", error: error?.message ?? String(error) } });
+    } finally { finishing = null; }
+  })();
+  // Joining switches Buzz to the community: finish then.
+  try { ctx.relay?.subscribe?.(() => { if (state.buzzSetup?.status === "pending" && inCommunity(relayOrigin(), state.buzzSetup.communityId)) void finishBuzzSetup(); }); } catch {}
+
   /** Checks this Buzz's key. `{ link: true }` (right after Sign in) also
    * links it when it is not linked yet. */
   const checkLink = (options) => {
@@ -1280,6 +1453,78 @@ export function apply(ctx) {
   // withdrawn when a connected account is not. A dropped connection changes
   // nothing, so a reconnect never hides a staff member's agents. Its failure
   // is one sentence in the Settings card; nothing else depends on it.
+  const signHardware = async (input) => {
+    const ownerKey = viewerKey();
+    let answer;
+    try {
+      answer = await callBlack4(PASS_TOOL, { ...input, ...(ownerKey ? { ownerKey } : {}) }, { unavailable: "This Black 4 server can't sign hardware requests yet." });
+    } catch (error) {
+      // Approve is offered in place (callBlack4); hardware views read again once given.
+      if (error?.code === "approval") throw Object.assign(new Error(APPROVAL_TEXT), { code: "approval" });
+      if (error?.serverCode === "owner_key_not_linked" || /owner_key_not_linked/.test(String(error?.message))) {
+        void checkLink();
+        throw Object.assign(new Error("Your agents are not linked to you on this Buzz identity, or the key is linked to someone else. Choose Link my agents, then try again."), { code: "unlinked" });
+      }
+      throw error;
+    }
+    return answer?.data ?? answer;
+  };
+  const openGuide = () => {
+    try {
+      void navigation()?.open?.({ version: 1, kind: "page", pluginId: ctx.pluginOwner?.id ?? "ai.black4", pageId: AGENT_GUIDE_PAGE });
+    } catch {}
+  };
+  // One transport to Black 4 machines and cloud hosts, shared by the agent types and the Command Center.
+  const hardwareProxy = typeof ctx.host?.request === "function"
+    ? cloudTransport({
+        request: (input) => ctx.host.request(input),
+        session,
+        ownerKey: () => viewerKey(),
+        sign: signHardware,
+        onUnlinked: () => { void checkLink(); },
+        onApproval: () => { needApproval("hardware"); },
+        // A step the person started approves in place, then goes on by itself.
+        approve: () => approveFor("hardware"),
+      })
+    : undefined;
+  let resolvedHosts = [];
+  // Whose team each agent is on (Black 4 staff or a customer's), for every Black 4 screen and Buzz's own
+  // mention picker and bylines. Any signed-in person reads it: customers too, without Command Center.
+  const teams = fleetTeamSession();
+  let signingOut = false;
+  let hostAccount = null;
+  let teamScope = null;
+  const syncTeams = () => {
+    let relay;
+    try { relay = ctx.relay?.snapshot?.(); } catch {}
+    const account = !signingOut && state.status === "connected" && state.account === hostAccount ? hostAccount : null;
+    if (!account || !relay?.viewer || !relay?.session) {
+      teamScope = null;
+      teams.use(null);
+      return;
+    }
+    const hosts = resolvedHosts;
+    if (teamScope?.account === account && teamScope.hosts === hosts && teamScope.viewer === relay.viewer &&
+        teamScope.session === relay.session && teamScope.origin === relay.origin) return;
+    const scope = { account, hosts, viewer: relay.viewer, session: relay.session, origin: relay.origin };
+    teamScope = scope;
+    teams.use(fleetTeamDirectory({
+      call: (name, args) => {
+        if (teamScope !== scope) throw new Error("The account or community changed.");
+        return request("tools/call", { name, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });
+      },
+      hosts: () => hosts,
+      askMachine: hardwareProxy ? (host, req, opts = {}) => {
+        if (teamScope !== scope) throw new Error("The account or community changed.");
+        return askMachine(hardwareProxy, host, req, { ...opts, hosts });
+      } : undefined,
+      community: () => scope.origin,
+      session: () => scope.session,
+    }));
+  };
+  listeners.add(syncTeams);
+  if (ctx.relay?.subscribe) ctx.effect(() => ctx.relay.subscribe(syncTeams));
+  try { fleetTeamMarks(ctx, teams); } catch (error) { console.warn("[black4] team labels failed:", error); }
   const hardware = hardwareSlot(ctx, {
     report: (error) => {
       console.warn("[black4] Black 4 hardware failed:", error);
@@ -1294,34 +1539,39 @@ export function apply(ctx) {
     },
     // The businesses an agent can answer (its Audience), as the signed-in person sees them.
     businesses: () => callBlack4("list_businesses", {}),
-    // One 60-second pass per door request, minted as the signed-in person.
-    // ownerKey: this Buzz identity's key, which becomes the pass's owner, so an
-    // activate matches the attestation this Buzz signs.
-    // A key that is not one of the person's live links (never linked,
-    // removed, or someone else's) is refused as owner_key_not_linked: say so
-    // and bring back the link step, in the form and in Settings.
-    sign: async (input) => {
-      const ownerKey = viewerKey();
-      let answer;
-      try {
-        answer = await callBlack4(PASS_TOOL, { ...input, ...(ownerKey ? { ownerKey } : {}) }, { unavailable: "This Black 4 server can't sign hardware requests yet." });
-      } catch (error) {
-        // Approve is offered in place (callBlack4); hardware views read again once given.
-        if (error?.code === "approval") throw Object.assign(new Error(APPROVAL_TEXT), { code: "approval" });
-        if (error?.serverCode === "owner_key_not_linked" || /owner_key_not_linked/.test(String(error?.message))) {
-          void checkLink();
-          throw Object.assign(new Error("Your agents are not linked to you on this Buzz identity, or the key is linked to someone else. Choose Link my agents, then try again."), { code: "unlinked" });
-        }
-        throw error;
-      }
-      return answer?.data ?? answer;
-    },
+    teams,
+    // Whose Builderlab sign-in an agent's grant comes from: this Buzz identity's.
+    builderlab: { viewerKey: () => viewerKey(), open: openInBrowser },
+    openGuide,
+    sign: signHardware,
+    proxy: hardwareProxy,
+    onChange: () => update({ hardware: hardware.offered ? "offered" : "hidden" }),
   });
+  let hostSyncGen = 0;
   const syncHardware = () => {
     if (state.status !== "connected" || !state.account) return;
-    if (state.account.kind === "staff") hardware.offer();
-    else hardware.withdraw();
-    update({ hardware: hardware.offered ? "offered" : "hidden" });
+    const account = state.account;
+    const mine = ++hostSyncGen;
+    // Fetch authorized cloud & hardware hosts via bound `hostRequest` before
+    // registering the hardware child scope, so staff and customer hosts mount
+    // in one clean pass without racing dispose/re-register.
+    void fetchAgentHosts({ request: typeof ctx.host?.request === "function" ? hostRequest : undefined, session }).then((discovered) => {
+      if (stopped || mine !== hostSyncGen || state.status !== "connected" || state.account !== account) return;
+      let resolved;
+      if (account.kind === "staff") {
+        const list = Array.isArray(discovered) ? discovered : [];
+        const ids = new Set(list.map((entry) => entry.id));
+        resolved = [...list, ...MACHINES.filter((entry) => !ids.has(entry.id))];
+      } else {
+        resolved = Array.isArray(discovered) ? discovered.filter((entry) => entry.kind === "cloud") : [];
+      }
+      hostAccount = account;
+      resolvedHosts = resolved;
+      syncTeams();
+      if (resolved.length || account.kind === "customer") hardware.offer(resolved, account);
+      else hardware.withdraw();
+      update({ hardware: hardware.offered ? "offered" : "hidden" });
+    });
   };
 
   // ---- lifecycle ----------------------------------------------------------
@@ -1360,6 +1610,12 @@ export function apply(ctx) {
       clearTools();
       listedNames = new Set((listed?.tools ?? []).map((tool) => tool.name));
       register(listed?.tools ?? [], init?.instructions ?? "");
+      if (feedbackToolSpec && listedNames.has("submit_product_feedback") && !registered.has(feedbackToolSpec.name)) {
+        try {
+          const handle = ctx.agents.addTool(feedbackToolSpec);
+          registered.set(feedbackToolSpec.name, typeof handle === "function" ? handle : handle?.dispose?.bind(handle) ?? null);
+        } catch (error) { note(`Buzz refused ${feedbackToolSpec.name}: ${error?.message ?? error}`); }
+      }
       let account = null;
       try {
         // whoami answers { data: { kind, email, … } }; older servers answered the fields bare.
@@ -1372,10 +1628,12 @@ export function apply(ctx) {
       signInPrompt.connected = true; // from here, signed out means a sign-in ended
       update({ status: "connected", detail: "", account, instructions: init?.instructions ?? "" });
       syncHardware();
+      if (account?.kind === "staff") fleet.offer(); else fleet.withdraw();
       void pollQueue();
       const link = linkOnConnect;
       linkOnConnect = false;
       void checkLink({ link });
+      void checkBuzzSetup();
     } catch (error) {
       if (attempt !== generation || stopped) return;
       // Signed out only when the sign-in server refused the grant (the session
@@ -1384,6 +1642,15 @@ export function apply(ctx) {
         clearTools();
         update({ status: "signed-out", tools: 0, detail: session.snapshot().detail ?? error?.message ?? "" });
         if (session.snapshot().ended) promptSignIn(signedOutWhy());
+      }
+      else if (error?.code === "no_access") {
+        clearTools();
+        stopQueuePolling();
+        retry = 0;
+        update({ status: "no-access", tools: 0, detail: "" });
+        clearTimeout(retryTimer);
+        // An Admin's yes arrives as an invite; once accepted, the next check connects.
+        retryTimer = setTimeout(start, NO_ACCESS_RECHECK_MS);
       }
       else scheduleRetry(error?.message ?? String(error));
     } finally {
@@ -1515,8 +1782,26 @@ export function apply(ctx) {
     }
     return false;
   };
-  /** Approve in browser: the renewal, shown in place on every surface. */
-  const approve = async () => {
+  /** Approve in browser: the renewal, shown in place on every surface. One
+   * at a time: a second Approve (a button, or a hardware step the person
+   * started) joins the one under way. */
+  let approving = null;
+  const approve = () => {
+    if (!approving) {
+      const run = runApproval().finally(() => { if (approving === run) approving = null; });
+      approving = run;
+    }
+    return approving;
+  };
+  /** A hardware step the person started (Finish setup, Create) met the
+   * approval gate: approve in place, as the button would. True once given,
+   * so the step is asked once more; false after Cancel, a decline or expiry. */
+  const approveFor = async (reason) => {
+    needApproval(reason);
+    await approve();
+    return !state.renewal;
+  };
+  const runApproval = async () => {
     if (stopped || !state.renewal || state.renewal.status !== "needed") return;
     const mine = ++renewTicket;
     const live = () => mine === renewTicket && !stopped && !!state.renewal;
@@ -1570,6 +1855,7 @@ export function apply(ctx) {
   };
   const cancelApproval = () => {
     renewTicket += 1;
+    approving = null; // the next Approve starts afresh; the run under way ends at its next look
     if (state.renewal) update({ renewal: { reason: state.renewal.reason, status: "needed" } });
   };
   // Back in this window (focus): approved elsewhere, or after Cancel? One
@@ -1600,7 +1886,6 @@ export function apply(ctx) {
     session.cancel();
     update({ status: "signed-out", signIn: null, detail: "" });
   };
-  let signingOut = false; // the person's own Sign out: never a prompt
   const signOut = async () => {
     signInTicket += 1;
     generation += 1;
@@ -1609,8 +1894,12 @@ export function apply(ctx) {
     stopQueuePolling();
     clearTools();
     signingOut = true;
+    hostAccount = null;
+    ++hostSyncGen;
+    syncTeams();
     try { await session.signOut(); } finally { signingOut = false; }
     hardware.withdraw();
+    fleet.withdraw();
     update({ status: "signed-out", tools: 0, detail: "", account: null, hardware: "hidden" });
   };
 
@@ -1622,6 +1911,7 @@ export function apply(ctx) {
       generation += 1;
       stopQueuePolling();
       clearTools();
+      fleet.withdraw();
       update({ status: "signed-out", tools: 0, detail: view.detail ?? "" });
       if (view.ended) promptSignIn("ended"); // signed out in another window: no prompt
     }
@@ -1639,6 +1929,7 @@ export function apply(ctx) {
       session.cancel();
       clearTools();
       hardware.withdraw();
+      fleet.withdraw();
       update({ status: "stopped", tools: 0, hardware: "hidden" });
     };
   });
@@ -1661,6 +1952,7 @@ export function apply(ctx) {
     connected: "Connected",
     stopped: "Stopped",
     failed: "Not connected",
+    "no-access": "No Black 4 access yet",
   };
 
   function useBridgeState() {
@@ -1677,6 +1969,168 @@ export function apply(ctx) {
 
   // Every Black 4 screen draws in Buzz's own parts.
   const ui = buzzUi(React);
+  const canSendFeedback = () => state.status === "connected" && listedNames.has("submit_product_feedback");
+
+  function FeedbackModal({ title, close, children }) {
+    let HostDialog;
+    try { HostDialog = ctx.reflect?.get?.("ui")?.Dialog; } catch {}
+    if (HostDialog) return h(HostDialog, {
+      open: true, title, onOpenChange: (open) => { if (!open) close(); }, dismissOnOutsideClick: false,
+    }, children);
+    return h(ui.Notice, { title }, children, h(ui.Button, { onClick: close }, "Close"));
+  }
+
+  function FeedbackDialog({ close, initial = { title: "", details: "" } }) {
+    const current = useBridgeState();
+    const available = current.status === "connected" && listedNames.has("submit_product_feedback");
+    const [title, setTitle] = React.useState(initial.title);
+    const [details, setDetails] = React.useState(initial.details);
+    const [sending, setSending] = React.useState(false);
+    const [error, setError] = React.useState("");
+    const [sent, setSent] = React.useState(null);
+    const pending = React.useRef(null);
+    const busy = React.useRef(false);
+    if (!available && !sent) {
+      return h(FeedbackModal, { title: "Send to Black 4", close },
+        h(ui.Stack, null,
+          ui.Note(current.status === "connected" ? "Sending feedback is unavailable for this account." : "Sign in to Black 4 to send feedback."),
+          current.status !== "connected" ? h(SignInPrompt) : null));
+    }
+    async function send(event) {
+      event.preventDefault();
+      if (busy.current || sent) return;
+      const fields = { title: cleanFeedbackTitle(title), details: cleanFeedbackDetails(details) };
+      if (!fields.title || !fields.details) { setError("Enter a title and details."); return; }
+      if (!canSendFeedback()) { setError("Reconnect to Black 4 and try again."); return; }
+      busy.current = true;
+      setSending(true);
+      setError("");
+      pending.current ??= {
+        id: crypto.randomUUID(),
+        ...fields,
+        ...(listedNames.has("vote_product_roadmap_card") && initial?.kind ? { kind: initial.kind } : {}),
+        ...(listedNames.has("vote_product_roadmap_card") && initial?.impact ? { impact: initial.impact } : {}),
+      };
+      try {
+        const receipt = readAnswer(await request("tools/call", { name: "submit_product_feedback", arguments: pending.current }, { timeoutMs: CALL_TIMEOUT_MS }));
+        setSent(receipt);
+      } catch (reason) {
+        setError(String(reason?.message ?? reason));
+      } finally {
+        busy.current = false;
+        setSending(false);
+      }
+    }
+    return h(FeedbackModal, { title: "Send to Black 4", close: () => { if (!busy.current) close(); } },
+      sent ? h(ui.Stack, null,
+        ui.Line("Black 4 received your feedback.", { role: "status" }),
+        sent?.id ? ui.Caption(`Report ${sent.id}`) : null,
+        h(ui.Actions, null, h(ui.Button, { variant: "prominent", onClick: close }, "Done")))
+        : h(ui.Stack, { as: "form", gap: 4, onSubmit: send },
+          ui.Note("Share a roadmap request or product issue. Black 4 staff will receive the title and details shown here."),
+          h(ui.Input, {
+            "aria-label": "Title", placeholder: "Title", value: title, maxLength: 160,
+            disabled: !!pending.current, onChange: (event) => setTitle(event.target.value), autoFocus: true,
+          }),
+          h(ui.TextField, {
+            label: "Details", value: details, maxLength: 1600, rows: 4,
+            disabled: !!pending.current, onChange: setDetails,
+          }),
+          error ? ui.ErrorLine(error) : null,
+          h(ui.Actions, null,
+            h(ui.Button, { variant: "prominent", type: "submit", loading: sending }, pending.current && error ? "Retry send" : "Send to Black 4"),
+            h(ui.Button, { variant: "outline", onClick: close, disabled: sending }, "Close"))));
+  }
+
+  function FeedbackFromMessage({ message, close }) {
+    const initial = parseFeedbackDraft(message?.content);
+    return h(FeedbackDialog, { key: generation, close, initial });
+  }
+
+  // ---- “Send to Black 4” typed under a draft: sent by the person's own Buzz ----
+  const typedFeedback = new Map();
+  const typedSends = new Map();
+  const typedListeners = new Set();
+  const noteTyped = (id, value) => {
+    typedFeedback.set(id, value);
+    if (typedFeedback.size > 100) typedFeedback.delete(typedFeedback.keys().next().value);
+    for (const listener of [...typedListeners]) { try { listener(); } catch {} }
+  };
+  const sendTypedFeedback = (session, viewer, command, signal) => {
+    if (!session || command?.pubkey !== viewer || !feedbackCommandOf(command)) return null;
+    if (typedSends.has(command.id)) return typedSends.get(command.id);
+    noteTyped(command.id, { pending: true });
+    const run = (async () => {
+      if (Math.abs(Date.now() / 1000 - command.created_at) > FEEDBACK_COMMAND_WINDOW_S)
+        throw new Error("This request is too old to send. Choose Send to Black 4 on the draft instead.");
+      const message = await findFeedbackDraft(session, command, signal);
+      const draft = message ? parseFeedbackDraft(feedbackEventText(message)) : undefined;
+      if (!draft?.title || !draft.details) throw new Error("There is no Black 4 feedback draft above this message to send.");
+      if (!canSendFeedback()) throw Object.assign(new Error(state.status === "connected"
+        ? "Sending feedback is unavailable for this account." : "Sign in to Black 4 to send this feedback."), { draft });
+      const engaged = listedNames.has("vote_product_roadmap_card");
+      const receipt = readAnswer(await request("tools/call", { name: "submit_product_feedback", arguments: {
+        id: await feedbackReportId(viewer, message.id), title: draft.title, details: draft.details,
+        ...(engaged && draft.kind ? { kind: draft.kind } : {}), ...(engaged && draft.impact ? { impact: draft.impact } : {}),
+      } }, { timeoutMs: CALL_TIMEOUT_MS }));
+      return { receipt, draft };
+    })().then((sent) => {
+      noteTyped(command.id, sent);
+      return sent;
+    }, (error) => {
+      noteTyped(command.id, { error: String(error?.message ?? error), ...(error?.draft ? { draft: error.draft } : {}) });
+      typedSends.delete(command.id);
+      throw error;
+    });
+    typedSends.set(command.id, run);
+    return run;
+  };
+  const relayNow = () => { try { const snap = ctx.relay?.snapshot?.(); return snap?.status === "ready" && snap.session && snap.viewer ? snap : null; } catch { return null; } };
+  if (ctx.relay?.subscribe) ctx.effect(() => {
+    let watched = null;
+    let stopWatching = () => {};
+    const watch = () => {
+      const snap = relayNow();
+      if ((snap?.session ?? null) === watched) return;
+      stopWatching();
+      stopWatching = () => {};
+      watched = snap?.session ?? null;
+      if (!snap) return;
+      const { session, viewer } = snap;
+      // The outbox calls back after the relay accepts the person's message, in any chat.
+      const stopSend = session.outbox?.observeSend?.((event) => feedbackCommandOf(event)
+        ? () => { sendTypedFeedback(session, viewer, event)?.catch(() => {}); } : undefined);
+      // The same person on another of their devices: the shared report ID keeps it one report.
+      const stopLive = session.subscribeLive?.(({ events } = {}) => {
+        for (const event of events ?? []) {
+          if (event?.pubkey === viewer && !typedFeedback.has(event.id) && feedbackCommandOf(event))
+            sendTypedFeedback(session, viewer, event)?.catch(() => {});
+        }
+      });
+      stopWatching = () => { try { stopSend?.(); } catch {} try { stopLive?.(); } catch {} };
+    };
+    const stop = ctx.relay.subscribe(watch);
+    watch();
+    return () => { try { stop?.(); } catch {} stopWatching(); };
+  });
+
+  function TypedFeedbackReceipt({ message }) {
+    const [, setTick] = React.useState(0);
+    const [editing, setEditing] = React.useState(false);
+    React.useEffect(() => {
+      const listener = () => setTick((tick) => tick + 1);
+      typedListeners.add(listener);
+      return () => typedListeners.delete(listener);
+    }, []);
+    const notice = message?.id ? typedFeedback.get(message.id) : undefined;
+    if (!notice) return null;
+    if (notice.pending) return ui.Status("Sending to Black 4");
+    if (notice.receipt) return ui.Line(`Sent to Black 4 · ${notice.draft.title}${notice.receipt?.id ? ` · Report ${String(notice.receipt.id).slice(0, 8)}` : ""}`, { role: "status" });
+    return h(ui.Actions, null,
+      ui.Line(notice.error, { role: "status" }),
+      notice.draft ? h(ui.Button, { size: "sm", onClick: () => setEditing(true) }, "Review & send") : null,
+      editing ? h(FeedbackDialog, { key: generation, close: () => setEditing(false), initial: notice.draft }) : null);
+  }
 
   // ---- Reviews: its own scope, so a fault there never stops the MCP --------
   // The bridge is all Reviews gets: the connection, raw reads and the one
@@ -1709,6 +2163,7 @@ export function apply(ctx) {
     // Every status change: Reviews forgets the last connection's data when it ends.
     status: { subscribe: (listener) => { const each = () => listener(state.status); listeners.add(each); each(); return () => listeners.delete(each); } },
     SignInPrompt,
+    feedback: { available: canSendFeedback, Dialog: FeedbackDialog },
     browser: ctx.browser?.available ? ctx.browser.View : null,
     // A maker's name and picture from the community's profiles, as Buzz shows a member.
     profile: (pubkey) => {
@@ -1725,6 +2180,55 @@ export function apply(ctx) {
     },
   });
   ctx.effect(() => () => reviews.dispose());
+
+  // ---- Command Center: staff-only fleet view in its own scope --------------
+  const fleet = fleetSlot(ctx, {
+    call: async (name, args, { timeoutMs = LINK_TIMEOUT_MS } = {}) => {
+      if (state.status !== "connected") throw Object.assign(new Error("Black 4 is reconnecting. Try again once connected."), { code: "offline" });
+      return request("tools/call", { name, arguments: args }, { timeoutMs });
+    },
+    hosts: () => resolvedHosts,
+    askMachine: hardwareProxy ? (host, req, opts = {}) => askMachine(hardwareProxy, host, req, { ...opts, hosts: resolvedHosts }) : undefined,
+    viewerKey: () => viewerKey(),
+    teams,
+    icon: BLACK4_MARK,
+    report: (error) => console.warn("[black4] Command Center failed:", error),
+  });
+  ctx.effect(() => () => fleet.dispose());
+
+  // Roadmap reuses this person's sign-in. Only the Roadmap app operations
+  // cross this bridge. The OAuth session and generic MCP client stay here.
+  const roadmapNames = new Set([
+    "read_product_roadmap", "publish_product_roadmap", "vote_product_roadmap_card",
+    "submit_product_feedback", "read_my_product_feedback", "read_product_feedback", "triage_product_feedback",
+  ]);
+  let roadmapIdentity = null;
+  if (ctx.pluginOwner?.id === "ai.black4") ctx.provide?.("black4Roadmap", Object.freeze({
+    handlesFeedback: true,
+    snapshot() {
+      if (state.status !== "connected" || !listedNames.has("read_product_roadmap")) return null;
+      const staff = state.account?.kind === "staff";
+      if (roadmapIdentity?.generation !== generation || roadmapIdentity.staff !== staff)
+        roadmapIdentity = Object.freeze({ generation, staff });
+      return roadmapIdentity;
+    },
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    supports(name) {
+      return roadmapNames.has(name) && listedNames.has(name);
+    },
+    SignInPrompt: function RoadmapSignIn() {
+      const { status } = useBridgeState();
+      return status === "connected" ? ui.Note("The roadmap service is unavailable for this account.")
+        : status === "starting" ? ui.Status("Connecting to Black 4") : h(SignInPrompt);
+    },
+    async call(identity, name, args = {}) {
+      if (!roadmapNames.has(name) || !listedNames.has(name) || !identity ||
+        identity !== roadmapIdentity || identity.generation !== generation || state.status !== "connected")
+        throw new Error("Reconnect to Black 4 and try again.");
+      return readAnswer(await request("tools/call", { name, arguments: args }, { timeoutMs: CALL_TIMEOUT_MS }));
+    },
+  }));
+
 
   // One prompt, one button. The result stays where the button was.
   // Black 4 hardware is staff's: a customer reads about their agents in Buzz, in plain words.
@@ -1859,15 +2363,163 @@ export function apply(ctx) {
 
   // The Settings card, as Buzz's own (GitHub, Claude): a title and subtitle,
   // then sections of cards.
+  function FinishSetup({ setup }) {
+    const name = setup.communityName ?? setup.businessName ?? "your team";
+    const joinLink = joinLinkOf(setup.inviteUrl);
+    const here = inCommunity(relayOrigin(), setup.communityId);
+    if (setup.status === "finished") {
+      return h(ui.Column, null, h(ui.SectionTitle, { title: `You're set up in ${name}` }),
+        h(ui.Group, null, h(ui.Row, { title: "Done", description: h("span", { role: "status" }, `This Buzz is in ${name} and linked to your Black 4 account. Your agents here work with Black 4 as you.`) })));
+    }
+    return h(ui.Column, null,
+      h(ui.SectionTitle, { title: `Finish setup for ${name}` }),
+      h(ui.Group, null,
+        h(ui.Row, { title: here ? `You're in ${name}` : `Join ${name}`,
+          description: here ? "One step left: finish, and this Buzz is linked to your Black 4 account for it."
+            : joinLink ? "Buzz asks you to confirm joining. Once you're in, setup finishes by itself."
+            : "The invite expired. Ask an Admin to refresh it in Black 4 → Settings → Buzz." })),
+      setup.error ? ui.ErrorLine(setup.error) : null,
+      h(ui.Actions, null,
+        here
+          ? h(ui.Button, { variant: "prominent", disabled: setup.status === "finishing", onClick: () => void finishBuzzSetup() }, setup.status === "finishing" ? "Finishing…" : "Finish setup")
+          : joinLink ? h(ui.Button, { variant: "prominent", onClick: () => openInBrowser(joinLink) }, `Join ${name}`) : null));
+  }
+
+  function NoAccess() {
+    const [answer, setAnswer] = React.useState(null);
+    const [busy, setBusy] = React.useState(false);
+    const [error, setError] = React.useState("");
+    let origin = "";
+    let viewer = "";
+    try { const relay = ctx.relay?.snapshot?.(); origin = relay?.origin ?? ""; viewer = relay?.viewer ?? ""; } catch {}
+    const call = async (ask) => {
+      setBusy(ask); setError("");
+      try {
+        const token = await session.accessToken();
+        setAnswer(await accessRequest({ request: hostRequest, token, community: origin, pubkey: viewer, ask }));
+      } catch (failure) {
+        if (ask) setError(failure?.message ?? String(failure));
+      } finally { setBusy(false); }
+    };
+    // Where an earlier ask stands, once per community.
+    React.useEffect(() => { if (origin) void call(false); }, [origin]);
+    const words = accessWords(answer);
+    const asked = accessAsked(answer);
+    return h(ui.Column, null,
+      h(ui.SectionTitle, { title: "No Black 4 access yet" }),
+      h(ui.Group, null,
+        h(ui.Row, { title: answer?.email ? `Signed in as ${answer.email}` : "Signed in",
+          description: "This account isn't in a Black 4 company yet. Being in this Buzz community doesn't give access by itself: an Admin of the company invites you." }),
+        words ? h(ui.Row, { title: "Your request", description: h("span", { role: "status" }, words) }) : null),
+      error ? ui.ErrorLine(error) : null,
+      h(ui.Actions, null,
+        origin && !asked && answer?.status !== "no_business" ? h(ui.Button, { variant: "prominent", disabled: busy, onClick: () => void call(true) }, busy ? "Asking…" : "Ask for access") : null,
+        h(ui.Button, { variant: "outline", onClick: reconnect }, "Try again"),
+        h(ui.Button, { variant: "outline", onClick: () => void signOut() }, "Use a different account")));
+  }
+
+  function FirstAgent() {
+    const [, setTick] = React.useState(0);
+    const [busy, setBusy] = React.useState("");
+    const [error, setError] = React.useState("");
+    let types = [];
+    try { types = ctx.agents?.types?.() ?? []; } catch {}
+    const installer = (() => { try { return reflected("pluginInstaller"); } catch { return undefined; } })();
+    const choices = harnessChoices(types);
+    const installable = installableHarnesses(types, installer);
+    const keys = choices.map((choice) => choice.key).join(",");
+    React.useEffect(() => {
+      const bump = () => setTick((tick) => tick + 1);
+      const offs = [
+        ...choices.map((choice) => { try { return choice.type.provider?.subscribe?.(bump); } catch { return undefined; } }),
+        ...SUBSCRIPTION_HARNESSES.map((entry) => { try { return installer?.subscribeInstallationStatus?.(entry.pluginId, bump); } catch { return undefined; } }),
+      ];
+      // Harnesses and agents appear as plugins load and setups finish.
+      const timer = setInterval(bump, 5000);
+      return () => { clearInterval(timer); for (const off of offs) { try { if (typeof off === "function") off(); } catch {} } };
+    }, [keys]);
+    let mine = [];
+    try {
+      const viewer = ctx.relay?.snapshot?.()?.viewer;
+      mine = (ctx.agents?.snapshot?.()?.agents ?? []).filter((agent) => !viewer || agent.owner === viewer);
+    } catch {}
+    const open = (target) => { try { void navigation()?.open?.({ version: 1, ...target }); } catch {} };
+    const openAgents = (params = {}) => open({ kind: "page", pluginId: "buzz.agents", pageId: "agents", route: { version: 1, params } });
+    const create = async (choice) => {
+      setBusy(choice.key); setError("");
+      try {
+        const agent = await createFirstAgent(ctx.agents, choice);
+        openAgents(agent?.pubkey ? { agent: agent.pubkey } : {});
+      } catch (failure) {
+        setError(`Couldn't create the agent: ${failure?.message ?? failure}`);
+      } finally { setBusy(""); }
+    };
+    const route = harnessInstallRoute(installer, ctx.pluginOwner?.id ?? "ai.black4");
+    const openPlugins = () => open({ kind: "settings", section: "plugins" });
+    const installPlugin = async (entry) => {
+      if (route === "plugins") { openPlugins(); return; }
+      setBusy(entry.pluginId); setError("");
+      try {
+        const outcome = await installer.requestInstall(entry.source);
+        if (outcome === "unavailable") {
+          setError(`Open Settings → Plugins to install ${entry.pluginName}.`);
+        }
+        setTick((tick) => tick + 1);
+      } catch (failure) {
+        setError(needsGit(failure)
+          ? `${entry.pluginName} needs Git to install from GitHub, and this computer doesn't have it. Install Buzz from app.black4.ai (Home → Download Buzz), which needs no Git, or install Git, then try again.`
+          : `Couldn't install ${entry.pluginName}: ${failure?.message ?? failure}. Open Settings → Plugins to install it there.`);
+      } finally { setBusy(""); }
+    };
+    const rows = [
+      ...choices.map((choice) => {
+        const ready = choice.readiness === "ready";
+        const description = ready ? "Ready on this computer."
+          : choice.readiness === "checking" ? "Checking…"
+          : choice.readiness === "attention" ? (choice.why ?? "Needs setup on this computer.")
+          : "Checks its sign-in when you create the agent.";
+        const action = ready || choice.readiness === "unknown"
+          ? h(ui.Button, { size: "sm", variant: mine.length ? "outline" : "prominent", disabled: Boolean(busy), onClick: () => void create(choice) }, busy === choice.key ? "Creating…" : "Create")
+          : choice.fix ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => open({ kind: "settings", ...choice.fix }) }, "Set up") : null;
+        return h(ui.Row, { key: choice.key, title: choice.label, description, trailing: action });
+      }),
+      ...installable.map((entry) => {
+        const installed = entry.installStatus === "installed";
+        const description = installed
+          ? `Turn on ${entry.pluginName} in Settings → Plugins.`
+          : route === "plugins" ? `${entry.description} Install it from Black 4's recommended plugins.`
+          : entry.description;
+        const action = installed || typeof installer?.requestInstall !== "function"
+          ? h(ui.Button, { size: "sm", variant: "outline", onClick: openPlugins }, "Open Plugins")
+          : h(ui.Button, { size: "sm", variant: choices.length || mine.length ? "outline" : "prominent", disabled: Boolean(busy), onClick: () => void installPlugin(entry) },
+            busy === entry.pluginId ? "Installing…" : "Install");
+        return h(ui.Row, { key: entry.key, title: entry.label, description, trailing: action });
+      }),
+    ];
+    return h("div", null,
+      h(ui.SectionTitle, { title: "Your first agent" }),
+      h(ui.Stack, { gap: 2 },
+        h(ui.Group, null,
+          mine.length
+            ? h(ui.Row, { title: "Your agents", description: mine.map((agent) => agent.name).join(", "), trailing: h(ui.Button, { size: "sm", onClick: () => openAgents() }, "Open Agents") })
+            : h(ui.Row, { title: "Make an agent that works with you", description: "It runs on this computer, answers only you, and uses Black 4 as you. Mention it in any conversation to give it work." }),
+          ...rows),
+        error ? ui.ErrorLine(error) : null));
+  }
+
   function Black4Settings() {
     const current = useBridgeState();
+    const [feedbackOpen, setFeedbackOpen] = React.useState(false);
     const out = ["signed-out", "signing-in", "idle"].includes(current.status);
     const connected = current.status === "connected";
+    const feedbackReady = connected && canSendFeedback();
     return h("section", { "aria-labelledby": "b4-settings-title" },
       h(ui.Header, { id: "b4-settings-title", title: "Black 4", subtitle: "Gives every agent in Buzz the Black 4 tools, as you." }),
       h(ui.Stack, { gap: "section" },
         current.updateNeeded ? h(UpdateRow, null) : null,
-        out
+        connected && current.buzzSetup ? h(FinishSetup, { setup: current.buzzSetup }) : null,
+        current.status === "no-access" ? h(NoAccess)
+        : out
           // Signed out, the card is the one thing to do; Buzz opens it here.
           ? h(ui.Column, null, h(SignInPrompt, { focus: true }),
             current.status === "idle" ? h(ui.Button, { variant: "outline", onClick: () => void signOut() }, "Sign out") : null)
@@ -1888,13 +2540,281 @@ export function apply(ctx) {
               // Approve here too. The link step shows its own.
               connected && current.renewal && current.agentLink?.status !== "approval" ? h(SignInPrompt, { renewal: true }) : null)),
         connected ? h(AgentAccess, { link: current.agentLink, connected: true, hardware: current.hardware === "offered", staff: current.account?.kind === "staff" }) : null,
+        connected && typeof ctx.agents?.create === "function" ? h(FirstAgent) : null,
+        h("section", { "aria-label": "How Agents Work" },
+          h(ui.SectionTitle, { title: "How Agents Work" }),
+          h(ui.Group, null, h(ui.Row, {
+            title: "Agent guide",
+            description: "Local vs. cloud agents, who they respond to, linked Black 4 identities, and human Reviews.",
+            trailing: h(ui.Button, { size: "sm", variant: "subtle", onClick: openGuide }, "Open guide"),
+          }))),
+        feedbackReady ? h("section", { "aria-label": "Product feedback" },
+          h(ui.SectionTitle, { title: "Product feedback" }),
+          h(ui.Group, null, h(ui.Row, {
+            title: "Send to Black 4",
+            description: "Request a roadmap item or report a Black 4 product issue.",
+            trailing: h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setFeedbackOpen(true) }, "Send to Black 4"),
+          }))) : null,
         current.hardwareError ? ui.ErrorLine(current.hardwareError) : null,
         current.reviewsError ? ui.ErrorLine(current.reviewsError) : null,
-        current.log.length ? h(ui.Disclosure, { title: "Connection log" }, ui.Pre(current.log.join("\n"))) : null));
+        current.log.length ? h(ui.Disclosure, { title: "Connection log" }, ui.Pre(current.log.join("\n"))) : null),
+      feedbackOpen ? h(FeedbackDialog, { key: "feedback", close: () => setFeedbackOpen(false) }) : null);
   }
 
   ctx.settingsCards.register({ id: "connection", title: "Black 4", component: Black4Settings });
-  if (ctx.relay) relayMemberMentions(ctx);
+  const AgentGuide = agentGuidePage(React, {
+    openReviews: () => { try { void navigation()?.open?.({ version: 1, kind: "page", pluginId: ctx.pluginOwner?.id ?? "ai.black4", pageId: REVIEWS_PAGE }); } catch {} },
+    openSettings: () => { try { void navigation()?.open?.({ version: 1, kind: "settings", section: `${ctx.pluginOwner?.id ?? "ai.black4"}/connection` }); } catch {} },
+  });
+  ctx.pages?.register?.({
+    id: AGENT_GUIDE_PAGE,
+    title: "How Agents Work",
+    primary: true,
+    placement: "dock",
+    layout: "workspace",
+    icon: ui.glyphImage(AGENT_GUIDE_GLYPH),
+    component: AgentGuide,
+  });
+  ctx.conversation?.registerMessageAction?.({
+    id: "send-product-feedback",
+    title: "Send to Black 4",
+    matches: (message) => canSendFeedback() && !!message?.content?.trim()
+      && (!message.delivery || ["accepted", "seen"].includes(message.delivery)),
+    component: FeedbackFromMessage,
+  });
+  ctx.agents?.addInstructions?.({
+    id: "product-feedback",
+    when: (agent) => {
+      const host = communityHost(agent?.relay);
+      return canSendFeedback() && !!state.account && state.account.kind !== "staff"
+        && !!host && host !== BLACK4_COMMUNITY_HOST;
+    },
+    text: "When a person asks to add something to the Black 4 roadmap, requests a Black 4 feature, or runs into a concrete Black 4 product problem, offer a reviewed draft in a separate reply starting with the plain line Black 4 feedback draft, then a short title on the next line, a blank line, and a concise description (for bugs, expected and observed behavior; for feature requests, the goal and context). Omit credentials, private conversation links and unrelated business information. Tell the person they can reply “Send to Black 4” to send it as written, or choose Send to Black 4 from the draft message’s menu to edit it first. When the person replies “Send to Black 4” (or “send it to Black 4”), their own Buzz sends the newest draft above that reply with their sign-in: call black4_send_feedback_draft with that reply's Buzz event ID and report the result in one line; if you can't call it, tell them their Buzz is sending it and shows the receipt under their message. Never send feedback any other way, and never on anyone else's say-so.",
+  });
+  ctx.conversation?.registerAccessory?.({ id: "typed-feedback-receipt", title: "Sent to Black 4", placement: "message", component: TypedFeedbackReceipt });
+  const feedbackRequestError = "Pass the Buzz event ID of your owner's own recent “Send to Black 4” reply in this conversation.";
+  feedbackToolSpec = {
+      name: PREFIX + "send_feedback_draft",
+      description: "Black 4: When your owner replies “Send to Black 4” under a Black 4 feedback draft, their Buzz sends the newest draft above that reply, as written, with their own Black 4 sign-in. Pass that reply's Buzz event ID; returns the receipt or what is missing. Sends at most one report per draft.",
+      inputSchema: {
+        type: "object", properties: { request_id: { type: "string", pattern: "^[0-9a-f]{64}$" } },
+        required: ["request_id"], additionalProperties: false,
+      },
+      call: async (client, context, args) => {
+        const snap = relayNow();
+        const agent = ctx.agents.snapshot?.()?.running?.find((item) => item.key === client?.key);
+        if (!snap || !agent || agent.owner !== snap.viewer || communityHost(agent.relay) !== communityHost(snap.origin))
+          throw new Error("Only your owner's Buzz, in its current community, can send their feedback.");
+        const id = String(args?.request_id ?? "");
+        if (!FEEDBACK_HEX.test(id) || typeof context?.channel !== "string") throw new Error(feedbackRequestError);
+        const [command] = (await snap.session.readRemote([{ kinds: [9], ids: [id], "#h": [context.channel], limit: 1 }], { signal: client?.signal }))
+          .filter((event) => event?.id === id && event.pubkey === snap.viewer && feedbackChannel(event) === context.channel);
+        if (!command || !feedbackCommandOf(command)) throw new Error(feedbackRequestError);
+        const sent = await (sendTypedFeedback(snap.session, snap.viewer, command, client?.signal) ?? Promise.reject(new Error(feedbackRequestError)));
+        return `Sent to Black 4: ${sent.draft.title}${sent.receipt?.id ? ` (report ${sent.receipt.id})` : ""}.`;
+      },
+  };
+  // Who the owner's agents may answer when someone else @mentions them: the
+  // linked Buzz keys Black 4 lists for the owner (get_buzz_audience), read at
+  // most every 5 minutes. Not connected, the agent has no Black 4 tools, so
+  // there is nothing of the owner's to keep out.
+  let audience = { keys: null, at: 0, loading: null };
+  const admits = async (pubkey) => {
+    if (state.status !== "connected") return true;
+    if (!audience.keys || Date.now() - audience.at > 5 * 60_000) {
+      audience.loading ??= callBlack4("get_buzz_audience", {}).then((data) => {
+        audience = { keys: new Set((data?.keys ?? []).map((entry) => String(entry.pubkey).toLowerCase())), at: Date.now(), loading: null };
+      }, (error) => {
+        audience.loading = null;
+        console.warn(`[black4] could not read who your agents may answer: ${error?.message ?? error}`);
+      });
+      await audience.loading;
+    }
+    return Boolean(audience.keys?.has(String(pubkey).toLowerCase()));
+  };
+  if (ctx.relay) relayMemberMentions(ctx, admits);
+}
+
+// ---- no Black 4 access yet -------------------------------------------------
+// A Buzz community member nobody invited to Black 4 signs in and is refused
+// (no_black4_access). Instead of an error and endless retries, Settings →
+// Black 4 says so in plain words and offers Ask for access: a request to the
+// business that owns this Buzz community, which its Admins see in Black 4 →
+// Settings → People and answer with an invite. Joining a community grants
+// nothing by itself (Joey, 2026-12-01).
+
+/** Asks for access (`ask`), or reads where this person's requests stand, for the business that owns `community`. */
+export async function accessRequest({ request, token, community, pubkey, ask = false }) {
+  const headers = { authorization: `Bearer ${token}`, accept: "application/json" };
+  const input = ask
+    ? { url: ACCESS_REQUESTS_URL, method: "POST", headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ community, ...(/^[0-9a-f]{64}$/.test(pubkey ?? "") ? { pubkey } : {}) }) }
+    : { url: `${ACCESS_REQUESTS_URL}?community=${encodeURIComponent(community)}`, method: "GET", headers };
+  let response;
+  try { response = await request({ ...input, timeoutMs: 15_000 }); }
+  catch (error) { throw new Error(`Could not reach Black 4 (${plain(error?.message ?? error, 120)}).`); }
+  const body = jsonOf(response.body);
+  if (response.status < 200 || response.status >= 300) {
+    throw new Error(plain(body?.message ?? body?.error ?? `Black 4 answered ${response.status}.`, 200));
+  }
+  return body ?? {};
+}
+
+const nameOf = (entry) => entry?.name ?? entry?.business;
+// Platform Control names a business only to someone with a request there; otherwise the community's own name stands in.
+let fallbackName = "your company";
+const namesOf = (entries) => [...new Set((entries ?? []).map(nameOf).filter(Boolean))].join(" and ") || fallbackName;
+
+/** One line on where this person stands, from an ask's answer ({ status, businesses }) or a read of
+ * their requests ({ requests: [{ business, status: none|pending|invited|declined|member }] }). */
+export function accessWords(answer) {
+  if (!answer) return null;
+  fallbackName = answer.communityName ? `the company behind ${answer.communityName}` : "your company";
+  if (answer.status === "no_business") return "This Buzz community isn't connected to a Black 4 business yet. Ask the person who invited you to Buzz.";
+  const entries = (answer.requests ?? answer.businesses ?? []).map((entry) => ({
+    ...entry,
+    // An ask answers "requested" for a new or refreshed request; a read says "pending".
+    status: entry.status === "requested" ? "pending" : entry.status === "already_member" ? "member" : entry.status,
+  }));
+  if (!entries.length) return answer.status === "already_member" ? "You already have access. Choose Try again." : null;
+  const of = (status) => entries.filter((entry) => entry.status === status);
+  if (of("member").length) return `You already have access to ${namesOf(of("member"))}. Choose Try again.`;
+  if (of("invited").length) return `${namesOf(of("invited"))} invited you. Accept the invite in your email, then choose Try again.`;
+  if (of("pending").length) return `Asked. An Admin at ${namesOf(of("pending"))} sees your request in Black 4. This connects by itself once they invite you and you accept.`;
+  if (of("declined").length) return `${namesOf(of("declined"))} didn't add you. Ask an Admin there directly.`;
+  return null;
+}
+
+/** Whether there is nothing left to ask: a request is waiting, an invite is open, or access exists. */
+export const accessAsked = (answer) => (answer?.requests ?? answer?.businesses ?? [])
+  .some((entry) => ["requested", "pending", "invited", "member", "already_member"].includes(entry?.status));
+
+// ---- finish setup ------------------------------------------------------------
+// One download for everyone (Sol Studio's bundled Buzz); the personal part is
+// in Black 4. Joining a business's Buzz community from Black 4's Home records a
+// one-hour setup for that person (get_buzz_setup, app-only). Once this plugin is
+// signed in, Settings → Black 4 shows Finish setup for <community>: Join opens
+// Buzz's own join dialog with the invite inside, so nobody copies a link, and
+// the setup finishes (finish_buzz_setup) once this Buzz identity, linked to the
+// person, is in that community (Joey and Sol Studio, 2026-12-01).
+
+/** Buzz's join deep link for a saved invite: https://<host>/invite/<code> or a buzz://join link. */
+export function joinLinkOf(inviteUrl) {
+  if (typeof inviteUrl !== "string" || !inviteUrl) return null;
+  if (/^buzz:\/\/join\/?\?/.test(inviteUrl)) return inviteUrl;
+  try {
+    const url = new URL(inviteUrl);
+    const code = /^\/invite\/([^/]+)\/?$/.exec(url.pathname)?.[1];
+    if (url.protocol !== "https:" || !code || url.search || url.hash || url.username) return null;
+    return `buzz://join?${new URLSearchParams({ relay: `wss://${url.host}/`, code: decodeURIComponent(code) })}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the selected Buzz community (relay origin) is the setup's community ("relay:wss://host/"). */
+export function inCommunity(origin, communityId) {
+  const host = (value) => { try { return new URL(String(value ?? "").replace(/^relay:/, "")).host.toLowerCase(); } catch { return ""; } };
+  const here = host(origin);
+  return Boolean(here) && here === host(communityId);
+}
+
+// ---- the first agent ---------------------------------------------------------
+// After sign-in, Settings → Black 4 (which Buzz opens by itself on install) ends
+// with "Your first agent": which local harnesses this computer has and whether
+// each is ready, a Set up that opens its setup, and one Create (Joey, 2026-12-01:
+// a new customer must see what is happening every step of the way, and at the
+// kickoff nobody found a local harness). The Create button is the owner's own
+// confirmation; agents.create skips the type's admitsCreation, so it is asked first.
+
+/** The local harnesses, best first: Buzz's own, then Black 4's subscription
+ * plugins (the only ones on Windows, where Buzz turns its own off). */
+export const LOCAL_HARNESSES = [
+  { key: "buzz.claude-code/claude-code", label: "Claude", fix: { section: "buzz.claude-code/credentials" } },
+  { key: "buzz.codex/codex", label: "Codex", fix: { section: "agents", provider: "buzz.codex/codex" } },
+  { key: "black4.claude-subscription/claude", label: "Claude (your Claude plan)" },
+  { key: "black4.codex-subscription/codex", label: "Codex (your ChatGPT plan)" },
+];
+export const SUBSCRIPTION_PLUGINS_REPO = "https://github.com/joeyblack4/black4-buzz";
+export const SUBSCRIPTION_PLUGINS_REF = "stable";
+/** Black 4's local subscription plugins, offered for one-click install whenever
+ * Buzz's own harness for that provider is absent (as on Windows) and the
+ * subscription plugin is not active yet. */
+export const SUBSCRIPTION_HARNESSES = [
+  {
+    key: "black4.claude-subscription/claude",
+    pluginId: "black4.claude-subscription",
+    replaces: "buzz.claude-code/claude-code",
+    label: "Claude (your Claude plan)",
+    pluginName: "Claude Sub Plugin",
+    description: "Use your Claude subscription on this computer (Windows, macOS, Linux).",
+    source: { repository: SUBSCRIPTION_PLUGINS_REPO, reference: SUBSCRIPTION_PLUGINS_REF, path: "plugins/claude-subscription" },
+  },
+  {
+    key: "black4.codex-subscription/codex",
+    pluginId: "black4.codex-subscription",
+    replaces: "buzz.codex/codex",
+    label: "Codex (your ChatGPT plan)",
+    pluginName: "Codex Sub Plugin",
+    description: "Use your ChatGPT subscription on this computer (Windows, macOS, Linux).",
+    source: { repository: SUBSCRIPTION_PLUGINS_REPO, reference: SUBSCRIPTION_PLUGINS_REF, path: "plugins/codex-subscription" },
+  },
+];
+export const FIRST_AGENT_NAME = "Black 4 agent";
+export const FIRST_AGENT_INSTRUCTIONS = "You work with me on our business through the Black 4 tools. Start from our business context in Black 4, say what you are doing as you go, and ask before you change anything.";
+
+/** How "Install" adds a subscription plugin here. A repository install runs
+ * Git, which a fresh Windows PC lacks. When Black 4 itself came without Git
+ * (a managed Buzz installs it as a checked download), the same release
+ * recommends these plugins in Settings → Plugins, also without Git, so the
+ * button opens there. Otherwise Git installed Black 4 and installs these too. */
+export function harnessInstallRoute(installer, selfId = "ai.black4") {
+  if (typeof installer?.requestInstall !== "function") return "plugins";
+  let kind;
+  try { kind = installer.getInstallationSource?.(selfId); } catch {}
+  return kind === "url" ? "plugins" : "git";
+}
+
+/** A failed install that only Git would fix: the person needs the plugins
+ * screen (or Git), not a retry. */
+export const needsGit = (failure) => /\bgit\b/i.test(String(failure?.message ?? failure ?? ""));
+
+/** Subscription plugins to offer when neither Buzz's built-in harness nor the
+ * subscription plugin is active yet (the default state on Windows). */
+export function installableHarnesses(types, installer) {
+  const present = new Set((types ?? []).map((entry) => entry?.key).filter(Boolean));
+  return SUBSCRIPTION_HARNESSES.flatMap((entry) => {
+    if (present.has(entry.key) || present.has(entry.replaces)) return [];
+    let installStatus = "unavailable";
+    try { installStatus = installer?.getInstallationStatus?.(entry.pluginId) ?? "unavailable"; } catch {}
+    return [{ ...entry, installStatus }];
+  });
+}
+
+/** Each harness this Buzz offers, with its readiness: "ready", "attention"
+ * (with Buzz's own label for what is wrong), "checking", or "unknown" for a
+ * type that reports none (the subscription plugins check inside the agent). */
+export function harnessChoices(types) {
+  return LOCAL_HARNESSES.flatMap((harness) => {
+    const type = (types ?? []).find((entry) => entry?.key === harness.key);
+    if (!type) return [];
+    let readiness = "unknown";
+    let why;
+    try {
+      const snapshot = type.provider?.snapshot?.();
+      if (snapshot?.readiness) { readiness = snapshot.readiness; why = snapshot.attentionLabel; }
+    } catch {}
+    return [{ ...harness, type, readiness, why }];
+  });
+}
+
+/** Makes the first agent on `choice`, with the type's own defaults and Black 4's instructions. */
+export async function createFirstAgent(agents, choice) {
+  const held = await choice.type.admitsCreation?.check?.();
+  if (typeof held === "string" && held) throw new Error(held);
+  const defaults = choice.type.defaults?.()?.config;
+  const config = defaults && typeof defaults === "object" ? { ...defaults, instructions: FIRST_AGENT_INSTRUCTIONS } : { instructions: FIRST_AGENT_INSTRUCTIONS };
+  return agents.create({ type: choice.key, name: FIRST_AGENT_NAME, config });
 }
 
 // ---- member mentions ---------------------------------------------------------
@@ -1945,7 +2865,7 @@ export function memberMentionWakes(event, agents, owner, name = (pubkey) => pubk
     }));
 }
 
-export function relayMemberMentions(ctx) {
+export function relayMemberMentions(ctx, admits = async () => true) {
   const seen = new Set();
   let view;
   let stopView = () => {};
@@ -1997,13 +2917,21 @@ export function relayMemberMentions(ctx) {
         if (event.delivery === "sending" || event.delivery === "failed") continue;
         seen.add(event.id);
         void session.profiles?.ensure?.([event.pubkey]).catch?.(() => {});
-        for (const wake of memberMentionWakes(event, agents, owner, name)) {
-          try {
-            ctx.agents.wake(wake.key, { channel: wake.channel, root: wake.root, text: wake.text });
-          } catch (error) {
-            console.warn(`[black4] could not wake ${wake.key.slice(0, 8)} for a member mention: ${error?.message ?? error}`);
+        const wakes = memberMentionWakes(event, agents, owner, name);
+        if (!wakes.length) continue;
+        // The owner's agent works with Black 4 as the owner: it answers only people
+        // Black 4 says it may (their linked key is in the owner's audience), never
+        // anyone who merely joined the community (Joey, 2026-12-01).
+        void admits(event.pubkey).then((ok) => {
+          if (!ok) return;
+          for (const wake of wakes) {
+            try {
+              ctx.agents.wake(wake.key, { channel: wake.channel, root: wake.root, text: wake.text });
+            } catch (error) {
+              console.warn(`[black4] could not wake ${wake.key.slice(0, 8)} for a member mention: ${error?.message ?? error}`);
+            }
           }
-        }
+        }, () => {});
       }
     };
     stopView = view.subscribe(deliver);
@@ -2049,14 +2977,62 @@ export const BLACK4_MARK = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3
 export const BLACK4_BLUE = "#2F6FD0";
 
 export const MACHINES = [
-  { id: "commerce", label: "Commerce Mac", door: "https://black4-commerce-01.tail50b7f0.ts.net" },
+  { id: "commerce", label: "Commerce Mac", door: "https://black4-commerce-01.tail50b7f0.ts.net", kind: "hardware", transport: "direct_door", canManage: true },
 ];
 const DEFAULT_MACHINE = "commerce";
 
+/** Normalizes one host row from GET /v1/agent-hosts into the plugin's machine shape. */
+export function normalizeAgentHost(row) {
+  if (!row || typeof row !== "object") return null;
+  const id = typeof row.hostId === "string" ? row.hostId.trim() : typeof row.id === "string" ? row.id.trim() : "";
+  const label = typeof row.label === "string" ? row.label.trim() : "";
+  if (!id || !label) return null;
+  return {
+    id,
+    label,
+    description: typeof row.description === "string" ? row.description.trim() : "",
+    kind: row.kind === "hardware" ? "hardware" : "cloud",
+    transport: row.transport === "direct_door" ? "direct_door" : "vpc_proxy",
+    door: typeof row.doorUrl === "string" ? row.doorUrl.trim() : typeof row.door === "string" ? row.door.trim() : "",
+    businessId: typeof row.businessId === "string" && row.businessId.trim() ? row.businessId.trim() : null,
+    businessName: typeof row.businessName === "string" && row.businessName.trim() ? row.businessName.trim() : null,
+    communityHost: typeof row.communityHost === "string" && row.communityHost.trim() ? row.communityHost.trim().toLowerCase() : null,
+    canManage: row.canManage !== false,
+  };
+}
+
 const MACHINE_TIMEOUT_MS = 45 * 1000;
+const APPROVAL_WAIT_MS = 15 * 60 * 1000; // a browser approval (renew_signin) is good for about 10 minutes
 const STATUS_TIMEOUT_MS = 12 * 1000;
 const STATUS_TTL_MS = 20 * 1000;
 const UNREACHABLE_TTL_MS = 4 * 1000;
+
+/** Fetches authorized cloud & hardware hosts from Platform Control (`GET /v1/agent-hosts`).
+ * Returns an array of normalized hosts, or `null` when the server does not
+ * implement the endpoint yet or cannot be reached. */
+export async function fetchAgentHosts({ request, session, apiOrigin = API_ORIGIN, timeoutMs = STATUS_TIMEOUT_MS } = {}) {
+  if (typeof request !== "function" || typeof session?.accessToken !== "function") return null;
+  const ask = async (retried = false) => {
+    let token;
+    try { token = await session.accessToken({ force: retried }); } catch { return null; }
+    let response;
+    try {
+      response = await request({
+        url: `${apiOrigin}/v1/agent-hosts`,
+        method: "GET",
+        timeoutMs: clampTimeout(timeoutMs),
+        headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+      });
+    } catch { return null; }
+    if (response.status === 401 && !retried) return ask(true);
+    if (response.status !== 200) return null;
+    const body = jsonOf(response.body ?? "");
+    const list = Array.isArray(body?.hosts) ? body.hosts : Array.isArray(body) ? body : null;
+    if (!list) return null;
+    return list.map(normalizeAgentHost).filter(Boolean);
+  };
+  return ask(false);
+}
 // The first `models` after a new Claude sign-in lists its models and proves the
 // default answers, which takes the machine some seconds; then it is cached.
 const MODELS_TIMEOUT_MS = 30 * 1000;
@@ -2145,12 +3121,83 @@ export const hardwareDefaults = () => ({
 
 /** The machine an id or a config names. Unknown or missing (an agent made
  * before machines were a choice) resolves to the default machine. */
-export function machineOf(value) {
+export function machineOf(value, hosts = MACHINES) {
+  const list = Array.isArray(hosts) && hosts.length ? hosts : MACHINES;
+  if (value && typeof value === "object" && typeof value.id === "string" && typeof value.label === "string") {
+    return list.find((entry) => entry.id === value.id) ?? value;
+  }
   const id = typeof value === "string" ? value : value?.id ?? value?.machine;
-  return MACHINES.find((entry) => entry.id === id) ?? MACHINES.find((entry) => entry.id === DEFAULT_MACHINE);
+  return list.find((entry) => entry.id === id) ?? list.find((entry) => entry.id === DEFAULT_MACHINE) ?? list[0];
 }
 
 export const harnessLabel = (id) => HARNESSES.find((entry) => entry.id === id)?.label;
+
+/** Unified transport for Black 4 Cloud (`vpc_proxy` via api.black4.ai) and
+ * direct hardware doors (`direct_door`). Requires no manifest.host change per
+ * customer because all cloud hosts route through `https://api.black4.ai`. */
+export function cloudTransport({ request, session, apiOrigin = API_ORIGIN, ownerKey, sign, onUnlinked, onApproval, approve } = {}) {
+  const direct = sign ? doorTransport({ request, sign }) : null;
+  const askProxy = async (machine, payload, { timeoutMs = MACHINE_TIMEOUT_MS, retried = false } = {}) => {
+    let token;
+    try { token = await session.accessToken({ force: retried }); } catch (error) {
+      throw Object.assign(new Error(`Could not reach ${machine.label}: sign in to Black 4 first (${plain(error?.message ?? error, 160)}).`), { code: "signin" });
+    }
+    const key = typeof ownerKey === "function" ? ownerKey() : ownerKey;
+    const headers = {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+      accept: "application/json",
+      ...(typeof key === "string" && key ? { "x-black4-owner-key": key } : {}),
+    };
+    let response;
+    try {
+      response = await request({
+        url: `${apiOrigin}/v1/agent-hosts/${encodeURIComponent(machine.id)}/agentctl`,
+        method: "POST",
+        body: JSON.stringify(payload),
+        timeoutMs: clampTimeout(timeoutMs + 5000),
+        headers,
+      });
+    } catch (error) {
+      throw Object.assign(new Error(`Could not reach ${machine.label}: Black 4 did not answer (${plain(error?.message ?? error, 160)}).`), { code: "door" });
+    }
+    if (response.status === 401 && !retried) return askProxy(machine, payload, { timeoutMs, retried: true });
+    const reply = jsonOf(response.body ?? "");
+    const serverCode = reply?.code ?? reply?.error;
+    if (response.status === 403 && serverCode === APPROVAL_CODE) {
+      onApproval?.();
+      throw Object.assign(new Error(APPROVAL_TEXT), { code: "approval" });
+    }
+    if (response.status === 403 && serverCode === "owner_key_not_linked") {
+      onUnlinked?.();
+      throw Object.assign(new Error("Your agents are not linked to you on this Buzz identity, or the key is linked to someone else. Choose Link my agents, then try again."), { code: "unlinked" });
+    }
+    if (reply && typeof reply === "object" && typeof reply.ok === "boolean") return reply;
+    const said = typeof reply?.message === "string" && reply.message
+      ? ` (${plain(reply.message, 160)})`
+      : typeof reply?.error === "string" && reply.error ? ` (${plain(reply.error, 160)})` : "";
+    throw Object.assign(new Error(`Could not reach ${machine.label}: HTTP ${response.status}${said}.`), { code: "door" });
+  };
+  const once = (machine, payload, options) => {
+    if (machine?.transport === "vpc_proxy" || !machine?.door) {
+      return askProxy(machine, payload, options);
+    }
+    if (!direct) throw Object.assign(new Error(`Could not reach ${machine.label}: direct hardware passes are unavailable.`), { code: "signin" });
+    return direct(machine, payload, options);
+  };
+  // `approve: true` marks a step the person started (Finish setup, Create):
+  // refused for want of a recent approval, it runs the browser approval
+  // (`approve`, resolving true once given) and is asked once more. Reads and
+  // polls never set it, so no approval opens on its own.
+  return async (machine, payload, { approve: wanted = false, ...options } = {}) => {
+    try {
+      return await once(machine, payload, options);
+    } catch (error) {
+      if (error?.code !== "approval" || !wanted || typeof approve !== "function" || !(await approve())) throw error;
+      return once(machine, payload, options);
+    }
+  };
+}
 
 /** The door transport: one agentctl request to a machine, as `ask(machine,
  * request, { timeoutMs })` resolving agentctl's JSON reply. The body is
@@ -2192,18 +3239,19 @@ export function doorTransport({ request, sign }) {
 /** One request to a machine's agentctl through `ask` (see `doorTransport`):
  * `machine` is a machine, its id or a config. Rejects with the machine's own
  * error text, or with what kept the request from reaching it. */
-export async function askMachine(ask, machine, request, { signal, timeoutMs = MACHINE_TIMEOUT_MS } = {}) {
-  const target = machineOf(machine);
+export async function askMachine(ask, machine, request, { signal, timeoutMs = MACHINE_TIMEOUT_MS, hosts = MACHINES, approve = false } = {}) {
+  const target = machineOf(machine, hosts);
   if (typeof ask !== "function") throw new Error(`Could not reach the ${target.label}: sign in to Black 4 first.`);
   signal?.throwIfAborted?.();
   let timer;
   let abort;
   const cut = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`The ${target.label} did not answer in time.`)), timeoutMs);
+    // A step the person started may wait for their browser approval first (cloudTransport); the machine's own answer still has `timeoutMs`.
+    timer = setTimeout(() => reject(new Error(`The ${target.label} did not answer in time.`)), timeoutMs + (approve ? APPROVAL_WAIT_MS : 0));
     abort = () => reject(new DOMException("Cancelled.", "AbortError"));
     signal?.addEventListener?.("abort", abort, { once: true });
   });
-  const asked = Promise.resolve().then(() => ask(target, request, { timeoutMs }));
+  const asked = Promise.resolve().then(() => ask(target, request, { timeoutMs, approve }));
   asked.catch(() => {}); // a late failure after a timeout or Cancel is not unhandled
   let reply;
   try {
@@ -2226,7 +3274,7 @@ const unsupported = (error) => /unknown op|^pubkey must be 64 hex characters$/i.
  * it resolves `{ kind: "ok", harnesses }`, `{ kind: "unsupported" }` (the
  * machine predates the op) or `{ kind: "unreachable", error }`. Concurrent
  * reads share one request. */
-export function statusReader(ask, { op = "machine.status", ttlMs = STATUS_TTL_MS, ttlFor, timeoutMs = STATUS_TIMEOUT_MS, now = () => Date.now() } = {}) {
+export function statusReader(ask, { op = "machine.status", ttlMs = STATUS_TTL_MS, ttlFor, timeoutMs = STATUS_TIMEOUT_MS, now = () => Date.now(), hosts = MACHINES } = {}) {
   const cache = new Map(); // machine id -> { at, status }
   const flight = new Map(); // machine id -> promise
   const listeners = new Set();
@@ -2239,15 +3287,16 @@ export function statusReader(ask, { op = "machine.status", ttlMs = STATUS_TTL_MS
   };
   return {
     /** The cached status if still fresh; never calls the machine. */
-    peek: (machine) => fresh(machineOf(machine).id),
+    peek: (machine) => fresh(machineOf(machine, hosts).id),
     read(machine, { force = false } = {}) {
-      const { id } = machineOf(machine);
+      const target = machineOf(machine, hosts);
+      const { id } = target;
       if (!force) {
         const hit = fresh(id);
         if (hit) return Promise.resolve(hit);
         if (flight.has(id)) return flight.get(id);
       }
-      const request = askMachine(ask, id, { op }, { timeoutMs })
+      const request = askMachine(ask, target, { op }, { timeoutMs, hosts })
         // The models reply also lists buzz-acp's conversation levers (`controls`); an older machine lists none.
         .then((reply) => ({ kind: "ok", harnesses: Array.isArray(reply.harnesses) ? reply.harnesses : [],
           ...(reply.controls && typeof reply.controls === "object" ? { controls: reply.controls } : {}) }))
@@ -2449,7 +3498,7 @@ export function createLogin(ask, machine, harness, { pays = "subscription", onCh
   };
   /** Asks for a new sign-in and shows its link; a reply for a cancelled or
    * replaced attempt is cancelled on the machine instead. */
-  const open = (mine, extra = {}) => askMachine(ask, machine, { op: "login.start", harness, pays, flows: SIGN_IN_FLOWS }, { timeoutMs })
+  const open = (mine, extra = {}) => askMachine(ask, machine, { op: "login.start", harness, pays, flows: SIGN_IN_FLOWS }, { timeoutMs, approve: true })
     .then((reply) => {
       const id = typeof reply.loginId === "string" ? reply.loginId : null;
       if (disposed || mine !== generation) return cancelRemote(id);
@@ -2562,10 +3611,246 @@ export function createLogin(ask, machine, harness, { pays = "subscription", onCh
   };
 }
 
+// ---- Builderlab sign-in for an agent ------------------------------------------
+// A Buzz community can require Builderlab sign-in (NIP-FI). It then admits a
+// Black 4 agent only under an agent grant its owner gave it (block/buzz
+// docs/nips/NIP-FA.md "Agent keys"). The owner signs in to Builderlab in the
+// browser; Builderlab sends the browser back only to 127.0.0.1, so a listener
+// on this computer takes that one request: the Mac's own nc (the manifest's
+// "loopback" process), or PowerShell on Windows ("loopback-windows"). The
+// session it yields stays on this computer (localStorage, like the Black 4
+// sign-in) and goes to the agent's machine (agentctl signin.grant), which
+// exchanges it with the agent's key for a grant and keeps it, with when it
+// ends, to renew the grant itself while it lasts (about a month). Grants are
+// also renewed from here, without the browser, for a machine that does not.
+export const BUILDERLAB = "https://app.builderlab.xyz/api/goose";
+const BUILDERLAB_WAIT_MS = 10 * 60 * 1000;
+const BUILDERLAB_SESSION_KEY = "black4.builderlab.session";
+const BUILDERLAB_TIMEOUT_MS = 30 * 1000;
+const LISTEN_SETTLE_MS = 300; // nc that cannot take its port exits at once
+const LISTEN_READY_MS = 20 * 1000; // PowerShell can take seconds to start
+/** The Windows loopback listener's first line, once it listens. */
+export const LOOPBACK_READY = "black4-loopback-ready";
+
+/** Which manifest process takes the browser's return on this computer: the
+ * Mac's (and Linux's) nc, or PowerShell on Windows, which says when it listens. */
+export function loopbackFor(platform) {
+  return /^win/i.test(String(platform ?? "")) ? { id: "loopback-windows", ready: LOOPBACK_READY } : { id: "loopback", ready: null };
+}
+const SIGNIN_OFFER_S = 3 * 86400; // the Renew button shows this long before a grant ends
+const SIGNIN_RENEW_S = 2 * 86400; // and the stored session renews it this long before
+export const SIGNIN_RENEW_EVERY_MS = 60 * 60 * 1000;
+/** A machine's refusal that means the session itself is no good. */
+const SESSION_REFUSED = /\[(invalid_request|session_required|session_expired|invalid_session)\]/;
+
+const base64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+/** What an agent's sign-in row offers: null (nothing to do), "connect" (no
+ * grant, or it ended) or "renew" (it ends within three days). */
+export function signinNeed(signin, now = Date.now() / 1000) {
+  if (!signin || signin.required !== true) return null;
+  const expires = Number(signin.expiresAt);
+  if (!signin.expiresAt || !Number.isFinite(expires) || expires <= now) return "connect";
+  return expires < now + SIGNIN_OFFER_S ? "renew" : null;
+}
+
+const loopbackPage = (status, text) => {
+  const html = `<!doctype html><html><head><meta charset="utf-8"><title>Builderlab sign-in</title></head><body><p>${text}</p></body></html>`;
+  return `HTTP/1.1 ${status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${new TextEncoder().encode(html).length}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n${html}`;
+};
+
+/**
+ * The owner's Builderlab session, from a sign-in in their browser:
+ * `{ token, expiresAt }` (Unix seconds). `spawn(args, options)` starts the
+ * manifest's loopback listener (nc -l 127.0.0.1 <port>, or PowerShell, which
+ * first prints `ready` on a line of its own); `request` is
+ * ctx.host.request; `open` opens a link in the default browser. Follows
+ * NIP-FA "Browser login": an S256 handoff, then the session checked once more.
+ */
+export async function builderlabLogin({ spawn, request, open, signal,
+  random = (n) => globalThis.crypto.getRandomValues(new Uint8Array(n)),
+  digest = (bytes) => globalThis.crypto.subtle.digest("SHA-256", bytes),
+  pickPort = () => 49152 + Math.floor(Math.random() * 16384),
+  waitMs = BUILDERLAB_WAIT_MS, settleMs = LISTEN_SETTLE_MS, later = (fn, ms) => setTimeout(fn, ms), ready = null, readyMs = LISTEN_READY_MS } = {}) {
+  if (typeof spawn !== "function" || typeof request !== "function") throw new Error("This Buzz cannot open a Builderlab sign-in.");
+  const secret = base64url(random(32));
+  const challenge = base64url(await digest(new TextEncoder().encode(secret)));
+  const nonce = base64url(random(16));
+
+  let listener = null;
+  let port = 0;
+  let received = null;
+  for (let attempt = 0; attempt < 3 && !listener; attempt++) {
+    port = pickPort();
+    let text = "";
+    let take;
+    let listening;
+    const arrived = new Promise((resolve) => { take = resolve; });
+    // A listener that says when it listens (`ready`, PowerShell on Windows,
+    // slow to start) is waited for; nc says nothing and is given settleMs.
+    const heard = new Promise((resolve) => { listening = resolve; });
+    const proc = await spawn([String(port)], { onStdout: (chunk) => {
+      text += chunk;
+      if (ready) {
+        if (!text.startsWith(ready + "\n")) return;
+        listening(true);
+        const head = text.slice(ready.length + 1);
+        if (/\r?\n\r?\n/.test(head) || head.length > 16384) take(head);
+        return;
+      }
+      if (/\r?\n\r?\n/.test(text) || text.length > 16384) take(text);
+    } });
+    const up = ready
+      ? Promise.race([heard, new Promise((resolve) => later(() => resolve(false), readyMs))])
+      : new Promise((resolve) => later(() => resolve(true), settleMs));
+    const quit = await Promise.race([proc.exited.then(() => true, () => true), up.then((ok) => !ok)]);
+    if (quit) { try { proc.kill(); } catch {} continue; } // its port was taken: another one
+    listener = proc;
+    received = arrived;
+  }
+  if (!listener) throw new Error("Could not open a local address for the Builderlab sign-in. Try again.");
+
+  const answer = async (status, text) => { try { await listener.end(loopbackPage(status, text)); } catch {} };
+  try {
+    const start = new URL(`${BUILDERLAB}/v1/login/start`);
+    start.searchParams.set("return_to", `http://127.0.0.1:${port}/callback/${nonce}`);
+    start.searchParams.set("handoff_challenge", challenge);
+    start.searchParams.set("handoff_challenge_method", "S256");
+    open(start.toString());
+
+    let abort;
+    const raw = await Promise.race([
+      received,
+      listener.exited.then(() => { throw new Error("The Builderlab sign-in stopped before it finished. Try again."); }),
+      new Promise((_, reject) => {
+        later(() => reject(new Error("The Builderlab sign-in was not finished in 10 minutes. Try again.")), waitMs);
+        abort = () => reject(new DOMException("Cancelled.", "AbortError"));
+        signal?.addEventListener?.("abort", abort, { once: true });
+      }),
+    ]).finally(() => signal?.removeEventListener?.("abort", abort));
+
+    const line = String(raw).split(/\r?\n/, 1)[0];
+    const asked = /^GET (\/\S*) HTTP\/1\.[01]$/.exec(line);
+    const target = asked ? new URL(asked[1], "http://127.0.0.1") : null;
+    if (!target || target.pathname !== `/callback/${nonce}`) {
+      await answer("404 Not Found", "This is not the Builderlab sign-in Buzz is waiting for.");
+      throw new Error("The Builderlab sign-in came back to the wrong address. Try again.");
+    }
+    const code = target.searchParams.get("code");
+    if (!code) {
+      await answer("200 OK", "Builderlab did not sign you in. Go back to Buzz and try again.");
+      const why = target.searchParams.get("error");
+      throw new Error(`Builderlab did not sign you in${why ? ` (${plain(why, 80)})` : ""}.`);
+    }
+    await answer("200 OK", "Signed in to Builderlab. You can close this tab and go back to Buzz.");
+
+    const exchange = await request({ url: `${BUILDERLAB}/v1/login/exchange`, method: "POST", timeoutMs: BUILDERLAB_TIMEOUT_MS,
+      headers: { "content-type": "application/json", accept: "application/json" }, body: JSON.stringify({ code, handoff_secret: secret }) });
+    const session = jsonOf(exchange?.body ?? "");
+    if (exchange?.status !== 200 || typeof session?.session_token !== "string" || !session.session_token) {
+      throw new Error(`Builderlab did not finish the sign-in (HTTP ${exchange?.status ?? "?"}). Try again.`);
+    }
+    const ends = Date.parse(session.expires_at);
+    // NIP-FA: commit a login only when /v1/session describes the same session.
+    const check = await request({ url: `${BUILDERLAB}/v1/session`, method: "GET", timeoutMs: BUILDERLAB_TIMEOUT_MS,
+      headers: { authorization: `Bearer ${session.session_token}`, accept: "application/json" } });
+    const checked = jsonOf(check?.body ?? "");
+    if (check?.status !== 200 || !Number.isFinite(ends) || Date.parse(checked?.expires_at) !== ends) {
+      throw new Error("Builderlab's sign-in could not be confirmed. Try again.");
+    }
+    return { token: session.session_token, expiresAt: Math.floor(ends / 1000) };
+  } finally {
+    // nc exits once its answer is sent; this is for a sign-in given up on.
+    later(() => { void Promise.resolve().then(() => listener.kill()).catch(() => {}); }, 2000);
+  }
+}
+
+/** The owner's Builderlab session on this computer, kept for the Buzz
+ * identity (`owner`) that signed in. Nothing past its end is returned. */
+export function builderlabSessions({ storage = () => globalThis.localStorage, key = BUILDERLAB_SESSION_KEY, now = () => Date.now() / 1000 } = {}) {
+  let memory;
+  const disk = () => { try { return storage() ?? null; } catch { return null; } };
+  return {
+    get(owner) {
+      let value = memory;
+      if (value === undefined) { try { value = JSON.parse(disk()?.getItem(key) ?? "null"); } catch { value = null; } memory = value; }
+      if (!value || typeof value.token !== "string" || !(Number(value.expiresAt) > now() + 60)) return null;
+      return owner && value.owner === owner ? value : null;
+    },
+    set(value) { memory = value; try { disk()?.setItem(key, JSON.stringify(value)); } catch {} },
+    clear() { memory = null; try { disk()?.removeItem(key); } catch {} },
+  };
+}
+
+/** Enrolls one agent with the owner's session on its machine (agentctl
+ * signin.grant). A refusal of the session itself forgets it here. */
+export async function enrollAgent(ask, { machine, pubkey, session, sessions, approve = false, hosts = MACHINES, signal }) {
+  try {
+    return await askMachine(ask, machine, { op: "signin.grant", pubkey, session: session.token, sessionExpiresAt: session.expiresAt }, { signal, hosts, approve });
+  } catch (error) {
+    if (SESSION_REFUSED.test(String(error?.message ?? error))) sessions?.clear();
+    throw error;
+  }
+}
+
+/** What creating an agent in a sign-in community says when it could not be connected. */
+export const NEEDS_SIGNIN_TEXT = "This community admits agents only with your Builderlab sign-in. Choose Finish setup to connect it, or connect it in the agent's Settings (Builderlab sign-in); Black 4 keeps it renewed.";
+
+/**
+ * Connects one agent's Builderlab sign-in: with the session kept on this
+ * computer when there is one, else through the browser (`login`), whose
+ * session is then kept. Returns signin.grant's reply. The Settings row's
+ * Connect and creating an agent both use it.
+ */
+export async function connectSignin({ ask, machine, pubkey, me, sessions, login, hosts = MACHINES, approve = true, signal, onNote = () => {} }) {
+  const kept = me ? sessions?.get(me) : null;
+  if (kept) {
+    try { return await enrollAgent(ask, { machine, pubkey, session: kept, sessions, approve, hosts, signal }); }
+    catch (error) { if (signal?.aborted || !SESSION_REFUSED.test(String(error?.message ?? error))) throw error; }
+  }
+  if (typeof login !== "function") throw new Error("This Buzz cannot open a Builderlab sign-in.");
+  onNote("Finish signing in to Builderlab in your browser…");
+  const session = await login(signal);
+  const fresh = { ...session, owner: me };
+  if (me) sessions?.set(fresh);
+  onNote("Connecting…");
+  return enrollAgent(ask, { machine, pubkey, session: fresh, sessions, approve, hosts, signal });
+}
+
+/**
+ * Renews, with the stored session and without the browser, the grants of
+ * the signed-in person's own agents that need one within two days. Never
+ * asks for an approval (a refusal leaves the Renew button showing); each
+ * agent is tried at most once an hour.
+ */
+export function signinRenewer({ ask, sessions, viewerKey, hosts = MACHINES, now = () => Date.now(), everyMs = SIGNIN_RENEW_EVERY_MS }) {
+  const tried = new Map();
+  return async (entries) => {
+    const me = typeof viewerKey === "function" ? viewerKey() : viewerKey;
+    const session = me ? sessions.get(me) : null;
+    if (!session) return [];
+    const renewed = [];
+    for (const [pubkey, row] of entries) {
+      if (row?.owner !== me || row?.signin?.required !== true) continue;
+      if (row.signin.renews === true) continue; // its machine renews it itself
+      const expires = Number(row.signin.expiresAt);
+      if (row.signin.expiresAt && Number.isFinite(expires) && expires > now() / 1000 + SIGNIN_RENEW_S) continue;
+      if (now() - (tried.get(pubkey) ?? -Infinity) < everyMs) continue;
+      tried.set(pubkey, now());
+      try {
+        await enrollAgent(ask, { machine: machineOf(row.machine, hosts), pubkey, session, sessions, hosts });
+        renewed.push(pubkey);
+      } catch {}
+    }
+    return renewed;
+  };
+}
+
 /** Which machine holds each agent. A hosted agent's config is gone once Buzz
  * has set it up, so later steps (which carry only the pubkey) find it here:
  * learned at creation, then from each machine's `list`, else the default. */
-export function agentDirectory(ask) {
+export function agentDirectory(ask, hosts = MACHINES) {
+  const list = Array.isArray(hosts) && hosts.length ? hosts : MACHINES;
   const known = new Map(); // pubkey -> { machine, harness?, respondTo? }
   const listeners = new Set();
   let scan = null;
@@ -2576,11 +3861,12 @@ export function agentDirectory(ask) {
     notify();
   };
   const refresh = () => {
-    scan ??= Promise.all(MACHINES.map((machine) =>
-      askMachine(ask, machine, { op: "list" }, { timeoutMs: STATUS_TIMEOUT_MS })
+    scan ??= Promise.all(list.map((machine) =>
+      askMachine(ask, machine, { op: "list" }, { timeoutMs: STATUS_TIMEOUT_MS, hosts: list })
         .then((reply) => {
           for (const row of reply.agents ?? []) {
-            if (row?.pubkey) known.set(row.pubkey, { machine: machine.id, harness: row.harness, respondTo: audienceValue(row.respondTo, row.audience?.businessId) });
+            if (row?.pubkey) known.set(row.pubkey, { machine: machine.id, harness: row.harness, respondTo: audienceValue(row.respondTo, row.audience?.businessId),
+              owner: typeof row.owner === "string" ? row.owner : undefined, signin: row.signin && typeof row.signin === "object" ? row.signin : undefined });
           }
         })
         .catch(() => {})))
@@ -2591,72 +3877,91 @@ export function agentDirectory(ask) {
   return {
     remember,
     peek: (pubkey) => known.get(pubkey),
+    /** Every agent seen, as [pubkey, { machine, owner, signin, … }]. */
+    entries: () => [...known.entries()],
     refresh,
     /** The machine holding `pubkey`. With one machine there is nothing to find. */
     async machine(pubkey) {
-      if (known.has(pubkey)) return machineOf(known.get(pubkey).machine);
-      if (MACHINES.length > 1) await refresh();
-      return machineOf(known.get(pubkey)?.machine);
+      if (known.has(pubkey)) return machineOf(known.get(pubkey).machine, list);
+      if (list.length > 1) await refresh();
+      return machineOf(known.get(pubkey)?.machine, list);
     },
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
   };
 }
 
 /** One short line under the agent's name: "Claude Code · Commerce Mac". */
-export function summaryOf(agent, directory) {
+export function summaryOf(agent, directory, hosts = MACHINES) {
   const seen = directory?.peek?.(agent?.pubkey);
-  const machine = machineOf(agent?.config?.machine ?? seen?.machine);
+  const machine = machineOf(agent?.config?.machine ?? seen?.machine, hosts);
   const harness = harnessLabel(agent?.config?.harness ?? seen?.harness);
-  return harness ? `${harness} · ${machine.label}` : machine.label;
+  const line = harness ? `${harness} · ${machine.label}` : machine.label;
+  return signinNeed(seen?.signin) === "connect" ? `${line} · Needs Builderlab sign-in` : line;
 }
 
 /** The hosted steps Buzz calls, in terms of `askMachine`. Each is safe to repeat.
  * Creation goes to the machine the config names; later steps go to the
  * machine the directory says holds the agent. */
-export function hardwareProvider(ask, requestId = () => crypto.randomUUID(), directory = agentDirectory(ask)) {
+export function hardwareProvider(ask, requestId = () => crypto.randomUUID(), directory = agentDirectory(ask), hosts = MACHINES, { connect } = {}) {
+  const list = Array.isArray(hosts) && hosts.length ? hosts : MACHINES;
   const pending = new Map(); // name -> request id, so a retried creation gets the same agent
   const clean = (config) => {
     const value = { ...hardwareDefaults(), ...(config && typeof config === "object" ? config : {}) };
-    return { ...value, machine: machineOf(value.machine).id };
+    return { ...value, machine: machineOf(value.machine, list).id };
   };
   return {
     async provision({ name, picture, community, config, signal }) {
       const settled = clean(config);
       if (!pending.has(name)) pending.set(name, requestId());
-      const reply = await askMachine(ask, settled.machine, {
+      const target = machineOf(settled.machine, list);
+      const reply = await askMachine(ask, target, {
         op: "provision", name, community, requestId: pending.get(name),
         ...(picture ? { picture } : {}), config: settled,
-      }, { signal });
+      }, { signal, hosts: list, approve: true });
       directory.remember(reply.pubkey, { machine: settled.machine, harness: settled.harness, respondTo: audienceValue(settled.respondTo, settled.businessId) });
       // Conversation levers chosen in the form: provision does not take them,
       // so they follow as settings.set, which only writes before activation.
       const controls = Object.fromEntries(Object.entries(settled.controls && typeof settled.controls === "object" ? settled.controls : {})
         .filter(([, value]) => value !== null && value !== undefined && value !== ""));
-      if (Object.keys(controls).length) await askMachine(ask, settled.machine, { op: "settings.set", pubkey: reply.pubkey, ...controls }, { signal });
+      if (Object.keys(controls).length) await askMachine(ask, target, { op: "settings.set", pubkey: reply.pubkey, ...controls }, { signal, hosts: list, approve: true });
       return { pubkey: reply.pubkey, ...(picture ? { picture } : {}) };
     },
     async activate({ pubkey, name, community, auth, config, signal }) {
-      const machine = config === undefined ? await directory.machine(pubkey) : machineOf(clean(config).machine);
-      await askMachine(ask, machine, {
+      const machine = config === undefined ? await directory.machine(pubkey) : machineOf(clean(config).machine, list);
+      const reply = await askMachine(ask, machine, {
         op: "activate", pubkey, community, auth: [...auth],
         ...(config === undefined ? {} : { config: clean(config) }),
-      }, { signal });
+      }, { signal, hosts: list, approve: true });
       directory.remember(pubkey, { machine: machine.id });
+      if (reply?.needsSignin) {
+        // A community that admits agents only with their owner's Builderlab
+        // sign-in: the machine activated the agent but did not start it into
+        // a refusal. Connect it here (kept session, else the browser); it
+        // starts with the grant. Failing that, Finish setup asks again.
+        if (typeof connect !== "function") throw new Error(NEEDS_SIGNIN_TEXT);
+        let connected;
+        try { connected = await connect({ machine, pubkey, signal }); }
+        catch (error) {
+          if (signal?.aborted) throw error;
+          throw new Error(`${plain(error?.message ?? error, 200)} ${NEEDS_SIGNIN_TEXT}`);
+        }
+        if (connected?.startError) throw new Error(plain(connected.startError, 300));
+      }
       pending.delete(name);
     },
     async profile({ pubkey, name, picture, signal }) {
-      await askMachine(ask, await directory.machine(pubkey), { op: "profile", pubkey, name, picture: picture ?? null }, { signal });
+      await askMachine(ask, await directory.machine(pubkey), { op: "profile", pubkey, name, picture: picture ?? null }, { signal, hosts: list, approve: true });
     },
     instructions: {
       async get({ pubkey, signal }) {
-        return (await askMachine(ask, await directory.machine(pubkey), { op: "instructions.get", pubkey }, { signal })).instructions ?? "";
+        return (await askMachine(ask, await directory.machine(pubkey), { op: "instructions.get", pubkey }, { signal, hosts: list })).instructions ?? "";
       },
       async set({ pubkey, instructions, signal }) {
-        await askMachine(ask, await directory.machine(pubkey), { op: "instructions.set", pubkey, instructions }, { signal });
+        await askMachine(ask, await directory.machine(pubkey), { op: "instructions.set", pubkey, instructions }, { signal, hosts: list, approve: true });
       },
     },
     async remove({ pubkey, signal }) {
-      await askMachine(ask, await directory.machine(pubkey), { op: "remove", pubkey }, { signal });
+      await askMachine(ask, await directory.machine(pubkey), { op: "remove", pubkey }, { signal, hosts: list, approve: true });
     },
   };
 }
@@ -2672,7 +3977,7 @@ export function heartbeatRemote(ask, directory = agentDirectory(ask)) {
     async set({ pubkey, minutes, prompt, signal }) {
       return askMachine(ask, await directory.machine(pubkey), {
         op: "heartbeat.set", pubkey, ...(minutes === undefined ? {} : { minutes }), ...(prompt === undefined ? {} : { prompt }),
-      }, { signal });
+      }, { signal, approve: true });
     },
   };
 }
@@ -2705,7 +4010,7 @@ export function beatFrom(reply) {
  * what it does not offer, and restarts a running agent on it. */
 export async function setModel(ask, directory, { pubkey, model, effort, pays, compactAt, controls, signal }) {
   return askMachine(ask, await directory.machine(pubkey), { op: "settings.set", pubkey, model, effort, ...(pays ? { pays } : {}),
-    ...(compactAt !== undefined ? { compactAt: compactAt === "" ? null : compactAt } : {}), ...(controls ?? {}) }, { signal });
+    ...(compactAt !== undefined ? { compactAt: compactAt === "" ? null : compactAt } : {}), ...(controls ?? {}) }, { signal, approve: true });
 }
 
 /** Draw the dropdowns as the same pill over a transparent native <select> (the
@@ -2737,6 +4042,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     back: ["M5 12l14 0", "M5 12l6 6", "M5 12l6 -6"],
     refresh: ["M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4", "M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4"],
     decisions: ["M3.5 5.5l1.5 1.5l2.5 -2.5", "M3.5 11.5l1.5 1.5l2.5 -2.5", "M3.5 17.5l1.5 1.5l2.5 -2.5", "M11 6l9 0", "M11 12l9 0", "M11 18l9 0"],
+    route: ["M3 19a2 2 0 1 0 4 0a2 2 0 0 0 -4 0", "M19 7a2 2 0 1 0 0 -4a2 2 0 0 0 0 4", "M11 19h5.5a3.5 3.5 0 0 0 0 -7h-8a3.5 3.5 0 0 1 0 -7h4.5"],
     inbox: ["M4 6a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2z", "M4 13h3l3 3h4l3 -3h3"],
     dots: ["M4 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0", "M11 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0", "M18 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0"],
     x: ["M18 6l-12 12", "M6 6l12 12"],
@@ -2751,7 +4057,26 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     // clock (a scheduled job), message (asked in a conversation), sparkles (on its own)
     clock: ["M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0", "M12 7v5l3 3"],
     message: ["M8 9h8", "M8 13h6", "M18 4a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-5l-5 3v-3h-2a3 3 0 0 1 -3 -3v-8a3 3 0 0 1 3 -3h12z"],
-    sparkles: ["M16 18a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2zm0 -12a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2zm-7 12a6 6 0 0 1 6 -6a6 6 0 0 1 -6 -6a6 6 0 0 1 -6 6a6 6 0 0 1 6 6z"] };
+    sparkles: ["M16 18a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2zm0 -12a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2zm-7 12a6 6 0 0 1 6 -6a6 6 0 0 1 -6 -6a6 6 0 0 1 -6 6a6 6 0 0 1 6 6z"],
+    // search, plus, columns, list, edit, lock, circle-dot, arrow-right, circle-check
+    search: ["M10 10m-7 0a7 7 0 1 0 14 0a7 7 0 1 0 -14 0", "M21 21l-6 -6"],
+    plus: ["M12 5l0 14", "M5 12l14 0"],
+    columns: ["M4 4m0 2a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2z", "M9 4l0 16", "M15 4l0 16"],
+    list: ["M9 6l11 0", "M9 12l11 0", "M9 18l11 0", "M5 6l0 .01", "M5 12l0 .01", "M5 18l0 .01"],
+    edit: ["M7 7h-1a2 2 0 0 0 -2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2 -2v-1", "M20.385 6.585a2.1 2.1 0 0 0 -2.97 -2.97l-8.415 8.385v3h3l8.385 -8.415z", "M16 5l3 3"],
+    lock: ["M5 13a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v6a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-6z", "M11 16a1 1 0 1 0 2 0a1 1 0 1 0 -2 0", "M8 11v-4a4 4 0 1 1 8 0v4"],
+    circleDot: ["M12 12m-1 0a1 1 0 1 0 2 0a1 1 0 1 0 -2 0", "M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0"],
+    arrowRight: ["M5 12l14 0", "M13 18l6 -6", "M13 6l6 6"],
+    circleCheck: ["M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0", "M9 12l2 2l4 -4"],
+    // bulb (How Agents Work: "now I get it")
+    bulb: ["M3 12h1m8 -9v1m8 8h1m-15.4 -6.4l.7 .7m12.1 -.7l-.7 .7", "M9 16a5 5 0 1 1 6 0a3.5 3.5 0 0 0 -1 3a2 2 0 0 1 -4 0a3.5 3.5 0 0 0 -1 -3", "M9.7 17l4.6 0"],
+    // external-link, pin, server, radar (Command Center), terminal, copy
+    external: ["M12 6h-6a2 2 0 0 0 -2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-6", "M11 13l9 -9", "M15 4h5v5"],
+    pin: ["M15 4.5l-4 4l-4 1.5l-1.5 1.5l7 7l1.5 -1.5l1.5 -4l4 -4", "M9 15l-4.5 4.5", "M14.5 4l5.5 5.5"],
+    server: ["M3 4m0 3a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v2a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3z", "M3 12m0 3a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v2a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3z", "M7 8l0 .01", "M7 16l0 .01"],
+    radar: ["M21 12h-8a1 1 0 1 0 -1 1v8a9 9 0 0 0 9 -9", "M16 9a5 5 0 1 0 -7 7", "M20.486 9a9 9 0 1 0 -11.482 11.495"],
+    terminal: ["M5 7l5 5l-5 5", "M12 19l7 0"],
+    copy: ["M7 7m0 2.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z", "M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1"] };
   const h = React.createElement;
   const Fragment = React.Fragment;
   /** The variants each part takes, all ones Buzz styles (kit/uses.json
@@ -2765,6 +4090,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     Column: { gap: [4, 2] },
     Tabs: { variant: ["panel", "segmented"] },
     Avatar: { size: ["small", "compact", "tiny"] },
+    Badge: { tone: ["neutral", "success"] },
   };
   const one = (list, value) => (list.includes(value) ? value : list[0]);
   const icon = (path, size, props = {}) => h("svg", { xmlns: "http://www.w3.org/2000/svg", width: `${size / 16}rem`, height: `${size / 16}rem`,
@@ -3042,10 +4368,32 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   /** A child that fills the rest of a `fill` page (an embedded browser). */
   const Fill = ({ children }) => h("div", { style: { flex: 1, minHeight: 0, display: "flex" } }, ...each(children));
-  /** A bar above a page's body (Activity's toolbar). */
-  const Toolbar = ({ children }) =>
+  /** A bar above a page's body (Activity's toolbar). `trailing` sits right-aligned. */
+  const Toolbar = ({ trailing, children }) =>
     h("div", { "data-buzz-ui": "", style: { display: "flex", flex: "0 0 auto", minHeight: "var(--size-panel-header)", flexWrap: "wrap", alignItems: "center",
-      gap: "var(--space-2)", padding: "var(--space-2) calc(var(--space-1) + var(--space-2))", borderBottom: "1px solid var(--border-standard)" } }, ...each(children));
+      justifyContent: trailing ? "space-between" : undefined,
+      gap: "var(--space-2)", padding: "var(--space-2) calc(var(--space-1) + var(--space-2))", borderBottom: "1px solid var(--border-standard)" } },
+      trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } }, ...each(children)) : each(children),
+      trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } }, ...each(trailing)) : null);
+
+  /** Badge.tsx: non-interactive metadata pill (neutral | success). */
+  const Badge = ({ children, tone }) =>
+    h("span", { "data-buzz-ui": "", className: "buzz-badge", "data-size": "xs", "data-tone": one(VARIANTS.Badge.tone, tone) }, children);
+
+  /** SearchField.tsx (default InputGroup variant): search icon, native search
+   * input, and clear IconButton when non-empty. */
+  const SearchField = ({ value, onChange, label = "Search", placeholder = "Search", disabled = false, width, inputRef }) => {
+    const localRef = React.useRef(null);
+    const ref = inputRef ?? localRef;
+    return h("div", { "data-buzz-ui": "", "data-surface": "inset", className: "buzz-input-group",
+        style: { width: width ?? "15rem", maxWidth: "100%", minWidth: width ? undefined : "11rem" } },
+      h("span", { className: "buzz-input-leading", "aria-hidden": true }, icon(ICON.search, 16)),
+      h("input", { ref, type: "search", "data-buzz-ui": "", className: "buzz-input", "aria-label": label,
+        placeholder, value, disabled, autoCorrect: "off", autoCapitalize: "none", spellCheck: false,
+        onChange: (event) => onChange(event.target.value) }),
+      value ? h("span", { className: "buzz-input-trailing" },
+        h(IconButton, { label: `Clear ${label.toLowerCase()}`, glyph: "x", disabled, onClick: () => { onChange(""); ref.current?.focus?.(); } })) : null);
+  };
 
   /** EmptyState.tsx. `frame` "none" drops the card border. */
   const EmptyState = ({ glyph, title, description, action, frame }) =>
@@ -3100,7 +4448,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           return h("span", { key: item.value, className: "buzz-tabs-item" },
             h("button", { type: "button", role: "tab", className: "buzz-tabs-tab", title: item.label, "aria-selected": selected, tabIndex: selected ? 0 : -1,
                 "data-selected": selected ? "" : undefined, "data-orientation": "horizontal", "data-tab-value": item.value, onClick: () => onChange(item.value) },
-              h("span", null, item.label)));
+              h("span", null, item.label),
+              item.count > 0 ? h(CountBadge, { count: item.count, label: `${item.count} ${item.label}` }) : null,
+              !item.count && item.dot ? h(Dot, { label: `${item.label} updated` }) : null));
         })));
   };
 
@@ -3163,6 +4513,15 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("img", { src: picture, alt: "", width: 14, height: 14, style: { display: "block", width: "14px", height: "14px", objectFit: "contain" } }))
         : glyph && ICON[glyph] ? h("span", { className: "buzz-value-chip-icon", "aria-hidden": true }, icon(ICON[glyph], 12)) : null,
       h("span", { className: "buzz-value-chip-text", title: title ?? (typeof label === "string" ? label : undefined) }, label));
+  /** An explainer card in Diffs' card frame: a glyph on the inset tile, an
+   * eyebrow, a title and its body (a step in a flow, a question's answer). */
+  const InfoCard = ({ glyph, eyebrow, title, children }) =>
+    h("article", { "data-buzz-ui": "", style: { ...card, display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-4)" } },
+      glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", placeItems: "center", width: "var(--size-control)", height: "var(--size-control)",
+        borderRadius: "var(--radius-control)", background: "var(--surface-inset)", color: "var(--text-standard)" } }, icon(ICON[glyph], 18)) : null,
+      eyebrow ? h("span", { className: "text-caption text-subtle" }, eyebrow) : null,
+      title ? h("h3", { className: "m-0 text-label text-standard" }, title) : null,
+      ...each(children));
   /** Chips in a row that wraps. */
   const ChipRow = ({ children }) => h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } }, ...each(children));
 
@@ -3226,9 +4585,18 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         : h("div", { key: "actions", className: "flex flex-wrap items-center gap-2" }, ...each(children))]));
 
   /** A placeholder in the real layout while it loads (Buzz has no skeleton:
-   * inset bars in the place of the lines). `layout`: item | list. */
+   * inset bars in the place of the lines). `layout`: item | list | board. */
   const Skeleton = ({ layout = "item" }) => {
     const bar = (width, height = "var(--space-3)", key) => h("span", { key, style: { display: "block", width, height, borderRadius: "var(--space-1)", background: "var(--surface-inset)" } });
+    if (layout === "board") {
+      return h("div", { "data-buzz-ui": "", "aria-busy": true, style: { display: "grid", gridTemplateColumns: "repeat(4, minmax(14rem, 1fr))", gap: "var(--space-3)", padding: "var(--space-4)", overflow: "auto" } },
+        h("span", { className: "sr-only", role: "status" }, "Loading"),
+        ...[0, 1, 2, 3].map((col) => h("div", { key: col, style: { display: "grid", gap: "var(--space-2)", alignContent: "start", padding: "var(--space-3)", borderRadius: "var(--radius-container)", border: "1px solid var(--border-standard)", background: "var(--surface-inset)" } },
+          bar("45%", "var(--space-4)", "h"),
+          ...[0, 1, 2].map((row) => h("span", { key: row, style: { display: "grid", gap: "var(--space-2)", padding: "var(--space-3)", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)", background: "var(--surface-panel)" } },
+            bar(row % 2 ? "75%" : "90%", "var(--space-3)", "t"),
+            bar("60%", "var(--space-3)", "s"))))));
+    }
     const rows = layout === "list"
       ? [0, 1, 2, 3].map((n) => h("span", { key: n, style: { display: "grid", gap: "var(--space-2)", padding: "var(--space-2) var(--space-control-inset)" } }, bar("40%", "var(--space-3)", "a"), bar(n % 2 ? "70%" : "85%", "var(--space-4)", "b")))
       : [bar("30%", "var(--space-3)", "a"), bar("80%", "var(--space-6)", "b"), h("span", { key: "c", className: "flex flex-wrap items-center gap-2" }, bar("6rem", "var(--space-5)", "c1"), bar("4rem", "var(--space-5)", "c2"), bar("5rem", "var(--space-5)", "c3")), bar("100%", "8rem", "d")];
@@ -3291,7 +4659,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         // `listHeader` (the list's filters) stays put while the list scrolls under it.
         listHeader ? h("div", { style: { flex: "0 0 auto", padding: "var(--space-3) var(--space-row-gap) var(--space-2)", borderBottom: "1px solid var(--border-standard)" } }, listHeader) : null,
         h("div", { style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-3) var(--space-row-gap) var(--space-panel-inset)" } }, list)),
-      narrow && !showing ? null : h("div", { style: { ...pane, flex: 1 } }, detail));
+      narrow && !showing ? null : h("div", { style: { ...pane, flex: 1 } }, typeof detail === "function" ? detail(narrow) : detail));
   };
 
   /** Avatar.tsx at a row's size: a picture, or its name's first letter.
@@ -3363,8 +4731,13 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** A message's card (Diffs' DiffMessage card): a quiet frame around rows. */
   const MessageCard = ({ label, children }) =>
     h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, style: { ...card, display: "grid" } }, ...each(children));
-  /** One row in a message's card: the question, its live state, Open. */
-  const MessageRow = ({ title, subtitle, avatar, thumbnail, loading = false, onOpen, openLabel = "Open" }) =>
+  /** One row in a message's card: the question, its live state, Open or custom actions. */
+  /** A table cell's identity: the avatar held beside its lines (as MessageRow lays out its avatar), never wrapped above them. */
+  const AvatarCell = ({ avatar, children }) =>
+    h("div", { style: { display: "flex", alignItems: "flex-start", gap: "var(--space-2)", minWidth: 0 } },
+      avatar ? h("span", { style: { flex: "none", display: "grid" } }, avatar) : null,
+      h("span", { style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } }, ...each(children)));
+  const MessageRow = ({ title, subtitle, avatar, thumbnail, loading = false, onOpen, openLabel = "Open", actions }) =>
     h("div", { style: { display: "flex", alignItems: "center", gap: "var(--space-3)", padding: "var(--space-2) var(--space-3)", minWidth: 0 } },
       thumbnail ? h("img", { src: thumbnail, alt: "", style: { width: "4.5rem", height: "3.25rem", objectFit: "cover", objectPosition: "top", flex: "none", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)" } })
         : avatar ? h("span", { style: { flex: "none", display: "grid" } }, avatar) : null,
@@ -3372,7 +4745,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("span", { className: "text-label-sm text-standard", style: { overflowWrap: "anywhere" } }, title),
         loading ? h("span", { style: { display: "block", width: "40%", height: "var(--space-3)", borderRadius: "var(--space-1)", background: "var(--surface-inset)" } })
           : subtitle ? h("span", { className: "text-caption text-subtle" }, subtitle) : null),
-      onOpen ? h(Button, { size: "sm", variant: "outline", onClick: onOpen }, openLabel) : null);
+      actions ? h("span", { className: "flex flex-wrap items-center gap-2", style: { flex: "none" } }, ...each(actions))
+        : onOpen ? h(Button, { size: "sm", variant: "outline", onClick: onOpen }, openLabel) : null);
 
   // Text, in the roles Buzz's pages write.
   const Title = (text, props = {}) => h("h2", { ...props, className: "text-heading" }, text);
@@ -3639,6 +5013,84 @@ function buzzUi(React, { nativeSelect = false } = {}) {
                     ...each(children))))))),
         side ?? null));
 
+  /** Agents grid gap and the design system's auto-fit component tracks. */
+  const Columns = ({ label, children }) =>
+    h("div", { className: copied("card", "grid"), role: "region", "aria-label": label,
+      style: { gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 14rem), 1fr))" } },
+      h(CopiedStyles), ...each(children));
+
+  /** Board workspace: scrolling Kanban columns on the left with an optional
+   * right-hand Buzz detail inspector (collapsing cleanly on narrow windows). */
+  const BoardWorkspace = ({ label, board, detail, showing = false }) => {
+    const box = React.useRef(null);
+    const [narrow, setNarrow] = React.useState(false);
+    React.useLayoutEffect(() => {
+      const node = box.current;
+      if (!node || typeof ResizeObserver !== "function") return undefined;
+      const watch = new ResizeObserver(() => setNarrow(node.clientWidth < 840));
+      watch.observe(node);
+      return () => watch.disconnect();
+    }, []);
+    const pane = { display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 };
+    const renderedDetail = typeof detail === "function" ? detail(narrow) : detail;
+    return h("div", { ref: box, "data-buzz-ui": "", style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },
+      narrow && showing ? null : h("div", { role: "region", "aria-label": label,
+          style: { ...pane, flex: 1, overflow: "auto", padding: "var(--space-4)" } }, board),
+      renderedDetail ? h("div", { style: { ...pane, flex: narrow ? 1 : "0 0 min(28rem, 42%)",
+          borderLeft: narrow ? undefined : "1px solid var(--border-standard)", background: "var(--surface-panel)" } }, renderedDetail) : null);
+  };
+
+  /** Four-column Kanban track: each column keeps a readable width and stretches
+   * cleanly on wide windows. */
+  const BoardColumns = ({ label, children }) =>
+    h("div", { "data-buzz-ui": "", role: "region", "aria-label": label,
+        style: { display: "grid", gridTemplateColumns: "repeat(4, minmax(15.5rem, 1fr))", gap: "var(--space-3)",
+          alignItems: "start", minHeight: "100%", width: "100%" } },
+      ...each(children));
+
+  /** One Kanban column on Buzz's inset surface, with a glyph, title, CountBadge,
+   * optional quick-add action, and drag-drop target state. */
+  const BoardColumn = ({ label, glyph, count = 0, action, empty = "No cards", dropActive = false, onDragOver, onDragLeave, onDrop, children }) => {
+    const items = each(children).filter(Boolean);
+    return h("section", { "data-buzz-ui": "", "aria-label": `${label} (${count})`,
+        onDragOver, onDragLeave, onDrop,
+        style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", minWidth: 0,
+          padding: "var(--space-2)", borderRadius: "var(--radius-container)",
+          border: dropActive ? "1px solid var(--border-prominent)" : "1px solid var(--border-standard)",
+          background: "var(--surface-inset)" } },
+      h("header", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)",
+          padding: "var(--space-1) var(--space-1) var(--space-1) var(--space-2)" } },
+        h("div", { className: "flex items-center gap-2", style: { minWidth: 0 } },
+          glyph && ICON[glyph] ? h("span", { className: "text-subtle", style: { display: "flex", flex: "none" }, "aria-hidden": true }, icon(ICON[glyph], 14)) : null,
+          h("h3", { className: "m-0 text-label-sm text-standard" }, label),
+          h("span", { "data-buzz-ui": "", className: "buzz-count-badge", "aria-label": `${count} cards` }, String(count))),
+        action ?? null),
+      items.length
+        ? h("ul", { role: "list", style: { margin: 0, padding: 0, listStyle: "none", display: "grid", gap: "var(--space-2)" } }, ...items)
+        : h("p", { className: "m-0 text-caption text-subtle", style: { padding: "var(--space-3) var(--space-2)", textAlign: "center" } }, empty));
+  };
+
+  /** One Kanban card on Buzz's panel surface inside a NavigationCard so hover,
+   * selection and keyboard focus follow Buzz's stylesheet. Supports drag-and-drop
+   * reordering and a sibling trailing control without nesting buttons. */
+  const BoardCard = ({ title, summary, meta, trailing, selected = false, onOpen, draggable = false, dropBefore = false, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop }) =>
+    h("li", { style: { minWidth: 0, listStyle: "none", borderTop: dropBefore ? "2px solid var(--border-prominent)" : undefined, paddingTop: dropBefore ? "var(--space-1)" : undefined },
+        draggable: draggable || undefined, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop },
+      h("div", { "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
+          style: { background: "var(--surface-panel)", borderRadius: "var(--radius-control)",
+            border: selected ? "1px solid var(--border-prominent)" : "1px solid var(--border-standard)",
+            boxShadow: selected ? "var(--shadow-sm)" : undefined } },
+        h("div", { className: "navigation-card-row" },
+          h("button", { type: "button", "data-variant": "row", "data-multiline": "", "data-buzz-ui": "", className: "navigation-item",
+              "data-selected": selected ? "" : undefined, "aria-current": selected ? "true" : undefined, onClick: onOpen },
+            h("span", { className: "navigation-item-label" },
+              h("span", { style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: 0, whiteSpace: "normal", paddingBlock: "var(--space-2)" } },
+                h("strong", { className: "text-label-sm text-standard", style: { minWidth: 0, overflowWrap: "anywhere" } }, title),
+                summary ? h("span", { className: "text-body-sm text-subtle",
+                  style: { overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, summary) : null,
+                meta ? h("span", { className: "flex flex-wrap items-center gap-2", style: { marginBlockStart: "var(--space-1)" } }, ...each(meta)) : null))),
+          trailing ? h("span", { style: { flex: "none", display: "flex", alignItems: "flex-start", gap: "var(--space-1)", paddingBlock: "var(--space-2)", paddingInlineEnd: "var(--space-2)" } }, ...each(trailing)) : null)));
+
   /** The card grid (role grid). */
   const AgentGrid = ({ label, busy = false, children }) =>
     h("div", { className: copied("card", "grid") },
@@ -3667,6 +5119,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const Picture = ({ src, size = 16 }) => h("img", { src, alt: "", width: size, height: size, style: { display: "block" } });
   /** One of the kit's ICONs at Buzz's glyph size. */
   const Glyph = ({ name, size = 16 }) => icon(ICON[name] ?? ICON.check, size);
+  /** The same glyph as a data URL for Buzz's dock and page search. */
+  const glyphImage = (name) => {
+    const paths = [].concat(ICON[name] ?? ICON.check).map((d) => `<path d="${d}"/>`).join("");
+    return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${paths}</svg>`)}`;
+  };
 
   /** A mark on a card, drawn as Buzz draws its Bestie mark (a glass-clear
    * button shape): `art` (16px) and a word, in `color`. */
@@ -3778,11 +5235,432 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const Alert = (text) => h("span", { role: "alert", className: "text-danger" }, text);
   const Code = (text) => h("code", { className: "text-body tabular-nums", style: { letterSpacing: "0.08em" } }, text);
 
+  // ---- Fleet / Command Center primitives (status matrix, activity strip, data table, command palette, 3-pane workspace) ----
+  const TONE_DOT = {
+    ok: { background: "color-mix(in srgb, var(--affordance-success) 82%, var(--text-standard) 18%)" },
+    working: { background: "var(--text-navigation-unread)" },
+    // Dots and rings use the strong danger text colour: the danger affordance is a soft fill that vanishes on dark surfaces.
+    warning: { background: "color-mix(in srgb, var(--text-danger) 55%, var(--affordance-success) 45%)" },
+    down: { background: "var(--text-danger)" },
+    stopped: { background: "var(--text-secondary)", opacity: 0.45 },
+    unknown: { background: "transparent", border: "1.5px solid var(--text-secondary)", boxSizing: "border-box" },
+  };
+  const TONE_BADGE = {
+    ok: { background: "var(--affordance-success)", color: "var(--text-standard)", border: "1px solid transparent" },
+    working: { background: "color-mix(in srgb, var(--text-navigation-unread) 16%, transparent)", color: "var(--text-standard)", border: "1px solid color-mix(in srgb, var(--text-navigation-unread) 32%, transparent)" },
+    warning: { background: "color-mix(in srgb, var(--affordance-danger) 14%, var(--affordance-success) 10%)", color: "var(--text-standard)", border: "1px solid color-mix(in srgb, var(--affordance-danger) 30%, var(--border-standard))" },
+    down: { background: "var(--affordance-danger)", color: "var(--text-standard)", border: "1px solid transparent" },
+    stopped: { background: "var(--surface-inset)", color: "var(--text-secondary)", border: "1px solid var(--border-standard)" },
+    unknown: { background: "transparent", color: "var(--text-secondary)", border: "1px dashed var(--border-prominent)" },
+  };
+
+  /** Compact semantic status indicator. `unknown` renders as a hollow ring so it is never confused with ok. */
+  const StatusDot = ({ tone = "unknown", label, size = 8 }) => {
+    const style = TONE_DOT[tone] ?? TONE_DOT.unknown;
+    return h("span", {
+      role: label ? "img" : undefined, "aria-label": label, "aria-hidden": label ? undefined : true, title: label,
+      style: { display: "inline-block", flex: "none", width: `${size}px`, height: `${size}px`, borderRadius: "var(--radius-pill)", ...style },
+    });
+  };
+
+  /** Semantic status pill (`ok | working | warning | down | stopped | unknown`). */
+  const StatusBadge = ({ tone = "unknown", children, title }) => {
+    const style = TONE_BADGE[tone] ?? TONE_BADGE.unknown;
+    return h("span", {
+      title, className: "text-caption whitespace-nowrap",
+      style: { display: "inline-flex", alignItems: "center", justifySelf: "start", width: "fit-content", gap: "var(--space-1)", padding: "1px var(--space-2)",
+        borderRadius: "var(--radius-pill)", fontWeight: 500, lineHeight: 1.5, ...style },
+    }, h(StatusDot, { tone, size: 7 }), children);
+  };
+
+  /** Keycap hint (⌘K, /, ↵). */
+  const Kbd = ({ children }) =>
+    h("kbd", {
+      className: "font-mono text-caption text-subtle whitespace-nowrap",
+      style: { display: "inline-flex", alignItems: "center", justifyContent: "center", padding: "0 var(--space-1)",
+        minWidth: "1.25rem", height: "1.25rem", borderRadius: "var(--radius-control)",
+        background: "var(--surface-inset)", border: "1px solid var(--border-standard)" },
+    }, children);
+
+  /** Fleet top strip: clickable KPI status matrix + proportional distribution bar + optional sparkline. */
+  const ActivityStrip = ({ label = "Fleet summary", lead = null, segments = [], activeId = null, onSelect, sparkline = null, trailing = null }) => {
+    const total = segments.reduce((sum, seg) => sum + (Number(seg.count) || 0), 0);
+    const maxSpark = sparkline?.length ? Math.max(1, ...sparkline.map((b) => Number(b.value) || 0)) : 1;
+    return h("div", {
+      role: "region", "aria-label": label,
+      style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-2) var(--space-3)",
+        borderBottom: "1px solid var(--border-standard)", background: "var(--surface-panel)" },
+    },
+      h("div", { className: "flex flex-wrap items-center justify-between gap-2" },
+        h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } },
+          lead ? h("span", { className: "text-label-sm text-standard whitespace-nowrap", style: { marginRight: "var(--space-1)" } }, lead) : null,
+          ...segments.map((seg) => {
+            const active = activeId === seg.id;
+            return h("button", {
+              key: seg.id, type: "button", title: seg.hint, "aria-pressed": active,
+              onClick: () => onSelect?.(active ? null : seg.id),
+              className: "text-caption whitespace-nowrap tabular-nums",
+              style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1)", padding: "var(--space-1) var(--space-2)",
+                borderRadius: "var(--radius-pill)", cursor: onSelect ? "pointer" : "default",
+                background: active ? "var(--interaction-selected)" : "var(--surface-inset)",
+                color: "var(--text-standard)",
+                border: active ? "1px solid var(--border-prominent)" : "1px solid var(--border-standard)" },
+            },
+              h(StatusDot, { tone: seg.tone, size: 7 }),
+              h("strong", { className: "tabular-nums", style: { fontWeight: 600 } }, String(seg.count ?? 0)),
+              h("span", { className: "text-subtle" }, seg.label));
+          })),
+        h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } },
+          sparkline?.length ? h("div", {
+            "aria-label": "Activity distribution", title: "Active agents across top communities",
+            style: { display: "inline-flex", alignItems: "flex-end", gap: "2px", height: "1.25rem", padding: "0 var(--space-1)" },
+          }, ...sparkline.map((bucket, idx) => {
+            const pct = Math.max(14, Math.round(((Number(bucket.value) || 0) / maxSpark) * 100));
+            const barStyle = TONE_DOT[bucket.tone ?? "working"] ?? TONE_DOT.working;
+            return h("span", {
+              key: bucket.id ?? idx, title: `${bucket.label}: ${bucket.value}`,
+              style: { width: "4px", height: `${pct}%`, borderRadius: "2px", ...barStyle },
+            });
+          })) : null,
+          trailing ?? null)),
+      total > 0 ? h("div", {
+        "aria-hidden": true,
+        style: { display: "flex", height: "4px", width: "100%", borderRadius: "var(--radius-pill)", overflow: "hidden",
+          background: "var(--surface-inset)", gap: "1px" },
+      }, ...segments.filter((s) => (Number(s.count) || 0) > 0).map((seg) => {
+        const fill = seg.tone === "unknown"
+          ? { background: "var(--border-prominent)" }
+          : (TONE_DOT[seg.tone] ?? TONE_DOT.stopped);
+        return h("span", {
+          key: seg.id, title: `${seg.label}: ${seg.count}`,
+          style: { flex: `${seg.count} 0 0`, minWidth: "3px", ...fill },
+        });
+      })) : null);
+  };
+
+  /** Compact "Needs you" attention lane above the fleet table. */
+  const AttentionLane = ({ title = "Needs you", countLabel = null, items = [], onSelect, onAction, onJump, collapsed = false, onToggle, limit = 6 }) => {
+    const [all, setAll] = React.useState(false);
+    if (!items.length) return null;
+    const shown = collapsed ? [] : all ? items : items.slice(0, limit);
+    const overflow = items.length - shown.length;
+    return h("section", {
+      "aria-label": title,
+      style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-2) var(--space-3)",
+        borderBottom: "1px solid var(--border-standard)",
+        background: "color-mix(in srgb, var(--affordance-danger) 6%, var(--surface-panel))" },
+    },
+      h("div", { className: "flex items-center justify-between gap-2" },
+        h("div", { className: "flex items-center gap-2" },
+          h(StatusDot, { tone: items.some((i) => i.severity === "down") ? "down" : "warning", size: 8 }),
+          h("span", { className: "text-label-sm text-standard" }, title),
+          h("span", { className: "text-caption text-subtle tabular-nums" }, countLabel ? countLabel(items.length) : String(items.length))),
+        onToggle ? h(Button, { variant: "ghost", size: "sm", onClick: onToggle }, collapsed ? `Show (${items.length})` : "Hide") : null),
+      !collapsed ? h("div", {
+        style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(18rem, 1fr))", gap: "var(--space-2)" },
+      }, ...shown.map((item, idx) => h("div", {
+        key: item.id ?? `${item.title}-${idx}`,
+        // What happened, what to do (it may wrap), then the action on its own line: the button never squeezes the words.
+        style: { display: "flex", flexDirection: "column", alignItems: "stretch", gap: "var(--space-2)",
+          padding: "var(--space-2) var(--space-3)", borderRadius: "var(--radius-control)",
+          background: "var(--surface-panel)", border: "1px solid var(--border-standard)", minWidth: 0 },
+      },
+        h("button", {
+          type: "button", onClick: () => onSelect?.(item),
+          style: { display: "flex", flexDirection: "column", gap: "2px", minWidth: 0, flex: 1, textAlign: "left",
+            background: "transparent", border: 0, padding: 0, cursor: "pointer", color: "inherit" },
+        },
+          h("span", { className: "flex items-center gap-1 text-label-sm text-standard", style: { minWidth: 0 } },
+            h(StatusDot, { tone: item.severity === "down" ? "down" : "warning", size: 7 }),
+            h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.title)),
+          item.detail ? h("span", { className: "text-caption text-subtle",
+            style: { overflow: "hidden", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, item.detail) : null),
+        (item.action && onAction) || (item.jump && onJump) ? h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-1)" } },
+          item.action && onAction ? h(Button, { size: "sm", variant: "outline", onClick: () => onAction(item) }, item.action) : null,
+          item.jump && onJump ? h(IconButton, { label: `Open ${item.title}`, glyph: "external", onClick: () => onJump(item) }) : null) : null))) : null,
+      !collapsed && (overflow > 0 || all) && items.length > limit
+        ? h("span", null, h(Button, { variant: "ghost", size: "sm", onClick: () => setAll((v) => !v) }, all ? "Show fewer" : `Show ${overflow} more`))
+        : null);
+  };
+
+  /** Dense sticky-header sortable & groupable DataTable for 100-500+ rows. */
+  const DataTable = ({ label = "Data table", columns = [], rows = [], groups = null, sort = null, onSort, selectedId = null, onSelect, onActivate, empty = null }) => {
+    const flatRows = groups ? groups.flatMap((g) => g.rows) : rows;
+    const onKeyDown = (event) => {
+      if (!flatRows.length) return;
+      const idx = flatRows.findIndex((r) => r.id === selectedId);
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        const next = flatRows[Math.min(idx + 1, flatRows.length - 1)] ?? flatRows[0];
+        if (next) onSelect?.(next);
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        const prev = flatRows[Math.max(idx - 1, 0)] ?? flatRows[0];
+        if (prev) onSelect?.(prev);
+      } else if (event.key === "Enter" && idx >= 0) {
+        event.preventDefault();
+        onActivate?.(flatRows[idx]);
+      }
+    };
+    if (!flatRows.length) return empty ?? h(EmptyState, { glyph: "inbox", title: "Nothing matches", frame: "none" });
+    const renderRow = (row) => {
+      const selected = row.id === selectedId;
+      return h("tr", {
+        key: row.key ?? row.id, "aria-selected": selected, tabIndex: selected ? 0 : -1,
+        onClick: () => onSelect?.(row), onDoubleClick: () => onActivate?.(row),
+        style: { height: "2.75rem", cursor: "pointer",
+          background: selected ? "var(--interaction-selected)" : "transparent",
+          borderBottom: "1px solid var(--border-standard)" },
+      }, ...columns.map((col) => h("td", {
+        key: col.key,
+        className: col.numeric ? "tabular-nums" : undefined,
+        style: { padding: "var(--space-1) var(--space-2)", verticalAlign: "middle",
+          textAlign: col.align ?? "left", width: col.width, maxWidth: col.maxWidth, minWidth: col.minWidth,
+          overflow: "hidden", textOverflow: "ellipsis", whiteSpace: col.wrap ? "normal" : "nowrap" },
+      }, col.render ? col.render(row) : (row[col.key] ?? ""))));
+    };
+    return h("div", {
+      role: "region", "aria-label": label, tabIndex: 0, onKeyDown,
+      style: { flex: 1, minHeight: 0, overflow: "auto", outline: "none" },
+    },
+      h("table", { style: { width: "100%", borderCollapse: "collapse", tableLayout: "fixed" } },
+        h("thead", null,
+          h("tr", { style: { borderBottom: "1px solid var(--border-standard)" } },
+            ...columns.map((col) => {
+              const sorted = sort?.key === col.key;
+              return h("th", {
+                key: col.key, scope: "col",
+                "aria-sort": sorted ? (sort.dir === "asc" ? "ascending" : "descending") : "none",
+                style: { position: "sticky", top: 0, zIndex: 1, background: "var(--surface-panel)",
+                  padding: "var(--space-2)", textAlign: col.align ?? "left", width: col.width,
+                  borderBottom: "1px solid var(--border-standard)", fontWeight: 500 },
+              }, col.sortable && onSort
+                ? h("button", {
+                  type: "button", onClick: () => onSort(col.key),
+                  className: "text-caption text-subtle whitespace-nowrap",
+                  style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1)", background: "transparent",
+                    border: 0, padding: 0, cursor: "pointer", color: sorted ? "var(--text-standard)" : undefined, fontWeight: sorted ? 600 : 500 },
+                }, col.label, sorted ? icon(sort.dir === "asc" ? ICON.up : ICON.down, 12) : null)
+                : h("span", { className: "text-caption text-subtle whitespace-nowrap" }, col.label));
+            }))),
+        h("tbody", null,
+          ...(groups
+            ? groups.flatMap((group) => [
+              h("tr", { key: `group-${group.id}`, style: { background: "var(--surface-inset)", borderBottom: "1px solid var(--border-standard)" } },
+                h("td", { colSpan: columns.length, style: { padding: "var(--space-1) var(--space-2)" } },
+                  h("div", { className: "flex items-center justify-between gap-2" },
+                    h("span", { className: "flex items-center gap-2 text-label-sm text-standard" },
+                      group.tone ? h(StatusDot, { tone: group.tone, size: 7 }) : null,
+                      group.label,
+                      h("span", { className: "text-caption text-subtle tabular-nums" }, String(group.count ?? group.rows.length))),
+                    group.meta ? h("span", { className: "text-caption text-subtle" }, group.meta) : null))),
+              ...group.rows.map(renderRow),
+            ])
+            : rows.map(renderRow)))));
+  };
+
+  /** ⌘K Quick Jump Command Palette using native popover="manual". */
+  const CommandPalette = ({ open = false, onClose, query = "", onQueryChange, placeholder = "Jump to agent, community, or host…", groups = [], empty = "No matches", onSelect, onJump }) => {
+    const popup = React.useRef(null);
+    const input = React.useRef(null);
+    const flat = groups.flatMap((g) => g.items.map((item) => ({ ...item, _group: g.label })));
+    const [activeIdx, setActiveIdx] = React.useState(0);
+    React.useEffect(() => { setActiveIdx(0); }, [query, open]);
+    React.useLayoutEffect(() => {
+      const node = popup.current;
+      if (!node || typeof document === "undefined") return undefined;
+      if (!open) { try { node.hidePopover?.(); } catch {} return undefined; }
+      Object.assign(node.style, {
+        position: "fixed", margin: "0", inset: "auto",
+        top: "min(14vh, 6.5rem)", left: "50%", transform: "translateX(-50%)",
+        width: "min(36rem, calc(100vw - 2rem))", maxHeight: "min(70vh, 32rem)",
+      });
+      try { node.showPopover?.(); } catch {}
+      input.current?.focus?.({ preventScroll: true });
+      const away = (event) => { if (!node.contains(event.target)) onClose?.(); };
+      const keys = (event) => { if (event.key === "Escape") { event.stopPropagation(); event.preventDefault(); onClose?.(); } };
+      document.addEventListener("pointerdown", away, true);
+      document.addEventListener("keydown", keys, true);
+      return () => { document.removeEventListener("pointerdown", away, true); document.removeEventListener("keydown", keys, true); };
+    }, [open]);
+    const handleKeyDown = (event) => {
+      if (event.key === "ArrowDown") { event.preventDefault(); setActiveIdx((i) => Math.min(i + 1, Math.max(0, flat.length - 1))); }
+      else if (event.key === "ArrowUp") { event.preventDefault(); setActiveIdx((i) => Math.max(i - 1, 0)); }
+      else if (event.key === "Enter" && flat[activeIdx]) {
+        event.preventDefault();
+        if (event.metaKey || event.ctrlKey) onJump?.(flat[activeIdx]);
+        else onSelect?.(flat[activeIdx]);
+        onClose?.();
+      }
+    };
+    let cursor = -1;
+    return h("div", {
+      ref: popup, popover: "manual", role: "dialog", "aria-label": "Command palette",
+      "data-buzz-ui": "",
+      style: { display: open ? "flex" : "none", flexDirection: "column", overflow: "hidden",
+        background: "var(--surface-panel)", color: "var(--text-standard)",
+        border: "1px solid var(--border-prominent)", borderRadius: "var(--radius-container)",
+        boxShadow: "var(--shadow-sm)" },
+      onKeyDown: handleKeyDown,
+    },
+      h("div", { style: { display: "flex", alignItems: "center", gap: "var(--space-2)", padding: "var(--space-2) var(--space-3)",
+        borderBottom: "1px solid var(--border-standard)" } },
+        icon(ICON.search, 16, { className: "text-subtle shrink-0" }),
+        h("input", {
+          ref: input, type: "search", value: query, placeholder, "aria-label": placeholder,
+          onChange: (event) => onQueryChange?.(event.target.value),
+          className: "text-body-sm text-standard",
+          style: { flex: 1, minWidth: 0, border: 0, outline: "none", background: "transparent", color: "var(--text-standard)" },
+        }),
+        h(Kbd, null, "Esc")),
+      h("div", { role: "listbox", style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-2)" } },
+        !flat.length
+          ? h("div", { className: "text-body-sm text-subtle text-center", style: { padding: "var(--space-6)" } }, empty)
+          : groups.filter((g) => g.items.length).map((group) => h("div", { key: group.label, style: { marginBlockEnd: "var(--space-2)" } },
+            h("div", { className: "text-caption text-subtle", style: { padding: "var(--space-1) var(--space-2)", fontWeight: 600 } }, group.label),
+            ...group.items.map((item) => {
+              cursor += 1;
+              const myIdx = cursor;
+              const active = myIdx === activeIdx;
+              return h("button", {
+                key: item.id, type: "button", role: "option", "aria-selected": active,
+                onMouseEnter: () => setActiveIdx(myIdx),
+                onClick: (event) => { if (event.metaKey || event.ctrlKey) onJump?.(item); else onSelect?.(item); onClose?.(); },
+                style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)",
+                  width: "100%", textAlign: "left", padding: "var(--space-2)", border: 0,
+                  borderRadius: "var(--radius-control)", cursor: "pointer",
+                  background: active ? "var(--interaction-selected)" : "transparent", color: "var(--text-standard)" },
+              },
+                h("span", { className: "flex items-center gap-2", style: { minWidth: 0, flex: 1 } },
+                  item.tone ? h(StatusDot, { tone: item.tone, size: 7 }) : null,
+                  h("span", { style: { display: "flex", flexDirection: "column", minWidth: 0 } },
+                    h("span", { className: "text-label-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.title),
+                    item.subtitle ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.subtitle) : null)),
+                item.meta ? h("span", { className: "text-caption text-subtle whitespace-nowrap" }, item.meta) : null);
+            })))),
+      h("div", { className: "flex flex-wrap items-center justify-between gap-2 text-caption text-subtle",
+        style: { padding: "var(--space-2) var(--space-3)", borderTop: "1px solid var(--border-standard)", background: "var(--surface-inset)" } },
+        h("span", { className: "flex items-center gap-2" }, h(Kbd, null, "↑↓"), "Navigate", h(Kbd, null, "↵"), "Focus", h(Kbd, null, "⌘↵"), "Open in Buzz"),
+        h("span", { className: "tabular-nums" }, `${flat.length} results`)));
+  };
+
+  /** Responsive 3-pane Command Center workspace (top strip, attention lane, left community rail, center main, right agent drawer). */
+  const CommandWorkspace = ({ label = "Command Center", strip = null, lane = null, rail = null, railHeader = null, railLabel = "Communities", main = null, mainHeader = null, drawer = null, drawerLabel = "Agent details" }) => {
+    const box = React.useRef(null);
+    const [width, setWidth] = React.useState(1280);
+    React.useLayoutEffect(() => {
+      const node = box.current;
+      if (!node || typeof ResizeObserver !== "function") return undefined;
+      const update = () => setWidth(node.clientWidth || 1280);
+      update();
+      const watch = new ResizeObserver(update);
+      watch.observe(node);
+      return () => watch.disconnect();
+    }, []);
+    const narrow = width < 760;
+    const compactRail = width < 1040;
+    const pane = { display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 };
+    return h("div", { ref: box, "data-buzz-ui": "", role: "region", "aria-label": label, style: { display: "flex", flexDirection: "column", flex: 1, minWidth: 0, minHeight: 0 } },
+      strip,
+      lane,
+      h("div", { style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },
+        rail && !compactRail && !(narrow && drawer) ? h("aside", {
+          "aria-label": railLabel,
+          style: { ...pane, flex: "0 0 17.5rem", borderRight: "1px solid var(--border-standard)", background: "var(--surface-panel)" },
+        },
+          railHeader ? h("div", { style: { flex: "0 0 auto", padding: "var(--space-2)", borderBottom: "1px solid var(--border-standard)" } }, railHeader) : null,
+          h("div", { style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-2)" } }, rail)) : null,
+        !(narrow && drawer) ? h("div", { style: { ...pane, flex: 1 } },
+          mainHeader ? h("div", { style: { flex: "0 0 auto" } }, mainHeader) : null,
+          h("div", { style: { ...pane, flex: 1 } }, main)) : null,
+        drawer ? h("aside", {
+          "aria-label": drawerLabel,
+          style: { ...pane, flex: narrow ? 1 : "0 0 min(25rem, 38%)", borderLeft: narrow ? undefined : "1px solid var(--border-standard)", background: "var(--surface-panel)" },
+        }, drawer) : null));
+  };
+
+  /** A compact rail row with a clickable main button and sibling trailing actions (never nests buttons). */
+  const RailRow = ({ label, subtitle, leading, meta, trailing, selected = false, onClick }) =>
+    h("div", {
+      "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
+      style: { display: "flex", alignItems: "center", gap: "var(--space-1)", paddingInlineEnd: "var(--space-1)",
+        borderRadius: "var(--radius-control)", background: selected ? "var(--interaction-selected)" : "transparent" },
+    },
+      h("button", {
+        type: "button", "data-variant": "row", "data-multiline": subtitle ? "" : undefined, "data-buzz-ui": "",
+        className: "navigation-item", "data-selected": selected ? "" : undefined, "aria-current": selected ? "true" : undefined,
+        onClick,
+        style: { flex: 1, minWidth: 0, display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)",
+          padding: "var(--space-1) var(--space-2)", background: "transparent", border: 0, textAlign: "left", cursor: "pointer" },
+      },
+        h("span", { className: "flex items-center gap-2", style: { minWidth: 0, flex: 1 } },
+          leading ?? null,
+          h("span", { style: { display: "flex", flexDirection: "column", minWidth: 0 } },
+            h("span", { className: "text-label-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, label),
+            subtitle ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, subtitle) : null)),
+        meta ? h("span", { className: "text-caption text-subtle tabular-nums whitespace-nowrap shrink-0" }, meta) : null),
+      trailing ? h("span", { className: "flex items-center gap-1 shrink-0" }, ...each(trailing)) : null);
+
+  /** A tone's ring color around an avatar: who is working, stuck or down, read at a glance. */
+  const TONE_RING = {
+    ok: "color-mix(in srgb, var(--affordance-success) 70%, var(--text-standard) 30%)",
+    working: "var(--text-navigation-unread)",
+    warning: "color-mix(in srgb, var(--text-danger) 60%, var(--text-standard) 25%)",
+    down: "var(--text-danger)",
+    stopped: "var(--border-prominent)",
+    unknown: "var(--border-standard)",
+  };
+  /** Agent avatars in a row, each ringed in its status tone (Buzz's squircle agent avatars), then "+N". They sit
+   * apart rather than overlapping so every ring and initial stays readable. */
+  const AvatarStack = ({ items = [], max = 10, label }) => {
+    const shown = items.slice(0, max);
+    const more = items.length - shown.length;
+    return h("span", { "data-buzz-ui": "", role: "img", "aria-label": label ?? items.map((i) => i.label ?? i.name).join(", "),
+      style: { display: "inline-flex", alignItems: "center", paddingInlineStart: "4px", minHeight: "28px" } },
+      ...shown.map((item, i) => h("span", {
+        key: item.key ?? `${item.name}-${i}`, title: item.label ?? item.name,
+        style: { display: "inline-flex", marginInlineStart: i ? "8px" : 0, borderRadius: "30%",
+          boxShadow: `0 0 0 2px var(--surface-panel), 0 0 0 4px ${TONE_RING[item.tone] ?? TONE_RING.unknown}`,
+          opacity: item.tone === "stopped" || item.tone === "unknown" ? 0.6 : 1 },
+      }, h(Avatar, { name: item.name, picture: item.picture, size: "tiny", shape: "squircle" }))),
+      more > 0 ? h("span", { className: "text-caption text-subtle tabular-nums", style: { marginInlineStart: "var(--space-2)" } }, `+${more}`) : null);
+  };
+  /** A community at a glance: name and status, a headline naming who needs a look and why, its agents as rings, and a way in. The whole card
+   * selects; `actions` sit beside it, never inside the button. */
+  const CommunityTile = ({ title, subtitle, status = null, headline = null, avatars = null, stats = null, actions = null, selected = false, onSelect, tone = "unknown" }) =>
+    h("div", {
+      "data-buzz-ui": "",
+      style: { display: "flex", alignItems: "stretch", minWidth: 0, borderRadius: "var(--radius-panel, 12px)",
+        border: `1px solid ${tone === "down" ? "color-mix(in srgb, var(--affordance-danger) 55%, var(--border-standard))" : "var(--border-standard)"}`,
+        background: selected ? "var(--interaction-selected)" : "var(--surface-panel)" },
+    },
+      h("button", {
+        type: "button", onClick: onSelect, "aria-pressed": selected ? "true" : undefined,
+        style: { flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-3)",
+          background: "transparent", border: 0, textAlign: "left", cursor: "pointer", color: "inherit" },
+      },
+        h("span", { className: "flex items-center justify-between gap-2", style: { minWidth: 0 } },
+          h("span", { style: { display: "flex", flexDirection: "column", minWidth: 0 } },
+            h("span", { className: "text-body-lg text-standard", style: { fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, title),
+            subtitle ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, subtitle) : null),
+          status),
+        headline ? h("span", { className: "text-body-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, title: headline }, headline) : null,
+        avatars ?? h("span", { className: "text-caption text-subtle", style: { minHeight: "28px", display: "flex", alignItems: "center" } }, "No agents seen"),
+        stats ? h("span", { className: "text-caption text-secondary", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, stats) : null),
+      actions ? h("span", { className: "flex flex-col items-center gap-1", style: { padding: "var(--space-2) var(--space-1)" } }, ...each(actions)) : null);
+  /** Tiles that fill the width and scale to dozens of communities. */
+  const TileGrid = ({ label, children }) =>
+    h("div", { role: "list", "aria-label": label, "data-buzz-ui": "",
+      style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(17.5rem, 1fr))", gap: "var(--space-3)", padding: "var(--space-3)", alignContent: "start" } },
+      ...each(children).map((child, i) => h("div", { role: "listitem", key: child?.key ?? i, style: { minWidth: 0 } }, child)));
+
   return { VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
-    Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
-    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
+    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, DiffText, ChangeTable, MediaPair, DecisionBar, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    BoardWorkspace, BoardColumns, BoardColumn, BoardCard,
+    StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
-    AgentBrowse, AgentGrid, AgentCard, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, COPIED, COPIED_FROM, AVATARS };
+    AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, glyphImage, COPIED, COPIED_FROM, AVATARS };
 }
 // ---- end buzz-ui kit ----
 export { buzzUi };
@@ -3852,7 +5730,7 @@ const REVIEW_FRESH_MS = 60 * 1000;
 /** Refusals after which the review is read again for its new state. */
 const REVIEW_CONFLICTS = Object.freeze(["stale_review", "decision_exists"]);
 const REVIEW_TOKEN_CODES = Object.freeze(["decision_token_expired", "decision_token_used", "decision_token_invalid", "decision_token_required"]);
-/** Decisions sent at once at most (Platform Control answers 429 past 4 for a customer). */
+/** Decisions sent at once at most, leaving room for interactive reads. */
 const REVIEW_PARALLEL = 3;
 const REVIEW_VERDICTS = Object.freeze(["approved", "changes_requested", "rejected"]);
 const REVIEWS_HOME = "https://app.black4.ai/reviews";
@@ -3929,16 +5807,77 @@ function reviewListed(queue) {
   const out = [];
   for (const review of queue?.reviews ?? []) {
     for (const item of review.items ?? []) {
+      const assignee = reviewAssigneeOf(review, item);
       out.push({ id: reviewItemId(review.businessId, review.assetId, item.key), businessId: review.businessId, businessName: review.businessName,
         assetId: review.assetId, reviewTitle: review.title, key: item.key, version: item.version, title: item.title, question: item.question,
         stake: item.stake, age: item.age, brief: item.brief, workType: item.workType, threadId: item.threadId ?? review.threadId ?? null,
         madeBy: item.madeBy ?? review.madeBy ?? null, requestedBy: item.requestedBy ?? review.requestedBy ?? null, job: item.job ?? review.job ?? null,
         producer: item.producer ?? review.producer ?? null, origin: item.origin ?? review.origin ?? null,
+        assigneeUserId: assignee.userId, assigneeName: assignee.name, assignedToMe: assignee.assignedToMe,
         capture: item.capture && typeof item.capture === "object" ? item.capture : review.capture && typeof review.capture === "object" ? review.capture : null,
         goals: reviewGoalsOf(item.goals ?? review.goals), replaces: reviewReplaces(review) });
     }
   }
   return out;
+}
+
+// ---- assignees: scope Reviews & notifications to what belongs to you --------
+const REVIEW_ASSIGNEE_ALL = "all";
+const REVIEW_ASSIGNEE_MINE = "mine";
+
+/** Normalizes assignee metadata from a review/item (gracefully null when an
+ * older API omits it). Supports flat (`assigneeUserId`, `assigneeName`,
+ * `assignedToMe`) and structured (`assignee: { userId, name, email }`) forms. */
+function reviewAssigneeOf(review, item) {
+  const rawUserId = item?.assigneeUserId ?? item?.assignee?.userId ?? item?.assignee?.id
+    ?? review?.assigneeUserId ?? review?.assignee?.userId ?? review?.assignee?.id;
+  const userId = typeof rawUserId === "string" && rawUserId.trim() ? rawUserId.trim().slice(0, 120) : null;
+  const rawName = item?.assigneeName ?? item?.assignee?.name ?? item?.assignee?.email
+    ?? review?.assigneeName ?? review?.assignee?.name ?? review?.assignee?.email;
+  const name = typeof rawName === "string" && rawName.trim() ? plain(rawName, 120) || null : null;
+  const assignedToMe = typeof item?.assignedToMe === "boolean"
+    ? item.assignedToMe
+    : typeof review?.assignedToMe === "boolean"
+      ? review.assignedToMe
+      : null;
+  return { userId, name, assignedToMe };
+}
+
+/** Human-readable assignee label for a row or item, or "" when unassigned/absent. */
+function reviewAssigneeLabel(entry) {
+  if (!entry) return "";
+  const assignedToMe = typeof entry.assignedToMe === "boolean" ? entry.assignedToMe : null;
+  const name = typeof entry.assigneeName === "string" && entry.assigneeName.trim()
+    ? entry.assigneeName.trim()
+    : reviewAssigneeOf(null, entry).name;
+  if (assignedToMe === true) return "Assigned to you";
+  if (name) return `Assigned to ${name}`;
+  return "";
+}
+
+/** True when the queue carries assignee metadata from the server. */
+function reviewHasAssignees(queue) {
+  if (!queue || typeof queue !== "object") return false;
+  if (Number.isInteger(queue.assignedToMe) || Number.isInteger(queue.assignedToMeCount)) return true;
+  return reviewListed(queue).some((entry) => entry.assignedToMe !== null || Boolean(entry.assigneeUserId) || Boolean(entry.assigneeName));
+}
+
+/** Whether an entry matches the active assignee filter ("all" or "mine"). */
+function reviewMatchesAssignee(entry, assignee = REVIEW_ASSIGNEE_ALL) {
+  if (!assignee || assignee === REVIEW_ASSIGNEE_ALL) return true;
+  if (assignee === REVIEW_ASSIGNEE_MINE) return entry?.assignedToMe === true;
+  return true;
+}
+
+/** Whether a review item should trigger an unread notification for the current
+ * user: true when assigned to them, unassigned, or when assignee metadata is
+ * absent (backward-compatible); false when explicitly assigned to someone else. */
+function reviewNotifyRelevant(entry) {
+  if (!entry || typeof entry !== "object") return false;
+  const assignee = reviewAssigneeOf(null, entry);
+  if (assignee.assignedToMe === true) return true;
+  if (assignee.userId || assignee.name) return false;
+  return true;
 }
 
 // ---- goals: work the reviews behind one goal first ----------------------------------
@@ -3983,9 +5922,10 @@ function reviewServes(entry, goal) {
   return !!entry.goals?.some((candidate) => candidate.path === goal);
 }
 /** What a person works through, in queue order: one business (or all), one
- * goal (or all). Next, previous, bulk approve and the counts use this. */
-function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS } = {}) {
-  return reviewOrder(queue).filter((entry) => (!businessId || entry.businessId === businessId) && reviewServes(entry, goal));
+ * goal (or all), and one assignee scope (all or mine). Next, previous, bulk
+ * approve and the counts use this. */
+function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL } = {}) {
+  return reviewOrder(queue).filter((entry) => (!businessId || entry.businessId === businessId) && reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee));
 }
 
 /** The queue grouped by business, in the order businesses first appear. */
@@ -4189,6 +6129,22 @@ function reviewState(item, receipt) {
   return { tone: decision.executionStatus === "completed" ? "done" : "approved", text: `Approved${by} · ${run}` };
 }
 
+/** Retry reads refused at admission. Keep interactive waits bounded and
+ * stop retrying when the connection that started the read ends. */
+async function retryReviewRead(run, current, { now = Date.now, setTimer = setTimeout } = {}) {
+  for (let retry = 0; ; retry += 1) {
+    if (!current()) throw Object.assign(new Error("The Black 4 connection changed."), { code: "cancelled" });
+    try { return await run(); } catch (error) {
+      if (error?.status !== 429 || retry >= 2 || !current()) throw error;
+      const header = String(error.retryAfter ?? "").trim();
+      const hint = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - now();
+      const delay = Math.max(1000 * 2 ** retry, Number.isNaN(hint) ? 0 : hint);
+      if (delay > 5000) throw error;
+      await new Promise((resolve) => setTimer(resolve, delay));
+    }
+  }
+}
+
 /** The Reviews data: reads, the decision tokens and every decision's receipt.
  * `call(name, args, { timeoutMs })` answers the raw MCP tools/call result. */
 function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id),
@@ -4201,7 +6157,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const businesses = new Map(); // assetId -> businessId (locators only)
   const receipts = new Map(); // item id -> receipt
   const timers = new Map(); // item id -> undo timer
-  const images = new Map(); // `${id}/${which}` -> Promise<data URL | null>
+  const imageFlights = new Map(); // image key -> read in progress or queued
+  const images = new Map(); // image key -> completed read (including missing images)
   const pictures = new Map(); // `${id}/${which}` -> data URL, once read
   const listeners = new Set();
   let queue = null;
@@ -4213,6 +6170,43 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   let revision = 0;
   let epoch = 0; // moves on at reset: answers to an older connection go nowhere
   let disposed = false;
+  const thumbnails = [];
+  let thumbnailInFlight = false;
+  let foregroundReads = 0;
+
+  const isCurrent = (at) => !disposed && at === epoch;
+  // Queue pictures share one slot. A foreground read can start immediately
+  // and holds off the next thumbnail until the person has their answer.
+  const nextThumbnail = () => {
+    if (thumbnailInFlight || foregroundReads || !thumbnails.length || disposed) return;
+    thumbnailInFlight = true;
+    const { run, resolve, reject } = thumbnails.shift();
+    run().then(resolve, reject).finally(() => {
+      thumbnailInFlight = false;
+      nextThumbnail();
+    });
+  };
+  const read = async (name, args, thumbnail = false) => {
+    const at = epoch;
+    const current = () => isCurrent(at);
+    const run = () => retryReviewRead(() => call(name, args), current, { now, setTimer });
+    if (thumbnail) {
+      if (!current()) return null;
+      return new Promise((resolve, reject) => {
+        thumbnails.push({ run, resolve, reject });
+        nextThumbnail();
+      });
+    }
+    foregroundReads += 1;
+    try {
+      const result = await run();
+      if (!current()) throw Object.assign(new Error("The Black 4 connection changed."), { code: "cancelled" });
+      return result;
+    } finally {
+      if (at === epoch) foregroundReads -= 1;
+      nextThumbnail();
+    }
+  };
 
   const changed = () => { revision += 1; for (const listener of [...listeners]) { try { listener(); } catch {} } };
   const remember = (assetId, businessId) => {
@@ -4286,7 +6280,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     const at = epoch;
     known.flight = (async () => {
       try {
-        const data = reviewQueueOf(await call("review_queue", { ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}) }));
+        const data = reviewQueueOf(await read("review_queue", { ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}) }));
         if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
         if (at === epoch) { known.queue = squared(data); known.error = null; }
         return data;
@@ -4301,12 +6295,13 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const scopedQueue = (scope) => (scopeKey(scope) === "|" ? queue : scoped.get(scopeKey(scope))?.queue ?? null);
   const scopedError = (scope) => scoped.get(scopeKey(scope))?.error ?? null;
   const readQueue = () => queueFlight ??= (async () => {
+    const at = epoch;
     try {
-      const data = reviewQueueOf(await call("review_queue", {}));
+      const data = reviewQueueOf(await read("review_queue", {}));
       if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
       noteQueue(data);
       return data;
-    } finally { queueFlight = null; }
+    } finally { if (at === epoch) queueFlight = null; }
   })();
 
   /** Keeps a review's tokens and previews here and returns its data. */
@@ -4346,7 +6341,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       && (review.items ?? []).some((item) => Number.isInteger(item.version)
         && !(data.items ?? []).some((known) => known.key === item.key && known.version >= item.version))));
   const ask = async (args, again = true) => {
-    const { data, meta } = answer(await call("open_review", args));
+    const { data, meta } = answer(await read("open_review", args));
     if (data?.kind !== "black4_review" || data.assetId !== args.assetId || (args.businessId && data.businessId !== args.businessId)) {
       throw new Error("The review Black 4 sent does not match this link.");
     }
@@ -4376,6 +6371,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     }
     const flightKey = `${businessId ?? "?"}/${locator.assetId}`;
     if (flights.has(flightKey)) return flights.get(flightKey);
+    const at = epoch;
     const flight = (async () => {
       if (!businessId && !serverNeedsBusiness) {
         try { return await ask({ assetId: locator.assetId, ...(locator.itemKey ? { itemKey: locator.itemKey } : {}) }); } catch (error) {
@@ -4388,7 +6384,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       if (!businessId) businessId = businessOf(locator) ?? (await readQueue(), businessOf(locator));
       if (!businessId) throw Object.assign(new Error("This review isn't waiting in your queue."), { code: "elsewhere" });
       return ask({ businessId, assetId: locator.assetId });
-    })().finally(() => flights.delete(flightKey));
+    })().finally(() => { if (at === epoch) flights.delete(flightKey); });
     flights.set(flightKey, flight);
     return flight;
   };
@@ -4404,25 +6400,36 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   /** A picture behind a link the server shared: read through get_review_file
    * (the MCP origin; an image part) when its path is a review file; a capture,
    * which may not be, is shown from its own exact-file link if that read fails. */
-  const pictureFrom = (businessId, assetId, version, link, cacheKey, { direct = false } = {}) => {
+  const pictureFrom = (businessId, assetId, version, link, cacheKey, { direct = false, thumbnail = false } = {}) => {
     if (images.has(cacheKey)) return images.get(cacheKey);
-    const read = (async () => {
-      if (!link?.url || !/^image\//.test(String(link.contentType ?? ""))) return null;
+    if (imageFlights.has(cacheKey)) return imageFlights.get(cacheKey);
+    const at = epoch;
+    const pending = (async () => {
+      if (!isCurrent(at) || !link?.url || !/^image\//.test(String(link.contentType ?? ""))) return null;
       const match = String(link.url).match(/^https:\/\/[^/]+\/v\/[^/]+\/(.+)$/);
       if (match) {
         const path = match[1].split(/[?#]/)[0].split("/").map((part) => { try { return decodeURIComponent(part); } catch { return part; } }).join("/");
         try {
-          const result = await call("get_review_file", { businessId, assetId, path, ...(version ? { version } : {}) });
+          const result = await read("get_review_file", { businessId, assetId, path, ...(version ? { version } : {}) }, thumbnail);
+          if (!isCurrent(at)) return null;
           const part = !result?.isError && (result?.content ?? []).find((entry) => entry?.type === "image" && typeof entry.data === "string");
           if (part && /^image\/(png|jpeg|gif|webp|avif)$/.test(String(part.mimeType))) return `data:${part.mimeType};base64,${part.data}`;
         } catch {}
       }
-      return direct && /^https:\/\//.test(link.url) ? link.url : null;
+      return isCurrent(at) && direct && /^https:\/\//.test(link.url) ? link.url : null;
     })().catch(() => null);
-    if (images.size >= 80) images.delete(images.keys().next().value);
-    images.set(cacheKey, read);
-    read.then((src) => { if (src) { if (pictures.size >= 80) pictures.delete(pictures.keys().next().value); pictures.set(cacheKey, src); changed(); } });
-    return read;
+    imageFlights.set(cacheKey, pending);
+    pending.then((src) => {
+      if (!isCurrent(at)) return;
+      imageFlights.delete(cacheKey);
+      if (images.size >= 80) images.delete(images.keys().next().value);
+      images.set(cacheKey, pending);
+      if (!src) return;
+      if (pictures.size >= 80) pictures.delete(pictures.keys().next().value);
+      pictures.set(cacheKey, src);
+      changed();
+    });
+    return pending;
   };
   /** An image of the item's work as a data URL (or a capture's own link):
    * `which` is "after" (the preview), "before", "capture" or "beforeCapture". */
@@ -4447,7 +6454,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     if (typeof link?.url !== "string") return null;
     const cacheKey = `${entry.businessId}/${entry.assetId}/queue-capture/${link.url}`;
     const ready = pictures.get(cacheKey);
-    if (!ready) void pictureFrom(entry.businessId, entry.assetId, entry.version, { url: link.url, contentType: link.contentType ?? "image/jpeg" }, cacheKey, { direct: true });
+    if (!ready) void pictureFrom(entry.businessId, entry.assetId, entry.version, { url: link.url, contentType: link.contentType ?? "image/jpeg" }, cacheKey, { direct: true, thumbnail: true });
     return ready ?? null;
   };
 
@@ -4663,7 +6670,9 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       for (const timer of timers.values()) clearTimer(timer);
       timers.clear();
       waiting.length = 0;
-      for (const map of [tokens, previews, captures, reviews, flights, businesses, receipts, images, pictures, scoped]) map.clear();
+      for (const thumbnail of thumbnails.splice(0)) thumbnail.resolve(null);
+      foregroundReads = 0;
+      for (const map of [tokens, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, scoped]) map.clear();
       queue = null;
       queueFlight = null;
       serverNeedsBusiness = false;
@@ -4674,6 +6683,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     propose, undo, retry, recheck, clear,
     dispose() {
       disposed = true;
+      for (const thumbnail of thumbnails.splice(0)) thumbnail.resolve(null);
       for (const timer of timers.values()) clearTimer(timer);
       timers.clear();
       tokens.clear();
@@ -4724,6 +6734,7 @@ function reviewScreens(React, store, bridge) {
     "signed-out": "Not signed in to Black 4.",
     stopped: "Black 4 is stopped.",
     failed: "Black 4 is not connected.",
+    "no-access": "Your account has no Black 4 access yet. Open Settings → Black 4 to ask for it.",
   };
   const VERDICT_WORDS = { approved: "Approve", changes_requested: "Ask for changes", rejected: "Reject" };
   const COMPOSE = {
@@ -4862,6 +6873,7 @@ function reviewScreens(React, store, bridge) {
     // The goals it serves: the review's own, else as the queue lists them.
     const own = reviewGoalsOf(item.goals ?? review.goals);
     const goals = own.length ? own : reviewListed(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key)?.goals ?? [];
+    const assignee = reviewAssigneeOf(review, item);
     return h(Disclosure, { title: "Details" },
       h(Stack, { gap: 4 },
         h(Group, null,
@@ -4879,6 +6891,7 @@ function reviewScreens(React, store, bridge) {
           // The byline already names the maker when Black 4 sends `producer`.
           row("Made by", item.producer ?? review.producer ? "" : reviewMadeBy(item.madeBy ?? review.madeBy)),
           row("Asked by", item.requestedBy),
+          row("Assigned to", assignee.assignedToMe ? "You" : assignee.name),
           row("Job", origin.jobName || origin.jobId),
           row("Goal", goals.map((goal) => goal.title).join(" · ")),
           row("Version", `${item.version}${review.title ? ` of ${review.title}` : ""}`)),
@@ -5018,9 +7031,12 @@ function reviewScreens(React, store, bridge) {
 
     // What approving writes to, from the pinned request: top right, beside the position.
     const destination = item ? reviewDestination(item) : null;
+    const itemAssignee = item ? reviewAssigneeOf(review, item) : null;
+    const assigneeLabel = itemAssignee ? reviewAssigneeLabel({ assignedToMe: itemAssignee.assignedToMe, assigneeName: itemAssignee.name }) : "";
     const header = (title) => h(PanelHeader, { title,
       navigation: onBack ? h(IconButton, { label: "Back to the queue", glyph: "back", large: true, onClick: onBack }) : null,
       actions: [
+        assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel }) : null,
         destination ? h(Chip, { key: "writes", label: destination.name, picture: destination.logo ?? undefined,
           title: destination.state === "known" ? `Approving changes ${destination.system}` : destination.name }) : null,
         step && step.position ? Caption(`${step.position} of ${step.total}`) : null,
@@ -5067,10 +7083,27 @@ function reviewScreens(React, store, bridge) {
   };
   const receiptWords = (receipt) => receipt ? reviewState(null, receipt).text + (receipt.state === "failed" ? " · didn't save" : receipt.state === "unknown" ? " · unconfirmed" : receipt.state === "conflict" ? " · changed" : "") : "";
 
-  /** The Customer and Goal menus over a queue, and the names of what they chose. */
-  function queueMenus({ queue, filter, onFilter, goal = REVIEW_ALL_GOALS, goals, onGoal, attention = [] }) {
+  /** The Assignee, Customer, and Goal menus over a queue, and the names of what they chose. */
+  function queueMenus({ queue, filter, onFilter, goal = REVIEW_ALL_GOALS, goals, onGoal, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, attention = [] }) {
     const filterName = filter ? (reviewBusinessCounts(store.queue).find((business) => business.businessId === filter)?.businessName
       ?? reviewGroups(queue).find((group) => group.businessId === filter)?.businessName ?? attention[0]?.businessName ?? bridge.businessName?.(filter) ?? "this business") : "";
+    const hasAssignees = reviewHasAssignees(store.queue ?? queue) || reviewHasAssignees(queue);
+    const mineCount = hasAssignees
+      ? reviewOrder(queue).filter((entry) => (!filter || entry.businessId === filter) && reviewServes(entry, goal) && entry.assignedToMe === true).length
+      : 0;
+    const assigneePicker = onAssignee && (hasAssignees || assignee === REVIEW_ASSIGNEE_MINE)
+      ? h(Tabs, {
+        key: "assignee",
+        variant: "segmented",
+        label: "Assignee",
+        value: assignee,
+        onChange: onAssignee,
+        items: [
+          { value: REVIEW_ASSIGNEE_ALL, label: "All" },
+          { value: REVIEW_ASSIGNEE_MINE, label: mineCount ? `Assigned to me · ${mineCount}` : "Assigned to me" },
+        ],
+      })
+      : null;
     // The Goal filter, only when some review here serves a goal.
     const goalPicker = goals?.goals?.length && onGoal ? h(ui.Pill, { key: "goal", label: "Goal", value: goal, onChange: onGoal, title: "Work the decisions behind one goal first",
       options: [{ id: REVIEW_ALL_GOALS, label: "All goals" },
@@ -5086,21 +7119,23 @@ function reviewScreens(React, store, bridge) {
       ...(filter && !businesses.some((business) => business.businessId === filter) ? [{ id: filter, label: `${filterName} · 0` }] : [])];
     const customerPicker = onFilter && (businesses.length > 1 || filter) ? h(ui.Pill, { key: "customer", label: "Customer", value: filter ?? REVIEW_ALL_CUSTOMERS,
       onChange: (value) => onFilter(value === REVIEW_ALL_CUSTOMERS ? null : value), title: "Work one customer's decisions", options: customerOptions }) : null;
-    return { filterName, goalName, customerPicker, goalPicker };
+    return { filterName, goalName, assigneePicker, customerPicker, goalPicker };
   }
 
   /** The list: approved work that needs a push (quiet, at the top), then
    * every waiting item grouped by business. Selection is explicit. */
-  function QueueList({ queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, filters = true }) {
+  function QueueList({ queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, filters = true }) {
     useStore();
     const groups = reviewGroups(queue).filter((group) => !filter || group.businessId === filter)
-      .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal)) })).filter((group) => group.items.length);
+      .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee)) })).filter((group) => group.items.length);
     const attention = [...(queue.stalled ?? []).map((entry) => ({ ...entry, why: `Not started · ${entry.waitingOn ? `waiting on ${entry.waitingOn}` : "nobody has picked it up"}` })),
       ...(queue.blocked ?? []).map((entry) => ({ ...entry, why: entry.note ? `Blocked · ${entry.note}` : "Blocked" }))]
-      .filter((entry) => (!filter || entry.businessId === filter) && (goal === REVIEW_ALL_GOALS || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal)));
-    const { filterName, goalName, customerPicker, goalPicker } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, attention });
+      .filter((entry) => (!filter || entry.businessId === filter)
+        && (goal === REVIEW_ALL_GOALS || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal))
+        && reviewMatchesAssignee(entry, assignee));
+    const { filterName, goalName, assigneePicker, customerPicker, goalPicker } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, assignee, onAssignee, attention });
     return h(Stack, { gap: 4 },
-      filters && (customerPicker || goalPicker) ? h(Actions, null, customerPicker, goalPicker) : null,
+      filters && (assigneePicker || customerPicker || goalPicker) ? h(Actions, null, assigneePicker, customerPicker, goalPicker) : null,
       attention.length ? h(ListGroup, { label: "Approved, not finished", count: attention.length },
         ...attention.map((entry) => h(SelectRow, { key: `a${entry.decisionId}`, title: entry.title, subtitle: entry.why, meta: entry.age, quiet: true,
           selected: selectedId === reviewItemId(entry.businessId, entry.assetId, entry.key),
@@ -5112,7 +7147,9 @@ function reviewScreens(React, store, bridge) {
           const { maker } = reviewByline(null, entry);
           const profile = maker.pubkey ? bridge.profile?.(maker.pubkey) : null;
           const kind = store.pictureKind(entry.businessId, entry.assetId, entry.key);
-          return h(SelectRow, { key: entry.id, title: question, subtitle: notes?.get(entry.id) || receiptWords(receipt) || `${bylineWords(null, entry)}${stake ? ` · ${stake}` : ""}`, meta: entry.age,
+          const assigned = reviewAssigneeLabel(entry);
+          const defaultSubtitle = [assigned, bylineWords(null, entry), stake].filter(Boolean).join(" · ");
+          return h(SelectRow, { key: entry.id, title: question, subtitle: notes?.get(entry.id) || receiptWords(receipt) || defaultSubtitle, meta: entry.age,
             avatar: h(Avatar, { name: profile?.name || maker.name, picture: profile?.picture, size: "small", shape: maker.agent ? "squircle" : "circle" }),
             thumbnail: store.queuePicture(entry) ?? (kind ? store.picture(entry.businessId, entry.assetId, entry.key, kind) : null),
             selected: selectedId === entry.id,
@@ -5120,15 +7157,15 @@ function reviewScreens(React, store, bridge) {
             onPick: onPick ? (value) => onPick(entry.id, value) : undefined,
             onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) });
         }))),
-      !groups.length && !attention.length ? h(EmptyState, { glyph: "inbox", title: goalName ? `Nothing waiting for ${goalName}` : filter ? `Nothing waiting for ${filterName}` : "Nothing is waiting for you", frame: "none" }) : null,
+      !groups.length && !attention.length ? h(EmptyState, { glyph: "inbox", title: assignee === REVIEW_ASSIGNEE_MINE ? "Nothing assigned to you" : goalName ? `Nothing waiting for ${goalName}` : filter ? `Nothing waiting for ${filterName}` : "Nothing is waiting for you", frame: "none" }) : null,
       queue.truncated ? Note(`Showing ${queue.listed} of ${queue.total}. Decide some to see the rest.`) : null);
   }
 
-  /** The Customer and Goal menus alone, for a page that keeps them above its scrolling list. */
-  function QueueFilters({ queue, filter, onFilter, goal, goals, onGoal }) {
+  /** The Assignee, Customer, and Goal menus alone, for a page that keeps them above its scrolling list. */
+  function QueueFilters({ queue, filter, onFilter, goal, goals, onGoal, assignee = REVIEW_ASSIGNEE_ALL, onAssignee }) {
     useStore();
-    const { customerPicker, goalPicker } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal });
-    return customerPicker || goalPicker ? h(Actions, null, customerPicker, goalPicker) : null;
+    const { assigneePicker, customerPicker, goalPicker } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, assignee, onAssignee });
+    return assigneePicker || customerPicker || goalPicker ? h(Actions, null, assigneePicker, customerPicker, goalPicker) : null;
   }
 
   /** Decides the picked items together (approve, or reject with one reason
@@ -5195,10 +7232,14 @@ function reviewStep(order, entry, remembered = 0) {
   };
 }
 
-/** New things worth an OS notification, against what was seen before. */
+/** New things worth an OS notification, against what was seen before.
+ * When assignee metadata is present, skips items assigned to another teammate
+ * and prioritizes reviews assigned to the current user ahead of unassigned ones. */
 function reviewNews(queue, seen) {
-  const waiting = reviewOrder(queue).filter((entry) => !seen.waiting.has(entry.id));
-  const blocked = (queue?.blocked ?? []).filter((entry) => !seen.blocked.has(entry.decisionId));
+  const waiting = reviewOrder(queue)
+    .filter((entry) => !seen.waiting.has(entry.id) && reviewNotifyRelevant(entry))
+    .sort((a, b) => Number(b.assignedToMe === true) - Number(a.assignedToMe === true));
+  const blocked = (queue?.blocked ?? []).filter((entry) => !seen.blocked.has(entry.decisionId) && reviewNotifyRelevant(entry));
   return { waiting, blocked };
 }
 
@@ -5234,7 +7275,7 @@ function reviewsPart(ctx, bridge) {
 
   // ---- what the page shows: shared with the sidebar and notifications ----------
   // `goals`: the goal chosen per business ("" for all of them), for the session.
-  let view = { filter: null, entry: null, goals: {} };
+  let view = { filter: null, entry: null, goals: {}, assignee: REVIEW_ASSIGNEE_ALL };
   const viewListeners = new Set();
   const setView = (patch) => { view = { ...view, ...patch }; for (const listener of [...viewListeners]) listener(); };
   /** What a person works through with this business filter (null: every
@@ -5243,17 +7284,17 @@ function reviewsPart(ctx, bridge) {
   // The server filters and counts (the queue is capped): one answer for the
   // business, one for the goal. Until the goal's answer arrives, what is loaded
   // is narrowed by each review's own goals; the counts are always the server's.
-  const worked = (businessId) => {
+  const worked = (businessId, assignee = view.assignee) => {
     const base = businessId ? store.scopedQueue({ businessId }) : store.queue;
     const choices = reviewGoalChoices(base);
     const goal = reviewGoalNow(choices, view.goals[businessId ?? ""]);
     const exact = goal === REVIEW_ALL_GOALS ? base : store.scopedQueue({ businessId, goal });
     const queue = exact ?? base ?? (businessId ? store.queue : null);
-    return { choices, goal, queue, exact: !!exact, order: reviewShown(queue, { businessId, goal }) };
+    return { choices, goal, queue, exact: !!exact, order: reviewShown(queue, { businessId, goal, assignee }) };
   };
   /** Asks for the answers `worked` reads, while a surface shows them. */
-  const useWorked = (businessId, connected) => {
-    const work = worked(businessId);
+  const useWorked = (businessId, connected, assignee = view.assignee) => {
+    const work = worked(businessId, assignee);
     React.useEffect(() => {
       if (!connected) return;
       if (businessId && !store.scopedQueue({ businessId })) store.readScoped({ businessId }).catch(() => {});
@@ -5281,9 +7322,9 @@ function reviewsPart(ctx, bridge) {
   };
 
   /** Next, previous and the position for `entry`, in what the filters show. */
-  function useStepping(entry, setEntry, businessId = null) {
+  function useStepping(entry, setEntry, businessId = null, assignee = view.assignee) {
     useStore();
-    const { order } = worked(businessId);
+    const { order } = worked(businessId, assignee);
     const remembered = React.useRef(0);
     const step = reviewStep(order, entry, remembered.current);
     if (step.found) remembered.current = step.index;
@@ -5319,16 +7360,17 @@ function reviewsPart(ctx, bridge) {
     const [bulk, setBulk] = React.useState(null);
     // Reject N asks why first: one reason, sent with each.
     const [bulkReject, setBulkReject] = React.useState(null); // null, or the reason typed so far
+    const [feedbackOpen, setFeedbackOpen] = React.useState(false);
     const setEntry = (entry) => setView({ entry });
     // The first waiting item is open from the start: one less click per session.
-    const work = useWorked(current.filter, link.status === "connected");
+    const work = useWorked(current.filter, link.status === "connected", current.assignee);
     const first = work.order[0];
     React.useEffect(() => {
       // Nothing open, or a customer chosen whose decisions aren't the one open.
       const elsewhere = view.filter && view.entry && view.entry.businessId && view.entry.businessId !== view.filter;
       if (first && (!view.entry || elsewhere)) setView({ entry: { businessId: first.businessId, assetId: first.assetId, itemKey: first.key } });
     }, [first?.id, current.filter]);
-    const step = useStepping(current.entry, setEntry, current.filter);
+    const step = useStepping(current.entry, setEntry, current.filter, current.assignee);
     surface = { next: step.next, previous: step.previous };
     React.useEffect(() => () => { surface = null; surfaceFocused = false; }, []);
     const order = work.order;
@@ -5336,8 +7378,14 @@ function reviewsPart(ctx, bridge) {
     const onGoal = (goal) => {
       chooseGoal(current.filter, goal);
       setPicked(new Set());
-      const next = worked(current.filter).order[0];
+      const next = worked(current.filter, current.assignee).order[0];
       setView({ entry: next ? { businessId: next.businessId, assetId: next.assetId, itemKey: next.key } : null });
+    };
+    const onAssignee = (assignee) => {
+      setPicked(new Set());
+      setBulkReject(null);
+      const next = worked(current.filter, assignee).order[0];
+      setView({ assignee, entry: next ? { businessId: next.businessId, assetId: next.assetId, itemKey: next.key } : null });
     };
     const onFilter = (filter) => { setPicked(new Set()); setBulkReject(null); setView({ filter, entry: null }); };
     // Picks that left the queue (decided) drop out of the selection.
@@ -5389,17 +7437,23 @@ function reviewsPart(ctx, bridge) {
     else if (error && !queue) list = h(ui.Failure, { message: plain(error.message, 300), retry, retryLabel: "Try again" });
     else if (!queue) list = h(ui.Skeleton, { layout: "list" });
     else list = h(QueueList, { queue: work.queue ?? queue, selectedId: current.entry ? order[reviewStep(order, current.entry).index]?.id : null, onOpen: setEntry,
-      picked: live, onPick: pick, notes, filter: current.filter, onFilter, goal: work.goal, goals: work.choices, onGoal, filters: false });
-    // The Customer and Goal menus stay above the list while it scrolls.
+      picked: live, onPick: pick, notes, filter: current.filter, onFilter, goal: work.goal, goals: work.choices, onGoal, assignee: current.assignee, onAssignee, filters: false });
+    // The Assignee, Customer, and Goal menus stay above the list while it scrolls.
     const listHeader = link.status === "connected" && queue
-      ? h(QueueFilters, { queue: work.queue ?? queue, filter: current.filter, onFilter, goal: work.goal, goals: work.choices, onGoal }) : null;
+      ? h(QueueFilters, { queue: work.queue ?? queue, filter: current.filter, onFilter, goal: work.goal, goals: work.choices, onGoal, assignee: current.assignee, onAssignee }) : null;
     const empty = h(ui.EmptyState, { glyph: "decisions", title: order.length ? "Choose a decision" : "Nothing to decide", frame: "none" });
     const detail = current.entry
       ? h(ReviewItem, { key: "item", entry: current.entry, step, onCommand, bar: bulkBar })
       : link.status === "connected" && queue ? (bulkBar ? h(ui.Subview, { header: null, footer: bulkBar }, h(ui.PanelBody, null, empty)) : empty) : null;
-    return h(ui.Page, { label: "Reviews", fill: true, header: h(ui.PanelHeader, { title: "Reviews", glyph: "decisions", actions: [...accountActions(link, true), h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() })] }),
+    const feedbackAvailable = Boolean(bridge.feedback?.available?.() && link.status === "connected");
+    return h(ui.Page, { label: "Reviews", fill: true, header: h(ui.PanelHeader, { title: "Reviews", glyph: "decisions", actions: [
+      ...(feedbackAvailable ? [h(ui.Button, { key: "feedback", size: "sm", variant: "subtle", onClick: () => setFeedbackOpen(true) }, "Send to Black 4")] : []),
+      ...accountActions(link, true),
+      h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() }),
+    ] }),
       onFocus: focusIn, onBlur: focusOut },
-      h(ui.Split, { key: "split", label: "Decisions waiting", list, listHeader, detail }));
+      h(ui.Split, { key: "split", label: "Decisions waiting", list, listHeader, detail }),
+      feedbackOpen && bridge.feedback?.Dialog ? h(bridge.feedback.Dialog, { key: "feedback-dialog", close: () => setFeedbackOpen(false) }) : null);
   }
 
   // ---- the side panel: one item, stepping through the queue -------------------
@@ -5408,6 +7462,7 @@ function reviewsPart(ctx, bridge) {
     const [entry, setEntry] = React.useState(locator?.kind === "review" ? locator : null);
     // The queue opens where Reviews is (the open community's business), unless the link names one.
     const [filter, setFilter] = React.useState(locator?.kind === "queue" && locator.businessId ? locator.businessId : view.filter);
+    const [assignee, setAssignee] = React.useState(view.assignee);
     React.useEffect(() => {
       const next = reviewLocator(target);
       setEntry(next?.kind === "review" ? next : null);
@@ -5422,9 +7477,9 @@ function reviewsPart(ctx, bridge) {
       seenHost.current = current.community.host;
       setFilter(current.community.filter);
     }, [current.community?.host]);
-    const step = useStepping(entry, setEntry, filter);
+    const step = useStepping(entry, setEntry, filter, assignee);
     const { link, queue, error, retry } = useQueue();
-    const work = useWorked(filter, link.status === "connected");
+    const work = useWorked(filter, link.status === "connected", assignee);
     let body;
     if (entry) body = h(ReviewItem, { entry, step, onBack: () => setEntry(null), onCommand, accountActions: accountActions(link, false) });
     else {
@@ -5432,9 +7487,9 @@ function reviewsPart(ctx, bridge) {
       if (link.status !== "connected") list = h(NotConnected, { link });
       else if (error && !queue) list = h(ui.Failure, { message: plain(error.message, 300), retry, retryLabel: "Try again" });
       else if (!queue) list = h(ui.Skeleton, { layout: "list" });
-      else list = h(QueueList, { queue: work.queue ?? queue, onOpen: setEntry, filter, onFilter: setFilter, goal: work.goal, goals: work.choices, onGoal: (goal) => chooseGoal(filter, goal) });
+      else list = h(QueueList, { queue: work.queue ?? queue, onOpen: setEntry, filter, onFilter: setFilter, goal: work.goal, goals: work.choices, onGoal: (goal) => chooseGoal(filter, goal), assignee, onAssignee: setAssignee });
       // The whole queue's total, else the server's total for what is shown.
-      const waiting = work.exact ? work.queue?.total : work.order.length;
+      const waiting = assignee === REVIEW_ASSIGNEE_ALL && work.exact ? work.queue?.total : work.order.length;
       body = h(ui.Subview, { header: h(ui.PanelHeader, { title: waiting ? `${waiting} waiting` : "Reviews",
         actions: [...accountActions(link, false), h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() })] }) }, h(ui.PanelBody, null, list));
     }
@@ -5629,7 +7684,7 @@ function reviewsPart(ctx, bridge) {
     if (status !== "connected" && lastStatus === "connected") {
       store.reset();
       seen.started = false; seen.waiting.clear(); seen.blocked.clear();
-      setView({ entry: null, filter: null, community: null });
+      setView({ entry: null, filter: null, community: null, assignee: REVIEW_ASSIGNEE_ALL });
       placed = { host: null, filter: null };
       businessNames.clear();
     }
@@ -5686,7 +7741,3125 @@ function reviewsSlot(ctx, bridge) {
   };
 }
 // ---- end reviews ----
-export { reviewScreens, reviewReplaces, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS };
+export { reviewScreens, reviewReplaces, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewMatchesAssignee, reviewNotifyRelevant, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, reviewNews };
+
+// ---- guide: stamped from src/guide/ by `npm run build`; edit it there ----
+// ---- How Agents Work: bundled explainer guide & setup summary ----------------
+// Drawn only with the Buzz UI kit. Shows how a request becomes work (who can
+// ask, where it runs, whose access it uses, who decides), answers common
+// questions in plain words, and keeps the technical detail folded away.
+
+const AGENT_GUIDE_PAGE = "how-agents-work";
+/** The page's dock glyph: a light bulb, so it isn't a second Black 4 mark beside Black 4 team. */
+const AGENT_GUIDE_GLYPH = "bulb";
+
+/** The guide's four steps: how a request becomes work, in plain words. */
+const AGENT_GUIDE_STEPS = Object.freeze([
+  {
+    glyph: "message",
+    eyebrow: "1 · You ask",
+    title: "@mention it, or let a job wake it",
+    body: "Each agent has an Audience setting for who's allowed to ask it.",
+    chips: ["Only me", "Staff", "One business", "Anyone in channel"],
+  },
+  {
+    glyph: "clock",
+    eyebrow: "2 · It runs",
+    title: "On your computer, or 24/7",
+    body: "Local agents pause when Buzz closes or your computer sleeps. Cloud agents keep running.",
+    chips: ["Local", "Cloud · 24/7"],
+  },
+  {
+    glyph: "lock",
+    eyebrow: "3 · It acts as its owner",
+    title: "With its owner's access, never more",
+    body: "Not the access of whoever asked. A team agent set to one business sees only that business.",
+  },
+  {
+    glyph: "circleCheck",
+    eyebrow: "4 · You decide",
+    title: "Changes wait in Reviews",
+    body: "Ads, emails, prices, storefront and CRM edits: a person approves before anything goes live.",
+  },
+]);
+
+/** Common questions, answered in a sentence or two. Fictional names only. */
+const AGENT_GUIDE_QUESTIONS = Object.freeze([
+  {
+    question: "Can an agent spend money or email a customer on its own?",
+    answer: "Not by default. It drafts the change and opens a Review, and nothing goes out until a person approves it. A job runs on its own only if someone sets it to Autonomous actions, and those runs still show in Reviews.",
+  },
+  {
+    question: "If Sam asks my agent something, whose access does it use?",
+    answer: "Yours. An agent always works as its owner. For a shared channel, use a team agent set to one business, or set your own agent's Audience to Only me.",
+  },
+  {
+    question: "What happens when I close my laptop?",
+    answer: "Local agents stop until Buzz is open again. Cloud agents keep running, and so do their scheduled jobs.",
+  },
+  {
+    question: "What can a team agent for one business see?",
+    answer: "Only that business, through Black 4 tools. It has no files or terminal on anyone's computer.",
+  },
+]);
+
+/** The technical detail, kept out of the way until someone opens it. */
+const AGENT_GUIDE_DETAILS = Object.freeze([
+  "Every Black 4 request an agent makes is signed with its Buzz key and its owner's NIP-OA attestation. No passwords or API keys are handed to the model.",
+  "Settings → Black 4 → Agent access links your Buzz identity to your Black 4 account so your agents can use Black 4. You can remove the link at any time.",
+  "Platform Control decides which businesses, connections and skills an account can reach. A Buzz plugin never widens that.",
+  "Audience settings: Only me (owner-only), Staff (staff), One business (business), Anyone in channel (anyone). Direct messages always stay with the agent's owner.",
+]);
+
+/** Structured setup summary for an agent, shown at the top of its view so
+ * where it runs, who can wake it, and which Black 4 identity it acts as are
+ * unmistakable at a glance. */
+function agentSetupSummary({ machine, respondTo, businessRows = [], createdBy, yours = true, account, agentLink, access = "full", local = false } = {}) {
+  const isCloud = !local && machine?.kind === "cloud";
+  const location = local
+    ? { label: "Local computer", badge: "Local", tone: "neutral", detail: "Runs on this computer while Buzz is open." }
+    : isCloud
+      ? { label: machine?.label || "Black 4 Cloud", badge: "Cloud · 24/7", tone: "success", detail: "Runs 24/7 in the cloud, even when your computer is off." }
+      : { label: machine?.label || "Black 4 hardware", badge: "Hosted · 24/7", tone: "success", detail: "Runs continuously on a dedicated Black 4 machine." };
+
+  const rawAudience = String(respondTo || (local ? "anyone" : ""));
+  let audience;
+  if (rawAudience === "owner-only") {
+    audience = { label: "Owner only", badge: "Owner only", tone: "neutral", open: false, detail: "Only the agent's owner can wake or message it." };
+  } else if (rawAudience === "staff") {
+    audience = { label: "Black 4 staff", badge: "Staff", tone: "neutral", open: true, detail: "Any verified Black 4 staff member can @mention it in channels. Actions still run under its linked Black 4 identity." };
+  } else if (rawAudience.startsWith("business:")) {
+    const bizId = rawAudience.slice("business:".length);
+    const bizName = (businessRows ?? []).find((row) => row.id === bizId)?.name || bizId;
+    audience = {
+      label: bizName,
+      badge: `Business · ${bizName}`,
+      tone: "neutral",
+      open: true,
+      detail: access === "platform"
+        ? `Staff and ${bizName} members can @mention it in channels. Restricted to Black 4 tools only.`
+        : `Staff and ${bizName} members can @mention it in channels. Actions still run under its linked Black 4 identity.`,
+    };
+  } else if (rawAudience === "anyone") {
+    audience = {
+      label: "Anyone in channel",
+      badge: "Anyone in channel",
+      tone: "neutral",
+      open: true,
+      detail: local
+        ? "Anyone in a shared channel can @mention it while Buzz is open. Actions run under your linked Black 4 identity."
+        : "Anyone in a shared channel can @mention it. Actions still run under its linked Black 4 identity.",
+    };
+  } else {
+    audience = { label: "Checking…", badge: "Checking…", tone: "neutral", open: false, detail: "Reading who can wake this agent." };
+  }
+
+  let identity;
+  const linked = agentLink?.status === "linked";
+  if (yours === false && createdBy) {
+    identity = {
+      label: `${createdBy}’s Black 4 account`,
+      badge: "Owner’s seat",
+      tone: "neutral",
+      detail: access === "platform"
+        ? "Acts with its creator's Black 4 identity · Black 4 tools only (writes gated by Reviews)."
+        : "Acts with its creator's Black 4 identity · writes to customer systems require human approval in Reviews.",
+    };
+  } else if (account?.email) {
+    identity = {
+      label: account.email,
+      badge: linked ? "Linked" : agentLink?.status ? "Not linked" : "Connected",
+      tone: linked ? "success" : "neutral",
+      detail: access === "platform"
+        ? "Acts as your Black 4 account · Black 4 tools only (no shell or local files)."
+        : "Acts as your Black 4 account · writes to customer systems require human approval in Reviews.",
+    };
+  } else {
+    identity = {
+      label: "Linked Black 4 account",
+      badge: linked ? "Linked" : "Sign in",
+      tone: linked ? "success" : "neutral",
+      detail: "Signs Black 4 MCP requests with the agent's key and its owner's NIP-OA attestation.",
+    };
+  }
+
+  return { location, audience, identity };
+}
+
+/** Compact, unmistakable setup card rendered at the top of an open agent. */
+function agentSetupSummaryView(React, { summary, onOpenGuide }) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const { SectionTitle, Group, Row, Badge, Button, Stack, Actions } = ui;
+  return h("div", null,
+    h(SectionTitle, { title: "How this agent is set up" }),
+    h(Stack, { gap: 2 },
+      h(Group, null,
+        h(Row, {
+          title: "Where it runs",
+          description: summary.location.detail,
+          trailing: h(Badge, { tone: summary.location.tone }, summary.location.badge),
+        }),
+        h(Row, {
+          title: "Who can wake it",
+          description: summary.audience.detail,
+          trailing: h(Badge, { tone: summary.audience.tone }, summary.audience.badge),
+        }),
+        h(Row, {
+          title: "Black 4 identity",
+          description: `${summary.identity.label} · ${summary.identity.detail}`,
+          trailing: h(Badge, { tone: summary.identity.tone }, summary.identity.badge),
+        })),
+      onOpenGuide
+        ? h(Actions, null, h(Button, { size: "sm", variant: "subtle", onClick: onOpenGuide }, "How Agents Work"))
+        : null));
+}
+
+/** The bundled "How Agents Work" page in Buzz, drawn solely with the Buzz UI kit. */
+function agentGuidePage(React, { openReviews, openSettings } = {}) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const { Page, PanelHeader, PanelBody, Stack, Title, SectionTitle, Columns, InfoCard, ChipRow, Chip, Paragraph, Line, Disclosure, Button, Actions } = ui;
+  return function AgentGuidePage() {
+    const headerActions = [
+      openReviews ? h(Button, { key: "reviews", size: "sm", variant: "outline", onClick: openReviews }, "Reviews") : null,
+      openSettings ? h(Button, { key: "settings", size: "sm", variant: "outline", onClick: openSettings }, "Settings") : null,
+    ].filter(Boolean);
+    return h(Page, {
+      label: "How Agents Work",
+      header: h(PanelHeader, { title: "How Agents Work", glyph: AGENT_GUIDE_GLYPH, actions: headerActions }),
+    },
+      h(PanelBody, null,
+        h(Stack, { gap: "section" },
+          h(Stack, { gap: 2 },
+            Title("What your agents do, and what they can't"),
+            Paragraph("Agents read your business, do the work and draft changes. Anything that touches a customer, money or a live system waits for a person to approve it.")),
+          h("section", { "aria-label": "How it works" },
+            h(Columns, { label: "How it works" },
+              ...AGENT_GUIDE_STEPS.map((step) => h(InfoCard, { key: step.eyebrow, glyph: step.glyph, eyebrow: step.eyebrow, title: step.title },
+                Line(step.body),
+                step.chips ? h(ChipRow, null, ...step.chips.map((chip) => h(Chip, { key: chip, label: chip }))) : null)))),
+          h("section", { "aria-label": "Common questions" },
+            h(SectionTitle, { title: "Common questions" }),
+            h(Columns, { label: "Common questions" },
+              ...AGENT_GUIDE_QUESTIONS.map((item) => h(InfoCard, { key: item.question, title: item.question }, Line(item.answer))))),
+          h(Disclosure, { title: "Technical details" },
+            h(Stack, { gap: 2 }, ...AGENT_GUIDE_DETAILS.map((line, index) => h("div", { key: String(index) }, Paragraph(line))))),
+          (openReviews || openSettings) ? h(Actions, null,
+            openSettings ? h(Button, { key: "settings-cta", variant: "prominent", onClick: openSettings }, "Check your Black 4 settings") : null,
+            openReviews ? h(Button, { key: "reviews-cta", variant: "outline", onClick: openReviews }, "Go to Reviews") : null) : null)));
+  };
+}
+// ---- end guide ----
+
+// ---- fleet: stamped from src/fleet/ by `npm run build`; edit it there ----
+// ---- Whose team an agent is on: Black 4 staff or a customer's -------------------
+// Joey, 2026-12-05: agents Black 4 runs on its own computers or the Commerce Mac are
+// Black 4 staff; agents on the cloud boxes Black 4 stood up for a customer, and a
+// customer's own local agents, are that customer's. Every Black 4 screen (Command
+// Center, the customer's Agents page, the mention picker, message bylines) reads one
+// answer from fleetTeam, so an agent carries the same label in every community.
+//
+// Where the agent runs decides first, because that is what Joey's rule is about.
+// Only when the machine is someone else's does the person behind it decide: an
+// assigned business first, then the owner Black 4 knows. A staff email alone never
+// makes a machine Black 4's while a host that could hold the agent didn't answer.
+
+/**
+ * @param {{
+ *   host?: { kind: "cloud"|"hardware", businessId?: string } | null,  // the Black 4 host that runs it
+ *   place?: "this-mac"|"hosted"|"someone-else"|null,                   // what this Buzz knows of where it runs
+ *   businessId?: string|null,                                          // the business it is assigned to (answers, seat)
+ *   owner?: { staff?: boolean, businessId?: string } | null,           // the owner as Black 4 knows them
+ *   hostsComplete?: boolean,                                           // false while a host that might run it didn't answer
+ *   businessName?: (id: string) => string|null|undefined,
+ *   communityBusiness?: { id: string, name?: string } | null,          // only names a business the evidence already gives
+ * }} evidence
+ * @returns {{ kind: "staff"|"customer"|"unconfirmed", business: {id: string|null, name: string|null}|null, why: string }}
+ */
+function fleetTeam(evidence = {}) {
+  const nameOf = (id) => {
+    if (!id) return null;
+    try { const name = evidence.businessName?.(id); if (typeof name === "string" && name.trim()) return name.trim(); } catch {}
+    return evidence.communityBusiness?.id === id && evidence.communityBusiness.name ? evidence.communityBusiness.name : null;
+  };
+  // The business comes only from the agent's own evidence, never from the community it is seen in: the same
+  // agent must read the same in every community (PMK, #119), so an unknown business stays "Customer agent".
+  const customer = (id, why) => ({ kind: "customer", business: { id: id ?? null, name: nameOf(id) }, why });
+  const staff = (why) => ({ kind: "staff", business: null, why });
+  const host = evidence.host ?? null;
+  if (host?.kind === "cloud") return customer(host.businessId ?? evidence.businessId ?? null, "Runs on a cloud host Black 4 set up for a customer");
+  if (host?.kind === "hardware") return staff("Runs on a Black 4 machine");
+  if (evidence.businessId) return customer(evidence.businessId, "Assigned to a customer business");
+  if (evidence.owner?.businessId) return customer(evidence.owner.businessId, "Its owner works for a customer");
+  // "This Mac" says where the viewer sits, not whose machine it is, so it never decides on its own (PMK, #119):
+  // a local agent is placed by the same assigned business or verified owner every other viewer sees.
+  if (evidence.owner?.staff === true && evidence.hostsComplete !== false) return staff("Its owner is Black 4 staff");
+  return { kind: "unconfirmed", business: null, why: evidence.owner?.staff === true
+    ? "Its owner is Black 4 staff, but a customer cloud host didn't answer, so where it runs isn't confirmed"
+    : "Black 4 can't confirm whose computer runs it" };
+}
+
+/** What sits beside an agent's name: "Black 4 staff", "Northwind agent" or "Team unconfirmed". */
+function fleetTeamLabel(team) {
+  if (team?.kind === "staff") return "Black 4 staff";
+  if (team?.kind === "customer") return team.business?.name ? `${team.business.name} agent` : "Customer agent";
+  return "Team unconfirmed";
+}
+/** A section heading over agents of one team: "Black 4 staff", "Northwind agents" or "Team unconfirmed". */
+function fleetTeamHeading(team) {
+  if (team?.kind === "staff") return "Black 4 staff";
+  if (team?.kind === "customer") return team.business?.name ? `${team.business.name} agents` : "Customer agents";
+  return "Team unconfirmed";
+}
+/** One key per section: staff, unconfirmed, or the customer's business. */
+const fleetTeamKey = (team) => (team?.kind === "customer" ? `customer:${team.business?.id ?? team.business?.name ?? ""}` : team?.kind ?? "unconfirmed");
+/** Customers first (their own agents lead their community), then Black 4 staff, then unconfirmed. */
+const fleetTeamRank = (team) => (team?.kind === "customer" ? 0 : team?.kind === "staff" ? 1 : 2);
+/** Badge tone: staff in Black 4's working blue, customers in green, unconfirmed grey. */
+const fleetTeamTone = (team) => (team?.kind === "staff" ? "working" : team?.kind === "customer" ? "ok" : "unknown");
+
+export { fleetTeam, fleetTeamLabel, fleetTeamHeading, fleetTeamKey, fleetTeamRank, fleetTeamTone };
+
+// ---- Command Center: the fleet model ------------------------------------------
+// One normalized picture of every agent Black 4 staff can see, across every Buzz
+// community they joined, every agent machine and every cloud host. The UI reads
+// only this shape (FleetSnapshot); collectors (data.js) fill its inputs.
+//
+// An agent is one identity (one row). Where it runs, whether it is healthy and
+// what it is doing belong to each of its deployments, one per community: an
+// agent can be working in one community while its deployment in another fails.
+//
+// Truth rules: unknown is never shown as healthy; every judgement carries its
+// evidence (source, time, text); a source that could not be read says so.
+
+/** How long without any sign of life before an agent expected to run is a warning. */
+const FLEET_QUIET_MS = 24 * 60 * 60 * 1000;
+/** No sign of life anywhere for this long, and nothing running it: a retired agent, kept off the counts and alerts. */
+const FLEET_RETIRED_MS = 30 * 24 * 60 * 60 * 1000;
+/** A turn still running after this long is probably stuck. */
+const FLEET_STUCK_MS = 30 * 60 * 1000;
+/** Typing or a running turn seen this recently counts as working now. */
+const FLEET_WORKING_MS = 2 * 60 * 1000;
+
+const FLEET_HEALTH = Object.freeze(["down", "warning", "unknown", "ok"]);
+const FLEET_RUNS_LABEL = Object.freeze({ "this-mac": "This Mac", hosted: "Hosted", machine: "Black 4 machine", cloud: "Customer cloud", "someone-else": "Someone's computer", unknown: "Unknown" });
+
+const fleetTime = (value) => {
+  const ms = typeof value === "number" ? value : Date.parse(value ?? "");
+  return Number.isFinite(ms) ? ms : null;
+};
+const fleetIso = (ms) => (ms == null ? null : new Date(ms).toISOString());
+const worstHealth = (list) => list.reduce((worst, next) => (FLEET_HEALTH.indexOf(next) < FLEET_HEALTH.indexOf(worst) ? next : worst), "ok");
+
+/**
+ * Merges what each source said into one FleetSnapshot.
+ * input = {
+ *   now, viewer?: pubkey,
+ *   communities: [{ id, name, icon?, session: live|cached|offline|not-open, selected?: bool, business?: {id,name} }],
+ *   members: [{ communityId, pubkey, name?, picture?, owner?: {pubkey,name}, bot: bool, presence?: online|away|offline,
+ *               typing?: {channelId, threadId?, at}, activity?: {at, channelId?, threadId?, summary?, running?: bool},
+ *               channels?: count, status?: text }],   // the last two are carried for the UI, not judged
+ *   device: [{ pubkey, name?, picture?, owner?, harness?, model?, place: here|hosted|elsewhere, relays?: string[],
+ *              editable?: bool, joinable?: bool, configProblem?, interrupted?: bool }],
+ *   links: [{ ownerEmail, ownerKey, linkId, staff: bool, agents: [{agentKey, label?, lastUsedAt, blocked}] }],
+ *   seats: [{ agentKey, businessId }],
+ *   hosts: [{ id, label, kind: cloud|hardware, communityHost?, businessId?, healthy: bool|null, checkedAt?, error?,
+ *             agents?: [{ pubkey, name?, running: bool, lastTurnAt?, error?, harness?, model?, relays?: string[], businessId? }] }],
+ *   businessNames?: Map<businessId, name>,   // list_businesses, to name a customer's agents
+ *   owners?: Map<agentKey, { staff: bool, businessId? }>,  // owners verified by signature, as Black 4 knows them
+ *   sources: { buzz, platform, hosts },
+ * }
+ */
+function buildFleet(input) {
+  const now = input.now ?? Date.now();
+  const communities = new Map((input.communities ?? []).map((c) => [c.id, { ...c, counts: { agents: 0, working: 0, unhealthy: 0, unknown: 0 } }]));
+  const byHost = new Map();
+  for (const community of communities.values()) {
+    try { byHost.set(new URL(community.id).host.toLowerCase(), community.id); } catch { /* not a URL */ }
+  }
+  const communityOf = (relay) => {
+    if (!relay) return null;
+    if (communities.has(relay)) return relay;
+    const text = String(relay).replace(/^relay:/, "");
+    try { return byHost.get(new URL(text.includes("://") ? text : `wss://${text}`).host.toLowerCase()) ?? null; } catch { return null; }
+  };
+
+  const agents = new Map();
+  const agentFor = (pubkey) => {
+    const key = String(pubkey).toLowerCase();
+    if (!agents.has(key)) agents.set(key, { pubkey: key, name: null, picture: null, about: null, owner: null, harness: null, model: null, black4: null,
+      runtime: null, editable: false, joinable: false, deployments: new Map(), identityEvidence: [], businessIds: new Set(), teamHost: null });
+    return agents.get(key);
+  };
+  const deploymentFor = (agent, communityId) => {
+    if (!agent.deployments.has(communityId)) agent.deployments.set(communityId, { communityId, runs: null, host: null, channels: null, status: null, answerChannels: [], evidence: [], signals: [], flags: {} });
+    return agent.deployments.get(communityId);
+  };
+  const named = (agent, name, picture) => { if (!agent.name && name) agent.name = name; if (!agent.picture && picture) agent.picture = picture; };
+
+  // Community members: where each agent is a member, its presence, typing and recent turns there.
+  for (const m of input.members ?? []) {
+    if (!m.bot || !communities.has(m.communityId)) continue;
+    const agent = agentFor(m.pubkey);
+    named(agent, m.name, m.picture);
+    if (!agent.about && typeof m.about === "string" && m.about.trim()) agent.about = m.about.trim();
+    if (!agent.owner && m.owner) agent.owner = { ...m.owner };
+    const d = deploymentFor(agent, m.communityId);
+    d.flags.member = true;
+    if (typeof m.channels === "number") d.channels = m.channels;
+    if (typeof m.status === "string" && m.status.trim()) d.status = m.status.trim();
+    if (Array.isArray(m.answerChannels) && m.answerChannels.length) d.answerChannels = m.answerChannels.map((c) => ({ id: c.id, name: c.name || c.id }));
+    if (m.presence === "online") d.flags.online = true;
+    if (m.typing) d.signals.push({ ms: fleetTime(m.typing.at), source: "buzz", working: true, where: { channelId: m.typing.channelId, threadId: m.typing.threadId } });
+    if (m.activity) {
+      const ms = fleetTime(m.activity.at);
+      d.signals.push({ ms, source: "buzz", working: !!m.activity.running, where: { channelId: m.activity.channelId, threadId: m.activity.threadId, summary: m.activity.summary } });
+      if (m.activity.running && ms && now - ms > FLEET_STUCK_MS) {
+        d.flags.stuck = true;
+        d.evidence.push({ health: "warning", source: "buzz", at: fleetIso(ms), text: `A turn has run for ${Math.round((now - ms) / 60000)} minutes`,
+          where: { channelId: m.activity.channelId ?? null, threadId: m.activity.threadId ?? null } });
+      }
+    }
+  }
+
+  // Agents this computer runs or knows are hosted: their runtime applies to every community they are in.
+  for (const dev of input.device ?? []) {
+    const agent = agentFor(dev.pubkey);
+    named(agent, dev.name, dev.picture);
+    if (!agent.owner && dev.owner) agent.owner = { ...dev.owner };
+    agent.harness ??= dev.harness ?? null;
+    agent.model ??= dev.model ?? null;
+    agent.runtime = dev.place === "here" ? "this-mac" : dev.place === "hosted" ? "hosted" : "someone-else";
+    agent.editable = !!dev.editable;
+    agent.joinable = !!dev.joinable;
+    for (const relay of dev.relays ?? []) { const where = communityOf(relay); if (where) deploymentFor(agent, where).flags.device = true; }
+    if (dev.configProblem) agent.identityEvidence.push({ health: "down", source: "device", at: fleetIso(now), text: `Can't start: ${dev.configProblem}` });
+    if (dev.interrupted) agent.identityEvidence.push({ health: "warning", source: "device", at: fleetIso(now), text: "Its last turn was interrupted" });
+  }
+
+  // Agent machines and cloud hosts: the host's health and each agent's own state there, per community it serves.
+  for (const h of input.hosts ?? []) {
+    for (const a of h.agents ?? []) {
+      const agent = agentFor(a.pubkey);
+      named(agent, a.name);
+      agent.runtime = h.kind === "cloud" ? "cloud" : "machine";
+      // A customer's cloud host outranks a Black 4 machine: the agent belongs to the customer wherever else it runs.
+      if (!agent.teamHost || h.kind === "cloud") agent.teamHost = { kind: h.kind === "cloud" ? "cloud" : "hardware", businessId: h.businessId ?? undefined };
+      if (a.businessId) agent.businessIds.add(a.businessId);
+      agent.harness ??= a.harness ?? null;
+      agent.model ??= a.model ?? null;
+      const relays = [...(a.relays ?? []), ...(h.communityHost ? [h.communityHost] : [])];
+      const targets = [...new Set(relays.map(communityOf).filter(Boolean))];
+      for (const where of targets) {
+        const d = deploymentFor(agent, where);
+        d.host = { id: h.id, label: h.label, kind: h.kind, healthy: h.healthy ?? null, checkedAt: h.checkedAt ?? null, ...(h.needsApproval ? { needsApproval: true } : {}) };
+        d.flags.hostRunning = a.running === true;
+        if (a.lastTurnAt) d.signals.push({ ms: fleetTime(a.lastTurnAt), source: "host", working: false });
+        if (h.healthy === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `${h.label} isn't answering${h.error ? `: ${h.error}` : ""}` });
+        else if (a.error) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: a.error });
+        else if (a.running === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `Stopped on ${h.label}`, stopped: true });
+      }
+    }
+  }
+
+  // Black 4: every agent key that called Platform Control, its owner and last call (not tied to a community).
+  const seats = new Map();
+  for (const s of input.seats ?? []) {
+    seats.set(s.agentKey, [...(seats.get(s.agentKey) ?? []), s.businessId]);
+    if (s.businessId) agentFor(s.agentKey).businessIds.add(s.businessId);
+  }
+  for (const link of input.links ?? []) {
+    for (const k of link.agents ?? []) {
+      const agent = agentFor(k.agentKey);
+      named(agent, k.label);
+      if (!agent.owner) agent.owner = { pubkey: link.ownerKey, email: link.ownerEmail, staff: !!link.staff };
+      else { agent.owner.email ??= link.ownerEmail; agent.owner.staff ??= !!link.staff; }
+      // Black 4 checked this agent key's owner when it linked: the one owner fact here nobody can type in.
+      agent.linkStaff = (agent.linkStaff ?? false) || !!link.staff;
+      agent.black4 = { lastCalledAt: k.lastUsedAt ?? null, ownerEmail: link.ownerEmail, linkId: link.linkId, blocked: !!k.blocked, seats: seats.get(k.agentKey) ?? [] };
+      if (k.blocked) agent.identityEvidence.push({ health: "down", source: "platform", at: k.lastUsedAt ?? null, text: "Its key is blocked in Black 4" });
+    }
+  }
+
+  // A host that didn't answer may run agents we would otherwise call staff by their owner alone.
+  const hostsComplete = !(input.hosts ?? []).some((h) => h.healthy !== true);
+  const names = input.businessNames instanceof Map ? input.businessNames : new Map();
+  const businessName = (id) => names.get(id) ?? [...communities.values()].find((c) => c.business?.id === id)?.business.name ?? null;
+  for (const agent of agents.values()) {
+    // Only a verified owner counts: a link Black 4 checked (agent.linkStaff) or a signed owner
+    // attestation the team directory checked (input.owners). A profile's owner field alone is a claim anyone can type.
+    const checked = input.owners instanceof Map ? input.owners.get(agent.pubkey) : null;
+    const ownerStaff = agent.linkStaff;
+    const held = [...new Set([...agent.deployments.keys()].map((id) => communities.get(id)?.business?.id).filter(Boolean))];
+    agent.team = fleetTeam({
+      host: agent.teamHost,
+      place: agent.runtime === "this-mac" || agent.runtime === "hosted" || agent.runtime === "someone-else" ? agent.runtime : null,
+      businessId: agent.businessIds.size === 1 ? [...agent.businessIds][0] : null,
+      owner: checked ?? (ownerStaff === undefined ? null : { staff: ownerStaff }),
+      hostsComplete,
+      businessName,
+      communityBusiness: held.length === 1 ? { id: held[0], name: businessName(held[0]) } : null,
+    });
+  }
+  const out = [...agents.values()].map((agent) => finishAgent(agent, now, communities));
+  for (const agent of out) {
+    if (agent.retired) continue; // a retired agent doesn't make a community look busy, broken or unknown
+    for (const d of agent.deployments) {
+      const community = communities.get(d.communityId);
+      if (!community) continue;
+      community.counts.agents += 1;
+      if (d.state === "working") community.counts.working += 1;
+      if (d.health === "down" || d.health === "warning") community.counts.unhealthy += 1;
+      if (d.health === "unknown") community.counts.unknown += 1;
+    }
+  }
+  out.sort((a, b) => FLEET_HEALTH.indexOf(a.health) - FLEET_HEALTH.indexOf(b.health)
+    || (b.lastSeen?.at ?? "").localeCompare(a.lastSeen?.at ?? "") || a.name.localeCompare(b.name));
+  return {
+    at: fleetIso(now),
+    sources: input.sources ?? {},
+    communities: [...communities.values()],
+    agents: out,
+    attention: fleetAttention(out, input.hosts ?? [], [...communities.values()]),
+  };
+}
+
+function finishAgent(agent, now, communities) {
+  const black4Ms = fleetTime(agent.black4?.lastCalledAt);
+  const deployments = [...agent.deployments.values()].map((d) => {
+    const session = communities.get(d.communityId)?.session ?? "not-open";
+    const last = d.signals.filter((s) => s.ms).sort((a, b) => b.ms - a.ms)[0] ?? null;
+    const working = d.signals.some((s) => s.working && s.ms && now - s.ms < FLEET_WORKING_MS);
+    const evidence = [...d.evidence, ...agent.identityEvidence];
+    const expectedOn = d.flags.hostRunning || d.flags.device;
+    // Only evidence from this community or its host counts here: a Black 4 call carries no community, so it can't make
+    // a deployment healthy (it stays on the identity as black4.lastCalledAt).
+    const lastAny = last?.ms ?? null;
+    if (expectedOn && lastAny && now - lastAny > FLEET_QUIET_MS) evidence.push({ health: "warning", source: last.source, at: fleetIso(lastAny), text: `No sign of life here for ${Math.round((now - lastAny) / 3600000)} hours` });
+    if (session === "offline") evidence.push({ health: "unknown", source: "buzz", at: null, text: "This community isn't connected on this computer" });
+    const seen = d.flags.hostRunning || d.flags.online || working || (lastAny && now - lastAny < FLEET_QUIET_MS);
+    const health = evidence.some((e) => e.health === "down") ? "down" : evidence.some((e) => e.health === "warning") ? "warning"
+      : session === "offline" || !seen ? "unknown" : "ok";
+    // stuck: a turn that never ended. The row says "Needs attention in <community>" and links its conversation.
+    const state = evidence.some((e) => e.stopped) ? "stopped" : health === "down" ? "error" : working ? "working" : d.flags.stuck ? "stuck" : seen || last ? "idle" : "unknown";
+    // Typing says where; a turn says what. The newest signal places the work, the newest with words names it.
+    const placed = d.signals.filter((s) => s.where).sort((a, b) => (b.ms ?? 0) - (a.ms ?? 0));
+    const where = placed[0];
+    const summary = placed.find((s) => s.where.summary)?.where.summary ?? null;
+    return {
+      communityId: d.communityId,
+      runs: d.host ? (d.host.kind === "cloud" ? "cloud" : "machine") : agent.runtime ?? "unknown",
+      host: d.host,
+      member: !!d.flags.member,
+      ...(d.channels != null ? { channels: d.channels } : {}),
+      ...(d.status ? { status: d.status } : {}),
+      ...(d.answerChannels?.length ? { answerChannels: d.answerChannels } : {}),
+      state, health,
+      evidence: evidence.map(({ health: h, source, at, text, where }) => ({ health: h, source, at, text, ...(where ? { where } : {}) })),
+      lastSeen: last ? { at: fleetIso(last.ms), source: last.source } : null,
+      current: where ? { channelId: where.where.channelId ?? null, threadId: where.where.threadId ?? null, summary, since: fleetIso(where.ms), working } : null,
+    };
+  });
+  // An agent seen only through Black 4 has no community yet: one placeholder deployment keeps it visible.
+  const health = deployments.length ? worstHealth(deployments.map((d) => d.health)) : agent.identityEvidence.some((e) => e.health === "down") ? "down" : black4Ms && now - black4Ms < FLEET_QUIET_MS ? "ok" : "unknown";
+  // The row's last seen is from communities; a Black 4 call only stands in when the agent is in none we can see.
+  const lastSeens = deployments.length ? deployments.map((d) => d.lastSeen).filter(Boolean) : black4Ms ? [{ at: fleetIso(black4Ms), source: "platform" }] : [];
+  const lastSeen = lastSeens.sort((a, b) => b.at.localeCompare(a.at))[0] ?? null;
+  const working = deployments.filter((d) => d.state === "working" && d.current).map((d) => ({ communityId: d.communityId, ...d.current }));
+  const runs = [...new Set(deployments.map((d) => d.runs))];
+  // Retired: nothing runs it (no host, not this computer, not online, no turn now) and nothing has been heard from it
+  // anywhere, a Black 4 call included, for 30 days. A new agent becomes active the moment it runs or speaks.
+  const heard = [lastSeen?.at, agent.black4?.lastCalledAt].map(fleetTime).filter((ms) => ms != null);
+  const lastHeard = heard.length ? Math.max(...heard) : null;
+  const running = working.length > 0 || [...agent.deployments.values()].some((d) => d.flags.hostRunning || d.flags.device || d.flags.online);
+  const retired = !running && (lastHeard == null || now - lastHeard >= FLEET_RETIRED_MS);
+  return {
+    pubkey: agent.pubkey,
+    name: agent.name ?? `${agent.pubkey.slice(0, 8)}…`,
+    picture: agent.picture,
+    ...(agent.about ? { about: agent.about } : {}),
+    owner: agent.owner ?? null,
+    team: agent.team,
+    harness: agent.harness,
+    model: agent.model,
+    runs: runs.length === 1 ? runs[0] : runs.length ? "mixed" : agent.runtime ?? "unknown",
+    health,
+    state: working.length ? "working" : deployments.some((d) => d.state === "idle") ? "idle" : deployments[0]?.state ?? (health === "ok" ? "idle" : "unknown"),
+    lastSeen,
+    working,
+    ...(retired ? { retired: { since: lastHeard != null ? fleetIso(lastHeard) : null } } : {}),
+    deployments,
+    issues: agent.identityEvidence.map(({ health: h, source, at, text }) => ({ health: h, source, at, text })),
+    black4: agent.black4,
+    // What this computer can do for it. Edits to a Buzz agent's name, instructions, model and workspace apply in every
+    // community it is in; picture, memory and Attention are per community.
+    can: {
+      edit: agent.editable ? { scope: "all-communities", communities: deployments.map((d) => d.communityId) } : { reason: editRefusal(agent) },
+      // Where it could go. Eligibility is Buzz's to decide, in the destination, right before joining: this only lists
+      // communities it isn't known to be in. Only a live community whose roster was read shows absence; cached, offline,
+      // unopened or unread is "unknown", never eligible.
+      deploy: agent.runtime === "this-mac" && agent.editable ? { destinations: [...communities.values()].filter((c) => !agent.deployments.has(c.id))
+        .map((c) => ({ communityId: c.id, membership: c.session === "live" && c.roster === "read" ? "absent" : "unknown" })) }
+        : { reason: deployRefusal(agent) },
+    },
+  };
+}
+
+function editRefusal(agent) {
+  if (agent.runtime === "machine") return "Runs on a Black 4 machine: edit it through that machine's agent settings.";
+  if (agent.runtime === "cloud") return "Runs on a customer's cloud host: edit it through that host's agent settings.";
+  if (agent.runtime === "hosted") return "Hosted agents are edited by their owner in Buzz.";
+  if (agent.runtime === "someone-else") return "Runs on someone else's computer: only its owner can edit it.";
+  return "This computer doesn't manage this agent.";
+}
+function deployRefusal(agent) {
+  if (agent.runtime === "machine") return "Community access for this agent is managed on its Black 4 machine.";
+  if (agent.runtime === "cloud") return "Community access for this agent is managed on its customer cloud host.";
+  if (agent.runtime === "hosted") return "The owner manages community access for this hosted agent in Buzz.";
+  return "To add this agent to a community, open Buzz on the computer that runs it.";
+}
+
+/** What needs a person, worst first: things that are broken or stuck, each once, at the level it happened.
+ * An unreachable host is one issue for all its agents; an agent that can't start is one issue, not one per community;
+ * a turn stuck in one community lands on that deployment with its conversation. Quiet agents aren't here: they show
+ * as warnings in the fleet, not as calls on a person's time. */
+function fleetAttention(agents, hosts, communities) {
+  const issues = [];
+  const communityNames = new Map(communities.map((c) => [c.id, c.name]));
+  // Hosts Black 4 won't ask until the person approves their sign-in: one call to action, nothing called down.
+  const waiting = hosts.filter((h) => h.needsApproval && h.healthy !== false);
+  if (waiting.length) {
+    const labels = waiting.map((h) => h.label);
+    const affected = agents.filter((a) => a.deployments.some((d) => waiting.some((h) => d.host?.id === h.id))).map((a) => a.pubkey);
+    issues.push({ severity: "warning", hostId: waiting[0].id, hostIds: waiting.map((h) => h.id), approval: true,
+      title: labels.length === 1 ? `${labels[0]} needs your approval` : `${labels.length} hosts need your approval`,
+      evidence: [{ health: "unknown", source: "host", at: waiting[0].checkedAt ?? null,
+        text: `Approve your Black 4 sign-in in your browser so ${labels.length === 1 ? "it" : `${labels.join(" and ")}`} can be checked.` }],
+      agents: affected, owner: null, actions: ["approve"] });
+  }
+  for (const h of hosts) if (h.healthy === false) {
+    const affected = agents.filter((a) => a.deployments.some((d) => d.host?.id === h.id)).map((a) => a.pubkey);
+    issues.push({ severity: "down", hostId: h.id, title: `${h.label} isn't answering`, evidence: [{ health: "down", source: "host", at: h.checkedAt ?? null, text: h.error ?? "Its health check failed." }],
+      agents: affected, owner: null, actions: ["open-host"] });
+  }
+  for (const a of agents) {
+    if (a.retired) continue; // an old turn that never ended isn't a call on anyone's time
+    const actions = [...(a.can.edit.scope ? ["edit"] : []), "open-conversation", "open-community"];
+    const identity = (a.issues ?? []).filter((e) => e.health === "down");
+    if (identity.length) {
+      // Its own problem (can't start, key blocked): one issue, wherever it is.
+      issues.push({ severity: "down", agentPubkey: a.pubkey, communityId: a.deployments[0]?.communityId ?? null,
+        communityName: a.deployments.length > 1 ? `${a.deployments.length} communities` : communityNames.get(a.deployments[0]?.communityId) ?? null,
+        communityIds: a.deployments.map((d) => d.communityId), title: `${a.name}: ${identity[0].text}`, where: null, evidence: identity, owner: a.owner, actions });
+      continue;
+    }
+    for (const d of a.deployments) {
+      if (d.host && d.host.healthy === false) continue; // reported once, on its host
+      const stuck = d.state === "stuck";
+      if (d.health !== "down" && !stuck) continue;
+      const place = communityNames.get(d.communityId) ?? d.communityId;
+      const lead = d.evidence.find((e) => e.health === d.health) ?? d.evidence[0];
+      issues.push({ severity: d.health === "down" ? "down" : "warning", agentPubkey: a.pubkey, communityId: d.communityId, communityName: place,
+        title: `${a.name} in ${place}: ${lead?.text ?? "needs a look"}`,
+        where: d.evidence.find((e) => e.where)?.where ?? (d.current?.channelId ? { channelId: d.current.channelId, threadId: d.current.threadId } : null),
+        evidence: d.evidence, owner: a.owner, actions });
+    }
+  }
+  const offline = communities.filter((c) => c.session === "offline");
+  if (offline.length) issues.push({ severity: "warning", communityId: offline.length === 1 ? offline[0].id : null, communityIds: offline.map((c) => c.id),
+    communityName: offline.length === 1 ? offline[0].name : `${offline.length} communities`,
+    title: offline.length === 1 ? `${offline[0].name} isn't connected` : `${offline.length} communities aren't connected`,
+    evidence: [{ health: "unknown", source: "buzz", at: null, text: offline.length === 1 ? "Open it in Buzz to reconnect and see its agents." : `Open ${offline.map((c) => c.name).join(", ")} in Buzz to reconnect and see their agents.` }], owner: null, actions: ["open-community"] });
+  return issues.sort((a, b) => (a.severity === b.severity ? 0 : a.severity === "down" ? -1 : 1));
+}
+
+export { buildFleet, FLEET_HEALTH, FLEET_RUNS_LABEL, FLEET_QUIET_MS, FLEET_RETIRED_MS, FLEET_STUCK_MS, FLEET_WORKING_MS };
+
+// ---- Command Center: live collectors -------------------------------------------
+// Fills buildFleet's inputs from what this Buzz already holds and what Black 4
+// answers, then publishes one FleetSnapshot. Three sources, each on its own clock
+// and each failing on its own: Buzz (the communities this computer joined, their
+// agent members, presence, typing, this computer's own agents and their turns),
+// Platform Control (agent keys and owners, businesses) and the agent machines and
+// cloud hosts (agentctl `list` on each).
+//
+// Nothing here selects a community or opens a relay: communityReader.retained
+// answers only for sessions Buzz already keeps, and a community without one is
+// reported as not open. Nothing runs while nobody subscribes.
+//
+//   const fleet = fleetCollector(ctx, { call, hosts, askMachine, viewerKey });
+//   fleet.subscribe(render);      // the first subscriber starts the clocks
+//   fleet.snapshot();             // FleetSnapshot, or null before the first read
+//   fleet.refresh();              // read Buzz now; hosts and Black 4 too when stale
+//   fleet.dispose();
+
+/** Buzz is read again at most this often while mounted. */
+const FLEET_FAST_MS = 5 * 1000;
+/** Hosts and Black 4 are asked again this often while mounted. */
+const FLEET_SLOW_MS = 30 * 1000;
+/** Buzz presence follows at most this many subjects per session. */
+const FLEET_PRESENCE_CAP = 256;
+/** One host's `list` must answer within this. */
+const FLEET_HOST_TIMEOUT_MS = 12 * 1000;
+const FLEET_STAFF_DOMAIN = /@black4\.ai$/i;
+const FLEET_KEY = /^[0-9a-f]{64}$/;
+
+/** An MCP tools/call result's data (or data already unwrapped); throws its refusal. */
+function fleetAnswer(result) {
+  if (result && typeof result === "object" && !("content" in result) && !("structuredContent" in result) && !("isError" in result)) return result;
+  const text = (result?.content ?? []).filter((part) => part?.type === "text").map((part) => part.text).join("\n");
+  let body;
+  try { body = text ? JSON.parse(text) : undefined; } catch { body = undefined; }
+  if (result?.isError) {
+    const error = result.structuredContent?.error ?? body?.error;
+    throw Object.assign(new Error((typeof error === "string" ? error : error?.message) || text || "Black 4 refused the request."), { serverCode: typeof error === "object" ? error?.code : undefined });
+  }
+  return result?.structuredContent?.data ?? body;
+}
+/** A date string, or seconds or milliseconds since the epoch, as milliseconds; null otherwise. */
+function fleetMs(value) {
+  if (typeof value === "string") { const parsed = Date.parse(value); return Number.isFinite(parsed) ? parsed : null; }
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  return value < 1e12 ? value * 1000 : value;
+}
+const fleetHost = (value) => { try { return new URL(String(value ?? "").replace(/^relay:/, "")).host.toLowerCase(); } catch { return ""; } };
+/** A community's name as people say it. Buzz's own name wins (the person's rename, then the relay's published name),
+ * unless it is only the address; then the one business that holds it, then the first part of the address
+ * (a community at bravo-goods.… reads "Bravo Goods"). The full address stays on the community as `host`. */
+function fleetCommunityName(membership, business) {
+  const host = fleetHost(membership?.id);
+  const isAddress = (value) => !value || value.toLowerCase() === host || value === membership?.id || /^[a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?$/i.test(value);
+  const named = [membership?.localName, membership?.publishedName, membership?.name].map((v) => typeof v === "string" ? v.trim() : "").find((v) => v && !isAddress(v));
+  if (named) return named;
+  if (business?.name) return business.name;
+  const label = host.split(".")[0] ?? "";
+  if (label) return label.split(/[-_]+/).filter(Boolean).map((w) => w[0].toUpperCase() + w.slice(1)).join(" ");
+  return host || String(membership?.id ?? "");
+}
+const fleetSignedOut = (error) => error?.code === "offline" || /sign in|signed out|not connected|reconnecting/i.test(String(error?.message ?? error));
+const fleetText = (error) => String(error?.message ?? error ?? "").slice(0, 200);
+const fleetIsoAt = (ms) => new Date(ms).toISOString();
+
+/** How a retained session reads for the model: live, cached, offline or not-open. */
+function fleetSessionState(snapshot) {
+  if (!snapshot) return "not-open";
+  if (snapshot.status === "ready") return snapshot.cached ? "cached" : "live";
+  if (snapshot.cached || snapshot.restoring) return "cached";
+  return "offline";
+}
+
+/** This computer's own agents' turns in one session, by agent: the newest signal and what it is doing.
+ * Other owners' turns are encrypted to them, so this only ever names the viewer's agents. */
+function fleetActivity(session, now) {
+  const found = new Map();
+  let snapshot;
+  try { snapshot = session.agentActivity?.snapshot?.(); } catch { snapshot = undefined; }
+  if (!snapshot) return found;
+  const put = (agent, next) => {
+    const prior = found.get(agent);
+    if (!prior || (fleetMs(next.at) ?? 0) > (fleetMs(prior.at) ?? 0) || (next.running && !prior.running)) found.set(agent, next);
+  };
+  for (const work of snapshot.local ?? []) {
+    if (!FLEET_KEY.test(work?.agent ?? "")) continue;
+    const step = work.step ? [work.step.tool, work.step.target].filter(Boolean).join(" ") : undefined;
+    put(work.agent, { at: fleetIsoAt(fleetMs(work.lastAction?.occurredAt ?? work.startedAt) ?? now), channelId: work.channelId, threadId: work.threadRootId,
+      summary: step ?? (work.state === "error" ? work.error : undefined), running: work.state === "working" || work.state === "waiting" });
+  }
+  for (const turn of snapshot.turns ?? []) {
+    if (!FLEET_KEY.test(turn?.agent ?? "")) continue;
+    put(turn.agent, { at: fleetIsoAt(fleetMs(turn.timestamp) ?? now), channelId: turn.channelId ?? undefined, threadId: turn.threadRootId, running: turn.state === "working" });
+  }
+  return found;
+}
+
+/** Whether a channel is a named, verified shared, writable channel on Buzz's ChannelSummary. */
+function fleetSharedWritableChannel(channel, pubkey, viewer) {
+  if (!channel?.id || !Array.isArray(channel.members) || !channel.members.includes(pubkey)) return false;
+  const name = typeof channel.name === "string" ? channel.name.trim() : "";
+  if (!name) return false;
+  if (viewer && !channel.members.includes(viewer) && channel.viewerMembership?.joined !== true) return false;
+  if (channel.readOnly || channel.archived || channel.cached) return false;
+  if (channel.viewerRole === "guest" || channel.type === "system") return false;
+  return true;
+}
+
+/** Reads one retained community session: its agent members with owner, channel count, status line,
+ * typing, presence and (for this computer's own agents) their turns. `follow` keeps the presence
+ * subscriptions and typing clocks; `mounted` false reads without subscribing to anything. */
+function fleetCommunityMembers(communityId, session, { now, follow, viewer, mounted = true }) {
+  const profiles = session.profiles?.snapshot?.();
+  if (!profiles?.forEach) return [];
+  const roster = session.channels?.list?.()?.channels ?? [];
+  const typing = new Map();
+  for (const entry of session.typing?.snapshot?.() ?? []) if (entry?.pubkey && !typing.has(entry.pubkey)) typing.set(entry.pubkey, entry);
+  const statuses = session.statuses?.snapshot?.();
+  const activity = fleetActivity(session, now);
+  const members = [];
+  profiles.forEach((profile, pubkey) => {
+    if (!profile?.isAgent || !FLEET_KEY.test(pubkey)) return;
+    let ownerKey = null;
+    try { ownerKey = session.profiles.owner?.(pubkey) ?? profile.ownerPubkey ?? null; } catch { ownerKey = profile.ownerPubkey ?? null; }
+    const channels = roster
+      .filter((channel) => Array.isArray(channel.members) && channel.members.includes(pubkey))
+      .sort((a, b) => (fleetMs(b.lastActivityAt) ?? 0) - (fleetMs(a.lastActivityAt) ?? 0) || String(a.name ?? a.id ?? "").localeCompare(String(b.name ?? b.id ?? "")));
+    const lastChannelActivity = channels.reduce((latest, channel) => Math.max(latest, fleetMs(channel.lastActivityAt) ?? 0), 0);
+    const typed = typing.get(pubkey);
+    const turn = activity.get(pubkey);
+    if (!typed) follow.typingStopped(communityId, pubkey);
+    const about = typeof profile.about === "string" && profile.about.trim() ? profile.about.trim() : undefined;
+    const answerChannels = channels
+      .filter((channel) => fleetSharedWritableChannel(channel, pubkey, viewer))
+      .map((channel) => ({ id: channel.id, name: channel.name.trim() }));
+    members.push({
+      communityId, pubkey, bot: true,
+      name: profile.nameIsFallback ? undefined : profile.name, picture: profile.picture,
+      ...(about ? { about } : {}),
+      owner: ownerKey ? { pubkey: ownerKey, name: profiles.get(ownerKey)?.name ?? (ownerKey === viewer ? "You" : undefined) } : undefined,
+      channels: channels.length,
+      ...(answerChannels.length ? { answerChannels } : {}),
+      status: statuses?.get?.(pubkey)?.text || undefined,
+      typing: typed ? { channelId: typed.channelId, threadId: typed.threadRootId, at: follow.typingSince(communityId, pubkey, now) } : undefined,
+      activity: turn,
+      // Most recently active first, for the presence window.
+      recent: Math.max(typed ? now : 0, turn ? fleetMs(turn.at) ?? 0 : 0, lastChannelActivity),
+    });
+  });
+  const presence = session.presence;
+  if (presence?.status) {
+    if (mounted && presence.subscribe) {
+      const wanted = [...members].sort((a, b) => b.recent - a.recent).slice(0, FLEET_PRESENCE_CAP).map((m) => m.pubkey);
+      follow.presence(communityId, presence, wanted);
+    }
+    for (const member of members) {
+      let status;
+      try { status = presence.status(member.pubkey); } catch { status = undefined; }
+      if (status === "online" || status === "away" || status === "offline") member.presence = status;
+    }
+  }
+  for (const member of members) delete member.recent;
+  return members;
+}
+
+/** Presence subscriptions and typing clocks across sessions, released together. */
+function fleetFollowers(notify) {
+  const presence = new Map(); // communityId -> Map(pubkey -> off)
+  const typing = new Map(); // `${communityId}|${pubkey}` -> first seen ms
+  return {
+    typingSince(communityId, pubkey, now) {
+      const key = `${communityId}|${pubkey}`;
+      if (!typing.has(key)) typing.set(key, now);
+      return fleetIsoAt(typing.get(key));
+    },
+    typingStopped(communityId, pubkey) { typing.delete(`${communityId}|${pubkey}`); },
+    presence(communityId, source, wanted) {
+      const held = presence.get(communityId) ?? new Map();
+      presence.set(communityId, held);
+      const keep = new Set(wanted);
+      for (const [pubkey, off] of held) if (!keep.has(pubkey)) { held.delete(pubkey); try { off(); } catch {} }
+      for (const pubkey of wanted) if (!held.has(pubkey)) {
+        let off;
+        try { off = source.subscribe(pubkey, notify); } catch { off = undefined; }
+        held.set(pubkey, typeof off === "function" ? off : () => {});
+      }
+    },
+    drop(communityId) {
+      for (const off of presence.get(communityId)?.values() ?? []) { try { off(); } catch {} }
+      presence.delete(communityId);
+      for (const key of [...typing.keys()]) if (key.startsWith(`${communityId}|`)) typing.delete(key);
+    },
+    dispose() { for (const id of [...presence.keys()]) this.drop(id); typing.clear(); },
+  };
+}
+
+/** This computer's own agents, as the model's `device` rows: one per identity, every community it is in. */
+function fleetDevice(agents, viewer) {
+  let snapshot;
+  try { snapshot = agents?.snapshot?.(); } catch { snapshot = undefined; }
+  if (!snapshot) return { device: [], state: "error", note: "Buzz's agents aren't readable here" };
+  let joinable = new Set();
+  try { joinable = new Set((agents.joinable?.() ?? []).map((agent) => agent.pubkey)); } catch {}
+  const interrupted = new Set((snapshot.interrupted ?? []).map((agent) => agent.pubkey));
+  const rows = new Map();
+  for (const agent of snapshot.running ?? []) {
+    if (!FLEET_KEY.test(agent?.pubkey ?? "")) continue;
+    const row = rows.get(agent.pubkey) ?? {
+      pubkey: agent.pubkey, name: agent.name, picture: agent.picture,
+      owner: agent.owner ? { pubkey: agent.owner, name: agent.owner === viewer ? "You" : undefined } : undefined,
+      harness: typeof agent.type === "string" ? agent.type.split("/").pop() : undefined,
+      model: typeof agent.config?.model === "string" ? agent.config.model : undefined,
+      place: agent.place ?? "here", relays: [],
+      editable: !!viewer && agent.owner === viewer && agent.place !== "elsewhere", joinable: joinable.has(agent.pubkey),
+      interrupted: interrupted.has(agent.pubkey),
+    };
+    if (agent.relay && !row.relays.includes(agent.relay)) row.relays.push(agent.relay);
+    if (agent.configProblem && !row.configProblem) row.configProblem = agent.configProblem;
+    if (agent.place === "here") row.place = "here";
+    rows.set(agent.pubkey, row);
+  }
+  return { device: [...rows.values()], state: snapshot.status === "ready" ? "live" : snapshot.status === "error" ? "error" : "partial", note: snapshot.error };
+}
+
+/** list_agent_owner_keys as the model's `links`; staff is the owner's @black4.ai address. */
+function fleetLinks(data) {
+  return (data?.links ?? []).filter((link) => link && !link.revokedAt && typeof link.ownerKey === "string").map((link) => ({
+    ownerEmail: typeof link.email === "string" ? link.email : null, ownerKey: link.ownerKey.toLowerCase(), linkId: link.linkId ?? null,
+    staff: typeof link.email === "string" && FLEET_STAFF_DOMAIN.test(link.email.trim()),
+    agents: (link.agents ?? []).filter((row) => FLEET_KEY.test(row?.agentKey ?? "")).map((row) => ({
+      agentKey: row.agentKey.toLowerCase(), label: typeof row.agentLabel === "string" ? row.agentLabel : typeof row.label === "string" ? row.label : undefined,
+      lastUsedAt: row.lastUsedAt ?? null, blocked: !!row.blocked })),
+  }));
+}
+/** list_businesses as community host -> { id, name }, only where one business holds the community. */
+function fleetBusinesses(data) {
+  const byHost = new Map();
+  for (const row of data?.businesses ?? []) {
+    if (typeof row?.businessId !== "string" || row.status === "retired") continue;
+    const host = fleetHost(row.buzzCommunity?.communityId ?? row.buzzCommunity?.host);
+    if (!host) continue;
+    byHost.set(host, byHost.has(host) ? null : { id: row.businessId, name: typeof row.name === "string" && row.name.trim() ? row.name.trim() : row.businessId });
+  }
+  for (const [host, business] of byHost) if (!business) byHost.delete(host);
+  return byHost;
+}
+/** list_businesses as businessId -> name, to name a customer's agents. */
+function fleetBusinessNames(data) {
+  const names = new Map();
+  for (const row of data?.businesses ?? []) {
+    if (typeof row?.businessId !== "string") continue;
+    names.set(row.businessId, typeof row.name === "string" && row.name.trim() ? row.name.trim() : row.businessId);
+  }
+  return names;
+}
+/** One agentctl `list` row as the model's host agent. `heartbeat` is minutes between wakes, never a
+ * time: a last turn comes only from a field that is one. `respondTo` is an audience, not a relay. */
+function fleetHostAgent(row) {
+  const signin = row.signin && typeof row.signin === "object" ? row.signin : null;
+  const error = row.keepsStopping ? "Keeps stopping" : signin?.required && !signin.renews ? "Needs its sign-in renewed" : typeof row.modelProblem === "string" && row.modelProblem ? row.modelProblem : undefined;
+  const lastTurnAt = fleetMs(row.lastTurnAt ?? row.lastActiveAt ?? row.heartbeatAt ?? (typeof row.heartbeat === "string" ? row.heartbeat : null));
+  const relays = Array.isArray(row.relays) ? row.relays.filter((r) => typeof r === "string") : typeof row.community === "string" ? [row.community] : [];
+  // The business it answers for: assigned to a customer, whichever machine runs it.
+  const businessId = row.respondTo === "business" ? row.audience?.businessId ?? row.businessId : undefined;
+  return {
+    pubkey: row.pubkey.toLowerCase(), name: typeof row.name === "string" ? row.name : undefined, running: row.running === true,
+    harness: typeof row.harness === "string" ? row.harness : undefined, model: typeof row.model === "string" && row.model ? row.model : undefined,
+    ...(lastTurnAt ? { lastTurnAt: fleetIsoAt(lastTurnAt) } : {}),
+    ...(error ? { error } : {}),
+    ...(relays.length ? { relays } : {}),
+    ...(typeof businessId === "string" && businessId ? { businessId } : {}),
+  };
+}
+const fleetHostRow = (host) => ({ id: host.id, label: host.label ?? host.id, kind: host.kind === "hardware" ? "hardware" : "cloud",
+  communityHost: host.communityHost ?? undefined, businessId: host.businessId ?? undefined });
+
+/**
+ * The collector. `call(name, args)` answers a raw MCP tools/call result (bridge.call); `hosts` is the
+ * authorized host list, or a function giving it; `askMachine(host, request, { timeoutMs })` resolves one
+ * host's agentctl reply (bind the plugin's askMachine with its `ask` and host list); `viewerKey()` is this
+ * Buzz's pubkey. Clocks are injectable for tests.
+ */
+function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = null, now = () => Date.now(),
+  setTimer = setTimeout, clearTimer = clearTimeout, setRepeat = setInterval, clearRepeat = clearInterval } = {}) {
+  const listeners = new Set();
+  let snapshot = null;
+  let disposed = false;
+  let mounted = false;
+  let buildTimer = null;
+  let buildDue = 0;
+  let lastBuilt = 0;
+  let tick = null;
+  let readerOff = null;
+  let agentsOff = null;
+  let teamsOff = null;
+  const sessionOffs = new Map(); // session -> () => void
+  const leases = new Map(); // session -> release its agentActivity
+  const follow = fleetFollowers(() => queue());
+  const waiting = (note) => ({ state: "partial", at: null, note });
+  let remote = { at: 0, inFlight: null, links: [], businesses: new Map(), businessNames: new Map(), hostRows: [],
+    platform: waiting("Asking Black 4…"), hostsSource: waiting("Asking the hosts…") };
+
+  // An optional service, read the way Buzz's guide says, never injected.
+  const reader = () => { try { return ctx.reflect?.get?.("communityReader") ?? null; } catch { return null; } };
+  const hostList = () => { try { const list = typeof hosts === "function" ? hosts() : hosts; return Array.isArray(list) ? list : []; } catch { return []; } };
+  const publish = () => { for (const listener of [...listeners]) { try { listener(snapshot); } catch {} } };
+  const noted = (source, note) => ({ ...source, state: source.state === "error" ? "error" : "partial", note: [source.note, note].filter(Boolean).join("; ") });
+
+  /** Follows one session's changes while mounted, holding its agent-activity lease. */
+  const watch = (session) => {
+    if (!mounted || sessionOffs.has(session)) return;
+    const offs = [];
+    const on = (subscribe) => { try { const off = subscribe?.(() => queue()); if (typeof off === "function") offs.push(off); } catch {} };
+    on(session.profiles?.subscribe);
+    on(session.channels?.subscribeList);
+    on(session.typing?.subscribe);
+    on(session.statuses?.subscribe);
+    on((fn) => session.agentActivity?.subscribe?.(fn));
+    try { session.channels?.ensureList?.(); } catch {}
+    try { const release = session.agentActivity?.activate?.(); if (typeof release === "function") leases.set(session, release); } catch {}
+    sessionOffs.set(session, () => { for (const off of offs) { try { off(); } catch {} } });
+  };
+  const unwatch = (session) => {
+    sessionOffs.get(session)?.(); sessionOffs.delete(session);
+    try { leases.get(session)?.(); } catch {} leases.delete(session);
+  };
+
+  /** Reads Buzz now and publishes. */
+  const build = () => {
+    if (disposed) return;
+    const at = now();
+    lastBuilt = at;
+    let viewer = null;
+    try { viewer = viewerKey?.() ?? null; } catch { viewer = null; }
+    const source = reader();
+    let inventory;
+    try { inventory = source?.snapshot?.(); } catch { inventory = undefined; }
+    viewer ||= inventory?.viewer ?? null;
+    let buzz = { state: "live", at: fleetIsoAt(at) };
+    if (!source || !inventory) buzz = { state: "error", at: buzz.at, note: "Buzz's communities aren't readable here" };
+    else if (inventory.status !== "ready") buzz = noted(buzz, inventory.status === "unavailable" ? (inventory.error || "Buzz has no relay here") : "Buzz is still loading its communities");
+    const communities = [];
+    const members = [];
+    const owners = new Map();
+    const seen = new Set();
+    const notOpen = [];
+    const offline = [];
+    for (const membership of inventory?.memberships ?? []) {
+      if (!membership?.id) continue;
+      let retained;
+      try { retained = inventory.viewer ? source.retained({ viewer: inventory.viewer, communityOrigin: membership.id }) : undefined; } catch { retained = undefined; }
+      const session = fleetSessionState(retained);
+      const business = remote.businesses.get(fleetHost(membership.id));
+      const name = fleetCommunityName(membership, business);
+      const community = { id: membership.id, name, host: fleetHost(membership.id) || membership.id, icon: membership.icon, session, roster: "unread", selected: inventory.selected === membership.id, ...(business ? { business } : {}) };
+      communities.push(community);
+      if (session === "not-open") notOpen.push(name);
+      if (session === "offline") offline.push(name);
+      if (session === "not-open" || session === "offline" || !retained?.session) { follow.drop(membership.id); continue; }
+      seen.add(retained.session);
+      watch(retained.session);
+      // Absence in a community is only known from a roster that was actually read.
+      let readable = false;
+      try { readable = typeof retained.session.profiles?.snapshot?.()?.forEach === "function"; } catch { readable = false; }
+      try {
+        const read = fleetCommunityMembers(membership.id, retained.session, { now: at, follow, viewer: inventory.viewer, mounted });
+        members.push(...read);
+        // Owners verified by signature (the team directory reads each agent's profile once), as Black 4 knows them.
+        if (teams) for (const m of read) {
+          const owner = teams.ownerOf(m.pubkey, retained.session);
+          const known = owner ? teams.ownerTeam(owner) : null;
+          if (known) owners.set(String(m.pubkey).toLowerCase(), known);
+        }
+        community.roster = readable ? "read" : "unread";
+      }
+      catch (error) { community.roster = "unread"; buzz = noted(buzz, `${name}: ${fleetText(error)}`); }
+    }
+    for (const session of [...sessionOffs.keys()]) if (!seen.has(session)) unwatch(session);
+    if (notOpen.length) buzz = noted(buzz, `${notOpen.length} ${notOpen.length === 1 ? "community isn't" : "communities aren't"} open on this computer`);
+    if (offline.length) buzz = noted(buzz, `${offline.join(", ")} ${offline.length === 1 ? "isn't" : "aren't"} connected`);
+    const device = fleetDevice(ctx.agents, viewer);
+    if (device.state !== "live") buzz = noted(buzz, device.note ?? "Buzz's agents are still loading");
+    snapshot = buildFleet({
+      now: at, viewer, communities, members, device: device.device, links: remote.links, seats: [], hosts: remote.hostRows, businessNames: remote.businessNames, owners,
+      sources: { buzz, platform: remote.platform, hosts: remote.hostsSource },
+    });
+    publish();
+  };
+
+  /** Asks for a Buzz read soon: at once when the last one is old enough, else when it is. */
+  const queue = () => {
+    if (disposed || !mounted || buildTimer) return;
+    const wait = Math.max(0, lastBuilt + FLEET_FAST_MS - now());
+    buildDue = now() + wait;
+    buildTimer = setTimer(() => { buildTimer = null; build(); }, wait);
+  };
+
+  /** Black 4's keys and businesses: one read, each failure in its source. */
+  const readPlatform = async () => {
+    if (typeof call !== "function") return { platform: { state: "signed-out", at: null, note: "Sign in to Black 4 to see its agent keys" } };
+    const [linksRead, businessesRead] = await Promise.allSettled([call("list_agent_owner_keys", { everyone: true }), call("list_businesses", {})]);
+    const at = fleetIsoAt(now());
+    const failures = [];
+    const parsed = (read, map) => { try { if (read.status === "rejected") throw read.reason; return map(fleetAnswer(read.value)); } catch (error) { failures.push(error); return undefined; } };
+    const links = parsed(linksRead, fleetLinks);
+    const businesses = parsed(businessesRead, fleetBusinesses);
+    const businessNames = businesses ? fleetBusinessNames(fleetAnswer(businessesRead.value)) : undefined;
+    if (!failures.length) return { links, businesses, businessNames, platform: { state: "live", at } };
+    if (failures.every(fleetSignedOut)) return { links: [], businesses: new Map(), businessNames: new Map(), platform: { state: "signed-out", at, note: "Sign in to Black 4 to see its agent keys" } };
+    return { ...(links ? { links } : {}), ...(businesses ? { businesses, businessNames } : {}),
+      platform: { state: failures.length === 2 ? "error" : "partial", at, note: `Black 4 didn't answer: ${fleetText(failures[0])}` } };
+  };
+  /** Every authorized host's `list`, in parallel; a host that fails keeps its last agents and says so. */
+  const readHosts = async () => {
+    const list = hostList();
+    const at = () => fleetIsoAt(now());
+    if (!list.length) return { hostRows: [], hostsSource: { state: "live", at: at(), note: "No agent machines or cloud hosts are authorized" } };
+    if (typeof askMachine !== "function") {
+      return { hostRows: list.map((host) => ({ ...fleetHostRow(host), healthy: null, agents: [] })), hostsSource: { state: "signed-out", at: at(), note: "Sign in to Black 4 to reach its machines" } };
+    }
+    const rows = await Promise.all(list.map(async (host) => {
+      const row = fleetHostRow(host);
+      try {
+        const reply = await askMachine(host, { op: "list" }, { timeoutMs: FLEET_HOST_TIMEOUT_MS });
+        if (reply && reply.ok === false) throw new Error(reply.error || "The host refused the request.");
+        const agents = (reply?.agents ?? []).filter((entry) => FLEET_KEY.test(entry?.pubkey ?? "")).map(fleetHostAgent);
+        return { ...row, healthy: true, checkedAt: at(), agents };
+      } catch (error) {
+        const prior = remote.hostRows.find((p) => p.id === row.id)?.agents ?? [];
+        // Black 4 wants the person to approve this sign-in before it asks any host: nothing is known about the host yet,
+        // so it is never called down. The page offers Approve in browser instead.
+        if (error?.code === "approval") return { ...row, healthy: null, needsApproval: true, checkedAt: at(), error: fleetText(error), agents: prior };
+        return { ...row, healthy: false, checkedAt: at(), error: fleetText(error), agents: prior };
+      }
+    }));
+    const down = rows.filter((row) => row.healthy === false).map((row) => row.label);
+    const waiting = rows.filter((row) => row.needsApproval).map((row) => row.label);
+    const notes = [down.length ? `${down.join(", ")} didn't answer` : null, waiting.length ? `${waiting.join(", ")} ${waiting.length === 1 ? "waits" : "wait"} for your approval` : null].filter(Boolean);
+    const hostsSource = !notes.length ? { state: "live", at: at() }
+      : { state: down.length === rows.length ? "error" : "partial", at: at(), note: notes.join("; ") };
+    return { hostRows: rows, hostsSource };
+  };
+  const readRemote = () => {
+    if (remote.inFlight) return remote.inFlight;
+    const started = now();
+    // An answer lands at once: these reads are already paced by the slow clock.
+    remote.inFlight = Promise.all([readPlatform(), readHosts()]).then(([platform, machines]) => {
+      remote = { ...remote, ...platform, ...machines, at: started, inFlight: null };
+      if (mounted) build();
+    }, (error) => {
+      remote = { ...remote, at: started, inFlight: null, platform: { state: "error", at: fleetIsoAt(now()), note: fleetText(error) } };
+      if (mounted) build();
+    });
+    return remote.inFlight;
+  };
+
+  const start = () => {
+    if (disposed || mounted) return;
+    mounted = true;
+    try { readerOff = reader()?.subscribe?.(() => queue()) ?? null; } catch { readerOff = null; }
+    try { agentsOff = ctx.agents?.subscribe?.(() => queue()) ?? null; } catch { agentsOff = null; }
+    try { teamsOff = teams?.subscribe?.(() => queue()) ?? null; } catch { teamsOff = null; }
+    // Retained readiness and presence can change without an event; hosts and Black 4 age on their own clock.
+    tick = setRepeat(() => {
+      if (now() - remote.at >= FLEET_SLOW_MS) void readRemote();
+      if (now() - lastBuilt >= FLEET_FAST_MS) queue();
+    }, FLEET_FAST_MS);
+    void readRemote();
+    build();
+  };
+  const stop = () => {
+    mounted = false;
+    if (tick !== null) { clearRepeat(tick); tick = null; }
+    if (buildTimer) { clearTimer(buildTimer); buildTimer = null; }
+    try { readerOff?.(); } catch {} readerOff = null;
+    try { agentsOff?.(); } catch {} agentsOff = null;
+    try { teamsOff?.(); } catch {} teamsOff = null;
+    for (const session of [...sessionOffs.keys()]) unwatch(session);
+    follow.dispose();
+  };
+
+  return {
+    snapshot: () => snapshot,
+    subscribe(listener) {
+      if (disposed) return () => {};
+      listeners.add(listener);
+      if (listeners.size === 1) start();
+      return () => { if (listeners.delete(listener) && !listeners.size) stop(); };
+    },
+    /** Reads Buzz now (within the fast throttle) and, once they are older than the slow one or with
+     * `remote: true`, hosts and Black 4 too. Does nothing while nobody subscribes. */
+    refresh({ remote: force = false } = {}) {
+      if (disposed || !mounted) return Promise.resolve();
+      const wait = force || now() - remote.at >= FLEET_SLOW_MS ? readRemote() : Promise.resolve();
+      queue();
+      return wait;
+    },
+    /** Approve in browser for the hosts Black 4 won't ask yet: one host asked with approval in place (the sign-in is
+     * shared, so one approval covers all), then every host read again. False when none is waiting. */
+    async approve() {
+      if (disposed) return false;
+      const waiting = remote.hostRows.find((row) => row.needsApproval);
+      if (!waiting || typeof askMachine !== "function") return false;
+      const host = hostList().find((candidate) => candidate.id === waiting.id) ?? waiting;
+      await askMachine(host, { op: "list" }, { timeoutMs: FLEET_HOST_TIMEOUT_MS, approve: true });
+      if (remote.inFlight) await remote.inFlight; // a read started before the approval would still say "waiting"
+      await readRemote();
+      return true;
+    },
+    /** When the next Buzz read is due, or null; for tests and an "Updated 3s ago" line. */
+    due: () => (buildTimer ? buildDue : null),
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      stop();
+      listeners.clear();
+    },
+  };
+}
+
+export { fleetCollector, fleetCommunityName, fleetSessionState, fleetLinks, fleetBusinesses, fleetBusinessNames, fleetHostAgent, fleetActivity, fleetCommunityMembers, FLEET_FAST_MS, FLEET_SLOW_MS, FLEET_PRESENCE_CAP };
+
+// ---- Team directory: the evidence fleetTeam needs, for any signed-in person --------
+// The customer's Agents page, the mention picker and message bylines label agents
+// for people who have no Command Center: a customer signed in to Black 4 included.
+// Everything here is evidence the viewer is entitled to and nobody can fake:
+//   - the hosts they may reach answer which agents they run (agentctl `list`);
+//   - Black 4 says which owner keys are staff and which are their company's people
+//     (get_buzz_audience, from links people made themselves and live membership);
+//   - an agent's owner is the NIP-OA owner whose signature over that agent key we
+//     checked here. A profile's ownerPubkey is only a hint: Buzz itself calls it
+//     "display metadata, never authorization", and anyone can type a staff key there.
+
+const FLEET_TEAM_MAX_AGE_MS = 5 * 60 * 1000;
+const FLEET_TEAM_RETRY_MS = 60 * 1000;
+const FLEET_HEX64 = /^[0-9a-f]{64}$/;
+const FLEET_HEX128 = /^[0-9a-f]{128}$/;
+
+// BIP-340 Schnorr verification over secp256k1, for NIP-OA owner attestations. Buzz runs
+// plug-ins without packages, and WebCrypto has no secp256k1, so this is the textbook check.
+const SECP_P = 2n ** 256n - 0x1000003d1n;
+const SECP_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+const SECP_G = [0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n, 0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8n, 1n];
+const secpMod = (a) => { const r = a % SECP_P; return r >= 0n ? r : r + SECP_P; };
+const secpPow = (base, exp) => { let r = 1n; let b = secpMod(base); let e = exp; while (e > 0n) { if (e & 1n) r = (r * b) % SECP_P; b = (b * b) % SECP_P; e >>= 1n; } return r; };
+const SECP_ZERO = [0n, 1n, 0n];
+function secpDouble([x, y, z]) {
+  if (z === 0n || y === 0n) return SECP_ZERO;
+  const yy = (y * y) % SECP_P;
+  const s = (4n * x * yy) % SECP_P;
+  const m = (3n * x * x) % SECP_P;
+  const x3 = secpMod(m * m - 2n * s);
+  return [x3, secpMod(m * (s - x3) - 8n * yy * yy), (2n * y * z) % SECP_P];
+}
+function secpAdd(a, b) {
+  if (a[2] === 0n) return b;
+  if (b[2] === 0n) return a;
+  const z1z1 = (a[2] * a[2]) % SECP_P, z2z2 = (b[2] * b[2]) % SECP_P;
+  const u1 = (a[0] * z2z2) % SECP_P, u2 = (b[0] * z1z1) % SECP_P;
+  const s1 = (a[1] * b[2] * z2z2) % SECP_P, s2 = (b[1] * a[2] * z1z1) % SECP_P;
+  if (u1 === u2) return s1 === s2 ? secpDouble(a) : SECP_ZERO;
+  const hh = secpMod(u2 - u1), r = secpMod(s2 - s1);
+  const h2 = (hh * hh) % SECP_P, h3 = (hh * h2) % SECP_P, v = (u1 * h2) % SECP_P;
+  const x3 = secpMod(r * r - h3 - 2n * v);
+  return [x3, secpMod(r * (v - x3) - s1 * h3), (hh * a[2] * b[2]) % SECP_P];
+}
+function secpMul(point, k) {
+  let out = SECP_ZERO;
+  let add = point;
+  for (let e = k; e > 0n; e >>= 1n) { if (e & 1n) out = secpAdd(out, add); add = secpDouble(add); }
+  return out;
+}
+const fleetHexBytes = (hex) => Uint8Array.from(hex.match(/../g).map((b) => parseInt(b, 16)));
+const fleetBytesHex = (bytes) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+const fleetSha256 = async (bytes) => new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes));
+
+/** True when `sigHex` is a BIP-340 signature by x-only key `keyHex` over the 32 bytes `message`. */
+async function fleetSchnorrVerify(sigHex, message, keyHex) {
+  if (!FLEET_HEX128.test(sigHex) || !FLEET_HEX64.test(keyHex) || message?.length !== 32) return false;
+  const x = BigInt(`0x${keyHex}`);
+  if (x >= SECP_P) return false;
+  const c = secpMod(x * x * x + 7n);
+  let y = secpPow(c, (SECP_P + 1n) / 4n);
+  if ((y * y) % SECP_P !== c) return false;
+  if (y & 1n) y = SECP_P - y;
+  const r = BigInt(`0x${sigHex.slice(0, 64)}`), s = BigInt(`0x${sigHex.slice(64)}`);
+  if (r >= SECP_P || s >= SECP_N) return false;
+  const tag = await fleetSha256(new TextEncoder().encode("BIP0340/challenge"));
+  const e = BigInt(`0x${fleetBytesHex(await fleetSha256(new Uint8Array([...tag, ...tag, ...fleetHexBytes(sigHex.slice(0, 64)), ...fleetHexBytes(keyHex), ...message])))}`) % SECP_N;
+  const point = secpAdd(secpMul(SECP_G, s), secpMul([x, y, 1n], (SECP_N - e) % SECP_N));
+  if (point[2] === 0n) return false;
+  const zi = secpPow(point[2], SECP_P - 2n), zi2 = (zi * zi) % SECP_P;
+  const ax = (point[0] * zi2) % SECP_P, ay = (point[1] * zi2 * zi) % SECP_P;
+  return (ay & 1n) === 0n && ax === r;
+}
+
+/** NIP-OA conditions ("kind=0&created_at<1800000000") hold for `event`; "" always does. */
+function fleetAuthConditions(conditions, event) {
+  if (conditions === "") return true;
+  return conditions.split("&").every((clause) => {
+    const m = /^(kind=|created_at<|created_at>)(0|[1-9][0-9]*)$/.exec(clause);
+    if (!m) return false;
+    const n = Number(m[2]);
+    return m[1] === "kind=" ? event.kind === n : m[1] === "created_at<" ? event.created_at < n : event.created_at > n;
+  });
+}
+
+/** The owner a signed NIP-OA `auth` tag on `event` attests for `event.pubkey`, or null. */
+async function fleetAgentOwner(event) {
+  const target = String(event?.pubkey ?? "").toLowerCase();
+  const tags = (Array.isArray(event?.tags) ? event.tags : []).filter((tag) => Array.isArray(tag) && tag[0] === "auth");
+  if (!FLEET_HEX64.test(target) || tags.length !== 1) return null;
+  const [, owner, conditions, sig] = tags[0];
+  if (tags[0].length !== 4 || !FLEET_HEX64.test(owner ?? "") || owner === target || typeof conditions !== "string" || !fleetAuthConditions(conditions, event)) return null;
+  try {
+    const digest = await fleetSha256(new TextEncoder().encode(`nostr:agent-auth:${target}:${conditions}`));
+    return (await fleetSchnorrVerify(sig ?? "", digest, owner)) ? owner : null;
+  } catch { return null; }
+}
+
+/**
+ * One directory per signed-in Buzz. `call(name, args)` is a Black 4 MCP call; `hosts()` the hosts this
+ * person may reach and `askMachine(host, request, opts)` asks one; `community()` the active community's
+ * origin and `session()` its relay session (to read an agent's profile for its owner attestation).
+ */
+function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = () => null, session = () => null,
+  now = () => Date.now(), maxAgeMs = FLEET_TEAM_MAX_AGE_MS, later = (fn) => setTimeout(fn, 25) } = {}) {
+  const listeners = new Set();
+  let version = 0;
+  let remote = null; // { at, community, available, hostAgents, hostsComplete, audience, names, communityBusiness }
+  let reading = null;
+  let failedAt = 0;
+  const owners = new Map(); // agent key -> verified owner key, or null for none
+  const pending = new Map(); // session -> Set of agent keys
+  let flushing = null;
+  const ownerFailed = new Map(); // agent key -> ms of a read that failed
+  const bump = () => { version += 1; for (const listener of [...listeners]) { try { listener(); } catch {} } };
+  const hostList = () => { try { const list = hosts(); return Array.isArray(list) ? list : []; } catch { return []; } };
+  const answer = async (name, args) => { try { return fleetAnswer(await call(name, args)); } catch { return null; } };
+
+  const readHosts = async () => {
+    const list = hostList();
+    if (!list.length || typeof askMachine !== "function") return { hostAgents: new Map(), hostsComplete: !list.length };
+    const hostAgents = new Map();
+    let complete = true;
+    await Promise.all(list.map(async (host) => {
+      try {
+        const reply = await askMachine(host, { op: "list" }, { timeoutMs: 15_000 });
+        if (reply && reply.ok === false) throw new Error(reply.error || "refused");
+        for (const row of reply?.agents ?? []) {
+          if (!FLEET_HEX64.test(String(row?.pubkey ?? "").toLowerCase())) continue;
+          const key = row.pubkey.toLowerCase();
+          const kind = host.kind === "hardware" ? "hardware" : "cloud";
+          const businessId = row.respondTo === "business" ? row.audience?.businessId ?? row.businessId : undefined;
+          const prior = hostAgents.get(key);
+          // A customer's cloud host outranks a Black 4 machine, as in the fleet model.
+          if (!prior || kind === "cloud") hostAgents.set(key, { host: { kind, businessId: host.businessId ?? undefined }, businessId: typeof businessId === "string" && businessId ? businessId : prior?.businessId });
+        }
+      } catch { complete = false; }
+    }));
+    return { hostAgents, hostsComplete: complete };
+  };
+
+  const readRemote = () => {
+    if (reading) return reading;
+    const where = fleetHost(community());
+    reading = (async () => {
+      const [audience, businesses, machines] = await Promise.all([answer("get_buzz_audience", {}), answer("list_businesses", {}), readHosts()]);
+      const names = businesses ? fleetBusinessNames(businesses) : new Map();
+      const held = businesses ? fleetBusinesses(businesses).get(where) ?? null : null;
+      const keys = new Map();
+      const take = (data) => { for (const entry of data?.keys ?? []) { const k = String(entry?.pubkey ?? "").toLowerCase(); if (FLEET_HEX64.test(k) && !keys.has(k)) keys.set(k, { kind: entry.kind === "staff" ? "staff" : "customer", businessId: entry.businessId ?? undefined }); } };
+      take(audience);
+      // Staff see only staff keys unless they name a business: name the one that holds this community.
+      if (held && audience && !(audience.keys ?? []).some((entry) => entry?.businessId === held.id)) take(await answer("get_buzz_audience", { businessId: held.id }));
+      const available = Boolean(audience || machines.hostAgents.size);
+      remote = { at: now(), community: where, available, ...machines, audience: keys, names, communityBusiness: held };
+      if (!available) failedAt = now();
+      reading = null;
+      bump();
+    })().catch(() => { reading = null; failedAt = now(); });
+    return reading;
+  };
+  const fresh = () => {
+    const where = fleetHost(community());
+    if (reading) return;
+    if (remote && remote.community === where && now() - remote.at < (remote.available ? maxAgeMs : FLEET_TEAM_RETRY_MS)) return;
+    if (!remote && failedAt && now() - failedAt < FLEET_TEAM_RETRY_MS) return;
+    void readRemote();
+  };
+
+  const flush = () => {
+    flushing = null;
+    for (const [relay, keys] of [...pending]) {
+      pending.delete(relay);
+      const authors = [...keys];
+      void Promise.resolve().then(() => relay.readRemote([{ kinds: [0], authors, limit: authors.length * 2 }])).then(async (events) => {
+        const newest = new Map();
+        for (const event of Array.isArray(events) ? events : []) {
+          const key = String(event?.pubkey ?? "").toLowerCase();
+          if (event?.kind !== 0 || !keys.has(key)) continue;
+          if (!newest.has(key) || newest.get(key).created_at < event.created_at) newest.set(key, event);
+        }
+        for (const key of authors) owners.set(key, newest.has(key) ? await fleetAgentOwner(newest.get(key)) : null);
+        bump();
+      }, () => { for (const key of authors) ownerFailed.set(key, now()); });
+    }
+  };
+  /** The verified owner of `pubkey`: a key, null for none, undefined while unread (it is then asked for). */
+  const ownerOf = (pubkey, relay = session()) => {
+    const key = String(pubkey ?? "").toLowerCase();
+    if (owners.has(key)) return owners.get(key);
+    if (!relay || typeof relay.readRemote !== "function" || now() - (ownerFailed.get(key) ?? -Infinity) < FLEET_TEAM_RETRY_MS) return undefined;
+    if (!pending.has(relay)) pending.set(relay, new Set());
+    pending.get(relay).add(key);
+    flushing ??= later(flush);
+    return undefined;
+  };
+
+  return {
+    version: () => version,
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    refresh() { remote = null; failedAt = 0; return readRemote(); },
+    ownerOf,
+    /** What Black 4 says of an owner key: { staff, businessId } or null. */
+    ownerTeam(ownerKey) {
+      fresh();
+      const entry = ownerKey ? remote?.audience?.get(String(ownerKey).toLowerCase()) : null;
+      return entry ? { staff: entry.kind === "staff", ...(entry.businessId ? { businessId: entry.businessId } : {}) } : null;
+    },
+    /** The team of `pubkey`, or null when nothing is known yet or it isn't an agent (`agent` false). */
+    teamOf(pubkey, { agent = true, relay } = {}) {
+      fresh();
+      const key = String(pubkey ?? "").toLowerCase();
+      // Its profile is read alongside Black 4 and the hosts, not after them.
+      if (agent && !remote?.hostAgents?.has(key)) ownerOf(key, relay);
+      if (!remote?.available) return null;
+      const entry = remote.hostAgents.get(key);
+      if (!entry && !agent) return null;
+      const owner = entry?.host ? null : ownerOf(key, relay);
+      if (!entry && owner === undefined) return null; // still reading its profile: no label beats a wrong one
+      const known = owner ? remote.audience.get(owner) : null;
+      return fleetTeam({
+        host: entry?.host ?? null,
+        businessId: entry?.businessId ?? null,
+        owner: known ? { staff: known.kind === "staff", ...(known.businessId ? { businessId: known.businessId } : {}) } : null,
+        hostsComplete: remote.hostsComplete,
+        businessName: (id) => remote.names.get(id),
+        communityBusiness: remote.communityBusiness,
+      });
+    },
+  };
+}
+
+/** Keep registered Buzz marks subscribed while replacing all evidence on a sign-in or relay change. */
+function fleetTeamSession() {
+  let current = null;
+  let unsubscribe;
+  const listeners = new Set();
+  const notify = () => { for (const listener of listeners) listener(); };
+  return {
+    use(directory) {
+      if (directory === current) return;
+      unsubscribe?.();
+      current = directory;
+      unsubscribe = current?.subscribe(notify);
+      notify();
+    },
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    teamOf: (...args) => current?.teamOf(...args) ?? null,
+    ownerOf: (...args) => current?.ownerOf(...args),
+    ownerTeam: (...args) => current?.ownerTeam(...args) ?? null,
+  };
+}
+
+/** Puts the team beside agents' names in Buzz itself: the mention picker (an identity mark) and every
+ * message byline (a message action's marker, the one byline slot Buzz gives plug-ins). Its menu entry
+ * says why. Draws nothing until the directory knows. */
+function fleetTeamMarks(ctx, teams) {
+  const React = ctx.react;
+  const conversation = ctx.conversation;
+  if (!React || !conversation) return;
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const useTeams = () => {
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => teams.subscribe(() => setTick((n) => n + 1)), []);
+  };
+  const isAgent = (profiles, pubkey) => { try { return profiles?.snapshot?.()?.get?.(pubkey)?.isAgent === true; } catch { return false; } };
+  const relayOf = (session) => (typeof session?.readRemote === "function" ? session : undefined);
+  const Badge = ({ team }) => h(ui.StatusBadge, { tone: fleetTeamTone(team), title: team.why }, fleetTeamLabel(team));
+
+  function TeamMark({ pubkey, profiles }) {
+    useTeams();
+    const team = teams.teamOf(pubkey, { agent: isAgent(profiles, pubkey) });
+    return team ? h(Badge, { team }) : null;
+  }
+  conversation.registerIdentityMark?.({ id: "black4-team", title: "Black 4 team", component: TeamMark });
+
+  const teamFor = (message, session) => teams.teamOf(message?.authorId, { agent: isAgent(session?.profiles, message?.authorId) || message?.agentEnvelope === true, relay: relayOf(session) });
+  conversation.registerMessageAction?.({
+    id: "black4-team",
+    title: "Whose agent is this?",
+    matches: (message, session) => Boolean(teamFor(message, session)),
+    subscribe: (listener) => teams.subscribe(listener),
+    marker: function TeamMarker({ message, session }) {
+      useTeams();
+      const team = teamFor(message, session);
+      return team ? h(Badge, { team }) : null;
+    },
+    component: function TeamWhy({ message, session, close }) {
+      useTeams();
+      const team = teamFor(message, session);
+      return h(ui.Stack, { gap: 2 },
+        team ? h(Badge, { team }) : null,
+        ui.Line(team?.why ?? "Black 4 can't confirm whose computer runs it."),
+        ui.Caption("Black 4 staff agents run on Black 4's own computers. A customer's agents run on the cloud host Black 4 set up for them, or on their own computers."),
+        h(ui.Actions, null, h(ui.Button, { size: "sm", onClick: close }, "Close")));
+    },
+  });
+}
+
+export { fleetTeamSession, fleetTeamDirectory, fleetTeamMarks, fleetAgentOwner, fleetSchnorrVerify, FLEET_TEAM_MAX_AGE_MS };
+
+// ---- Fleet Command Center: UI screens --------------------------------------
+// Drawn strictly with the Buzz UI kit (kit/buzz-ui.js). Zero homemade CSS or
+// raw HTML controls. Consumes the FleetSnapshot contract (src/fleet/model.js).
+
+function fleetFormatAge(ts, now = Date.now()) {
+  if (typeof ts !== "number" || !Number.isFinite(ts)) return "—";
+  const diff = Math.max(0, Math.round((now - ts) / 1000));
+  if (diff < 15) return "now";
+  if (diff < 60) return `${diff}s`;
+  const mins = Math.round(diff / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.round(mins / 60);
+  if (hrs < 48) return `${hrs}h`;
+  return `${Math.round(hrs / 24)}d`;
+}
+
+/** "just now", "6m ago": an age a person reads in a sentence. */
+function fleetAgo(ts, now = Date.now()) {
+  const age = fleetFormatAge(ts, now);
+  return age === "—" ? "at an unknown time" : age === "now" ? "just now" : `${age} ago`;
+}
+
+function fleetHealthLabel(health) {
+  if (health === "down") return "Down";
+  if (health === "warning") return "Warning";
+  if (health === "ok") return "Healthy";
+  return "Unknown";
+}
+
+function fleetHealthTone(health) {
+  if (health === "down") return "down";
+  if (health === "warning") return "warning";
+  if (health === "ok") return "ok";
+  return "unknown";
+}
+
+function fleetStateLabel(state) {
+  if (state === "working") return "Working";
+  if (state === "idle") return "Idle";
+  if (state === "stuck") return "Stuck";
+  if (state === "stopped") return "Stopped";
+  if (state === "error") return "Not running";
+  return "No signal";
+}
+
+function fleetSessionLabel(session) {
+  if (session === "live") return "Connected";
+  if (session === "cached") return "Catching up";
+  if (session === "offline") return "Not connected";
+  return "Not open on this computer";
+}
+
+function fleetSourceLabel(source) {
+  if (source === "buzz") return "in Buzz";
+  if (source === "host") return "from its host";
+  if (source === "platform") return "Black 4 call";
+  if (source === "device") return "this computer";
+  return "no signal";
+}
+
+function fleetStateTone(state) {
+  if (state === "working") return "working";
+  if (state === "error") return "down";
+  if (state === "stuck") return "warning";
+  if (state === "stopped") return "stopped";
+  if (state === "idle") return "ok";
+  return "unknown";
+}
+
+function fleetRunsLabel(runs) {
+  if (runs === "this-mac") return "This Mac";
+  if (runs === "hosted") return "Hosted";
+  if (runs === "machine") return "Black 4 machine";
+  if (runs === "cloud") return "Customer cloud";
+  if (runs === "someone-else") return "Someone else";
+  return "Unknown";
+}
+
+/** Where an agent runs, as one label: its host by name ("Harbor Cloud"), else the kind of place ("This Mac"). */
+function fleetRunsOn(agent) {
+  return agent?.host?.label ?? (agent?.runs === "mixed" ? "Several places" : fleetRunsLabel(agent?.runs));
+}
+
+function fleetSourceTone(state) {
+  if (state === "live") return "ok";
+  if (state === "partial") return "warning";
+  if (state === "error") return "down";
+  return "unknown";
+}
+
+function fleetCommunityTone(comm) {
+  if (!comm) return "unknown";
+  if ((comm.counts?.unhealthy ?? 0) > 0) return "down";
+  if (comm.session === "offline") return "warning";
+  if (comm.session === "not-open") return "unknown";
+  if ((comm.counts?.working ?? 0) > 0) return "working";
+  if ((comm.counts?.agents ?? 0) > 0 && comm.counts?.unknown === comm.counts?.agents) return "unknown";
+  return "ok";
+}
+
+function fleetSeverityRank(agent) {
+  if (agent.health === "down") return 60;
+  if (agent.health === "warning") return 50;
+  if (agent.state === "error") return 45;
+  if (agent.state === "working") return 40;
+  if (agent.health === "unknown") return 30;
+  if (agent.state === "idle") return 20;
+  if (agent.state === "stopped") return 10;
+  return 0;
+}
+
+function fleetShortKey(pubkey) {
+  const s = String(pubkey ?? "");
+  return s.length > 12 ? `${s.slice(0, 8)}…${s.slice(-4)}` : s || "—";
+}
+
+function fleetMatchesQuery(text, query) {
+  if (!query) return true;
+  return String(text ?? "").toLowerCase().includes(query);
+}
+
+const FLEET_HEALTH_RANK = { down: 0, warning: 1, unknown: 2, ok: 3 };
+
+/** Where each issue happened, as "agent@community": an agent stuck in Bravo doesn't put Alpha on the Needs you list. */
+function fleetIssuePlaces(attention = []) {
+  const at = new Set();
+  for (const i of attention ?? []) {
+    const who = i.agentPubkey ? [i.agentPubkey] : i.agents ?? [];
+    const where = i.communityIds ?? (i.communityId ? [i.communityId] : []);
+    for (const p of who) for (const c of where) at.add(`${p}@${c}`);
+  }
+  return at;
+}
+/** A community tile's badge. Down and warnings are counted apart, and a deployment with no reading keeps the tile off
+ * green: "All quiet" only when every listed deployment reads healthy. `rows` are { agent, d } for that community. */
+function fleetTileStatus(c, rows) {
+  const down = rows.filter((r) => r.d.health === "down").length;
+  const warn = rows.filter((r) => r.d.health === "warning").length;
+  const unknown = rows.filter((r) => r.d.health === "unknown").length;
+  const working = rows.filter((r) => r.d.health === "ok" && r.d.state === "working").length;
+  if (down) return { tone: "down", text: `${down} down${warn ? ` · ${warn} warning${warn === 1 ? "" : "s"}` : ""}` };
+  if (warn) return { tone: "warning", text: `${warn} warning${warn === 1 ? "" : "s"}` };
+  if (c.session === "offline") return { tone: "warning", text: "Not connected" };
+  if (c.session === "not-open" && !rows.length) return { tone: "unknown", text: "Not open here" };
+  if (!rows.length) return { tone: "unknown", text: "No agents" };
+  if (unknown === rows.length) return { tone: "unknown", text: "No signal" };
+  if (unknown) return { tone: "unknown", text: `Health known for ${rows.length - unknown} of ${rows.length}` };
+  if (working) return { tone: "working", text: `${working} working` };
+  return { tone: "ok", text: "All quiet" };
+}
+/** A tile's headline: who needs a look and why, worst first; else who is working on what. */
+function fleetTileHeadline(rows) {
+  const worst = rows.filter((r) => r.d.health === "down" || r.d.health === "warning");
+  if (!worst.length) {
+    const busy = rows.find((r) => r.d.health === "ok" && r.d.state === "working");
+    return busy ? `${busy.agent.name}: ${busy.d.current?.summary ?? "Working"}` : null;
+  }
+  const [first] = worst;
+  const why = first.d.evidence?.find((e) => e.health === first.d.health)?.text ?? (first.d.health === "down" ? "Down" : "Needs a look");
+  return `${first.agent.name}: ${why}${worst.length > 1 ? ` (+${worst.length - 1} more)` : ""}`;
+}
+
+/** "2 Northwind agents · 3 Black 4 staff": a community's agents by team, customers first. */
+function fleetTeamCounts(teams) {
+  const groups = new Map();
+  for (const team of teams) {
+    const key = fleetTeamKey(team);
+    if (!groups.has(key)) groups.set(key, { team, n: 0 });
+    groups.get(key).n += 1;
+  }
+  return [...groups.values()].sort((x, y) => fleetTeamRank(x.team) - fleetTeamRank(y.team))
+    .map(({ team, n }) => team?.kind === "staff" ? `${n} Black 4 staff` : team?.kind === "unconfirmed" ? `${n} team unconfirmed`
+      : `${n} ${n === 1 ? fleetTeamLabel(team) : fleetTeamHeading(team)}`).join(" · ");
+}
+
+/** The model's fleet (ISO times, health per deployment) as the screens read it: times in ms, each agent with its
+ * deployments named, the conversation it's working in, and reasons that say which community they're from. */
+function fleetView(fleet) {
+  if (!fleet) return null;
+  const ms = (v) => { const t = typeof v === "number" ? v : Date.parse(v ?? ""); return Number.isFinite(t) ? t : null; };
+  const names = new Map((fleet.communities ?? []).map((c) => [c.id, c.name]));
+  const agents = (fleet.agents ?? []).map((a) => {
+    const identity = new Set((a.issues ?? []).map((e) => e.text));
+    const deployments = (a.deployments ?? []).map((d) => ({
+      ...d,
+      name: names.get(d.communityId) ?? d.communityId,
+      lastSeen: d.lastSeen ? { ...d.lastSeen, at: ms(d.lastSeen.at) } : null,
+      host: d.host ? { ...d.host, checkedAt: ms(d.host.checkedAt) } : null,
+      current: d.current ? { ...d.current, since: ms(d.current.since) } : null,
+    })).sort((x, y) => (FLEET_HEALTH_RANK[x.health] ?? 2) - (FLEET_HEALTH_RANK[y.health] ?? 2) || (x.state === "working" ? -1 : 0) - (y.state === "working" ? -1 : 0));
+    const busy = deployments.find((d) => d.state === "working" && d.current) ?? deployments.find((d) => d.current?.channelId);
+    const reasons = [...new Set([
+      ...deployments.flatMap((d) => d.evidence.filter((e) => (e.health === "down" || e.health === "warning") && !identity.has(e.text)).map((e) => `${d.name}: ${e.text}`)),
+      ...(a.issues ?? []).filter((e) => e.health === "down" || e.health === "warning").map((e) => e.text),
+    ])];
+    return {
+      ...a,
+      deployments,
+      communities: deployments.map((d) => ({ id: d.communityId, health: d.health, state: d.state })),
+      current: busy ? { communityId: busy.communityId, channelId: busy.current.channelId, threadId: busy.current.threadId, summary: busy.current.summary, since: busy.current.since, working: busy.state === "working" } : null,
+      reasons,
+      host: deployments.find((d) => d.host)?.host ?? null,
+      lastSeen: a.lastSeen ? { ...a.lastSeen, at: ms(a.lastSeen.at) } : null,
+      black4: a.black4 ? { ...a.black4, lastCalledAt: ms(a.black4.lastCalledAt) } : null,
+    };
+  });
+  const byKey = new Map(agents.map((a) => [a.pubkey, a]));
+  const attention = (fleet.attention ?? []).map((issue, i) => {
+    const agent = issue.agentPubkey ? byKey.get(issue.agentPubkey) : null;
+    const place = issue.communityName ?? names.get(issue.communityId) ?? null;
+    const first = issue.evidence?.find((e) => e.health === issue.severity) ?? issue.evidence?.[0];
+    return {
+      ...issue,
+      id: `${issue.hostId ?? ""}:${issue.agentPubkey ?? ""}:${issue.communityId ?? ""}:${i}`,
+      // The card's first line names who and where; the second says what.
+      title: agent ? `${agent.name}${place ? ` in ${place}` : ""}` : issue.title,
+      detail: agent ? first?.text ?? issue.title : first?.text ?? null,
+      jump: issue.communityId ? { communityId: issue.communityId, ...(issue.where?.channelId ? issue.where : {}) } : null,
+    };
+  });
+  const sources = Object.fromEntries(Object.entries(fleet.sources ?? {}).map(([k, v]) => [k, { ...v, at: ms(v?.at) }]));
+  return { ...fleet, at: ms(fleet.at), agents, attention, sources };
+}
+
+/** Command Center screens over a fleet snapshot store. */
+function fleetScreens(React, store, bridge) {
+  const h = React.createElement;
+  const Fragment = React.Fragment;
+  const ui = buzzUi(React);
+  const {
+    Page, PanelHeader, PanelBody, Subview, Toolbar, SearchField, Pill, Button, IconButton, Badge,
+    Group, Row, Stack, Actions, CountBadge, ChipRow, Avatar, Notice, Failure,
+    EmptyState, Skeleton, Lines, Line, Strong, Caption, Value, Alert,
+    StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow,
+    AvatarStack, CommunityTile, TileGrid, Tabs, AvatarCell,
+  } = ui;
+
+  /** The team beside an agent's name, the same words on every Black 4 screen. */
+  function FleetTeamBadge({ team }) {
+    return h(StatusBadge, { tone: fleetTeamTone(team), title: team?.why ?? "Black 4 can't confirm whose computer runs it" }, fleetTeamLabel(team));
+  }
+
+  function useFleetStore() {
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
+    return store.snapshot();
+  }
+
+  function CommandCenterPage() {
+    const data = useFleetStore();
+    const snap = React.useMemo(() => fleetView(data.snapshot), [data.snapshot]);
+    const now = snap?.at ?? Date.now();
+    const memory = bridge.memory ?? {};
+    const [focusCommunity, setFocusCommunityState] = React.useState(memory.focusCommunity ?? null); // the deployment an issue pointed at
+    const setFocusCommunity = (value) => { memory.focusCommunity = value; setFocusCommunityState(value); };
+    const [notice, setNotice] = React.useState(null); // { tone, text } from a jump, edit or deploy
+    const [busy, setBusy] = React.useState(null);
+    const checkJoin = (agent, communityId, place) => {
+      if (bridge.checkJoin?.(agent.pubkey, communityId)) { say("ok", `${agent.name} is in ${place}.`); store.refresh?.(); }
+      else say("danger", `${agent.name} isn't listed in ${place} yet. Check again in a moment.`);
+    };
+
+    // Filters, sorting, grouping, selection, community rail & palette state
+    const [selectedCommunity, setSelectedCommunity] = React.useState(null);
+    const [communityQuery, setCommunityQuery] = React.useState("");
+    const [communitySort, setCommunitySort] = React.useState("attention");
+    // Pins are the person's own layout: kept across leaving the page (memory) and across restarts (bridge.pins).
+    const [pinnedCommunities, setPinnedCommunities] = React.useState(() => {
+      let saved = memory.pinned;
+      if (!saved) { try { saved = bridge.pins?.get?.(); } catch { saved = null; } }
+      return new Set(Array.isArray(saved) ? saved.filter((id) => typeof id === "string") : []);
+    });
+
+    const [query, setQuery] = React.useState("");
+    const [kpiFilter, setKpiFilter] = React.useState(null);
+    const [healthFilter, setHealthFilter] = React.useState("all");
+    const [stateFilter, setStateFilter] = React.useState("all");
+    const [runsFilter, setRunsFilter] = React.useState("all");
+    const [teamFilter, setTeamFilter] = React.useState("all");
+    // Black 4 staff and each customer's agents sit in their own sections by default (Joey, 2026-12-05).
+    const [groupBy, setGroupBy] = React.useState("team");
+    // An alert that covers several agents (a host that won't answer) narrows the table to exactly those agents.
+    const [issueFocus, setIssueFocus] = React.useState(null); // { label, pubkeys: Set }
+    const [sort, setSort] = React.useState({ key: "severity", dir: "desc" });
+
+    // Communities first: every community as a tile with its agents; Agents is the table.
+    const [view, setViewState] = React.useState(memory.view ?? "communities");
+    const setView = (value) => { memory.view = value; setViewState(value); };
+    const [selectedPubkey, setSelectedPubkeyState] = React.useState(memory.selectedPubkey ?? null);
+    const [addingFor, setAddingFor] = React.useState(memory.addingFor ?? null);
+    const showDestinations = (value) => { memory.addingFor = value; setAddingFor(value); };
+    const setSelectedPubkey = (value) => {
+      showDestinations(null);
+      memory.selectedPubkey = value;
+      setSelectedPubkeyState(value);
+    };
+    const [laneCollapsed, setLaneCollapsed] = React.useState(false);
+    const [sourcesOpen, setSourcesOpen] = React.useState(false);
+    const [paletteOpen, setPaletteOpen] = React.useState(false);
+    const [paletteQuery, setPaletteQuery] = React.useState("");
+    const [copiedKey, setCopiedKey] = React.useState(null);
+
+    const searchRef = React.useRef(null);
+    const focusedRef = React.useRef(false);
+
+    const communitiesById = React.useMemo(() => {
+      const map = new Map();
+      for (const c of snap?.communities ?? []) map.set(c.id, c);
+      return map;
+    }, [snap]);
+
+    const agentsByKey = React.useMemo(() => {
+      const map = new Map();
+      for (const a of snap?.agents ?? []) map.set(a.pubkey, a);
+      return map;
+    }, [snap]);
+
+    const selectedAgent = selectedPubkey ? agentsByKey.get(selectedPubkey) ?? null : null;
+
+    const say = (tone, text) => setNotice(text ? { tone, text } : null);
+    const jumpTo = (target) => {
+      if (!target || !bridge?.openTarget) return;
+      Promise.resolve().then(() => bridge.openTarget(target)).catch((error) => say("danger", `Couldn't open that in Buzz: ${error?.message ?? error}`));
+    };
+    const runAction = (id, work, done) => {
+      setBusy(id);
+      say(null, null);
+      Promise.resolve().then(work).then((result) => { setBusy(null); if (done) say("ok", done(result)); },
+        (error) => { setBusy(null); say("danger", String(error?.message ?? error)); });
+    };
+
+    const agentJumpTarget = (agent) => {
+      if (!agent) return null;
+      if (agent.current?.communityId) {
+        return {
+          communityId: agent.current.communityId,
+          channelId: agent.current.channelId,
+          threadId: agent.current.threadId,
+        };
+      }
+      const firstComm = agent.communities?.[0]?.id;
+      return firstComm ? { communityId: firstComm, agentPubkey: agent.pubkey } : null;
+    };
+
+    // Scoped keyboard shortcuts (never steal from inputs)
+    React.useEffect(() => {
+      if (typeof document === "undefined") return undefined;
+      const isEditable = (target) => {
+        if (!target) return false;
+        const tag = target.tagName;
+        return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+      };
+      const onKeyDown = (event) => {
+        if (!focusedRef.current && !paletteOpen) return;
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+          event.preventDefault();
+          setPaletteOpen((v) => !v);
+          return;
+        }
+        if (paletteOpen || isEditable(event.target)) return;
+        if (event.key === "/") {
+          event.preventDefault();
+          searchRef.current?.focus?.();
+        } else if (event.key === "Escape") {
+          if (selectedPubkey) setSelectedPubkey(null);
+        } else if (event.key === "o" && selectedAgent) {
+          const t = agentJumpTarget(selectedAgent);
+          if (t) { event.preventDefault(); jumpTo(t); }
+        }
+      };
+      document.addEventListener("keydown", onKeyDown);
+      return () => document.removeEventListener("keydown", onKeyDown);
+    }, [paletteOpen, selectedPubkey, selectedAgent]);
+
+    const togglePin = (communityId) => {
+      setPinnedCommunities((prev) => {
+        const next = new Set(prev);
+        if (next.has(communityId)) next.delete(communityId);
+        else next.add(communityId);
+        memory.pinned = [...next];
+        try { bridge.pins?.set?.(memory.pinned); } catch {}
+        return next;
+      });
+    };
+
+    // Fleet KPI counts (Unknown is NEVER folded into Healthy)
+    // Retired agents (nothing runs them, nothing heard in 30 days) stay off every count, tile and list unless asked for.
+    const [showRetired, setShowRetiredState] = React.useState(memory.showRetired ?? false);
+    const setShowRetired = (value) => { memory.showRetired = value; setShowRetiredState(value); };
+    const retiredCount = React.useMemo(() => (snap?.agents ?? []).filter((a) => a.retired).length, [snap]);
+    const allAgents = React.useMemo(() => (snap?.agents ?? []).filter((a) => showRetired || !a.retired), [snap, showRetired]);
+    const retiredToggle = retiredCount ? h(Button, { key: "retired", size: "sm", variant: "ghost", onClick: () => setShowRetired(!showRetired) },
+      showRetired ? `Hide ${retiredCount} retired` : `Show ${retiredCount} retired`) : null;
+    // "Needs you" is exactly the agents in the lane: broken or stuck. Quiet agents are warnings, found by the filter.
+    const needsYou = React.useMemo(() => new Set((snap?.attention ?? []).flatMap((i) => (i.agentPubkey ? [i.agentPubkey] : i.agents ?? []))), [snap]);
+    // The same issues, kept in the community they happened in: an agent stuck in Bravo doesn't put Alpha on the list.
+    const needsYouAt = React.useMemo(() => fleetIssuePlaces(snap?.attention), [snap]);
+    // The strip counts exactly what clicking it shows: the same test, in the same scope (a picked community).
+    const kpiMatches = (id, a) => id === "attention" ? needsYou.has(a.pubkey)
+      : id === "working" ? a.state === "working"
+      : id === "ok" ? a.health === "ok" && a.state !== "stopped"
+      : id === "stopped" ? a.state === "stopped"
+      : id === "unknown" ? a.health === "unknown"
+      : true;
+    const inScope = (a) => !selectedCommunity || (a.communities ?? []).some((c) => c.id === selectedCommunity);
+    const scopeAgents = React.useMemo(() => allAgents.filter(inScope), [allAgents, selectedCommunity]);
+    const kpiCounts = React.useMemo(() => {
+      const count = (id) => scopeAgents.filter((a) => kpiMatches(id, a)).length;
+      return { total: scopeAgents.length, attention: count("attention"), down: scopeAgents.filter((a) => a.health === "down").length,
+        working: count("working"), ok: count("ok"), stopped: count("stopped"), unknown: count("unknown") };
+    }, [scopeAgents, needsYou]);
+    const scopeName = selectedCommunity ? communitiesById.get(selectedCommunity)?.name ?? selectedCommunity : null;
+
+    const kpiSegments = [
+      { id: "attention", label: "in Needs you", count: kpiCounts.attention, tone: kpiCounts.down > 0 ? "down" : "warning", hint: "Agents that are broken or stuck. Alerts about hosts and communities are in Needs you below." },
+      { id: "working", label: "Working", count: kpiCounts.working, tone: "working", hint: "Currently executing a turn" },
+      { id: "ok", label: "Healthy", count: kpiCounts.ok, tone: "ok", hint: "Verified healthy and idle/working" },
+      { id: "stopped", label: "Stopped", count: kpiCounts.stopped, tone: "stopped", hint: "Confirmed stopped" },
+      { id: "unknown", label: "Unknown", count: kpiCounts.unknown, tone: "unknown", hint: "Unopened community, unreachable host, or stale telemetry (never counted as healthy)" },
+    ];
+
+    // Sparkline: active/total across top 14 communities by activity
+    const sparkline = React.useMemo(() => {
+      return [...(snap?.communities ?? [])]
+        .sort((a, b) => (b.counts?.working ?? 0) - (a.counts?.working ?? 0) || (b.counts?.agents ?? 0) - (a.counts?.agents ?? 0))
+        .slice(0, 14)
+        .map((c) => ({
+          id: c.id,
+          label: c.name,
+          value: (c.counts?.working ?? 0) || (c.counts?.agents ?? 0),
+          tone: fleetCommunityTone(c),
+        }));
+    }, [snap]);
+
+    // Community rail ordering & filtering
+    const visibleCommunities = React.useMemo(() => {
+      const q = communityQuery.trim().toLowerCase();
+      const list = (snap?.communities ?? []).filter((c) => !q || fleetMatchesQuery(c.name, q) || fleetMatchesQuery(c.business?.name, q));
+      const cmp = (a, b) => {
+        if (communitySort === "name") return a.name.localeCompare(b.name);
+        if (communitySort === "active") return (b.counts?.working ?? 0) - (a.counts?.working ?? 0) || (b.counts?.agents ?? 0) - (a.counts?.agents ?? 0) || a.name.localeCompare(b.name);
+        return (b.counts?.unhealthy ?? 0) - (a.counts?.unhealthy ?? 0)
+          || (b.counts?.working ?? 0) - (a.counts?.working ?? 0)
+          || (b.counts?.unknown ?? 0) - (a.counts?.unknown ?? 0)
+          || a.name.localeCompare(b.name);
+      };
+      const pinned = list.filter((c) => pinnedCommunities.has(c.id)).sort(cmp);
+      const rest = list.filter((c) => !pinnedCommunities.has(c.id)).sort(cmp);
+      return { pinned, rest };
+    }, [snap, communityQuery, communitySort, pinnedCommunities]);
+
+    // Agent filtering & sorting
+    const filteredAgents = React.useMemo(() => {
+      const q = query.trim().toLowerCase();
+      return allAgents.filter((a) => {
+        if (!inScope(a)) return false;
+        if (kpiFilter && !kpiMatches(kpiFilter, a)) return false;
+        if (issueFocus && !issueFocus.pubkeys.has(a.pubkey)) return false;
+        if (healthFilter === "attention" && a.health !== "down" && a.health !== "warning") return false;
+        if (healthFilter !== "all" && healthFilter !== "attention" && a.health !== healthFilter) return false;
+        if (stateFilter !== "all" && a.state !== stateFilter) return false;
+        if (runsFilter !== "all" && a.runs !== runsFilter) return false;
+        if (teamFilter !== "all" && (a.team?.kind ?? "unconfirmed") !== teamFilter) return false;
+        if (q) {
+          const commNames = (a.communities ?? []).map((c) => communitiesById.get(c.id)?.name ?? c.id).join(" ");
+          const hay = [a.name, a.pubkey, fleetTeamLabel(a.team), a.owner?.name, a.owner?.email, a.host?.label, a.runs, a.harness, a.model, a.current?.summary, commNames, ...(a.reasons ?? [])].join(" ");
+          if (!fleetMatchesQuery(hay, q)) return false;
+        }
+        return true;
+      });
+    }, [allAgents, selectedCommunity, kpiFilter, issueFocus, healthFilter, stateFilter, runsFilter, teamFilter, query, communitiesById, needsYou]);
+
+    const sortedAgents = React.useMemo(() => {
+      const dir = sort.dir === "asc" ? 1 : -1;
+      const list = [...filteredAgents];
+      list.sort((a, b) => {
+        let diff = 0;
+        if (sort.key === "name") diff = a.name.localeCompare(b.name);
+        else if (sort.key === "health") diff = fleetSeverityRank(a) - fleetSeverityRank(b);
+        else if (sort.key === "state") diff = fleetStateLabel(a.state).localeCompare(fleetStateLabel(b.state));
+        else if (sort.key === "runs") diff = fleetRunsOn(a).localeCompare(fleetRunsOn(b));
+        else if (sort.key === "communities") diff = (a.deployments?.length ?? 0) - (b.deployments?.length ?? 0);
+        else if (sort.key === "lastSeen") diff = (a.lastSeen?.at ?? 0) - (b.lastSeen?.at ?? 0);
+        else diff = fleetSeverityRank(a) - fleetSeverityRank(b);
+        if (diff !== 0) return diff * dir;
+        return ((b.lastSeen?.at ?? 0) - (a.lastSeen?.at ?? 0)) || a.name.localeCompare(b.name);
+      });
+      return list;
+    }, [filteredAgents, sort]);
+
+    const handleSort = (key) => {
+      setSort((prev) => prev.key === key
+        ? { key, dir: prev.dir === "desc" ? "asc" : "desc" }
+        : { key, dir: key === "name" || key === "runs" || key === "state" ? "asc" : "desc" });
+    };
+
+    const hasFilters = Boolean(selectedCommunity || kpiFilter || issueFocus || healthFilter !== "all" || stateFilter !== "all" || runsFilter !== "all" || teamFilter !== "all" || query.trim());
+    const clearFilters = () => {
+      setSelectedCommunity(null);
+      setKpiFilter(null);
+      setIssueFocus(null);
+      setHealthFilter("all");
+      setStateFilter("all");
+      setRunsFilter("all");
+      setTeamFilter("all");
+      setQuery("");
+    };
+
+    // Table rows & optional grouping
+    const toTableRow = (agent) => ({ id: agent.pubkey, agent });
+    const tableGroups = React.useMemo(() => {
+      if (groupBy === "none") return null;
+      const buckets = new Map();
+      const add = (id, label, tone, meta, agent) => {
+        let entry = buckets.get(id);
+        if (!entry) { entry = { id, label, tone, meta, rows: [] }; buckets.set(id, entry); }
+        // One agent can sit in several groups (every community it is in): the row key stays unique per group.
+        entry.rows.push({ ...toTableRow(agent), key: `${agent.pubkey}@${id}` });
+      };
+      for (const agent of sortedAgents) {
+        if (groupBy === "team") {
+          add(fleetTeamKey(agent.team), fleetTeamHeading(agent.team), fleetTeamTone(agent.team), agent.team?.kind === "unconfirmed" ? "Black 4 can't confirm whose computer runs these" : "", agent);
+        } else if (groupBy === "community") {
+          const ids = selectedCommunity ? [selectedCommunity] : (agent.communities ?? []).map((c) => c.id);
+          for (const id of ids.length ? ids : ["unassigned"]) {
+            const comm = communitiesById.get(id);
+            add(id, comm?.name ?? "No community", fleetCommunityTone(comm), comm ? fleetSessionLabel(comm.session) : "", agent);
+          }
+        } else if (groupBy === "owner") {
+          const ownerKey = agent.owner?.pubkey ?? agent.owner?.email ?? agent.owner?.name ?? "unknown-owner";
+          const ownerLabel = agent.owner?.name ?? agent.owner?.email ?? "Unknown owner";
+          add(ownerKey, ownerLabel, agent.owner?.staff ? "working" : "ok", agent.owner?.staff ? "Black 4 staff" : "", agent);
+        } else if (groupBy === "host") {
+          const hostKey = agent.host?.id ?? agent.runs ?? "unknown";
+          const hostLabel = fleetRunsOn(agent);
+          const hostTone = agent.host ? (agent.host.healthy === false ? "down" : agent.host.needsApproval ? "warning" : agent.host.healthy === true ? "ok" : "unknown") : "unknown";
+          add(hostKey, hostLabel, hostTone, agent.host?.needsApproval ? "Waiting for your approval" : agent.host?.healthy === false ? "Not answering" : "", agent);
+        }
+      }
+      const groups = [...buckets.values()].map((g) => ({ ...g, count: g.rows.length }));
+      // A customer's own agents lead, then Black 4 staff, then the unconfirmed.
+      if (groupBy === "team") groups.sort((x, y) => fleetTeamRank(x.rows[0].agent.team) - fleetTeamRank(y.rows[0].agent.team) || x.label.localeCompare(y.label));
+      return groups;
+    }, [groupBy, sortedAgents, selectedCommunity, communitiesById]);
+
+    const columns = [
+      {
+        key: "name", label: "Agent", sortable: true, width: "27%",
+        // The avatar keeps its place beside the name; the team sits on its own line under it, on every row.
+        render: ({ agent }) => h(AvatarCell, { avatar: h(Avatar, { name: agent.name, picture: agent.picture, size: "tiny", shape: "squircle" }) },
+          Strong(agent.name),
+          h(FleetTeamBadge, { team: agent.team }),
+          Caption(agent.owner?.name ?? agent.owner?.email ?? "Unknown owner")),
+      },
+      {
+        key: "health", label: "Health", sortable: true, width: "12%",
+        render: ({ agent }) => agent.retired ? Lines(
+          h(StatusBadge, { tone: "stopped", title: "Nothing runs it and nothing has been heard from it in 30 days" }, "Retired"),
+          Caption(agent.retired.since ? `Last heard ${fleetFormatAge(Date.parse(agent.retired.since), now)} ago` : "No activity on record")) : Lines(
+          h(StatusBadge, { tone: fleetHealthTone(agent.health), title: agent.reasons?.join(" · ") || fleetHealthLabel(agent.health) }, fleetHealthLabel(agent.health)),
+          agent.reasons?.[0] ? Caption(agent.reasons[0]) : null),
+      },
+      {
+        key: "state", label: "Activity", sortable: true, width: "17%",
+        render: ({ agent }) => Lines(
+          h(StatusBadge, { tone: fleetStateTone(agent.state) }, fleetStateLabel(agent.state)),
+          agent.current?.summary ? Caption(agent.current.summary) : null),
+      },
+      {
+        key: "runs", label: "Runs on", sortable: true, width: "13%",
+        // One label, like the other columns: where it runs, and only a problem with that place as a second word.
+        render: ({ agent }) => agent.host?.healthy === false ? h(StatusBadge, { tone: "down", title: `${fleetRunsOn(agent)} isn't answering` }, fleetRunsOn(agent))
+          : agent.host?.needsApproval ? h(StatusBadge, { tone: "warning", title: "Waiting for you to approve your Black 4 sign-in" }, fleetRunsOn(agent))
+          : h(Badge, null, fleetRunsOn(agent)),
+      },
+      {
+        key: "communities", label: "Communities", sortable: true, width: "17%",
+        render: ({ agent }) => {
+          const list = agent.deployments ?? [];
+          if (!list.length) return Caption(agent.black4 ? "Black 4 only" : "None");
+          // Worst first: "Bravo Goods · Needs a look" before "Alpha Supply · Working".
+          return h(ChipRow, null, ...list.slice(0, 2).map((d) => h(StatusBadge, {
+            key: d.communityId,
+            tone: d.health === "ok" ? fleetStateTone(d.state) : fleetHealthTone(d.health),
+            title: `${d.name}: ${d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text ?? "needs a look" : fleetStateLabel(d.state)}`,
+          }, d.name)),
+            list.length > 2 ? Caption(`+${list.length - 2}`) : null);
+        },
+      },
+      {
+        key: "lastSeen", label: "Last seen", sortable: true, numeric: true, width: "9%",
+        render: ({ agent }) => Lines(
+          Strong(agent.lastSeen ? fleetFormatAge(agent.lastSeen.at, now) : "—"),
+          Caption(fleetSourceLabel(agent.lastSeen?.source))),
+      },
+      {
+        key: "jump", label: "", align: "right", width: "2.5rem",
+        render: ({ agent }) => {
+          const target = agentJumpTarget(agent);
+          return h(IconButton, {
+            label: `Open ${agent.name} in Buzz`,
+            glyph: "external",
+            disabled: !target,
+            onClick: (event) => { event.stopPropagation(); jumpTo(target); },
+          });
+        },
+      },
+    ];
+
+    // Command palette groups
+    const paletteGroups = React.useMemo(() => {
+      const q = paletteQuery.trim().toLowerCase();
+      const attentionItems = (snap?.attention ?? [])
+        .filter((i) => !q || fleetMatchesQuery(`${i.title} ${i.detail}`, q))
+        .slice(0, 6)
+        .map((issue, idx) => ({
+          id: `issue-${idx}-${issue.agentPubkey ?? issue.communityId ?? idx}`,
+          kind: "issue",
+          issue,
+          title: issue.title,
+          subtitle: issue.detail,
+          meta: issue.severity === "down" ? "Down" : "Warning",
+          tone: issue.severity === "down" ? "down" : "warning",
+        }));
+      const agentItems = allAgents
+        .filter((a) => !q
+          ? a.state === "working" || a.health === "down" || a.health === "warning"
+          : fleetMatchesQuery(`${a.name} ${a.owner?.name ?? ""} ${a.host?.label ?? ""} ${a.pubkey}`, q))
+        .slice(0, 10)
+        .map((a) => ({
+          id: `agent-${a.pubkey}`,
+          kind: "agent",
+          agent: a,
+          title: a.name,
+          subtitle: `${fleetTeamLabel(a.team)} · ${a.owner?.name ?? "Unknown owner"} · ${a.host?.label ?? fleetRunsLabel(a.runs)}`,
+          meta: `${fleetHealthLabel(a.health)} · ${fleetStateLabel(a.state)}`,
+          tone: a.health === "down" || a.health === "warning" ? fleetHealthTone(a.health) : fleetStateTone(a.state),
+        }));
+      const commItems = (snap?.communities ?? [])
+        .filter((c) => !q || fleetMatchesQuery(`${c.name} ${c.business?.name ?? ""}`, q))
+        .slice(0, 8)
+        .map((c) => ({
+          id: `comm-${c.id}`,
+          kind: "community",
+          community: c,
+          title: c.name,
+          subtitle: `${fleetSessionLabel(c.session)} · ${c.counts?.agents ?? 0} agents`,
+          meta: (c.counts?.unhealthy ?? 0) > 0 ? `${c.counts.unhealthy} unhealthy` : `${c.counts?.working ?? 0} working`,
+          tone: fleetCommunityTone(c),
+        }));
+      return [
+        ...(attentionItems.length ? [{ label: "Needs you", items: attentionItems }] : []),
+        ...(agentItems.length ? [{ label: "Agents", items: agentItems }] : []),
+        ...(commItems.length ? [{ label: "Communities", items: commItems }] : []),
+      ];
+    }, [snap, allAgents, paletteQuery]);
+
+    const onPaletteSelect = (item) => {
+      if (item.kind === "agent") setSelectedPubkey(item.agent.pubkey);
+      else if (item.kind === "community") setSelectedCommunity(item.community.id);
+      else if (item.kind === "issue") {
+        if (item.issue.agentPubkey) { setSelectedPubkey(item.issue.agentPubkey); setFocusCommunity(item.issue.communityId ?? null); }
+        else if (item.issue.communityId) setSelectedCommunity(item.issue.communityId);
+      }
+    };
+
+    const onPaletteJump = (item) => {
+      if (item.kind === "agent") jumpTo(agentJumpTarget(item.agent));
+      else if (item.kind === "community") jumpTo({ communityId: item.community.id });
+      else if (item.kind === "issue" && item.issue.jump) jumpTo(item.issue.jump);
+      else onPaletteSelect(item);
+    };
+
+    // Source freshness pills
+    const sources = snap?.sources ?? {};
+    const sourceEntries = [
+      { id: "buzz", label: "Buzz", ...(sources.buzz ?? { state: "unknown", at: null }) },
+      { id: "platform", label: "Platform", ...(sources.platform ?? { state: "unknown", at: null }) },
+      { id: "hosts", label: "Hosts", ...(sources.hosts ?? { state: "unknown", at: null }) },
+    ];
+    const degradedSources = sourceEntries.filter((s) => s.state !== "live");
+
+    // Community rail row helper (uses RailRow so buttons never nest)
+    const renderCommunityRow = (comm) => {
+      const pinned = pinnedCommunities.has(comm.id);
+      const selected = selectedCommunity === comm.id;
+      const countText = comm.session === "not-open" && !comm.counts?.agents ? "—" : String(comm.counts?.agents ?? 0);
+      return h(RailRow, {
+        key: comm.id,
+        selected,
+        onClick: () => setSelectedCommunity(selected ? null : comm.id),
+        leading: h(StatusDot, { tone: fleetCommunityTone(comm), size: 7 }),
+        label: comm.name,
+        subtitle: [comm.business?.name && comm.business.name !== comm.name ? comm.business.name : null, fleetSessionLabel(comm.session),
+          comm.counts?.working ? `${comm.counts.working} working` : null,
+          comm.counts?.unhealthy ? `${comm.counts.unhealthy} need${comm.counts.unhealthy === 1 ? "s" : ""} a look` : null].filter(Boolean).join(" · "),
+        meta: countText,
+        trailing: [
+          h(IconButton, {
+            key: "pin",
+            label: pinned ? `Unpin ${comm.name}` : `Pin ${comm.name}`,
+            glyph: "pin",
+            onClick: (event) => { event.stopPropagation(); togglePin(comm.id); },
+          }),
+          h(IconButton, {
+            key: "open",
+            label: `Open ${comm.name}`,
+            glyph: "external",
+            onClick: (event) => { event.stopPropagation(); jumpTo({ communityId: comm.id }); },
+          }),
+        ],
+      });
+    };
+
+    const railHeader = h(Stack, { gap: 2 },
+      h(SearchField, { value: communityQuery, onChange: setCommunityQuery, label: "Filter communities", placeholder: "Filter communities…", width: "100%" }),
+      h(Pill, {
+        label: "Sort communities",
+        value: communitySort,
+        onChange: setCommunitySort,
+        options: [
+          { id: "attention", label: "Attention first" },
+          { id: "active", label: "Most active" },
+          { id: "name", label: "A–Z" },
+        ],
+      }));
+
+    const rail = h(Stack, { gap: 2 },
+      h(RailRow, {
+        selected: selectedCommunity === null,
+        onClick: () => setSelectedCommunity(null),
+        label: `All communities (${snap?.communities?.length ?? 0})`,
+        meta: needsYou.size > 0
+          ? h(CountBadge, { count: needsYou.size, label: `${needsYou.size} agents need attention` })
+          : String(allAgents.length),
+      }),
+      visibleCommunities.pinned.length
+        ? h(Fragment, null,
+          Caption(`Pinned (${visibleCommunities.pinned.length})`),
+          ...visibleCommunities.pinned.map(renderCommunityRow))
+        : null,
+      visibleCommunities.rest.length
+        ? h(Fragment, null,
+          visibleCommunities.pinned.length ? Caption("Communities") : null,
+          ...visibleCommunities.rest.map(renderCommunityRow))
+        : Caption("No matching communities"));
+
+    // Agent detail drawer: the issue's deployment first, with its recovery action, then every community it is in.
+    const deploymentTarget = (agent, d) => d.current?.channelId
+      ? { communityId: d.communityId, channelId: d.current.channelId, threadId: d.current.threadId }
+      : { communityId: d.communityId, agentPubkey: agent.pubkey };
+    const editAgent = (agent, d) => runAction(`edit:${agent.pubkey}`, () => bridge.editAgent?.(agent, d?.communityId ?? null));
+    const deployAgent = (agent, communityId) => {
+      const place = communitiesById.get(communityId)?.name ?? communityId;
+      runAction(`deploy:${agent.pubkey}:${communityId}`, () => bridge.deployAgent(agent, communityId), (result) => {
+        store.refresh?.();
+        // Joined, but Buzz doesn't list it there yet: the row offers a check, never a second join.
+        return result?.confirmed ? `${agent.name} joined ${place}.` : `Buzz accepted ${agent.name} into ${place}, but doesn't list it there yet.`;
+      });
+    };
+    // What each alert asks of the person, as one action: approve, open the agent, see a host's agents, or reconnect.
+    const issueAction = (issue) => {
+      if (issue.approval) return {
+        label: busy === "approve" ? "Approving…" : "Approve in browser",
+        run: () => runAction("approve", () => store.approve?.(), (ok) => { store.refresh?.({ remote: true }); return ok ? "Approved. Checking the hosts again." : "Nothing is waiting for approval any more."; }),
+      };
+      if (issue.agentPubkey) return { label: "See agent", run: () => { setSelectedPubkey(issue.agentPubkey); setFocusCommunity(issue.communityId ?? null); } };
+      if (issue.hostId && issue.agents?.length) return {
+        label: `See ${issue.agents.length} agent${issue.agents.length === 1 ? "" : "s"}`,
+        run: () => { clearFilters(); setIssueFocus({ label: issue.title, pubkeys: new Set(issue.agents) }); setView("agents"); },
+      };
+      const place = issue.communityId ?? issue.communityIds?.[0] ?? null;
+      if (place) return { label: issue.communityIds?.length > 1 ? `Open ${communitiesById.get(place)?.name ?? "the first"}` : "Open in Buzz", run: () => jumpTo({ communityId: place }) };
+      return null;
+    };
+    const drawer = selectedAgent ? (() => {
+      const agent = selectedAgent;
+      const deployments = agent.deployments ?? [];
+      const chosen = deployments.find((d) => d.communityId === focusCommunity) ?? null;
+      const focus = chosen ?? deployments.find((d) => d.health === "down" || d.health === "warning") ?? null;
+      const ordered = chosen ? [chosen, ...deployments.filter((d) => d !== chosen)] : deployments;
+      const focusBad = focus && (focus.health === "down" || focus.health === "warning");
+      const canEdit = !!agent.can?.edit?.scope && typeof bridge.editAgent === "function";
+      // Only a place with a channel is a conversation: a stuck turn Buzz couldn't place ({channelId: null}) keeps "Open in".
+      const where = focus ? (focus.evidence.find((e) => e.where?.channelId)?.where ?? (focus.current?.channelId ? { channelId: focus.current.channelId, threadId: focus.current.threadId } : null)) : null;
+      const destinations = agent.can?.deploy?.destinations ?? null;
+      if (addingFor === agent.pubkey && destinations) {
+        // Membership can update while Buzz is showing the destination. Keep the result visible on return.
+        const newlyListed = deployments.filter((d) => bridge.joinState?.(agent.pubkey, d.communityId));
+        const choices = [...newlyListed, ...destinations.filter((d) => d.membership !== "unknown"),
+          ...destinations.filter((d) => d.membership === "unknown")];
+        const rows = choices.map((dest) => {
+          const id = dest.communityId;
+          const place = communitiesById.get(id)?.name ?? id;
+          const joined = bridge.joinState?.(agent.pubkey, id);
+          let action, description;
+          if (joined === "adding") {
+            action = h(Button, { size: "sm", loading: true, disabled: true }, "Adding");
+          } else if (joined === "pending") {
+            description = "Buzz accepted the request. Waiting for membership confirmation.";
+            action = h(Button, { size: "sm", onClick: () => checkJoin(agent, id, place) }, "Check membership");
+          } else if (joined === "confirmed") {
+            description = "Joined";
+            action = h(Button, { size: "sm", onClick: () => jumpTo({ communityId: id, agentPubkey: agent.pubkey }) }, "Open");
+          } else if (dest.membership === "unknown") {
+            description = "Open this community to check its agent list.";
+            action = h(Button, { size: "sm", disabled: !bridge.openTarget, onClick: () => jumpTo({ communityId: id }) }, "Open");
+          } else {
+            action = h(Button, { size: "sm", variant: "outline", "aria-label": `Add ${agent.name} to ${place}`,
+              disabled: !!busy || typeof bridge.deployAgent !== "function", onClick: () => deployAgent(agent, id) }, "Add");
+          }
+          return h(Row, { key: id, title: place, description, trailing: action });
+        });
+        return h(Subview, { header: h(PanelHeader, {
+          title: `Add ${agent.name} to a community`,
+          navigation: h(IconButton, { glyph: "back", label: `Back to ${agent.name}`, onClick: () => showDestinations(null) }),
+        }) }, h(PanelBody, null, h(Stack, { gap: 4 },
+          Caption("Add opens the community in Buzz. The agent keeps its settings and starts there with fresh memory and Attention."),
+          rows.length ? h(Group, { layout: "rows" }, ...rows) : Caption("Already in all your communities."),
+          destinations.some((dest) => dest.membership === "unknown") ? h(Button, {
+            size: "sm", variant: "ghost", onClick: () => store.refresh?.({ remote: true }),
+          }, "Refresh community list") : null,
+          notice ? (notice.tone === "danger" ? Alert(notice.text) : Caption(notice.text)) : null)));
+      }
+      return h(Subview, {
+        header: h(PanelHeader, {
+          title: agent.name,
+          actions: [h(IconButton, { key: "close", label: "Close agent details", glyph: "x", onClick: () => { setSelectedPubkey(null); setFocusCommunity(null); } })],
+        }),
+      }, h(PanelBody, null,
+        h(Stack, { gap: 4 },
+          h(ChipRow, null,
+            h(Avatar, { name: agent.name, picture: agent.picture, size: "compact", shape: "squircle" }),
+            Lines(
+              h(ChipRow, null, h(FleetTeamBadge, { team: agent.team }), Strong(agent.owner?.name ?? agent.owner?.email ?? "Unknown owner")),
+              Caption(agent.team?.why ?? ""),
+              Caption([fleetRunsLabel(agent.runs), agent.harness, agent.model].filter(Boolean).join(" · ")),
+              agent.black4?.blocked ? Alert("Its key is blocked in Black 4") : null)),
+
+          focusBad ? h(Notice, { title: `Needs a look in ${focus.name}` },
+            ...focus.evidence.filter((e) => e.health === "down" || e.health === "warning").map((e, i) =>
+              Line(`${e.text}${e.at ? ` · ${fleetAgo(Date.parse(e.at), now)}` : ""} · ${fleetSourceLabel(e.source)}`, { key: i, danger: e.health === "down" })),
+            h(Actions, null,
+              canEdit ? h(Button, { key: "edit", variant: "prominent", size: "sm", loading: busy === `edit:${agent.pubkey}`, onClick: () => editAgent(agent, focus) }, `Edit ${agent.name}`) : null,
+              where ? h(Button, { key: "conv", variant: canEdit ? "outline" : "prominent", size: "sm", onClick: () => jumpTo({ communityId: focus.communityId, ...where }) }, "Open the conversation") : null,
+              h(Button, { key: "comm", variant: "outline", size: "sm", onClick: () => jumpTo({ communityId: focus.communityId, agentPubkey: agent.pubkey }) }, `Open in ${focus.name}`)),
+            canEdit ? null : Caption(agent.can?.edit?.reason ?? "")) : null,
+
+          h(Actions, null,
+            !focusBad && chosen ? h(Button, { key: "jump", variant: "prominent", size: "sm", onClick: () => jumpTo(deploymentTarget(agent, chosen)) }, `Open in ${chosen.name}`)
+              : !focusBad && agent.current ? h(Button, { key: "jump", variant: "prominent", size: "sm", onClick: () => jumpTo(agentJumpTarget(agent)) },
+                `Open in ${communitiesById.get(agent.current.communityId)?.name ?? "Buzz"}`) : null,
+            !focusBad && canEdit ? h(Button, { key: "edit", variant: agent.current || chosen ? "outline" : "prominent", size: "sm", loading: busy === `edit:${agent.pubkey}`, onClick: () => editAgent(agent, chosen) }, "Edit") : null,
+            destinations?.length ? h(Button, {
+              key: "add", size: "sm", variant: "outline", onClick: () => { say(null, null); showDestinations(agent.pubkey); },
+            }, "Add to community") : null,
+            h(Button, {
+              key: "copy-key", variant: "ghost", size: "sm",
+              onClick: () => { try { globalThis.navigator?.clipboard?.writeText?.(agent.pubkey); } catch {} setCopiedKey(agent.pubkey); },
+            }, copiedKey === agent.pubkey ? "Copied key" : fleetShortKey(agent.pubkey))),
+          destinations === null ? Caption(agent.can?.deploy?.reason ?? "Add this agent from the computer that runs it.")
+            : !destinations.length ? Caption("Already in all your communities.") : null,
+          !focusBad && !canEdit && agent.can?.edit?.reason ? Caption(agent.can.edit.reason) : null,
+          canEdit && deployments.length > 1 ? Caption(`Name, instructions and model changes apply in all ${deployments.length} communities it is in. Picture, memory and Attention are set per community.`) : null,
+
+          h(Group, { layout: "rows" },
+            ...(ordered.length ? ordered.map((d) => h(Row, {
+              key: d.communityId,
+              title: d.name,
+              description: [
+                d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text : d.current?.summary ?? null,
+                d.host ? `${d.host.label}${d.host.healthy === false ? " (not answering)" : ""}` : fleetRunsLabel(d.runs),
+                d.lastSeen ? `seen ${fleetAgo(d.lastSeen.at, now)}` : d.health === "unknown" ? (d.evidence.find((e) => e.health === "unknown")?.text ?? "No observation from this community yet") : null,
+              ].filter(Boolean).join(" · "),
+              trailing: h(ChipRow, null,
+                h(StatusBadge, { tone: d.health === "ok" ? fleetStateTone(d.state) : fleetHealthTone(d.health) }, d.health === "ok" ? fleetStateLabel(d.state) : fleetHealthLabel(d.health)),
+                h(IconButton, { label: `Open ${agent.name} in ${d.name}`, glyph: "external", onClick: () => jumpTo(deploymentTarget(agent, d)) })),
+            })) : [h(Row, { key: "none", title: "Not in any community this computer can see", description: agent.black4?.lastCalledAt ? `Called Black 4 ${fleetAgo(agent.black4.lastCalledAt, now)}` : undefined })])),
+
+          agent.black4 ? h(Group, { layout: "rows" }, h(Row, {
+            title: "Black 4",
+            description: [agent.black4.ownerEmail, agent.black4.seats?.length ? `${agent.black4.seats.length} businesses` : null].filter(Boolean).join(" · ") || undefined,
+            trailing: agent.black4.blocked ? Alert("Key blocked")
+              : Value(agent.black4.lastCalledAt ? `Last call ${fleetAgo(agent.black4.lastCalledAt, now)}` : "Linked"),
+          })) : null)));
+    })() : null;
+
+    // Header actions
+    const headerActions = [
+      h(Button, {
+        key: "palette", size: "sm", variant: "outline",
+        onClick: () => setPaletteOpen(true),
+      }, h(ChipRow, null, "Jump", h(Kbd, null, "⌘K"))),
+      h(Button, {
+        key: "sources", size: "sm", variant: degradedSources.length ? "subtle" : "ghost",
+        onClick: () => setSourcesOpen((v) => !v),
+      }, h(ChipRow, null,
+        h(StatusDot, { tone: degradedSources.length ? "warning" : "ok", size: 7 }),
+        `${sourceEntries.length - degradedSources.length}/${sourceEntries.length} sources live`)),
+      h(IconButton, {
+        key: "refresh", label: "Refresh fleet", glyph: "refresh", large: true,
+        disabled: data.loading,
+        onClick: () => store.refresh?.(),
+      }),
+    ];
+
+    // Communities view: one tile per community, its agents as status rings, worst first.
+    const byCommunity = React.useMemo(() => {
+      const map = new Map();
+      for (const agent of allAgents) for (const d of agent.deployments ?? []) {
+        if (!map.has(d.communityId)) map.set(d.communityId, []);
+        map.get(d.communityId).push({ agent, d });
+      }
+      for (const list of map.values()) list.sort((x, y) => fleetTeamRank(x.agent.team) - fleetTeamRank(y.agent.team) || (FLEET_HEALTH_RANK[x.d.health] ?? 2) - (FLEET_HEALTH_RANK[y.d.health] ?? 2)
+        || (x.d.state === "working" ? -1 : 0) - (y.d.state === "working" ? -1 : 0) || x.agent.name.localeCompare(y.agent.name));
+      return map;
+    }, [allAgents]);
+    const viewTabs = h(Tabs, { key: "view", label: "View", value: view, onChange: setView,
+      items: [{ value: "communities", label: `Communities (${snap?.communities?.length ?? 0})` }, { value: "agents", label: `Agents (${allAgents.length})` }] });
+    const tileFor = (c) => {
+      const rows = byCommunity.get(c.id) ?? [];
+      const status = fleetTileStatus(c, rows);
+      // Newest reading by time, whatever order the rows are in (severity first) and whether times arrive as ms or ISO.
+      const latest = rows.map((r) => { const t = r.d.lastSeen?.at; return typeof t === "number" ? t : Date.parse(t ?? ""); })
+        .filter(Number.isFinite).reduce((a, b) => Math.max(a, b), -Infinity);
+      return h(CommunityTile, {
+        key: c.id,
+        title: c.name,
+        subtitle: [c.business?.name && c.business.name !== c.name ? c.business.name : null, fleetSessionLabel(c.session)].filter(Boolean).join(" · "),
+        tone: status.tone,
+        status: h(StatusBadge, { tone: status.tone }, status.text),
+        avatars: rows.length ? h(AvatarStack, { max: 8, label: `Agents in ${c.name}`, items: rows.map(({ agent, d }) => ({
+          key: agent.pubkey, name: agent.name, picture: agent.picture,
+          tone: d.health === "ok" ? fleetStateTone(d.state) : fleetHealthTone(d.health),
+          label: `${agent.name} (${fleetTeamLabel(agent.team)}): ${d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text ?? "needs a look" : d.current?.summary ?? fleetStateLabel(d.state)}`,
+        })) }) : null,
+        headline: fleetTileHeadline(rows),
+        stats: rows.length ? [fleetTeamCounts(rows.map((r) => r.agent.team)), Number.isFinite(latest) ? `last seen ${fleetAgo(latest, now)}` : "not seen yet"].join(" · ") : null,
+        selected: selectedCommunity === c.id,
+        onSelect: () => { setSelectedCommunity(c.id); setView("agents"); },
+        actions: [
+          h(IconButton, { key: "open", label: `Open ${c.name} in Buzz`, glyph: "external", onClick: () => jumpTo({ communityId: c.id }) }),
+          h(IconButton, { key: "pin", label: pinnedCommunities.has(c.id) ? `Unpin ${c.name}` : `Pin ${c.name}`, glyph: "pin", onClick: () => togglePin(c.id) }),
+        ],
+      });
+    };
+    const tileCommunities = (() => {
+      const q = query.trim().toLowerCase();
+      return [...visibleCommunities.pinned, ...visibleCommunities.rest].filter((c) => {
+        const rows = byCommunity.get(c.id) ?? [];
+        if (kpiFilter === "attention" && !rows.some((r) => needsYouAt.has(`${r.agent.pubkey}@${c.id}`))) return false;
+        if (kpiFilter === "working" && !c.counts?.working) return false;
+        if (kpiFilter === "unknown" && !c.counts?.unknown && c.session !== "not-open") return false;
+        if (kpiFilter === "stopped" && !rows.some((r) => r.d.state === "stopped")) return false;
+        if (kpiFilter === "ok" && !rows.some((r) => r.d.health === "ok")) return false;
+        if (q && !fleetMatchesQuery(`${c.name} ${c.business?.name ?? ""} ${rows.map((r) => r.agent.name).join(" ")}`, q)) return false;
+        return true;
+      });
+    })();
+
+    // Table toolbar
+    const communitiesHeader = h(Toolbar, {
+      trailing: [h(Fragment, { key: "count" }, Caption(`${tileCommunities.length} of ${snap?.communities?.length ?? 0} communities`)), retiredToggle,
+        hasFilters ? h(Button, { key: "clear", size: "sm", variant: "ghost", onClick: clearFilters }, "Clear") : null].filter(Boolean),
+    },
+      viewTabs,
+      h(SearchField, { key: "q", value: query, onChange: setQuery, inputRef: searchRef, label: "Search communities and agents", placeholder: "Search a community or agent…  /", width: "18rem" }));
+    const mainHeader = view === "communities" ? communitiesHeader : h(Toolbar, {
+      trailing: [
+        h(Fragment, { key: "count" }, Caption(`Showing ${sortedAgents.length} of ${scopeAgents.length}${scopeName ? ` in ${scopeName}` : ""}${issueFocus ? ` · ${issueFocus.label}` : ""}`)),
+        retiredToggle,
+        hasFilters ? h(Button, { key: "clear", size: "sm", variant: "ghost", onClick: clearFilters }, "Clear") : null,
+      ].filter(Boolean),
+    },
+      viewTabs,
+      h(SearchField, { key: "q", value: query, onChange: setQuery, inputRef: searchRef, label: "Search agents", placeholder: "Search agent, owner, host, channel…  /", width: "16rem" }),
+      h(Pill, {
+        key: "group", label: "Group by", value: groupBy, onChange: setGroupBy,
+        options: [
+          { id: "team", label: "Group: Team" },
+          { id: "none", label: "Group: None" },
+          { id: "community", label: "Group: Community" },
+          { id: "owner", label: "Group: Owner" },
+          { id: "host", label: "Group: Runs on" },
+        ],
+      }),
+      h(Pill, {
+        key: "team", label: "Team filter", value: teamFilter, onChange: setTeamFilter,
+        options: [
+          { id: "all", label: "Team: All" },
+          { id: "customer", label: "Customer agents" },
+          { id: "staff", label: "Black 4 staff" },
+          { id: "unconfirmed", label: "Team unconfirmed" },
+        ],
+      }),
+      h(Pill, {
+        key: "health", label: "Health filter", value: healthFilter, onChange: setHealthFilter,
+        options: [
+          { id: "all", label: "Health: All" },
+          { id: "attention", label: "Needs attention" },
+          { id: "down", label: "Down" },
+          { id: "warning", label: "Warning" },
+          { id: "ok", label: "Healthy" },
+          { id: "unknown", label: "Unknown" },
+        ],
+      }),
+      h(Pill, {
+        key: "state", label: "State filter", value: stateFilter, onChange: setStateFilter,
+        options: [
+          { id: "all", label: "State: All" },
+          { id: "working", label: "Working" },
+          { id: "idle", label: "Idle" },
+          { id: "stopped", label: "Stopped" },
+          { id: "error", label: "Error" },
+          { id: "unknown", label: "Unknown" },
+        ],
+      }),
+      h(Pill, {
+        key: "runs", label: "Runs filter", value: runsFilter, onChange: setRunsFilter,
+        options: [
+          { id: "all", label: "Runs: All" },
+          { id: "this-mac", label: "This Mac" },
+          { id: "hosted", label: "Hosted" },
+          { id: "machine", label: "Black 4 machine" },
+          { id: "cloud", label: "Customer cloud" },
+          { id: "someone-else", label: "Someone else" },
+          { id: "unknown", label: "Unknown" },
+        ],
+      }));
+
+    // Body content
+    let content;
+    if (data.error && !snap) {
+      content = h(PanelBody, null, h(Failure, { message: String(data.error?.message ?? data.error), retry: () => store.refresh?.() }));
+    } else if (!snap) {
+      content = h(PanelBody, null, h(Skeleton, { layout: "list" }));
+    } else {
+      const strip = h(Fragment, null,
+        h(ActivityStrip, {
+          label: "Fleet status matrix",
+          lead: `${kpiCounts.total} agent${kpiCounts.total === 1 ? "" : "s"}${scopeName ? ` in ${scopeName}` : ""}`,
+          segments: kpiSegments,
+          activeId: kpiFilter,
+          // Chips count agents, so a click shows agents: tiles would answer in communities ("4 of 5") instead.
+          onSelect: (id) => { setKpiFilter(id); if (id && view !== "agents") setView("agents"); },
+          sparkline,
+          trailing: Caption(`Updated ${fleetFormatAge(snap.at, now)}`),
+        }),
+        notice ? h(ChipRow, null, notice.tone === "danger" ? Alert(notice.text) : Caption(notice.text),
+          h(IconButton, { label: "Dismiss", glyph: "x", onClick: () => setNotice(null) })) : null,
+        sourcesOpen ? h(Notice, { title: "Telemetry sources" },
+          ...sourceEntries.map((s) => h(ChipRow, { key: s.id },
+            h(StatusBadge, { tone: fleetSourceTone(s.state) }, `${s.label}: ${s.state}`),
+            Caption(`${s.at ? fleetFormatAge(s.at, now) : "never"}${s.note ? ` · ${s.note}` : ""}`)))) : null);
+
+      const lane = h(AttentionLane, {
+        title: "Needs you",
+        countLabel: (n) => `${n} alert${n === 1 ? "" : "s"}`,
+        items: (snap.attention ?? []).map((issue) => ({ ...issue, action: issueAction(issue)?.label ?? null })),
+        collapsed: laneCollapsed,
+        onToggle: () => setLaneCollapsed((v) => !v),
+        onSelect: (issue) => issueAction(issue)?.run(),
+        onAction: (issue) => issueAction(issue)?.run(),
+        onJump: (issue) => jumpTo(issue.jump),
+      });
+
+      const table = h(DataTable, {
+        label: "Fleet agents",
+        columns,
+        rows: tableGroups ? [] : sortedAgents.map(toTableRow),
+        groups: tableGroups,
+        sort,
+        onSort: handleSort,
+        selectedId: selectedPubkey,
+        onSelect: (row) => { setSelectedPubkey(row.id); setFocusCommunity(selectedCommunity ?? null); },
+        onActivate: (row) => { setSelectedPubkey(row.id); setFocusCommunity(selectedCommunity ?? null); },
+        empty: h(EmptyState, {
+          glyph: "robot",
+          title: allAgents.length ? "No agents match these filters" : "No agents discovered yet",
+          description: allAgents.length ? "Try clearing a filter or searching across all communities." : "Open a community or connect an agent host to see fleet activity.",
+          action: hasFilters ? h(Button, { variant: "outline", size: "sm", onClick: clearFilters }, "Clear filters") : null,
+          frame: "none",
+        }),
+      });
+
+      content = h(CommandWorkspace, {
+        label: "Command Center",
+        strip,
+        lane,
+        rail: view === "agents" ? rail : null,
+        railHeader: view === "agents" ? railHeader : null,
+        main: view === "communities"
+          ? (tileCommunities.length ? h(TileGrid, { label: "Communities" }, ...tileCommunities.map(tileFor))
+            : h(EmptyState, { glyph: "robot", title: "No communities match", description: "Clear the filter or search to see every community.", frame: "none",
+              action: hasFilters ? h(Button, { variant: "outline", size: "sm", onClick: clearFilters }, "Clear filters") : null }))
+          : table,
+        mainHeader,
+        drawer,
+      });
+    }
+
+    return h(Page, {
+      label: "Black 4 Agents",
+      fill: true,
+      header: h(PanelHeader, { title: `Black 4 Agents · ${allAgents.length} in ${snap?.communities?.length ?? 0} communities`, actions: headerActions }),
+      onFocus: () => { focusedRef.current = true; },
+      onBlur: (event) => { if (!event?.currentTarget?.contains?.(event.relatedTarget)) focusedRef.current = false; },
+    },
+      content,
+      h(CommandPalette, {
+        open: paletteOpen,
+        onClose: () => { setPaletteOpen(false); setPaletteQuery(""); },
+        query: paletteQuery,
+        onQueryChange: setPaletteQuery,
+        groups: paletteGroups,
+        onSelect: onPaletteSelect,
+        onJump: onPaletteJump,
+      }));
+  }
+
+  return { CommandCenterPage };
+}
+
+export { fleetView, fleetScreens, fleetFormatAge, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetTeamCounts };
+
+// ---- Command Center: page, live data, navigation, edit and deploy -----------
+// Staff open "Black 4 Agents" in the dock and land here: every agent in every community, live. Data comes only from
+// fleetCollector (src/fleet/data.js); fixtures never ship. Opens use Buzz's own navigation contract and report failure.
+
+const FLEET_INJECT = Object.freeze(["react", "pages"]);
+const FLEET_PAGE = "black4-command-center";
+const FLEET_TITLE = "Black 4 Agents";
+const FLEET_SWITCH_MS = 8000;
+
+/** A Command Center target as a Buzz open target. Throws when it can't be expressed. */
+function fleetOpenTarget(target, viewer) {
+  if (!target?.communityId) throw new Error("No community to open");
+  if (!viewer) throw new Error("Buzz hasn't said who is signed in yet");
+  const scope = { viewer, communityOrigin: target.communityId };
+  if (target.channelId) {
+    // A thread opens by its root: Buzz wants the message to show and the root it belongs to.
+    return target.threadId
+      ? { version: 1, kind: "conversation", scope, channelId: target.channelId, messageId: target.threadId, threadRootId: target.threadId }
+      : { version: 1, kind: "conversation", scope, channelId: target.channelId };
+  }
+  // No conversation: Buzz's agent roster in that community, on this agent when there is one.
+  return { version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", scope,
+    ...(target.agentPubkey ? { route: { version: 1, params: { agent: target.agentPubkey } } } : {}) };
+}
+
+function fleetNavigation(ctx) {
+  let nav;
+  try { nav = ctx.reflect?.get?.("navigation") ?? ctx.navigation; } catch { nav = undefined; }
+  if (typeof nav?.open !== "function") throw new Error("This Buzz can't open other communities from a plugin");
+  return nav;
+}
+
+function fleetViewer(ctx, viewerKey) {
+  let viewer = null;
+  try { viewer = viewerKey?.() ?? null; } catch { viewer = null; }
+  if (!viewer) { try { viewer = ctx.reflect?.get?.("communityReader")?.snapshot?.()?.viewer ?? null; } catch { viewer = null; } }
+  return viewer;
+}
+
+const FLEET_OPEN_REASONS = Object.freeze({
+  "invalid-target": "Buzz couldn't read that address", unavailable: "it isn't available right now", denied: "this account can't open it",
+  "not-found": "it wasn't found", timeout: "Buzz took too long", "host-error": "Buzz hit an error",
+});
+
+/** Opens a Buzz target and resolves only when Buzz says it opened. Buzz resolves (not throws) failed, cancelled and
+ * superseded visits; each becomes an error with Buzz's reason. A host that reports nothing (older Buzz) counts as
+ * opened only for a plain Open; `strict` (before a change, like Deploy) needs Buzz's "opened". */
+async function fleetOpen(ctx, target, { strict = false } = {}) {
+  const result = await fleetNavigation(ctx).open(target);
+  if (result?.status === "opened") return result;
+  if (!result || typeof result !== "object" || result.status === undefined) {
+    if (strict) throw new Error("This Buzz didn't confirm it opened that community, so nothing was added");
+    return result;
+  }
+  if (result.status === "failed") throw Object.assign(new Error(`Buzz couldn't open it: ${FLEET_OPEN_REASONS[result.reason] ?? result.reason ?? "unknown reason"}`), { reason: result.reason });
+  throw new Error(result.status === "cancelled" ? "Opening was cancelled, so nothing changed" : "Something else opened first, so nothing changed");
+}
+
+/** Joins this page asked for, by viewer, agent and destination, kept across remounts and navigation: "pending" until
+ * Buzz lists the agent there, then "confirmed". A pending join is never repeated. */
+function fleetJoins() {
+  const joins = new Map();
+  const listeners = new Set();
+  const key = (viewer, pubkey, communityId) => `${viewer ?? ""}|${pubkey}|${communityId}`;
+  const emit = () => { for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  return {
+    get: (viewer, pubkey, communityId) => joins.get(key(viewer, pubkey, communityId)) ?? null,
+    set: (viewer, pubkey, communityId, state) => {
+      if (state) joins.set(key(viewer, pubkey, communityId), state); else joins.delete(key(viewer, pubkey, communityId));
+      emit();
+    },
+    subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+  };
+}
+
+const fleetSelected = (ctx) => { try { return ctx.reflect?.get?.("communityReader")?.snapshot?.()?.selected ?? null; } catch { return null; } };
+
+/** Resolves once Buzz's selected community is `origin`, or throws after `ms`. */
+function fleetAwaitSelected(ctx, origin, { ms = FLEET_SWITCH_MS, wait = (n) => new Promise((r) => setTimeout(r, n)) } = {}) {
+  const deadline = Date.now() + ms;
+  const step = async () => {
+    if (fleetSelected(ctx) === origin) return true;
+    if (Date.now() > deadline) throw new Error("Buzz didn't switch to that community, so nothing was added");
+    await wait(150);
+    return step();
+  };
+  return step();
+}
+
+/** Adds one of this computer's agents to another community, the way Buzz's Agents page does, and proves it.
+ * 1. switch Buzz to the destination and wait until it is selected; 2. ask Buzz there whether it can join, and use
+ * the key Buzz returns; 3. join once; 4. confirm (community, agent) membership. A join that succeeded without a
+ * confirmation reports `confirmed: false`, so the screen offers Check membership instead of joining again. */
+async function fleetDeploy(ctx, { viewerKey, wait, switchMs, joins } = {}, agent, communityId) {
+  const agents = ctx.agents;
+  if (typeof agents?.join !== "function" || typeof agents?.joinable !== "function") throw new Error("This Buzz can't add agents to communities from a plugin");
+  const viewer = fleetViewer(ctx, viewerKey);
+  const prior = joins?.get(viewer, agent.pubkey, communityId);
+  if (prior === "adding") throw new Error(`${agent.name} is already being added there`);
+  if (prior) throw new Error(`${agent.name} was already added there: check its membership instead`);
+  // Reserved before the first wait, so a second Add (another click, or a remounted page) can't reach Buzz.
+  joins?.set(viewer, agent.pubkey, communityId, "adding");
+  let joined = false;
+  try {
+    if (fleetSelected(ctx) !== communityId) {
+      await fleetOpen(ctx, fleetOpenTarget({ communityId, agentPubkey: agent.pubkey }, viewer), { strict: true });
+      await fleetAwaitSelected(ctx, communityId, { wait, ...(switchMs ? { ms: switchMs } : {}) });
+    }
+    const entry = (agents.joinable() ?? []).find((candidate) => candidate.pubkey === agent.pubkey);
+    if (!entry) throw new Error(`Buzz won't add ${agent.name} here: it may already be in it, or belong to another account`);
+    if (fleetSelected(ctx) !== communityId) throw new Error("Buzz switched away before joining, so nothing was added");
+    joined = true;
+    await agents.join(entry.key);
+  } catch (error) {
+    // Before Buzz was asked, nothing changed: release. After, Buzz may have joined and thrown anyway ("added but isn't
+    // shown yet"): listed there is confirmed; Add comes back only when Buzz, still in that community, offers the agent
+    // as joinable again (a refusal); anything else stays on Check membership.
+    let next = null;
+    if (joined) {
+      let eligible = false;
+      try { eligible = fleetSelected(ctx) === communityId && (agents.joinable() ?? []).some((c) => c.pubkey === agent.pubkey); } catch { eligible = false; }
+      // Buzz saying it added the agent outranks an eligibility list that may be stale after a failed refresh.
+      const added = /\bwas added\b/i.test(String(error?.message ?? ""));
+      next = fleetMember(ctx, agent.pubkey, communityId) ? "confirmed" : eligible && !added ? null : "pending";
+    }
+    joins?.set(viewer, agent.pubkey, communityId, next);
+    throw error;
+  }
+  const confirmed = fleetMember(ctx, agent.pubkey, communityId);
+  joins?.set(viewer, agent.pubkey, communityId, confirmed ? "confirmed" : "pending");
+  return { agent: agent.pubkey, communityId, confirmed };
+}
+
+/** Whether Buzz lists this agent as running in that community now. */
+function fleetMember(ctx, pubkey, communityId) {
+  try {
+    const running = ctx.agents?.snapshot?.()?.running ?? [];
+    const host = (value) => { const text = String(value ?? "").replace(/^relay:/, ""); try { return new URL(text.includes("://") ? text : `wss://${text}`).host.toLowerCase(); } catch { return null; } };
+    const want = host(communityId);
+    return !!want && running.some((row) => row.pubkey === pubkey && host(row.relay) === want);
+  } catch { return false; }
+}
+
+/** Opens Buzz's own agent editor for this agent (name, instructions, model, workspace), in the community picked. */
+function fleetEdit(ctx, { viewerKey } = {}, agent, communityId) {
+  const viewer = fleetViewer(ctx, viewerKey);
+  const where = communityId ?? agent.deployments?.[0]?.communityId ?? null;
+  const target = where
+    ? fleetOpenTarget({ communityId: where, agentPubkey: agent.pubkey }, viewer)
+    : { version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", route: { version: 1, params: { agent: agent.pubkey } } };
+  return fleetOpen(ctx, target);
+}
+
+/** The collector as the screens read it: the last real fleet, never a sample. */
+function fleetStore(collector, joins) {
+  return {
+    snapshot: () => ({ snapshot: collector.snapshot(), loading: !collector.snapshot(), error: null }),
+    subscribe: (fn) => {
+      const off = collector.subscribe(() => fn());
+      const offJoins = joins?.subscribe?.(fn);
+      return () => { off(); offJoins?.(); };
+    },
+    refresh: (options) => collector.refresh(options),
+    approve: () => collector.approve?.() ?? Promise.resolve(false),
+    dispose: () => collector.dispose(),
+  };
+}
+
+/** Pinned communities on this computer, per Buzz identity: the device's localStorage, quietly absent when blocked. */
+function fleetPins(viewer, storage = () => globalThis.localStorage) {
+  const key = () => { const who = viewer(); return who ? `black4.fleet.pins.v1:${who}` : null; };
+  return {
+    get() {
+      const k = key(); if (!k) return [];
+      try { const list = JSON.parse(storage()?.getItem(k) ?? "[]"); return Array.isArray(list) ? list.filter((id) => typeof id === "string") : []; } catch { return []; }
+    },
+    set(ids) {
+      const k = key(); if (!k) return;
+      try { if (ids.length) storage()?.setItem(k, JSON.stringify(ids)); else storage()?.removeItem(k); } catch {}
+    },
+  };
+}
+
+function fleetPart(child, bridge = {}) {
+  const ctx = bridge.ctx ?? child; // data and navigation from the plugin; only the page lives in the child scope
+  const React = child.react;
+  const ui = buzzUi(React);
+  const collector = fleetCollector(ctx, { call: bridge.call, hosts: bridge.hosts ?? [], askMachine: bridge.askMachine, viewerKey: bridge.viewerKey, teams: bridge.teams ?? null });
+  const joins = bridge.joins ?? fleetJoins();
+  const store = fleetStore(collector, joins);
+  const viewer = () => fleetViewer(ctx, bridge.viewerKey);
+  // What the page had open, so leaving for Buzz and coming back lands on the same agent.
+  const memory = bridge.memory ?? { selectedPubkey: null, focusCommunity: null };
+  const screens = fleetScreens(React, store, {
+    memory,
+    pins: bridge.pins ?? fleetPins(viewer),
+    openTarget: (target) => fleetOpen(ctx, fleetOpenTarget(target, viewer())),
+    editAgent: (agent, communityId) => fleetEdit(ctx, bridge, agent, communityId),
+    deployAgent: (agent, communityId) => fleetDeploy(ctx, { ...bridge, joins }, agent, communityId),
+    joinState: (pubkey, communityId) => joins.get(viewer(), pubkey, communityId),
+    checkJoin: (pubkey, communityId) => {
+      const member = fleetMember(ctx, pubkey, communityId);
+      if (member) joins.set(viewer(), pubkey, communityId, "confirmed");
+      return member;
+    },
+  });
+  const { CommandCenterPage } = screens;
+
+  function FleetBadge() {
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
+    const count = (store.snapshot()?.snapshot?.attention ?? []).filter((i) => i.severity === "down").length;
+    return count ? ui.CountBadge({ count, label: `${count} agents are down` }) : null;
+  }
+
+  const disposers = [];
+  const reg = child.pages?.register?.({
+    id: FLEET_PAGE,
+    title: FLEET_TITLE,
+    primary: true,
+    icon: bridge.icon ?? ui.glyphImage("radar"),
+    placement: "dock",
+    layout: "workspace",
+    badge: FleetBadge,
+    component: CommandCenterPage,
+  });
+  if (typeof reg === "function") disposers.push(reg);
+  else if (reg?.dispose) disposers.push(() => reg.dispose());
+
+  return {
+    store,
+    CommandCenterPage,
+    dispose() {
+      for (const fn of disposers.splice(0)) { try { fn(); } catch {} }
+      try { store.dispose(); } catch {}
+    },
+  };
+}
+
+/** Staff-gated slot for the Command Center: offered only while staff + connected. */
+function fleetSlot(ctx, bridge = {}) {
+  let scope = null;
+  let part = null;
+  let offered = false;
+  // Outlive the page and the scope: a join asked for stays pending until Buzz lists it, whatever remounts between.
+  const joins = fleetJoins();
+  const memory = { selectedPubkey: null, focusCommunity: null };
+  const start = (child) => {
+    try { part = fleetPart(child, { ...bridge, ctx, joins, memory }); } catch (error) { bridge.report?.(error); }
+  };
+  const withdraw = () => {
+    if (!offered && !scope && !part) return;
+    offered = false;
+    try { part?.dispose?.(); } catch {}
+    part = null;
+    const current = scope;
+    scope = null;
+    try { Promise.resolve(current?.dispose?.()).catch(() => {}); } catch {}
+  };
+  const offer = () => {
+    if (offered) return;
+    offered = true;
+    try {
+      if (typeof ctx.plugin === "function") {
+        scope = ctx.plugin({
+          name: "black4-command-center",
+          inject: FLEET_INJECT,
+          apply: (child) => {
+            start(child);
+            child.effect?.(() => () => { try { part?.dispose?.(); } catch {} part = null; });
+          },
+        });
+      } else {
+        start(ctx);
+      }
+    } catch (error) {
+      offered = false;
+      bridge.report?.(error);
+    }
+  };
+  return {
+    offer,
+    withdraw,
+    dispose: withdraw,
+    get offered() { return offered; },
+    get part() { return part; },
+  };
+}
+
+/** Exact match against Buzz's real ComposerToolProps `scope` (`${relayUrl}:${viewer}`),
+ * never substring matching; falls back to relay snapshot only when `scope` is absent. */
+function fleetScopeMatches(expectedOrigin, expectedViewer, composerProps, relaySnap) {
+  const scopeStr = typeof composerProps?.scope === "string" ? composerProps.scope : "";
+  if (scopeStr === "disconnected") return false;
+  if (scopeStr) {
+    if (!expectedOrigin || !expectedViewer) return false;
+    return scopeStr === `${expectedOrigin}:${expectedViewer}`;
+  }
+  const activeViewer = relaySnap?.viewer ?? null;
+  const activeOrigin = relaySnap?.origin ?? null;
+  if (expectedViewer && activeViewer !== expectedViewer) return false;
+  if (expectedOrigin && activeOrigin !== expectedOrigin) return false;
+  return true;
+}
+
+/** Pure matcher for the one-time "Ask in #channel" composer mention handoff.
+ * Fails closed unless the conversation open succeeded, the request is unexpired
+ * and unconsumed, and scope (origin + viewer), channel, and thread all match. */
+function fleetMatchesAskTarget(pending, composerProps, relaySnap, now = Date.now()) {
+  if (!pending || !pending.opened || pending.consumed) return false;
+  if (now > pending.expiresAt) return false;
+  if (!composerProps || composerProps.disabled) return false;
+  if (!composerProps.channelId || composerProps.channelId !== pending.channelId) return false;
+  if ((composerProps.threadRootId ?? null) !== (pending.threadRootId ?? null)) return false;
+  return fleetScopeMatches(pending.communityOrigin, pending.viewer, composerProps, relaySnap);
+}
+
+function fleetInsertAccepted(result) {
+  if (result === false) return false;
+  if (result && typeof result === "object") {
+    if (result.ok === false || result.inserted === false) return false;
+    if (result.status === "failed" || result.status === "rejected" || result.status === "cancelled") return false;
+  }
+  return true;
+}
+
+/** One-time composer mention handoff for "Ask in #channel" via `ctx.conversation.registerTool`.
+ * 1. Opens the scoped conversation via `fleetOpen`.
+ * 2. Arms only after opening succeeds; failed/cancelled opens clear the pending slot.
+ * 3. Matches an existing recipient by pubkey (skipping duplicate insertMention).
+ * 4. Checks what `insertMention({ pubkey, name })` returns before focusing, and never sends. */
+function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), viewerKey, react, onNotice } = {}) {
+  const React = react ?? ctx?.react;
+  const ui = React ? buzzUi(React) : null;
+  let pending = null;
+  let activeNotice = null;
+  let seq = 0;
+  const listeners = new Set();
+  const noticeListeners = new Set();
+  if (typeof onNotice === "function") noticeListeners.add(onNotice);
+  const notify = () => {
+    for (const fn of [...listeners]) {
+      try { fn(); } catch {}
+    }
+  };
+  const emitNotice = (notice) => {
+    for (const fn of [...noticeListeners]) {
+      try { fn(notice); } catch {}
+    }
+  };
+  const noticeMatchesComposer = (notice, composerProps, relaySnap, ts) => {
+    if (!notice || ts > notice.expiresAt || !composerProps) return false;
+    if (!composerProps.channelId || composerProps.channelId !== notice.channelId) return false;
+    if ((composerProps.threadRootId ?? null) !== (notice.threadRootId ?? null)) return false;
+    if (!fleetScopeMatches(notice.communityOrigin, notice.viewer, composerProps, relaySnap)) return false;
+    const recipients = Array.isArray(composerProps.recipients) ? composerProps.recipients : [];
+    if (recipients.some((r) => String(r?.pubkey ?? "").toLowerCase() === notice.recipientPubkey)) return false;
+    return true;
+  };
+
+  const tryConsume = (composerProps) => {
+    if (!pending) return false;
+    const ts = now();
+    if (ts > pending.expiresAt) {
+      pending = null;
+      return false;
+    }
+    let relaySnap = null;
+    try { relaySnap = ctx?.relay?.snapshot?.() ?? null; } catch { relaySnap = null; }
+    if (!fleetMatchesAskTarget(pending, composerProps, relaySnap, ts)) return false;
+
+    const current = pending;
+    const recipient = current.recipient;
+    const wantKey = String(recipient.pubkey).toLowerCase();
+    const recipients = Array.isArray(composerProps.recipients) ? composerProps.recipients : [];
+    const alreadyMentioned = recipients.some((r) => String(r?.pubkey ?? "").toLowerCase() === wantKey);
+    if (alreadyMentioned) {
+      current.consumed = true;
+      pending = null;
+      try { composerProps.focus?.(); } catch {}
+      return true;
+    }
+    const failManual = () => {
+      current.consumed = true;
+      pending = null;
+      const message = `Channel opened. Mention ${recipient.name} to ask.`;
+      activeNotice = {
+        channelId: current.channelId,
+        threadRootId: current.threadRootId ?? null,
+        viewer: current.viewer ?? null,
+        communityOrigin: current.communityOrigin ?? null,
+        recipientPubkey: wantKey,
+        message,
+        expiresAt: now() + ttlMs,
+      };
+      emitNotice({
+        status: "manual-mention",
+        channelId: current.channelId,
+        channelName: current.channelName,
+        agentName: recipient.name,
+        message,
+      });
+      notify();
+      return false;
+    };
+    if (typeof composerProps.insertMention !== "function") return failManual();
+    let inserted;
+    try {
+      inserted = composerProps.insertMention({ pubkey: recipient.pubkey, name: recipient.name });
+    } catch {
+      return failManual();
+    }
+    if (!fleetInsertAccepted(inserted)) return failManual();
+    current.consumed = true;
+    pending = null;
+    try { composerProps.focus?.(); } catch {}
+    return true;
+  };
+
+  let unregister = null;
+  const hasComposerTool = Boolean(React && typeof ctx?.conversation?.registerTool === "function");
+  if (hasComposerTool) {
+    function AskAgentComposerTool(composerProps) {
+      const [, setTick] = React.useState(0);
+      React.useEffect(() => {
+        const wake = () => setTick((n) => n + 1);
+        listeners.add(wake);
+        return () => { listeners.delete(wake); };
+      }, []);
+      React.useEffect(() => {
+        tryConsume(composerProps);
+      });
+      let relaySnap = null;
+      try { relaySnap = ctx?.relay?.snapshot?.() ?? null; } catch { relaySnap = null; }
+      const ts = now();
+      if (activeNotice && ts > activeNotice.expiresAt) activeNotice = null;
+      if (activeNotice && noticeMatchesComposer(activeNotice, composerProps, relaySnap, ts)) {
+        return ui ? ui.Caption(activeNotice.message) : null;
+      }
+      return null;
+    }
+    try {
+      const reg = ctx.conversation.registerTool({
+        id: "black4-ask-agent",
+        title: "Black 4 Ask",
+        order: 99,
+        component: AskAgentComposerTool,
+      });
+      if (typeof reg === "function") unregister = reg;
+      else if (typeof reg?.dispose === "function") unregister = () => reg.dispose();
+    } catch {
+      unregister = null;
+    }
+  }
+
+  async function ask({ agent, target }) {
+    if (!agent?.pubkey || !target?.channelId) {
+      throw new Error("A verified channel and agent are required to ask in a channel.");
+    }
+    let relaySnap = null;
+    try { relaySnap = ctx?.relay?.snapshot?.() ?? null; } catch { relaySnap = null; }
+    const viewer = target.viewer ?? fleetViewer(ctx, viewerKey) ?? relaySnap?.viewer ?? null;
+    const communityOrigin = target.communityId ?? target.communityOrigin ?? relaySnap?.origin ?? null;
+    const profile = relaySnap?.session?.profiles?.snapshot?.()?.get?.(agent.pubkey);
+    const name = String(agent.name || profile?.displayName || profile?.name || profile?.username || agent.pubkey.slice(0, 8)).trim();
+    const requestId = ++seq;
+    const channelName = target.channelName ? String(target.channelName).replace(/^#/, "").trim() : undefined;
+    const entry = {
+      id: requestId,
+      viewer,
+      communityOrigin,
+      channelId: target.channelId,
+      channelName,
+      threadRootId: target.threadRootId ?? target.threadId ?? null,
+      recipient: { pubkey: agent.pubkey, name },
+      opened: false,
+      consumed: false,
+      expiresAt: now() + ttlMs,
+    };
+    pending = entry;
+    activeNotice = null;
+    try {
+      const openTarget = fleetOpenTarget({
+        communityId: communityOrigin,
+        channelId: target.channelId,
+        threadId: entry.threadRootId ?? undefined,
+      }, viewer);
+      const openedResult = await fleetOpen(ctx, openTarget, { strict: true });
+      if (openedResult?.status !== "opened") {
+        throw new Error("Buzz didn't confirm the channel opened.");
+      }
+      if (pending && pending.id === requestId) {
+        entry.opened = true;
+        entry.expiresAt = now() + ttlMs;
+        notify();
+      }
+      return {
+        ok: true,
+        via: hasComposerTool ? "composer-tool" : "navigation",
+        channelId: target.channelId,
+        channelName: target.channelName ? String(target.channelName).replace(/^#/, "") : undefined,
+        mention: `@${name}`,
+        target: openTarget,
+      };
+    } catch (error) {
+      if (pending && pending.id === requestId) pending = null;
+      throw error;
+    }
+  }
+
+  return {
+    hasComposerTool,
+    ask,
+    tryConsume,
+    subscribeNotice: (fn) => {
+      if (typeof fn !== "function") return () => {};
+      noticeListeners.add(fn);
+      return () => { noticeListeners.delete(fn); };
+    },
+    peek: () => (pending ? { ...pending, recipient: { ...pending.recipient } } : null),
+    clear: () => { pending = null; activeNotice = null; },
+    dispose: () => {
+      pending = null;
+      activeNotice = null;
+      listeners.clear();
+      noticeListeners.clear();
+      try { unregister?.(); } catch {}
+      unregister = null;
+    },
+  };
+}
+
+export { fleetOpenTarget, fleetOpen, fleetJoins, fleetPins, fleetDeploy, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, fleetMatchesAskTarget, fleetCreateAskHandoff, FLEET_PAGE, FLEET_TITLE };
+// ---- end fleet ----
+export { AGENT_GUIDE_PAGE, AGENT_GUIDE_STEPS, AGENT_GUIDE_QUESTIONS, AGENT_GUIDE_DETAILS, AGENT_GUIDE_GLYPH, agentSetupSummary, agentSetupSummaryView, agentGuidePage };
 
 /** buzz-acp's own conversation levers, by the names the machine lists them
  * under (`controls` in its models reply: the bounds or values of each, and
@@ -5732,13 +10905,21 @@ export const controlValue = (row, schema, id) => (id === "" ? null : Array.isArr
  * `sign` mints a door pass (the MCP's `sign_hardware_request`);
  * `access` is the Agent access link (`use()` reads it in a component, `link()`
  * asks for it), so the form can offer the one step it needs. */
-export function applyHardware(ctx, { report = () => {}, access, sign, businesses } = {}) {
+export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, teams = null, hosts, account, builderlab, openGuide, hostCtx, askHandoff } = {}) {
   const React = ctx.react;
   const h = React.createElement;
-  const ask = sign && typeof ctx.host?.request === "function"
-    ? doorTransport({ request: (input) => ctx.host.request(input), sign })
-    : undefined;
-  const statuses = statusReader(ask);
+  const activeHosts = account?.kind === "customer"
+    ? (Array.isArray(hosts) ? hosts : [])
+    : (Array.isArray(hosts) && hosts.length ? hosts : MACHINES);
+  const hardwareHosts = activeHosts.filter((entry) => entry.kind !== "cloud");
+  const cloudHosts = activeHosts.filter((entry) => entry.kind === "cloud");
+  const resolveMachine = (value) => machineOf(value, activeHosts);
+  const ask = typeof proxy === "function"
+    ? proxy
+    : sign && typeof ctx.host?.request === "function"
+      ? doorTransport({ request: (input) => ctx.host.request(input), sign })
+      : undefined;
+  const statuses = statusReader(ask, { hosts: activeHosts });
   // The businesses an agent can answer, read once per Buzz session from Black 4.
   let businessList = null;
   let businessRead = null;
@@ -5747,21 +10928,45 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
     businessRead ??= businesses().then((rows) => (businessList = businessesOf(rows)), () => []).finally(() => { businessRead = null; });
     return businessRead;
   };
-  const modelLists = modelsReader(ask);
-  const directory = agentDirectory(ask);
-  const remote = hardwareProvider(ask, undefined, directory);
+  const modelLists = modelsReader(ask, { hosts: activeHosts });
+  const directory = agentDirectory(ask, activeHosts);
+  // Creating an agent in a sign-in community connects its Builderlab sign-in
+  // (signinLogin and sessions are set just below; used only at activation).
+  const remote = hardwareProvider(ask, undefined, directory, activeHosts, {
+    connect: ({ machine, pubkey, signal }) => connectSignin({ ask, machine, pubkey, me: viewerKey(), sessions, login: signinLogin, hosts: activeHosts, signal }),
+  });
   const beats = heartbeatRemote(ask, directory);
 
+  // Builderlab sign-in for agents in communities that require it (see
+  // builderlabLogin): the person's session on this computer, and the grants
+  // it renews by itself.
+  const viewerKey = () => { try { return builderlab?.viewerKey?.() ?? null; } catch { return null; } };
+  const sessions = builderlab?.sessions ?? builderlabSessions();
+  const renewSignins = signinRenewer({ ask, sessions, viewerKey, hosts: activeHosts });
+  const loopback = loopbackFor(globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.platform);
+  const spawnLoopback = typeof ctx.host?.spawn === "function" ? (args, options) => ctx.host.spawn(loopback.id, { args, ...options }) : undefined;
+  const loopbackMissing = !spawnLoopback ? "This Buzz cannot open a Builderlab sign-in." : null;
+  const signinLogin = spawnLoopback
+    ? (signal) => builderlabLogin({ spawn: spawnLoopback, ready: loopback.ready, request: (input) => ctx.host.request(input), open: builderlab?.open ?? openLink, signal })
+    : undefined;
+
   // Learn each agent's machine and harness once, off the render path, so
-  // summaries and later steps have them.
-  if (ask) setTimeout(() => { void directory.refresh(); }, 0);
+  // summaries and later steps have them; then, hourly, renew grants due.
+  // The hourly pass reads the machines only for someone with a session kept
+  // here, so no one else's Buzz asks them anything more than before.
+  const sweep = () => directory.refresh().then(() => renewSignins(directory.entries())).catch(() => {});
+  if (ask) setTimeout(() => { void sweep(); }, 0);
+  if (ask && typeof ctx.effect === "function") ctx.effect(() => {
+    const timer = setInterval(() => { const me = viewerKey(); if (me && sessions.get(me)) void sweep(); }, SIGNIN_RENEW_EVERY_MS);
+    return () => clearInterval(timer);
+  });
 
   // The screens are drawn in Buzz's own primitives (buzzUi), laid out as
   // Buzz's Settings: a title, a rounded card of rows, each row a label and a
   // muted line on the left and its control on the right.
   const { SectionTitle, Group, Row, Button, Input, SwitchRow, Pill, TextField, Stack, Actions, ErrorLine, Spinner, Status, Value, Alert, Code,
     Page, PanelHeader, IconButton, EmptyState, Failure, Tabs, AgentBrowse, AgentGrid, AgentCard, CardMark, AgentPanel, AgentProfile, NameInput, NameActions,
-    Menu, AvatarChoices, Caption, Line, Picture, Glyph } = buzzUi(React, { nativeSelect: NATIVE_SELECT });
+    Menu, AvatarChoices, Caption, Line, Picture, Glyph, StatusBadge } = buzzUi(React, { nativeSelect: NATIVE_SELECT });
   // An unsaved edit per agent, kept across Buzz mounting the Identity and
   // Settings tabs apart (each tab mounts the component anew).
   const drafts = new Map();
@@ -5796,7 +11001,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
       wasReachable.current = reachable;
       lastEpoch.current = epoch;
       setStatus(reader.peek(machineId));
-      const off = reader.subscribe((id) => { if (live && id === machineOf(machineId).id) setStatus(reader.peek(machineId)); });
+      const off = reader.subscribe((id) => { if (live && id === resolveMachine(machineId).id) setStatus(reader.peek(machineId)); });
       if (ask && reachable) void reader.read(machineId, back ? { force: true } : undefined).then((next) => { if (live) setStatus(next); });
       return () => { live = false; off(); };
     }, [machineId, reachable, epoch]);
@@ -5848,7 +11053,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
   /** Sign-in for one harness on one machine, as rows of the card: its state,
    * and the flow (a link to open, a code or key to paste) when one is under way. */
   const SignInRows = ({ machineId, harness, status, disabled, pays = "subscription", shape }) => {
-    const machine = machineOf(machineId);
+    const machine = resolveMachine(machineId);
     const state = signInState(status, harness, pays);
     const [login, setLogin] = React.useState({ step: "idle" });
     const [code, setCode] = React.useState("");
@@ -5856,7 +11061,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
     const flow = React.useRef(null);
     const inputId = React.useId();
     React.useEffect(() => {
-      const current = createLogin(ask, machine.id, harness, {
+      const current = createLogin(ask, machine, harness, {
         pays,
         onChange: setLogin,
         // A harness signed out lists no models; signed in, it does.
@@ -5936,9 +11141,68 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
       trailing: h(Button, { size: "sm", variant: "prominent", loading: linking, onClick: () => void access.link() }, "Link my agents") });
   };
 
-  const Configuration = ({ config, onChange, disabled, harnessControl, onReadyChange }) => {
-    const value = { ...hardwareDefaults(), ...(config ?? {}) };
-    const machine = machineOf(value.machine);
+  /** The agent's Builderlab sign-in, for a community that requires one:
+   * Connect (or Renew) opens Builderlab in the browser, then the grant goes
+   * to the agent's machine. Only the agent's owner can give it one. */
+  const SigninRow = ({ machine, pubkey, signin, owner, onDone, shape }) => {
+    const [flow, setFlow] = React.useState({ step: "idle" });
+    const controller = React.useRef(null);
+    React.useEffect(() => () => controller.current?.abort(), []);
+    if (!signin || signin.required !== true) return null;
+    const need = signinNeed(signin);
+    const day = (seconds) => Number(seconds) > 0 ? new Date(Number(seconds) * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : null;
+    const ends = day(signin.expiresAt);
+    // The machine renews it with the owner's kept Builderlab sign-in until that ends.
+    const boxRenews = signin.renews === true && day(signin.sessionEndsAt)
+      ? `Its machine renews it until ${day(signin.sessionEndsAt)}; then sign in again.` : null;
+    const title = "Builderlab sign-in";
+    if (!need && flow.step !== "done") return h(Row, { title, description: boxRenews ?? "This community admits agents signed in with Builderlab.", trailing: Value(`Until ${ends}`) });
+    const me = viewerKey();
+    if (owner && me && owner !== me) return h(Row, { title, description: Alert(need === "connect" ? "Its owner connects it: this community admits agents only with their owner’s Builderlab sign-in." : `Ends ${ends}. Its owner renews it.`) });
+    const connect = async () => {
+      if (flow.step === "working") return;
+      const signal = (controller.current = new AbortController()).signal;
+      setFlow({ step: "working", note: "Connecting…" });
+      try {
+        const reply = await connectSignin({ ask, machine, pubkey, me, sessions, login: signinLogin, hosts: activeHosts, signal,
+          onNote: (note) => setFlow({ step: "working", note }) });
+        const until = Number(reply?.expiresAt) > 0 ? new Date(Number(reply.expiresAt) * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : null;
+        setFlow({ step: "done", note: until ? `Connected until ${until}.` : "Connected." });
+        onDone?.();
+      } catch (error) {
+        if (!signal.aborted) setFlow({ step: "idle", error: plain(error?.message ?? error, 300) });
+      }
+    };
+    if (flow.step === "done") return h(Row, { title, description: flow.note, trailing: Value("Connected") });
+    const working = flow.step === "working";
+    // With a session kept here no browser is needed, so nothing is missing.
+    const missing = me && sessions.get(me) ? null : loopbackMissing;
+    const description = flow.error ? Alert(flow.error)
+      : working ? flow.note
+      : missing ? Alert(missing)
+      : need === "connect" ? (signin.expiresAt ? "Its sign-in ended. This community admits agents only with your Builderlab sign-in." : "This community admits agents only with your Builderlab sign-in. Connect it once; Black 4 renews it.")
+      : boxRenews ? `Ends ${ends}. ${boxRenews}`
+      : `Ends ${ends}. Black 4 renews it while Buzz is open; renew now if it stays closed.`;
+    return h(Row, { title, description, trailing: h(React.Fragment, null,
+      working && h(Spinner),
+      working && h(Button, { size: "sm", shape, onClick: () => { controller.current?.abort(); setFlow({ step: "idle" }); } }, "Cancel"),
+      !working && h(Button, { size: "sm", shape, variant: "prominent", disabled: !!missing, onClick: () => void connect() }, need === "renew" ? "Renew" : "Connect")) });
+  };
+
+  const cloudAudienceOptions = (host) => {
+    const teamLabel = host.businessName || host.label;
+    return [
+      ...(host.businessId ? [{ id: `business:${host.businessId}`, label: teamLabel }] : []),
+      { id: "owner-only", label: "Only me" },
+    ];
+  };
+
+  const Configuration = ({ config, onChange, disabled, harnessControl, onReadyChange, fixedHost = null }) => {
+    const baseDefaults = fixedHost
+      ? { ...hardwareDefaults(), machine: fixedHost.id, respondTo: fixedHost.businessId ? "business" : "owner-only", businessId: fixedHost.businessId ?? "", access: "full" }
+      : hardwareDefaults();
+    const value = { ...baseDefaults, ...(config ?? {}), ...(fixedHost ? { machine: fixedHost.id } : {}) };
+    const machine = fixedHost ?? resolveMachine(value.machine);
     const status = useStatus(machine.id);
     const models = useModels(machine.id);
     const options = harnessOptions(status);
@@ -5964,7 +11228,11 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
     if (needsApproval && ApprovalPrompt) return h(Stack, null, h(Group, null, harnessControl), h(ApprovalPrompt, null));
 
     const noHarness = status?.kind === "ok" && !options.length;
-    const audience = audienceValue(value.respondTo === "anyone" ? "staff" : value.respondTo, value.businessId) || "staff";
+    const cloudMode = !!fixedHost || machine.kind === "cloud";
+    const defaultAudience = cloudMode && machine.businessId ? `business:${machine.businessId}` : "staff";
+    const audience = audienceValue(value.respondTo === "anyone" ? defaultAudience : value.respondTo, value.businessId) || defaultAudience;
+    const audienceChoices = cloudMode ? cloudAudienceOptions(machine) : audienceOptions(businessRows, { current: audience });
+    const machineChoices = hardwareHosts.length ? hardwareHosts : activeHosts;
     const schema = controlSchema(models);
     const controls = value.controls && typeof value.controls === "object" ? value.controls : {};
     const minutes = Number(value.heartbeat) > 0 ? Number(value.heartbeat) : 0;
@@ -5972,17 +11240,22 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
       h(Group, null,
         harnessControl,
         access && h(LinkRow),
-        h(Row, { title: "Runs on", trailing: h(Pill, { label: "Runs on", value: machine.id, options: MACHINES, disabled, onChange: (id) => onChange({ ...value, machine: id }) }) }),
-        h(Row, { title: "Runs", description: noHarness ? Alert(`No harness is installed on the ${machine.label}.`) : undefined,
+        fixedHost
+          ? h(Row, { title: "Runs on", description: "Always-on cloud host for your team.", trailing: Value(fixedHost.label) })
+          : h(Row, { title: "Runs on", trailing: h(Pill, { label: "Runs on", value: machine.id, options: machineChoices, disabled, onChange: (id) => onChange({ ...value, machine: id }) }) }),
+        h(Row, { title: "Runs", description: noHarness ? Alert(`No harness is installed on ${machine.label}.`) : undefined,
           trailing: h(Pill, { label: "Runs", value: value.harness, options: noHarness ? [] : offered, disabled: disabled || noHarness,
             onChange: (harness) => onChange({ ...value, harness, pays: "", model: "", effort: "" }) }) }),
         takesKey(status, value.harness) && h(Row, { title: "Pays with", trailing: h(Pill, { label: "Pays with", value: pays, options: PAYS, disabled,
           onChange: (next) => onChange({ ...value, pays: next, model: "", effort: "" }) }) }),
         h(ModelRows, { models, harness: value.harness, value: { ...value, pays }, disabled, onPick: (pick) => onChange({ ...value, ...pick }) }),
-        h(Row, { title: "Audience", description: value.access === "platform" ? "Customer-facing: only the Black 4 tools." : "Who it answers in the community.", trailing: h(Pill, { label: "Audience", value: audience,
-          options: audienceOptions(businessRows, { current: audience }), disabled, onChange: (next) => onChange({ ...value, ...audienceSettings(next) }) }) }),
+        h(Row, { title: "Audience", description: cloudMode ? "Shared team agent or personal cloud agent." : value.access === "platform" ? "Customer-facing: only the Black 4 tools." : "Who it answers in the community.", trailing: h(Pill, { label: "Audience", value: audience,
+          options: audienceChoices, disabled, onChange: (next) => {
+            const nextSettings = audienceSettings(next);
+            onChange({ ...value, ...nextSettings, ...(cloudMode ? { access: "full" } : {}) });
+          } }) }),
         ask && h(SignInRows, { machineId: machine.id, harness: value.harness, status, disabled, pays })),
-      !ask && (SignInPrompt ? h(SignInPrompt, null) : ErrorLine("Sign in to Black 4 in Settings → Black 4 to reach Black 4 hardware.")),
+      !ask && (SignInPrompt ? h(SignInPrompt, null) : ErrorLine(`Sign in to Black 4 in Settings → Black 4 to reach ${machine.label}.`)),
       // The heartbeat is set with the agent (activate takes it, and what it does): empty is Black 4's standard.
       h("div", null,
         h(SectionTitle, { title: "Heartbeat" }),
@@ -6011,10 +11284,10 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
   /** The Identity and Settings tabs (splitSettings): `settingsSection`
    * "identity" (harness, model, instructions), "runtime" (the machine, the
    * heartbeat, conversations), or both when unset. */
-  const Settings = ({ agent, settingsHost, settingsSection, settingsContent }) => {
+  const Settings = ({ agent, settingsHost, settingsSection, settingsContent, showSummary = true }) => {
     const pubkey = agent.pubkey;
     const [seen, setSeen] = React.useState(() => directory.peek(pubkey));
-    const [machineId, setMachineId] = React.useState(() => machineOf(seen?.machine).id);
+    const [machineId, setMachineId] = React.useState(() => resolveMachine(seen?.machine).id);
     const [run, setRun] = React.useState({ loading: true });
     const [restarting, setRestarting] = React.useState(false);
     const [text, setText] = React.useState({ loading: true, base: "", draft: "" });
@@ -6049,6 +11322,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
           setRun({ loading: false, running: !!reply.running, activated: !!reply.activated, harness: reply.harness, respondTo: audience, pays,
             access: reply.access === "platform" ? "platform" : "full",
             createdBy: typeof reply.createdBy === "string" ? reply.createdBy : null, yours: reply.yours !== false,
+            owner: typeof reply.owner === "string" ? reply.owner : null, signin: reply.signin && typeof reply.signin === "object" ? reply.signin : null,
             controls: reply.controls && typeof reply.controls === "object" ? reply.controls : null,
             unheard: unheardText(reply.audience?.unheard),
             ...("model" in reply ? { model: { pays, model: reply.modelChosen ? reply.model : "", effort: reply.effortChosen ? reply.effort : "",
@@ -6072,7 +11346,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
       if (Object.keys(kept).length) drafts.set(pubkey, kept); else drafts.delete(pubkey);
     }, [pubkey]);
 
-    const machine = machineOf(machineId);
+    const machine = resolveMachine(machineId);
     const harness = run.harness ?? seen?.harness;
     const respondTo = run.respondTo ?? seen?.respondTo;
     const status = useStatus(machine.id);
@@ -6098,7 +11372,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
       if (restarting) return;
       setRestarting(true);
       try {
-        await askMachine(ask, machine, { op: "start", pubkey });
+        await askMachine(ask, machine, { op: "start", pubkey }, { approve: true });
         setRevision((value) => value + 1);
       } catch (error) {
         setRun((prior) => ({ ...prior, error: String(error?.message ?? error) }));
@@ -6143,9 +11417,21 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
     if (signedOut && SignInPrompt) return h(Stack, null,
       identity && harnessRow && h(Group, null, harnessRow), h(SignInPrompt, null), runtime && settingsContent);
     const schema = controlSchema(models);
+    const agentLink = access?.use?.();
+    const setupSummary = agentSetupSummary({
+      machine,
+      respondTo,
+      businessRows,
+      createdBy: run.createdBy,
+      yours: run.yours,
+      account,
+      agentLink,
+      access: run.access,
+    });
     const actions = (...buttons) => h(Actions, null, ...buttons);
     return h(Stack, null,
       needsApproval && ApprovalPrompt && h(ApprovalPrompt, null),
+      runtime && showSummary && agentSetupSummaryView(React, { summary: setupSummary, onOpenGuide: openGuide }),
       identity && (harnessRow || run.model) && h(Group, null,
         harnessRow,
         run.model && (modelChoices(models, harness, run.model)
@@ -6174,6 +11460,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
           harness && (run.yours === false
             ? h(Row, { title: run.pays === "key" ? "API key" : "Sign-in", trailing: Value(run.createdBy ? `${run.createdBy}’s` : "No one’s") })
             : h(SignInRows, { machineId: machine.id, harness, status, disabled: false, pays: run.pays ?? "subscription", shape })),
+          run.signin && h(SigninRow, { machine, pubkey, signin: run.signin, owner: run.owner, shape, onDone: () => setRevision((value) => value + 1) }),
           h(Row, { title: "Status", description: run.error ? Alert(run.error) : undefined, trailing: h(React.Fragment, null,
             run.loading ? Status("Checking…") : Value(run.running ? "Running" : run.activated === false ? "Not set up" : "Stopped"),
             h(Button, { size: "sm", shape, loading: restarting, disabled: run.loading, onClick: () => void restart() }, "Restart")) }),
@@ -6181,9 +11468,12 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
           // A customer-facing agent answers one business, so it is offered businesses only.
           h(Row, { title: "Audience", description: "Who it answers in the community.", trailing: respondTo
             ? h(Pill, { label: "Audience", shape, value: respondTo, disabled: busy,
-              // A full-access agent never answers a business; a customer-facing one answers only one.
-              options: run.access === "platform" ? audienceOptions(businessRows, { current: respondTo }).filter((option) => option.id.startsWith("business:"))
-                : audienceOptions([], { settings: true, current: respondTo }),
+              // Customer cloud hosts only allow their own business or owner-only.
+              // A full-access staff agent never answers a business; a customer-facing one answers only one.
+              options: machine.kind === "cloud"
+                ? cloudAudienceOptions(machine)
+                : run.access === "platform" ? audienceOptions(businessRows, { current: respondTo }).filter((option) => option.id.startsWith("business:"))
+                  : audienceOptions([], { settings: true, current: respondTo }),
               onChange: (next) => { const { respondTo: mode, businessId } = audienceSettings(next); void pick({ controls: mode === "business" ? { respondTo: mode, businessId } : { respondTo: mode } }, "machine"); } })
             : Value(run.loading ? "…" : "Unknown") }),
           // What its gate dropped: silent to the sender, so said here.
@@ -6223,13 +11513,143 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
     return local ? local.split(/[._-]+/).filter(Boolean).map((part) => part[0].toUpperCase() + part.slice(1)).join(" ") : "Black 4";
   };
 
+  const buzzCtx = hostCtx ?? ctx;
+  const ownsHandoff = !askHandoff;
+  const handoff = askHandoff ?? fleetCreateAskHandoff(buzzCtx, { viewerKey, react: ctx.react });
+  if (ownsHandoff) ctx.effect?.(() => () => { try { handoff.dispose?.(); } catch {} });
+
+  const noopFollow = { typingStopped() {}, typingSince: () => Date.now(), presence() {} };
+  const readCommunityRoster = () => {
+    let relaySnap = null;
+    try { relaySnap = buzzCtx?.relay?.snapshot?.() ?? null; } catch { relaySnap = null; }
+    let reader = null;
+    try { reader = buzzCtx?.reflect?.get?.("communityReader") ?? null; } catch { reader = null; }
+    let readerSnap = null;
+    try { readerSnap = reader?.snapshot?.() ?? null; } catch { readerSnap = null; }
+    // Read selected membership first; fall back to relay origin only when communityReader is absent (older Buzz).
+    const selected = readerSnap ? (readerSnap.selected ?? null) : (relaySnap?.origin ?? null);
+    const viewer = readerSnap?.viewer ?? relaySnap?.viewer ?? viewerKey() ?? null;
+    let retained = null;
+    if (selected && viewer && typeof reader?.retained === "function") {
+      try { retained = reader.retained({ viewer, communityOrigin: selected }) ?? null; } catch { retained = null; }
+    }
+    const retainedMatches = Boolean(
+      retained && (!retained.viewer || !viewer || retained.viewer === viewer),
+    );
+    // Buzz resolves saved community aliases (e.g. "primary" -> "https://harbor.example") inside reader.retained().
+    // Use that viewer's returned origin for relay comparison, navigation, and exact composer scope.
+    const origin = (retainedMatches && typeof retained?.origin === "string" && retained.origin) ? retained.origin : selected;
+    const relayMatches = Boolean(
+      relaySnap && origin && relaySnap.origin === origin
+      && (!viewer || !relaySnap.viewer || relaySnap.viewer === viewer),
+    );
+    const membershipEntry = selected && Array.isArray(readerSnap?.memberships)
+      ? readerSnap.memberships.find((m) => m?.id === selected || (origin && m?.id === origin))
+      : null;
+    const session = (relayMatches ? relaySnap?.session : null)
+      ?? (retainedMatches ? retained?.session : null)
+      ?? null;
+    const name = session?.community?.name
+      ?? membershipEntry?.localName
+      ?? membershipEntry?.publishedName
+      ?? membershipEntry?.name
+      ?? null;
+    // Buzz can supply an empty session object while connecting or in error: check relay, retained, and roster status.
+    const connStatus = (relayMatches ? relaySnap?.status : null)
+      ?? (retainedMatches ? retained?.status : null)
+      ?? readerSnap?.status
+      ?? null;
+    let listStatus = null;
+    try { listStatus = session?.channels?.list?.()?.status ?? null; } catch { listStatus = null; }
+    const isLoading = connStatus === "loading"
+      || connStatus === "connecting"
+      || connStatus === "restoring"
+      || Boolean(retainedMatches && retained?.restoring)
+      || listStatus === "loading";
+    const isError = connStatus === "error"
+      || connStatus === "offline"
+      || connStatus === "disconnected"
+      || connStatus === "unavailable"
+      || listStatus === "error";
+    const status = isLoading
+      ? "loading"
+      : isError
+        ? "unavailable"
+        : (origin && session)
+          ? "ready"
+          : (origin || readerSnap || relaySnap) ? "unavailable" : "none";
+    const members = status === "ready"
+      ? fleetCommunityMembers(origin, session, { now: Date.now(), follow: noopFollow, viewer, mounted: false })
+      : [];
+    return { origin, viewer, name, members, session: status === "ready" ? session : null, rawSession: session, status };
+  };
+
+  const AskChannelActions = ({ agent, communityOrigin, onAsk }) => {
+    const [asking, setAsking] = React.useState(null);
+    const [askError, setAskError] = React.useState(null);
+    const channels = Array.isArray(agent.answerChannels) ? agent.answerChannels.filter((c) => c?.id) : [];
+    if (!communityOrigin || !channels.length || typeof onAsk !== "function") {
+      return Caption("No shared channel found");
+    }
+    const trigger = async (channel) => {
+      setAsking(channel.id);
+      setAskError(null);
+      try {
+        await onAsk(agent, channel);
+      } catch (error) {
+        setAskError(String(error?.message ?? error));
+      } finally {
+        setAsking(null);
+      }
+    };
+    return h(Stack, { gap: 2 },
+      h(Actions, null,
+        ...channels.slice(0, 3).map((channel, index) => h(Button, {
+          key: channel.id,
+          size: "sm",
+          variant: index === 0 ? "prominent" : "subtle",
+          loading: asking === channel.id,
+          disabled: Boolean(asking && asking !== channel.id),
+          onClick: () => void trigger(channel),
+        }, `Ask in #${String(channel.name || channel.id).replace(/^#/, "")}`))),
+      askError ? ErrorLine(askError) : null);
+  };
+
+  /** Read-only panel for a community agent the customer does not manage:
+   * shows its name, avatar, job, status, and "Ask in #channel" with no Edit/Settings. */
+  const CommunityAgent = ({ agent, communityOrigin, onAsk, onClose }) => {
+    const name = agent.name || agent.pubkey.slice(0, 8);
+    const meta = [
+      agent.owner?.name ? `By ${agent.owner.name}` : null,
+      agent.status || null,
+    ].filter(Boolean).join(" · ");
+    return h(AgentPanel, { name, picture: agent.picture, onClose },
+      h(AgentProfile, { name, picture: agent.picture, under: meta ? Caption(meta) : undefined },
+        h(Stack, null,
+          agent.about ? Line(agent.about) : null,
+          h(AskChannelActions, { agent, communityOrigin, onAsk }))));
+  };
+
   /** One open agent: Buzz's profile (picture, name, who made it, Change
    * avatar and Change name), then its Identity and Settings, the same ones
    * its maker sees in Buzz. */
-  const TeamAgent = ({ agent, onClose, onChanged }) => {
+  const TeamAgent = ({ agent, communityOrigin, onAsk, onClose, onChanged }) => {
     const [tab, setTab] = React.useState("identity");
     const [naming, setNaming] = React.useState(null); // { draft, saving, error }
     const [picking, setPicking] = React.useState(null); // { picture, saving, error }
+    const businessRows = useBusinesses();
+    const agentLink = access?.use?.();
+    const seen = directory.peek(agent.pubkey);
+    const setupSummary = agentSetupSummary({
+      machine: agent.machine,
+      respondTo: audienceValue(agent.respondTo, agent.audience?.businessId) || seen?.respondTo,
+      businessRows,
+      createdBy: agent.createdBy,
+      yours: agent.yours,
+      account,
+      agentLink,
+      access: agent.access,
+    });
     const name = agent.name || agent.pubkey.slice(0, 8);
     const save = async (change, done) => {
       try {
@@ -6271,28 +11691,43 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
             h(Button, { disabled: picking.saving, onClick: () => setPicking(null) }, "Cancel"),
             h(Button, { variant: "prominent", loading: picking.saving, disabled: picking.picture === (agent.picture ?? null), onClick: savePicture }, "Save changes"))),
         h(Stack, null,
+          agent.about ? Line(agent.about) : null,
+          h(AskChannelActions, { agent, communityOrigin, onAsk }),
+          agentSetupSummaryView(React, { summary: setupSummary, onOpenGuide: openGuide }),
           h(Tabs, { label: `${name} sections`, value: tab, onChange: setTab,
             items: [{ value: "identity", label: "Identity" }, { value: "settings", label: "Settings" }] }),
-          h(GuardedSettings, { key: `${agent.pubkey}:${tab}`, agent: { pubkey: agent.pubkey }, settingsSection: tab === "identity" ? "identity" : "runtime" }))));
+          h(GuardedSettings, { key: `${agent.pubkey}:${tab}`, agent: { pubkey: agent.pubkey }, settingsSection: tab === "identity" ? "identity" : "runtime", showSummary: false }))));
   };
 
-  /** The Black 4 team: every Black 4 hardware agent on every machine, for
-   * every staff member, drawn as Buzz's Agents page. Buzz lists only the
-   * agents this Buzz made; this shows everyone's, with who made each, and
-   * opens the same profile and settings for any of them. */
+  /** Customer "Agents in [community]" & shared cloud agents page.
+   * Shows every agent in the active community (with its job and "Ask in #channel"),
+   * while carrying forward 4-logo shared cloud agents with their settings and profile. */
   const AllAgents = () => {
     const { signedOut, reachable, epoch } = useBlack4();
-    const [rows, setRows] = React.useState({ loading: true, machines: [] });
+    const [rows, setRows] = React.useState({ loading: activeHosts.length > 0, machines: [] });
     const [selected, setSelected] = React.useState(null);
     const [show, setShow] = React.useState("team");
     const [revision, setRevision] = React.useState(0);
+    const [rosterTick, setRosterTick] = React.useState(0);
+    const [askError, setAskError] = React.useState(null);
+    const [askNotice, setAskNotice] = React.useState(null);
+    // Whose team each agent is on: re-render as the team directory learns more.
+    const [, setTeamTick] = React.useState(0);
+    React.useEffect(() => teams?.subscribe?.(() => setTeamTick((n) => n + 1)), []);
     const refresh = () => setRevision((value) => value + 1);
+    React.useEffect(() => handoff.subscribeNotice?.((notice) => {
+      if (notice?.message) setAskNotice(notice.message);
+    }), []);
     React.useEffect(() => {
+      if (!activeHosts.length) {
+        setRows({ loading: false, machines: [] });
+        return undefined;
+      }
       if (!reachable || !ask) return undefined;
       let live = true;
       setRows((prior) => ({ ...prior, loading: true }));
-      void Promise.all(MACHINES.map((machine) =>
-        askMachine(ask, machine, { op: "list" }, { timeoutMs: STATUS_TIMEOUT_MS })
+      void Promise.all(activeHosts.map((machine) =>
+        askMachine(ask, machine, { op: "list" }, { timeoutMs: STATUS_TIMEOUT_MS, hosts: activeHosts })
           .then((reply) => {
             const agents = (reply.agents ?? []).filter((row) => row?.pubkey);
             for (const row of agents) directory.remember(row.pubkey, { machine: machine.id, harness: row.harness, respondTo: audienceValue(row.respondTo, row.audience?.businessId) });
@@ -6302,102 +11737,349 @@ export function applyHardware(ctx, { report = () => {}, access, sign, businesses
       return () => { live = false; };
     }, [reachable, epoch, revision]);
 
-    const label = "Black 4 team";
-    const all = rows.machines.flatMap(({ machine, agents }) => agents.map((agent) => ({ ...agent, machine })));
+    React.useEffect(() => {
+      const bump = () => setRosterTick((n) => n + 1);
+      const offs = [];
+      try { const off = buzzCtx?.relay?.subscribe?.(bump); if (typeof off === "function") offs.push(off); } catch {}
+      try { const off = buzzCtx?.reflect?.get?.("communityReader")?.subscribe?.(bump); if (typeof off === "function") offs.push(off); } catch {}
+      try {
+        const active = readCommunityRoster();
+        const sess = active.rawSession ?? active.session;
+        try { sess?.channels?.ensureList?.(); } catch {}
+        const offP = sess?.profiles?.subscribe?.(bump);
+        const offCL = sess?.channels?.subscribeList?.(bump);
+        const offC = sess?.channels?.subscribe?.(bump);
+        if (typeof offP === "function") offs.push(offP);
+        if (typeof offCL === "function") offs.push(offCL);
+        if (typeof offC === "function") offs.push(offC);
+      } catch {}
+      return () => { for (const off of offs) { try { off(); } catch {} } };
+    }, [rosterTick]);
+
+    const isCustomer = account?.kind === "customer";
+    const community = readCommunityRoster();
+    const byKey = new Map();
+    for (const member of community.members) {
+      byKey.set(String(member.pubkey).toLowerCase(), member);
+    }
+
+    const cloudList = rows.machines.flatMap(({ machine, agents }) => agents.map((agent) => {
+      const member = byKey.get(String(agent.pubkey).toLowerCase());
+      return {
+        ...agent,
+        machine,
+        isCloud: true,
+        inCommunity: Boolean(member),
+        about: member?.about ?? agent.about ?? undefined,
+        status: member?.status ?? undefined,
+        answerChannels: member?.answerChannels ?? [],
+        owner: member?.owner ?? undefined,
+      };
+    }));
+    const cloudKeys = new Set(cloudList.map((agent) => String(agent.pubkey).toLowerCase()));
+    const communityOnly = isCustomer
+      ? community.members
+        .filter((member) => !cloudKeys.has(String(member.pubkey).toLowerCase()))
+        .map((member) => ({
+          pubkey: member.pubkey,
+          name: member.name,
+          picture: member.picture,
+          about: member.about,
+          status: member.status,
+          owner: member.owner,
+          answerChannels: member.answerChannels ?? [],
+          activated: true,
+          isCloud: false,
+          inCommunity: true,
+          yours: member.owner?.name === "You",
+        }))
+      : [];
+
+    // One answer per agent from the shared rule (fleetTeam): the directory knows hosts and verified owners;
+    // an agent this page just read on a host is labelled from that host until the directory catches up.
+    const [, setNamesRead] = React.useState(false);
+    React.useEffect(() => { if (!businessList) void readBusinesses().then(() => setNamesRead(true)); }, [reachable]);
+    const businessNameOf = (id) => (businessList ?? []).find((b) => b.id === id)?.name ?? null;
+    const teamFor = (agent) => teams?.teamOf?.(agent.pubkey, { agent: true, relay: community.session ?? undefined })
+      ?? (agent.isCloud ? fleetTeam({ host: { kind: agent.machine.kind === "cloud" ? "cloud" : "hardware", businessId: agent.machine.businessId },
+        businessId: agent.respondTo === "business" ? agent.audience?.businessId ?? agent.businessId : null, businessName: businessNameOf }) : null)
+      ?? { kind: "unconfirmed", business: null, why: "Black 4 can't confirm whose computer runs it" };
+    const all = [...cloudList, ...communityOnly].map((agent) => ({ ...agent, team: teamFor(agent) }));
     const shown = show === "yours" ? all.filter((agent) => agent.yours) : all;
+    const communityShown = isCustomer ? shown.filter((agent) => agent.inCommunity) : shown;
+    const cloudDirectoryShown = isCustomer ? shown.filter((agent) => agent.isCloud && !agent.inCommunity) : [];
     const open = all.find((agent) => agent.pubkey === selected);
     const failures = rows.machines.filter((row) => row.error);
-    const tabs = h(Tabs, { label: "Agent tabs", value: show, onChange: setShow,
-      items: [{ value: "team", label: "All agents" }, { value: "yours", label: "Made by you" }] });
+    const customerCloudOnly = isCustomer && cloudHosts.length > 0 && hardwareHosts.length === 0;
+    const primaryCloud = cloudHosts.length === 1 ? cloudHosts[0] : null;
+    const label = isCustomer && community.name
+      ? `Agents in ${community.name}`
+      : customerCloudOnly
+        ? (primaryCloud?.label ?? "Black 4 Cloud")
+        : "Black 4 Agents";
+
+    const runAsk = async (agent, channel) => {
+      setAskError(null);
+      setAskNotice(null);
+      try {
+        // Recheck live selected channel, both memberships, and write access on click before opening.
+        const fresh = readCommunityRoster();
+        const chLabel = `#${String(channel.name || channel.id).replace(/^#/, "")}`;
+        if (fresh.status !== "ready" || !fresh.origin || !fresh.session) {
+          setRosterTick((n) => n + 1);
+          throw new Error("This community isn't ready right now.");
+        }
+        const liveChannels = fresh.session.channels?.list?.()?.channels ?? [];
+        const liveChannel = liveChannels.find((c) => c?.id === channel.id) ?? null;
+        const freshMember = fresh.members.find((m) => String(m.pubkey).toLowerCase() === String(agent.pubkey).toLowerCase());
+        const verified = freshMember?.answerChannels?.find((c) => c.id === channel.id);
+        if (!verified) {
+          setRosterTick((n) => n + 1);
+          if (!liveChannel) throw new Error(`${chLabel} is no longer available.`);
+          const members = Array.isArray(liveChannel.members) ? liveChannel.members : [];
+          if (!members.includes(agent.pubkey)) throw new Error(`${agent.name || "This agent"} is no longer in ${chLabel}.`);
+          if (fresh.viewer && !members.includes(fresh.viewer) && liveChannel.viewerMembership?.joined !== true) throw new Error(`You are no longer a member of ${chLabel}.`);
+          throw new Error(`You no longer have write access to ${chLabel}.`);
+        }
+        return await handoff.ask({
+          agent,
+          target: {
+            communityId: fresh.origin,
+            channelId: verified.id,
+            channelName: verified.name,
+          },
+        });
+      } catch (error) {
+        setAskError(String(error?.message ?? error));
+        throw error;
+      }
+    };
+
+    const showTabs = activeHosts.length > 0 || all.some((agent) => agent.yours);
+    const tabs = showTabs
+      ? h(Tabs, { label: "Agent tabs", value: show, onChange: setShow,
+          items: [{ value: "team", label: "All agents" }, { value: "yours", label: "Made by you" }] })
+      : null;
+    const createHint = primaryCloud
+      ? `Make one in Agents → New agent → ${primaryCloud.label}. Every teammate sees it here.`
+      : isCustomer
+        ? "Agents added to this community appear here with their job and channel."
+        : "Make one in Agents → New agent → Black 4 hardware. Every staff member sees it here.";
+    const detailOf = (agent) => {
+      if (isCustomer && agent.about) return agent.about;
+      if (agent.isCloud) return `${harnessLabel(agent.harness) ?? agent.harness} · ${personOf(agent.createdBy)}`;
+      return agent.about || agent.status || (agent.owner?.name ? `By ${agent.owner.name}` : "Community agent");
+    };
+    const renderCard = (agent) => {
+      const firstChannel = community.origin && agent.answerChannels?.[0]?.id ? agent.answerChannels[0] : null;
+      const menuItems = [
+        ...(firstChannel ? [{ label: `Ask in #${String(firstChannel.name || firstChannel.id).replace(/^#/, "")}`, onSelect: () => void runAsk(agent, firstChannel).catch(() => {}) }] : []),
+        ...(agent.isCloud ? [{ label: "Open settings", onSelect: () => setSelected(agent.pubkey) }] : []),
+        { label: "Copy public key", onSelect: () => void globalThis.navigator?.clipboard?.writeText?.(agent.pubkey) },
+      ];
+      return h(AgentCard, {
+        key: agent.pubkey,
+        name: agent.name || agent.pubkey.slice(0, 8),
+        picture: agent.picture,
+        selected: agent.pubkey === selected,
+        unavailable: agent.isCloud ? !agent.activated : false,
+        // The team first, then where it runs when that's a Black 4 host, then its job.
+        detail: [fleetTeamLabel(agent.team), agent.isCloud ? agent.machine.label : null, detailOf(agent)].filter(Boolean).join(" · "),
+        art: robot(),
+        badge: h(CardMark, agent.team.kind === "staff" ? { art: Mark(16), label: "Black 4 staff", color: BLACK4_BLUE }
+          : { label: fleetTeamLabel(agent.team), color: agent.team.kind === "customer" ? "var(--affordance-success)" : "var(--text-secondary)" }),
+        menu: h(Menu, { label: `Actions for ${agent.name || "agent"}`, items: menuItems }),
+        onSelect: () => setSelected((value) => (value === agent.pubkey ? null : agent.pubkey)),
+        onOpen: () => setSelected(agent.pubkey),
+      });
+    };
+    const teamSections = (list) => {
+      const sections = new Map();
+      for (const agent of list) {
+        const key = fleetTeamKey(agent.team);
+        if (!sections.has(key)) sections.set(key, { key, heading: fleetTeamHeading(agent.team), rank: fleetTeamRank(agent.team), agents: [] });
+        sections.get(key).agents.push(agent);
+      }
+      return [...sections.values()].sort((a, b) => a.rank - b.rank || a.heading.localeCompare(b.heading));
+    };
+    const cloudDirectoryTitle = primaryCloud ? `${primaryCloud.label} directory` : "Shared cloud directory";
     const body = signedOut && SignInPrompt ? h(SignInPrompt, null)
-      : rows.loading && !rows.machines.length ? Status("Loading agents…")
+      : (rows.loading || (isCustomer && community.status === "loading")) && !all.length ? Status("Loading agents…")
+      : isCustomer && community.status === "unavailable" && !all.length && !failures.length
+        ? h(EmptyState, { title: "Community agents unavailable", description: "Open or reconnect this community to see the agents here." })
       : h(Stack, null,
+        isCustomer && community.status === "loading" && all.length
+          ? Status("Loading community agents…")
+          : null,
+        isCustomer && community.status === "unavailable" && all.length
+          ? h(Notice, { title: "Community roster unavailable" }, Line("This community isn't connected yet. Showing your cloud directory."))
+          : null,
+        askNotice ? h(Notice, { title: "Channel opened" }, Line(askNotice)) : null,
+        askError ? h(Failure, { message: askError }) : null,
         ...failures.map((row) => h(Failure, { key: row.machine.id, message: `${row.machine.label}: ${row.error}`, retry: refresh })),
-        shown.length
-          ? h(AgentGrid, { label: "Agents", busy: rows.loading }, ...shown.map((agent) => h(AgentCard, { key: agent.pubkey,
-              name: agent.name || agent.pubkey.slice(0, 8), picture: agent.picture, selected: agent.pubkey === selected, unavailable: !agent.activated,
-              detail: `${harnessLabel(agent.harness) ?? agent.harness} · ${personOf(agent.createdBy)}`, art: robot(),
-              badge: h(CardMark, { art: Mark(16), label: "Black 4", color: BLACK4_BLUE }),
-              menu: h(Menu, { label: `Actions for ${agent.name || "agent"}`, items: [
-                { label: "Open settings", onSelect: () => setSelected(agent.pubkey) },
-                { label: "Copy public key", onSelect: () => void globalThis.navigator?.clipboard?.writeText?.(agent.pubkey) }] }),
-              onSelect: () => setSelected((value) => (value === agent.pubkey ? null : agent.pubkey)),
-              onOpen: () => setSelected(agent.pubkey) })))
-          : !failures.length && h(EmptyState, { title: show === "yours" ? "You have not made a Black 4 agent yet" : "No Black 4 agents yet",
-              description: "Make one in Agents → New agent → Black 4 hardware. Every staff member sees it here." }));
+        communityShown.length
+          // Each team in its own section, the customer's own agents first (Joey, 2026-12-05).
+          ? h(Stack, { gap: 4 }, ...teamSections(communityShown).map(({ key, heading, agents }) => h(Stack, { key, gap: 2 },
+              h(SectionTitle, { title: heading }),
+              h(AgentGrid, { label: heading, busy: rows.loading }, ...agents.map(renderCard)))))
+          : !cloudDirectoryShown.length && !failures.length && h(EmptyState, { title: show === "yours" ? "You have not made a cloud agent yet" : `No ${label} yet`,
+              description: createHint }),
+        cloudDirectoryShown.length
+          ? h(Stack, { gap: 2 },
+              h(SectionTitle, { title: cloudDirectoryTitle }),
+              Caption("Not in this community yet — open settings or add them from Buzz."),
+              h(AgentGrid, { label: cloudDirectoryTitle, busy: rows.loading }, ...cloudDirectoryShown.map(renderCard)))
+          : null);
+    const side = !open
+      ? null
+      : open.isCloud
+        ? h(TeamAgent, { key: open.pubkey, agent: open, communityOrigin: community.origin, onAsk: runAsk, onClose: () => setSelected(null), onChanged: refresh })
+        : h(CommunityAgent, { key: open.pubkey, agent: open, communityOrigin: community.origin, onAsk: runAsk, onClose: () => setSelected(null) });
     return h(AgentBrowse, { label, art: Mark(16), tabs,
-      side: open ? h(TeamAgent, { key: open.pubkey, agent: open, onClose: () => setSelected(null), onChanged: refresh }) : null }, body);
+      action: openGuide ? h(Button, { size: "sm", variant: "subtle", onClick: openGuide }, "How Agents Work") : undefined,
+      side }, body);
   };
 
   // A component that throws shows one sentence in its place and is reported,
   // so the rest of Black 4 (and Buzz's own dialog around it) keeps working.
-  const guarded = (Component, where) => class Guarded extends React.Component {
+  const guarded = (Component, where, label = "Black 4 hardware") => class Guarded extends React.Component {
     constructor(props) { super(props); this.state = { failed: false }; }
     static getDerivedStateFromError() { return { failed: true }; }
     componentDidCatch(error) { report(error); }
     render() {
       return this.state.failed
-        ? h("p", { role: "alert" }, `Black 4 hardware could not show its ${where}. See Settings → Black 4.`)
+        ? h("p", { role: "alert" }, `${label} could not show its ${where}. See Settings → Black 4.`)
         : h(Component, this.props);
     }
   };
 
   const GuardedSettings = guarded(Settings, "settings");
 
-  ctx.agents.register({
-    id: "hardware",
-    title: "Black 4 hardware",
-    description: "Runs on a Black 4 machine, not this computer.",
-    defaults: () => ({ config: hardwareDefaults() }),
-    adopt: (carry, saved) => ({ ...saved, instructions: carry.instructions ?? saved.instructions }),
-    summary: (agent) => {
-      try { return summaryOf(agent, directory); } catch (error) { report(error); return "Black 4 hardware"; }
-    },
-    Create: guarded(Create, "instructions"),
-    CreateConfiguration: guarded(Configuration, "form"),
-    tabs: [{ id: "settings", title: "Settings", role: "settings", splitSettings: true, component: GuardedSettings }],
-    remote,
-  });
+  // Register each manageable customer cloud host as its own unmistakable type
+  // under "Installed in the Community" (e.g. "Northwind Cloud"), so teams can
+  // never confuse their shared cloud host with local harnesses.
+  for (const host of cloudHosts) {
+    if (host.canManage === false) continue;
+    const CloudConfiguration = (props) => h(Configuration, { ...props, fixedHost: host });
+    ctx.agents.register({
+      id: `cloud-${host.id}`,
+      title: host.label,
+      description: host.description || `Runs 24/7 in ${host.label} — shared with your team, nothing to install on your computer.`,
+      defaults: () => ({
+        config: {
+          ...hardwareDefaults(),
+          machine: host.id,
+          respondTo: host.businessId ? "business" : "owner-only",
+          businessId: host.businessId ?? "",
+          access: "full",
+        },
+      }),
+      adopt: (carry, saved) => ({ ...saved, instructions: carry.instructions ?? saved.instructions }),
+      summary: (agent) => {
+        try { return summaryOf(agent, directory, activeHosts); } catch (error) { report(error); return host.label; }
+      },
+      Create: guarded(Create, "instructions"),
+      CreateConfiguration: guarded(CloudConfiguration, "form"),
+      tabs: [{ id: "settings", title: "Settings", role: "settings", splitSettings: true, component: GuardedSettings }],
+      remote,
+    });
+  }
 
+  // Staff hardware hosts (e.g. Commerce Mac) stay on id "hardware" for full
+  // compatibility with existing staff agents.
+  if (hardwareHosts.length > 0 && (!account || account.kind === "staff")) {
+    ctx.agents.register({
+      id: "hardware",
+      title: "Black 4 hardware",
+      description: "Runs on a Black 4 machine, not this computer.",
+      defaults: () => ({ config: { ...hardwareDefaults(), machine: hardwareHosts[0].id } }),
+      adopt: (carry, saved) => ({ ...saved, instructions: carry.instructions ?? saved.instructions }),
+      summary: (agent) => {
+        try { return summaryOf(agent, directory, activeHosts); } catch (error) { report(error); return "Black 4 hardware"; }
+      },
+      Create: guarded(Create, "instructions"),
+      CreateConfiguration: guarded(Configuration, "form"),
+      tabs: [{ id: "settings", title: "Settings", role: "settings", splitSettings: true, component: GuardedSettings }],
+      remote,
+    });
+  }
+
+  const pageTitle = account?.kind === "customer" && cloudHosts.length === 1 && hardwareHosts.length === 0
+    ? cloudHosts[0].label
+    : "Black 4 Agents";
   // Primary in the dock: Buzz lists a plugin page only when it is primary.
-  ctx.pages?.register?.({ id: "black4-agents", title: "Black 4 team", primary: true, placement: "dock", layout: "workspace", icon: BLACK4_MARK, component: guarded(AllAgents, "agents") });
+  // One Black 4 entry in the dock. Staff get "Black 4 Agents" (the Command Center, every community); this page stays
+  // reachable for machine settings but leaves the dock. Customers keep it as their Black 4 Agents.
+  ctx.pages?.register?.({ id: "black4-agents", title: pageTitle, primary: account?.kind !== "staff", placement: "dock", layout: "workspace", icon: BLACK4_MARK, component: guarded(AllAgents, "agents") });
 }
 
-/** Offers the hardware type and takes it back. Buzz has no call to remove a
- * registered agent type, but a registration lasts as long as the scope that
- * made it, so the type lives in its own child scope (`ctx.plugin`), disposed to
- * withdraw it. Whatever the registration throws goes to `report`, never up to
- * the plugin: the MCP tools, Reviews and Agent access do not depend on it. */
-export function hardwareSlot(ctx, { report, access, sign, businesses, register = applyHardware }) {
+/** Offers the hardware/cloud agent types and takes them back. Buzz has no call
+ * to remove a registered agent type, but a registration lasts as long as the
+ * scope that made it, so the types live in their own child scope (`ctx.plugin`),
+ * disposed to withdraw or re-register when the authorized host list changes. */
+export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, teams, builderlab, openGuide, register = applyHardware, onChange } = {}) {
   let scope = null;
   let failed = false;
-  const fail = (error) => { failed = true; report(error); };
+  let signature = null;
+  let offerGen = 0;
+  let disposing = null;
+  const fail = (error) => { failed = true; report(error); onChange?.(); };
+  const keyOf = (hosts, account) => `${account?.kind ?? "staff"}|${(hosts ?? MACHINES).map((h) => `${h.id}:${h.label}:${h.canManage !== false}`).join(",")}`;
+  const mount = (hosts, account, nextSig) => {
+    signature = nextSig;
+    try {
+      if (typeof ctx.plugin !== "function") {
+        // An older host: the type stays until the plugin stops.
+        scope = { dispose() {} };
+        register(ctx, { report, access, sign, proxy, businesses, teams, hosts, account, builderlab, openGuide, hostCtx: ctx });
+        onChange?.();
+        return;
+      }
+      scope = ctx.plugin({
+        name: "black4-hardware",
+        inject: ["react", "host", "agents", "pages"],
+        apply: (child) => {
+          try { register(child, { report, access, sign, proxy, businesses, teams, hosts, account, builderlab, openGuide, hostCtx: ctx }); } catch (error) { fail(error); }
+        },
+      });
+      onChange?.();
+    } catch (error) {
+      fail(error);
+    }
+  };
+  const disposeCurrent = () => {
+    if (!scope) return disposing;
+    const prev = scope;
+    scope = null;
+    signature = null;
+    const pending = Promise.resolve()
+      .then(() => prev?.dispose?.())
+      .catch(() => {})
+      .finally(() => { if (disposing === pending) disposing = null; });
+    disposing = pending;
+    return pending;
+  };
   return {
     get offered() { return !!scope && !failed; },
-    offer() {
-      if (scope || failed) return;
-      try {
-        if (typeof ctx.plugin !== "function") {
-          // An older host: the type stays until the plugin stops.
-          scope = { dispose() {} };
-          register(ctx, { report, access, sign, businesses });
-          return;
-        }
-        scope = ctx.plugin({
-          name: "black4-hardware",
-          inject: ["react", "host", "agents", "pages"],
-          apply: (child) => {
-            try { register(child, { report, access, sign, businesses }); } catch (error) { fail(error); }
-          },
-        });
-      } catch (error) {
-        fail(error);
+    offer(hosts = MACHINES, account = null) {
+      if (failed) return;
+      const nextSig = keyOf(hosts, account);
+      if (scope && signature === nextSig) return;
+      const mine = ++offerGen;
+      const wait = disposeCurrent();
+      if (!wait) {
+        mount(hosts, account, nextSig);
+        return;
       }
+      void wait.then(() => {
+        if (failed || mine !== offerGen) return;
+        mount(hosts, account, nextSig);
+      });
     },
     withdraw() {
-      const current = scope;
-      scope = null;
-      try { Promise.resolve(current?.dispose?.()).catch(() => {}); } catch {}
+      offerGen += 1;
+      disposeCurrent();
+      onChange?.();
     },
   };
 }

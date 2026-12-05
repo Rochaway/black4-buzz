@@ -227,6 +227,20 @@ test("an MCP that keeps forgetting its session is reopened once per call, then r
   assert.equal(mcp.calls.filter((call) => call.method === "initialize").length, 2, "one reopen, not a loop");
 });
 
+test("the MCP client preserves HTTP 429 and Retry-After for the read caller", async () => {
+  const client = createMcp({
+    session: { accessToken: async () => "fake" },
+    request: async ({ body }) => {
+      const message = JSON.parse(body);
+      if (message.method === "initialize") return { status: 200, body: JSON.stringify({ id: message.id, result: {} }) };
+      if (message.id == null) return { status: 202 };
+      return { status: 429, headers: { "Retry-After": "3" }, body: '{"error":"too_many_requests"}' };
+    },
+  });
+  await assert.rejects(client.request("tools/call", { name: "open_review", arguments: {} }),
+    { code: "http", status: 429, retryAfter: "3" });
+});
+
 test("Cancel, then Sign in again: the cancelled attempt ending later leaves the new link and code in place", async (t) => {
   const { apply } = await freshPlugin();
   const authkit = fakeAuthKit({ polls: ["authorization_pending"], interval: 0.15 });
