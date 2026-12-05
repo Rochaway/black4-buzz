@@ -49,10 +49,183 @@ async function fleetOpenNavigation(ctx, target) {
   try { nav = ctx.reflect?.get?.("navigation") ?? ctx.navigation; } catch { nav = undefined; }
   if (typeof nav?.open !== "function") throw new Error("Navigation is unavailable in this Buzz host.");
   const result = await Promise.resolve(nav.open(dest));
-  if (result && (result.status === "failed" || result.status === "rejected" || result.status === "unsupported" || result.ok === false)) {
+  if (result && (result.status === "failed" || result.status === "rejected" || result.status === "cancelled" || result.status === "canceled" || result.status === "unsupported" || result.ok === false)) {
     throw new Error(result.reason ?? result.error ?? result.message ?? `Buzz could not open that destination (${result.status ?? "failed"}).`);
   }
   return { ok: true, target: dest, result };
+}
+
+/** Pure matcher for the one-time composer mention handoff.
+ * Fails closed unless the open succeeded, the request is unexpired and unconsumed,
+ * and viewer, community, channel, and thread all match. */
+function fleetMatchesAskTarget(pending, composerProps, relaySnap, now = Date.now()) {
+  if (!pending || !pending.opened || pending.consumed) return false;
+  if (now > pending.expiresAt) return false;
+  if (!composerProps || composerProps.disabled) return false;
+  if (composerProps.scope === "disconnected") return false;
+  if (!composerProps.channelId || composerProps.channelId !== pending.channelId) return false;
+  if ((composerProps.threadRootId ?? null) !== (pending.threadRootId ?? null)) return false;
+
+  const activeViewer = composerProps.viewer ?? relaySnap?.viewer ?? null;
+  const activeOrigin = composerProps.communityOrigin ?? relaySnap?.origin ?? null;
+  const scopeStr = typeof composerProps.scope === "string" ? composerProps.scope : "";
+
+  if (pending.viewer) {
+    if (activeViewer) {
+      if (activeViewer !== pending.viewer) return false;
+    } else if (!scopeStr || !scopeStr.includes(pending.viewer)) {
+      return false;
+    }
+  }
+  if (pending.communityOrigin) {
+    if (activeOrigin) {
+      if (activeOrigin !== pending.communityOrigin) return false;
+    } else if (!scopeStr || !scopeStr.includes(pending.communityOrigin)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Plugin-side one-time mention handoff via `ctx.conversation.registerTool`.
+ * Opens a scoped `kind: "conversation"` target and only arms the composer
+ * insertion after `nav.open` succeeds. Keeps any existing draft, inserts the
+ * actual `{ pubkey, name }` recipient once, focuses the composer, and leaves
+ * Send to the customer. */
+function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now() } = {}) {
+  const React = ctx?.react;
+  let pending = null;
+  let seq = 0;
+  const listeners = new Set();
+  const notify = () => {
+    for (const fn of [...listeners]) {
+      try { fn(); } catch {}
+    }
+  };
+
+  const tryConsume = (composerProps) => {
+    if (!pending) return false;
+    const ts = now();
+    if (ts > pending.expiresAt) {
+      pending = null;
+      return false;
+    }
+    let relaySnap = null;
+    try { relaySnap = ctx?.relay?.snapshot?.() ?? null; } catch { relaySnap = null; }
+    if (!fleetMatchesAskTarget(pending, composerProps, relaySnap, ts)) return false;
+
+    const recipient = pending.recipient;
+    const recipients = Array.isArray(composerProps.recipients) ? composerProps.recipients : [];
+    const alreadyMentioned = recipients.some((r) => r?.pubkey === recipient.pubkey);
+    if (alreadyMentioned) {
+      pending.consumed = true;
+      pending = null;
+      try { composerProps.focus?.(); } catch {}
+      return true;
+    }
+    if (typeof composerProps.insertMention !== "function") return false;
+    const inserted = composerProps.insertMention({ pubkey: recipient.pubkey, name: recipient.name });
+    if (inserted === false) return false;
+    pending.consumed = true;
+    pending = null;
+    try { composerProps.focus?.(); } catch {}
+    return true;
+  };
+
+  let unregister = null;
+  const hasComposerTool = Boolean(React && typeof ctx?.conversation?.registerTool === "function");
+  if (hasComposerTool) {
+    function AskAgentComposerTool(composerProps) {
+      const [, setTick] = React.useState(0);
+      React.useEffect(() => {
+        const wake = () => setTick((n) => n + 1);
+        listeners.add(wake);
+        return () => { listeners.delete(wake); };
+      }, []);
+      React.useEffect(() => {
+        tryConsume(composerProps);
+      });
+      return null;
+    }
+    try {
+      const reg = ctx.conversation.registerTool({
+        id: "black4-ask-agent",
+        title: "Black 4 Ask",
+        order: 99,
+        component: AskAgentComposerTool,
+      });
+      if (typeof reg === "function") unregister = reg;
+      else if (typeof reg?.dispose === "function") unregister = () => reg.dispose();
+    } catch {
+      unregister = null;
+    }
+  }
+
+  async function ask({ agent, target }) {
+    if (!agent?.pubkey || !target?.channelId) {
+      throw new Error("A verified channel and agent are required to ask in a channel.");
+    }
+    let relaySnap = null;
+    try { relaySnap = ctx?.relay?.snapshot?.() ?? null; } catch { relaySnap = null; }
+    let readerSnap = null;
+    try { readerSnap = ctx?.reflect?.get?.("communityReader")?.snapshot?.() ?? null; } catch { readerSnap = null; }
+    const viewer = target.viewer ?? relaySnap?.viewer ?? readerSnap?.viewer ?? null;
+    const communityOrigin = target.communityId ?? target.communityOrigin ?? relaySnap?.origin ?? null;
+    const profile = relaySnap?.session?.profiles?.snapshot?.()?.get?.(agent.pubkey);
+    const name = String(agent.name || profile?.displayName || profile?.name || profile?.username || agent.pubkey.slice(0, 8)).trim();
+    const requestId = ++seq;
+    const entry = {
+      id: requestId,
+      viewer,
+      communityOrigin,
+      channelId: target.channelId,
+      threadRootId: target.threadRootId ?? target.threadId ?? null,
+      recipient: { pubkey: agent.pubkey, name },
+      opened: false,
+      consumed: false,
+      expiresAt: now() + ttlMs,
+    };
+    // Any new request supersedes an older pending one, but stays unarmed until nav.open succeeds.
+    pending = entry;
+    try {
+      const opened = await fleetOpenNavigation(ctx, {
+        communityId: communityOrigin,
+        channelId: target.channelId,
+        threadRootId: entry.threadRootId ?? undefined,
+        messageId: target.messageId,
+      });
+      if (pending && pending.id === requestId) {
+        entry.opened = true;
+        entry.expiresAt = now() + ttlMs;
+        notify();
+      }
+      return {
+        ok: true,
+        via: hasComposerTool ? "composer-tool" : "navigation",
+        channelId: target.channelId,
+        channelName: target.channelName ? String(target.channelName).replace(/^#/, "") : undefined,
+        mention: `@${name}`,
+        target: opened.target,
+      };
+    } catch (error) {
+      if (pending && pending.id === requestId) pending = null;
+      throw error;
+    }
+  }
+
+  return {
+    hasComposerTool,
+    ask,
+    tryConsume,
+    peek: () => (pending ? { ...pending, recipient: { ...pending.recipient } } : null),
+    clear: () => { pending = null; },
+    dispose: () => {
+      pending = null;
+      listeners.clear();
+      try { unregister?.(); } catch {}
+      unregister = null;
+    },
+  };
 }
 
 async function fleetOpenBuzzAgents(ctx, pubkey, communityId) {
@@ -155,6 +328,8 @@ async function fleetDeployToCommunity(ctx, store, { pubkey, communityId, communi
 function fleetCommandCenter(ctx, bridge = {}) {
   const React = ctx.react;
   const ui = buzzUi(React);
+  const ownsAskHandoff = !bridge.askHandoff;
+  const askHandoff = bridge.askHandoff ?? fleetCreateAskHandoff(ctx);
   const store = bridge.store ?? fleetCollector(ctx, {
     call: bridge.call,
     hosts: bridge.hosts,
@@ -168,6 +343,11 @@ function fleetCommandCenter(ctx, bridge = {}) {
     }),
     openTarget: (target) => {
       if (typeof bridge.openTarget === "function") return bridge.openTarget(target);
+      return fleetOpenNavigation(ctx, target);
+    },
+    askAgentInChannel: ({ agent, target }) => {
+      if (typeof bridge.askAgentInChannel === "function") return bridge.askAgentInChannel({ agent, target });
+      if (target?.channelId && agent?.pubkey) return askHandoff.ask({ agent, target });
       return fleetOpenNavigation(ctx, target);
     },
     openBuzzAgents: (pubkey, communityId) => {
@@ -206,12 +386,25 @@ function fleetCommandCenter(ctx, bridge = {}) {
 
   return {
     store,
+    askHandoff,
     CommandCenterPage,
     FleetBadge,
     dispose() {
       try { store.dispose?.(); } catch {}
+      if (ownsAskHandoff) {
+        try { askHandoff.dispose?.(); } catch {}
+      }
     },
   };
 }
 
-export { fleetCommandCenter, fleetBuildOpenTarget, fleetOpenNavigation, fleetOpenBuzzAgents, fleetDeployToCommunity, fleetHasMembership };
+export {
+  fleetCommandCenter,
+  fleetBuildOpenTarget,
+  fleetOpenNavigation,
+  fleetOpenBuzzAgents,
+  fleetDeployToCommunity,
+  fleetHasMembership,
+  fleetCreateAskHandoff,
+  fleetMatchesAskTarget,
+};

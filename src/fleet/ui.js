@@ -439,9 +439,42 @@ function fleetScreens(React, store, bridge) {
       const deps = fleetDeploymentsOf(agent);
       const dep = (communityId ? deps.find((d) => d.communityId === communityId) : null) ?? deps[0];
       if (!dep) return agentJumpTarget(agent, communityId);
-      const firstChannel = dep.answerChannels?.[0]?.id ?? dep.current?.channelId ?? null;
-      if (firstChannel) return { communityId: dep.communityId, channelId: firstChannel };
+      const firstEntry = dep.answerChannels?.[0];
+      const firstChannel = firstEntry?.id ?? dep.current?.channelId ?? null;
+      const firstName = firstEntry?.name ? String(firstEntry.name).replace(/^#/, "") : null;
+      if (firstChannel) {
+        return {
+          communityId: dep.communityId,
+          channelId: firstChannel,
+          ...(firstName ? { channelName: firstName } : {}),
+        };
+      }
       return { communityId: dep.communityId };
+    };
+
+    const askInChannel = (agent, target) => {
+      if (!target) return;
+      if (agent?.pubkey && target.channelId && typeof bridge?.askAgentInChannel === "function") {
+        setNavError(null);
+        try {
+          const res = bridge.askAgentInChannel({ agent, target });
+          if (res && typeof res.then === "function") {
+            void res.then((outcome) => {
+              if (outcome === false || outcome?.ok === false) {
+                setNavError(outcome?.error ?? "Buzz could not open that conversation.");
+              }
+            }, (err) => {
+              setNavError(String(err?.message ?? err ?? "Buzz could not open that conversation."));
+            });
+          } else if (res === false || res?.ok === false) {
+            setNavError(res?.error ?? "Buzz could not open that conversation.");
+          }
+        } catch (err) {
+          setNavError(String(err?.message ?? err ?? "Buzz could not open that conversation."));
+        }
+        return;
+      }
+      jumpTo(target);
     };
 
     // Fleet KPI counts (Unknown is NEVER folded into Healthy)
@@ -733,15 +766,16 @@ function fleetScreens(React, store, bridge) {
         key: "open", label: "", align: "right", width: "24%",
         render: ({ agent }) => {
           const target = answerChannelTarget(agent, currentCommunityId);
+          const label = target?.channelName ? `Ask in #${target.channelName}` : "Open a channel where it answers";
           return h(Button, {
             size: "sm",
             variant: "outline",
             disabled: !target,
             onClick: (event) => {
               event?.stopPropagation?.();
-              jumpTo(target);
+              askInChannel(agent, target);
             },
-          }, "Open a channel where it answers");
+          }, label);
         },
       },
     ];
@@ -1129,8 +1163,8 @@ function fleetScreens(React, store, bridge) {
               isCustomer ? h(Button, {
                 key: "open-answer-channel", size: "sm", variant: "prominent",
                 disabled: !answerTarget,
-                onClick: () => jumpTo(answerTarget),
-              }, "Open a channel where it answers") : null,
+                onClick: () => askInChannel(selectedAgent, answerTarget),
+              }, answerTarget?.channelName ? `Ask in #${answerTarget.channelName}` : "Open a channel where it answers") : null,
               showEditAction ? h(Button, {
                 key: "edit", size: "sm", variant: !isCustomer && caps.edit?.allowed ? "prominent" : "outline",
                 disabled: !caps.edit?.allowed,
@@ -1172,8 +1206,12 @@ function fleetScreens(React, store, bridge) {
                 description: `Answers in ${currentCommunityName}`,
                 trailing: h(Button, {
                   size: "sm", variant: "outline",
-                  onClick: () => jumpTo({ communityId: activeDeployment?.communityId ?? currentCommunityId, channelId: ch.id }),
-                }, "Open"),
+                  onClick: () => askInChannel(selectedAgent, {
+                    communityId: activeDeployment?.communityId ?? currentCommunityId,
+                    channelId: ch.id,
+                    channelName: ch.name,
+                  }),
+                }, "Ask"),
               })))
             : null,
 

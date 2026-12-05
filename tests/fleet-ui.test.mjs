@@ -9,6 +9,8 @@ import {
   fleetOpenBuzzAgents,
   fleetDeployToCommunity,
   fleetCapabilitiesOf,
+  fleetCreateAskHandoff,
+  fleetMatchesAskTarget,
 } from "../plugins/black4/plugin.js";
 import { fleetFixture, fleetReviewInput } from "../src/fleet/fixtures.js";
 
@@ -328,18 +330,20 @@ test("fleet: fleetOpenNavigation emits host parseOpenTarget-valid conversation &
   );
 });
 
-test("fleet: customer community scope shows Agents in [community], job, status, Open a channel where it answers, and hides Edit/Deploy for non-owned agents", () => {
+test("fleet: customer community scope shows Agents in [community], job, status, Ask in #[channel], and hides Edit/Deploy for non-owned agents", () => {
   const snap = buildFleet(fleetReviewInput());
   const store = makeStaticStore(snap);
   const bravo = snap.communities.find((c) => c.name === "Bravo Goods");
   const courier = snap.agents.find((a) => a.name === "Courier");
   const opened = [];
+  const asked = [];
 
-  // 1. Customer in Alpha Supply sees Agents in Alpha Supply, Scout's job & status, and Open a channel where it answers
+  // 1. Customer in Alpha Supply sees Agents in Alpha Supply, Scout's job & status, and Ask in #weekly-reports
   const alphaTree = fleetScreens(stubReact(), store, {
     audience: "customer",
     defaultScope: "community",
     openTarget: (t) => opened.push(t),
+    askAgentInChannel: (req) => asked.push(req),
   }).CommandCenterPage({ scope: "community", audience: "customer" });
   const alphaText = walkText(alphaTree).join(" ");
   assert.match(alphaText, /Agents in Alpha Supply/);
@@ -347,7 +351,7 @@ test("fleet: customer community scope shows Agents in [community], job, status, 
   assert.doesNotMatch(alphaText, /All communities/);
   assert.match(alphaText, /Scout/);
   assert.match(alphaText, /Tracks weekly sales reports and inventory pacing/);
-  assert.match(alphaText, /Open a channel where it answers/);
+  assert.match(alphaText, /Ask in #weekly-reports/);
   assert.doesNotMatch(alphaText, /Courier/, "community scope only shows agents in the current community");
 
   // 2. Customer inspecting a non-owned agent (Courier in Bravo Goods) sees no Edit/Deploy buttons
@@ -361,13 +365,170 @@ test("fleet: customer community scope shows Agents in [community], job, status, 
     defaultScope: "community",
     currentCommunityId: bravo.id,
     openTarget: (t) => opened.push(t),
+    askAgentInChannel: (req) => asked.push(req),
   }).CommandCenterPage({ scope: "community", audience: "customer" });
   const bravoText = walkText(bravoTree).join(" ");
   assert.match(bravoText, /Agents in Bravo Goods/);
   assert.match(bravoText, /Answers shipping and fulfillment questions/);
-  assert.match(bravoText, /Open a channel where it answers/);
+  assert.match(bravoText, /Ask in #/);
   assert.doesNotMatch(bravoText, /Edit agent/);
   assert.doesNotMatch(bravoText, /Deploy to community/);
+});
+
+test("fleet: Ask in #[channel] composer tool handoff preserves existing draft, deduplicates recipient, rejects cancelled switch, and enforces viewer/community/channel/thread match", async () => {
+  const viewer = "v".repeat(64);
+  const otherViewer = "x".repeat(64);
+  const agentPubkey = "a".repeat(64);
+  const alphaOrigin = "https://alpha.invalid";
+  const bravoOrigin = "https://bravo.invalid";
+
+  let registeredTool = null;
+  let openMode = "ok";
+  const openedTargets = [];
+  let relayState = { viewer, origin: alphaOrigin };
+
+  const ctx = {
+    react: stubReact(),
+    relay: { snapshot: () => relayState },
+    navigation: {
+      open: async (dest) => {
+        openedTargets.push(dest);
+        if (openMode === "cancel") return { status: "cancelled", reason: "User cancelled switch" };
+        if (openMode === "reject") throw new Error("Navigation failed");
+        if (dest?.scope?.communityOrigin) {
+          relayState = { viewer: dest.scope.viewer, origin: dest.scope.communityOrigin };
+        }
+        return { status: "opened" };
+      },
+    },
+    conversation: {
+      registerTool: (def) => {
+        registeredTool = def;
+        return () => { registeredTool = null; };
+      },
+    },
+  };
+
+  let clock = 1_000_000;
+  const handoff = fleetCreateAskHandoff(ctx, { ttlMs: 10_000, now: () => clock });
+  assert.equal(handoff.hasComposerTool, true);
+  assert.equal(registeredTool?.id, "black4-ask-agent");
+
+  // 1. Cancelled switch: request is NOT armed, and a later visit to #sales inserts nothing.
+  openMode = "cancel";
+  await assert.rejects(
+    () => handoff.ask({
+      agent: { pubkey: agentPubkey, name: "Sales Analyst" },
+      target: { communityId: bravoOrigin, channelId: "ch-sales", channelName: "sales" },
+    }),
+    /User cancelled switch/,
+  );
+  assert.equal(handoff.peek(), null, "cancelled open clears pending request");
+  const cancelledInserts = [];
+  const cancelledConsumed = handoff.tryConsume({
+    scope: `${viewer}:${bravoOrigin}`,
+    channelId: "ch-sales",
+    disabled: false,
+    recipients: [],
+    insertMention: (r) => { cancelledInserts.push(r); return true; },
+    focus: () => {},
+  });
+  assert.equal(cancelledConsumed, false);
+  assert.equal(cancelledInserts.length, 0);
+
+  // 2. Successful scoped kind:"conversation" open: preserves existing draft, inserts once, leaves Send untouched.
+  openMode = "ok";
+  const res = await handoff.ask({
+    agent: { pubkey: agentPubkey, name: "Sales Analyst" },
+    target: { communityId: bravoOrigin, channelId: "ch-sales", channelName: "sales" },
+  });
+  assert.equal(res.via, "composer-tool");
+  const lastDest = openedTargets.at(-1);
+  assert.equal(lastDest.kind, "conversation");
+  assert.equal(lastDest.channelId, "ch-sales");
+  assert.deepEqual(lastDest.scope, { viewer, communityOrigin: bravoOrigin });
+
+  // Mismatches must NOT consume: wrong thread, wrong channel, wrong community, wrong viewer.
+  const mismatchInserts = [];
+  const mismatchFocus = [];
+  const baseComposer = {
+    scope: `${viewer}:${bravoOrigin}`,
+    channelId: "ch-sales",
+    disabled: false,
+    recipients: [],
+    insertMention: (r) => { mismatchInserts.push(r); return true; },
+    focus: () => mismatchFocus.push(true),
+  };
+  assert.equal(handoff.tryConsume({ ...baseComposer, threadRootId: "thread-1" }), false, "thread mismatch ignored");
+  assert.equal(handoff.tryConsume({ ...baseComposer, channelId: "ch-other" }), false, "channel mismatch ignored");
+  relayState = { viewer, origin: alphaOrigin };
+  assert.equal(handoff.tryConsume({ ...baseComposer, scope: `${viewer}:${alphaOrigin}` }), false, "community mismatch ignored");
+  relayState = { viewer: otherViewer, origin: bravoOrigin };
+  assert.equal(handoff.tryConsume({ ...baseComposer, scope: `${otherViewer}:${bravoOrigin}` }), false, "viewer mismatch ignored");
+  assert.equal(mismatchInserts.length, 0);
+  assert.equal(handoff.peek()?.opened, true, "mismatches do not consume the valid pending request");
+
+  // Matching composer with an EXISTING DRAFT: preserves draft text, inserts actual recipient once, focuses, never sends.
+  relayState = { viewer, origin: bravoOrigin };
+  let draftText = "Which Q4 deals need follow-up? ";
+  let sendCalls = 0;
+  let focusCalls = 0;
+  let replaceCalls = 0;
+  const inserted = [];
+  const consumed = handoff.tryConsume({
+    scope: `${viewer}:${bravoOrigin}`,
+    channelId: "ch-sales",
+    disabled: false,
+    recipients: [],
+    insertMention: (recipient) => {
+      inserted.push(recipient);
+      draftText = `${draftText}@${recipient.name} `;
+      return true;
+    },
+    replaceRecipients: () => { replaceCalls += 1; return true; },
+    send: () => { sendCalls += 1; },
+    focus: () => { focusCalls += 1; },
+  });
+  assert.equal(consumed, true);
+  assert.deepEqual(inserted, [{ pubkey: agentPubkey, name: "Sales Analyst" }]);
+  assert.equal(draftText, "Which Q4 deals need follow-up? @Sales Analyst ", "existing draft preserved");
+  assert.equal(replaceCalls, 0, "never overwrites recipients");
+  assert.equal(sendCalls, 0, "never auto-sends");
+  assert.equal(focusCalls, 1, "focuses destination composer");
+
+  // Second mount/render must NOT insert a duplicate mention.
+  assert.equal(handoff.tryConsume(baseComposer), false, "one-time request already consumed");
+
+  // 3. Existing draft that ALREADY mentions the same agent: focuses without inserting a duplicate mention.
+  await handoff.ask({
+    agent: { pubkey: agentPubkey, name: "Sales Analyst" },
+    target: { communityId: bravoOrigin, channelId: "ch-sales", channelName: "sales" },
+  });
+  const dupInserts = [];
+  let dupFocus = 0;
+  const dedupConsumed = handoff.tryConsume({
+    scope: `${viewer}:${bravoOrigin}`,
+    channelId: "ch-sales",
+    disabled: false,
+    recipients: [{ pubkey: agentPubkey, name: "Sales Analyst" }],
+    insertMention: (r) => { dupInserts.push(r); return true; },
+    focus: () => { dupFocus += 1; },
+  });
+  assert.equal(dedupConsumed, true);
+  assert.equal(dupInserts.length, 0, "does not duplicate an existing mention");
+  assert.equal(dupFocus, 1);
+
+  // 4. Expired request is never consumed.
+  await handoff.ask({
+    agent: { pubkey: agentPubkey, name: "Sales Analyst" },
+    target: { communityId: bravoOrigin, channelId: "ch-sales", channelName: "sales" },
+  });
+  clock += 15_000;
+  assert.equal(fleetMatchesAskTarget(handoff.peek(), baseComposer, relayState, clock), false);
+  assert.equal(handoff.tryConsume(baseComposer), false);
+
+  handoff.dispose();
+  assert.equal(registeredTool, null);
 });
 
 test("fleet: staff scope switch defaults to All communities and keeps Command Center heading when switched to This community", () => {
