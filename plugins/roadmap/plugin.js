@@ -1313,9 +1313,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   /** Compact "Needs you" attention lane above the fleet table. */
-  const AttentionLane = ({ title = "Needs you", items = [], onSelect, onJump, collapsed = false, onToggle }) => {
+  const AttentionLane = ({ title = "Needs you", items = [], onSelect, onJump, collapsed = false, onToggle, limit = 6 }) => {
+    const [all, setAll] = React.useState(false);
     if (!items.length) return null;
-    const shown = collapsed ? [] : items.slice(0, 6);
+    const shown = collapsed ? [] : all ? items : items.slice(0, limit);
     const overflow = items.length - shown.length;
     return h("section", {
       "aria-label": title,
@@ -1348,7 +1349,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           item.detail ? h("span", { className: "text-caption text-subtle",
             style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.detail) : null),
         item.jump && onJump ? h(IconButton, { label: `Open ${item.title}`, glyph: "external", onClick: () => onJump(item) }) : null))) : null,
-      !collapsed && overflow > 0 ? h("span", { className: "text-caption text-subtle" }, `+${overflow} more in the table below`) : null);
+      !collapsed && (overflow > 0 || all) && items.length > limit
+        ? h("span", null, h(Button, { variant: "ghost", size: "sm", onClick: () => setAll((v) => !v) }, all ? "Show fewer" : `Show ${overflow} more`))
+        : null);
   };
 
   /** Dense sticky-header sortable & groupable DataTable for 100-500+ rows. */
@@ -1578,7 +1581,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     stopped: "var(--border-prominent)",
     unknown: "var(--border-standard)",
   };
-  /** Overlapping agent avatars, each ringed in its status tone (Buzz's squircle agent avatars), then "+N". */
+  /** Agent avatars in a row, each ringed in its status tone (Buzz's squircle agent avatars), then "+N". They sit
+   * apart rather than overlapping so every ring and initial stays readable. */
   const AvatarStack = ({ items = [], max = 10, label }) => {
     const shown = items.slice(0, max);
     const more = items.length - shown.length;
@@ -1586,7 +1590,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       style: { display: "inline-flex", alignItems: "center", paddingInlineStart: "4px", minHeight: "28px" } },
       ...shown.map((item, i) => h("span", {
         key: item.key ?? `${item.name}-${i}`, title: item.label ?? item.name,
-        style: { display: "inline-flex", marginInlineStart: i ? "-6px" : 0, borderRadius: "30%", position: "relative", zIndex: shown.length - i,
+        style: { display: "inline-flex", marginInlineStart: i ? "8px" : 0, borderRadius: "30%",
           boxShadow: `0 0 0 2px var(--surface-panel), 0 0 0 4px ${TONE_RING[item.tone] ?? TONE_RING.unknown}`,
           opacity: item.tone === "stopped" || item.tone === "unknown" ? 0.6 : 1 },
       }, h(Avatar, { name: item.name, picture: item.picture, size: "tiny", shape: "squircle" }))),

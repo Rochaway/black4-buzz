@@ -191,3 +191,18 @@ test("a join Buzz refuses, with the agent still offered there, brings Add back",
   await assert.rejects(fleetDeploy(ctx, { ...opts, joins }, scout, B), /being deleted/);
   assert.equal(joins.get(VIEWER, SCOUT, B), null);
 });
+
+test("two communities that share a first word stay apart: full names, and each incident opens its own thread", () => {
+  const input = fleetReviewInput();
+  const HB = "wss://harbor-bakery.communities.example.org", HS = "wss://harbor-supply.communities.example.org";
+  input.communities.push({ id: HB, name: "Harbor Bakery", session: "live", roster: "read" }, { id: HS, name: "Harbor Supply", session: "live", roster: "read" });
+  const stuck = (communityId, ch, th) => ({ communityId, pubkey: SCOUT, name: "Scout", bot: true, activity: { at: new Date(input.now - 50 * 60000).toISOString(), channelId: ch, threadId: th, summary: "Stuck", running: true } });
+  input.members.push(stuck(HB, "ch-hb", "th-hb"), stuck(HS, "ch-hs", "th-hs"));
+  input.device[0].relays.push(HB, HS);
+  const view = fleetView(buildFleet(input));
+  const issues = view.attention.filter((i) => i.agentPubkey === SCOUT && /^Scout in Harbor/.test(i.title));
+  assert.deepEqual(issues.map((i) => i.title).sort(), ["Scout in Harbor Bakery", "Scout in Harbor Supply"]);
+  const supply = issues.find((i) => i.title === "Scout in Harbor Supply");
+  assert.deepEqual(supply.jump, { communityId: HS, channelId: "ch-hs", threadId: "th-hs" });
+  assert.deepEqual(fleetOpenTarget(supply.jump, VIEWER).threadRootId, "th-hs");
+});

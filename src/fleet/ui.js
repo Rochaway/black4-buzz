@@ -175,6 +175,7 @@ function fleetScreens(React, store, bridge) {
     Group, Row, Stack, Actions, CountBadge, ChipRow, Avatar, Notice, Failure,
     EmptyState, Skeleton, Disclosure, Lines, Line, Strong, Caption, Value, Alert,
     StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow,
+    AvatarStack, CommunityTile, TileGrid, Tabs,
   } = ui;
 
   function useFleetStore() {
@@ -211,6 +212,9 @@ function fleetScreens(React, store, bridge) {
     const [groupBy, setGroupBy] = React.useState("none");
     const [sort, setSort] = React.useState({ key: "severity", dir: "desc" });
 
+    // Communities first: every community as a tile with its agents; Agents is the table.
+    const [view, setViewState] = React.useState(memory.view ?? "communities");
+    const setView = (value) => { memory.view = value; setViewState(value); };
     const [selectedPubkey, setSelectedPubkeyState] = React.useState(memory.selectedPubkey ?? null);
     const setSelectedPubkey = (value) => { memory.selectedPubkey = value; setSelectedPubkeyState(value); };
     const [laneCollapsed, setLaneCollapsed] = React.useState(false);
@@ -762,13 +766,81 @@ function fleetScreens(React, store, bridge) {
       }),
     ];
 
+    // Communities view: one tile per community, its agents as status rings, worst first.
+    const byCommunity = React.useMemo(() => {
+      const map = new Map();
+      for (const agent of allAgents) for (const d of agent.deployments ?? []) {
+        if (!map.has(d.communityId)) map.set(d.communityId, []);
+        map.get(d.communityId).push({ agent, d });
+      }
+      for (const list of map.values()) list.sort((x, y) => (FLEET_HEALTH_RANK[x.d.health] ?? 2) - (FLEET_HEALTH_RANK[y.d.health] ?? 2)
+        || (x.d.state === "working" ? -1 : 0) - (y.d.state === "working" ? -1 : 0) || x.agent.name.localeCompare(y.agent.name));
+      return map;
+    }, [allAgents]);
+    const viewTabs = h(Tabs, { key: "view", label: "View", value: view, onChange: setView,
+      items: [{ value: "communities", label: `Communities (${snap?.communities?.length ?? 0})` }, { value: "agents", label: `Agents (${allAgents.length})` }] });
+    const tileStatus = (c, rows) => {
+      const bad = c.counts?.unhealthy ?? 0;
+      if (bad) return { tone: "down", text: `${bad} need${bad === 1 ? "s" : ""} a look` };
+      if (c.counts?.working) return { tone: "working", text: `${c.counts.working} working` };
+      if (c.session === "offline") return { tone: "warning", text: "Not connected" };
+      if (c.session === "not-open" && !rows.length) return { tone: "unknown", text: "Not open here" };
+      if (!rows.length) return { tone: "unknown", text: "No agents" };
+      if (rows.every((r) => r.d.health === "unknown")) return { tone: "unknown", text: "No signal" };
+      return { tone: "ok", text: "All quiet" };
+    };
+    const tileFor = (c) => {
+      const rows = byCommunity.get(c.id) ?? [];
+      const status = tileStatus(c, rows);
+      const latest = rows.map((r) => r.d.lastSeen?.at).filter(Boolean).sort((a, b) => b - a)[0];
+      return h(CommunityTile, {
+        key: c.id,
+        title: c.name,
+        subtitle: [c.business?.name && c.business.name !== c.name ? c.business.name : null, fleetSessionLabel(c.session)].filter(Boolean).join(" · "),
+        tone: status.tone,
+        status: h(StatusBadge, { tone: status.tone }, status.text),
+        avatars: rows.length ? h(AvatarStack, { max: 8, label: `Agents in ${c.name}`, items: rows.map(({ agent, d }) => ({
+          key: agent.pubkey, name: agent.name, picture: agent.picture,
+          tone: d.health === "ok" ? fleetStateTone(d.state) : fleetHealthTone(d.health),
+          label: `${agent.name}: ${d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text ?? "needs a look" : d.current?.summary ?? fleetStateLabel(d.state)}`,
+        })) }) : null,
+        stats: rows.length ? [`${rows.length} agent${rows.length === 1 ? "" : "s"}`, latest ? `active ${fleetAgo(latest, now)}` : "no activity seen"].join(" · ") : null,
+        selected: selectedCommunity === c.id,
+        onSelect: () => { setSelectedCommunity(c.id); setView("agents"); },
+        actions: [
+          h(IconButton, { key: "open", label: `Open ${c.name} in Buzz`, glyph: "external", onClick: () => jumpTo({ communityId: c.id }) }),
+          h(IconButton, { key: "pin", label: pinnedCommunities.has(c.id) ? `Unpin ${c.name}` : `Pin ${c.name}`, glyph: "pin", onClick: () => togglePin(c.id) }),
+        ],
+      });
+    };
+    const tileCommunities = (() => {
+      const q = query.trim().toLowerCase();
+      return [...visibleCommunities.pinned, ...visibleCommunities.rest].filter((c) => {
+        const rows = byCommunity.get(c.id) ?? [];
+        if (kpiFilter === "attention" && !rows.some((r) => needsYou.has(r.agent.pubkey))) return false;
+        if (kpiFilter === "working" && !c.counts?.working) return false;
+        if (kpiFilter === "unknown" && !c.counts?.unknown && c.session !== "not-open") return false;
+        if (kpiFilter === "stopped" && !rows.some((r) => r.d.state === "stopped")) return false;
+        if (kpiFilter === "ok" && !rows.some((r) => r.d.health === "ok")) return false;
+        if (q && !fleetMatchesQuery(`${c.name} ${c.business?.name ?? ""} ${rows.map((r) => r.agent.name).join(" ")}`, q)) return false;
+        return true;
+      });
+    })();
+
     // Table toolbar
-    const mainHeader = h(Toolbar, {
+    const communitiesHeader = h(Toolbar, {
+      trailing: [h(Fragment, { key: "count" }, Caption(`${tileCommunities.length} of ${snap?.communities?.length ?? 0} communities`)),
+        hasFilters ? h(Button, { key: "clear", size: "sm", variant: "ghost", onClick: clearFilters }, "Clear") : null].filter(Boolean),
+    },
+      viewTabs,
+      h(SearchField, { key: "q", value: query, onChange: setQuery, inputRef: searchRef, label: "Search communities and agents", placeholder: "Search a community or agent…  /", width: "18rem" }));
+    const mainHeader = view === "communities" ? communitiesHeader : h(Toolbar, {
       trailing: [
         h(Fragment, { key: "count" }, Caption(`Showing ${sortedAgents.length} of ${allAgents.length}`)),
         hasFilters ? h(Button, { key: "clear", size: "sm", variant: "ghost", onClick: clearFilters }, "Clear") : null,
       ].filter(Boolean),
     },
+      viewTabs,
       h(SearchField, { key: "q", value: query, onChange: setQuery, inputRef: searchRef, label: "Search agents", placeholder: "Search agent, owner, host, channel…  /", width: "16rem" }),
       h(Pill, {
         key: "group", label: "Group by", value: groupBy, onChange: setGroupBy,
@@ -872,9 +944,13 @@ function fleetScreens(React, store, bridge) {
         label: "Command Center",
         strip,
         lane,
-        rail,
-        railHeader,
-        main: table,
+        rail: view === "agents" ? rail : null,
+        railHeader: view === "agents" ? railHeader : null,
+        main: view === "communities"
+          ? (tileCommunities.length ? h(TileGrid, { label: "Communities" }, ...tileCommunities.map(tileFor))
+            : h(EmptyState, { glyph: "robot", title: "No communities match", description: "Clear the filter or search to see every community.", frame: "none",
+              action: hasFilters ? h(Button, { variant: "outline", size: "sm", onClick: clearFilters }, "Clear filters") : null }))
+          : table,
         mainHeader,
         drawer,
       });
