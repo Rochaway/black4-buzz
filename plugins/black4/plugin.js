@@ -1528,7 +1528,7 @@ export function apply(ctx) {
         resolved = Array.isArray(discovered) ? discovered.filter((entry) => entry.kind === "cloud") : [];
       }
       resolvedHosts = resolved;
-      if (resolved.length) hardware.offer(resolved, account);
+      if (resolved.length || account.kind === "customer") hardware.offer(resolved, account);
       else hardware.withdraw();
       update({ hardware: hardware.offered ? "offered" : "hidden" });
     });
@@ -7963,12 +7963,12 @@ function buildFleet(input) {
   const agents = new Map();
   const agentFor = (pubkey) => {
     const key = String(pubkey).toLowerCase();
-    if (!agents.has(key)) agents.set(key, { pubkey: key, name: null, picture: null, owner: null, harness: null, model: null, black4: null,
+    if (!agents.has(key)) agents.set(key, { pubkey: key, name: null, picture: null, about: null, owner: null, harness: null, model: null, black4: null,
       runtime: null, editable: false, joinable: false, deployments: new Map(), identityEvidence: [] });
     return agents.get(key);
   };
   const deploymentFor = (agent, communityId) => {
-    if (!agent.deployments.has(communityId)) agent.deployments.set(communityId, { communityId, runs: null, host: null, evidence: [], signals: [], flags: {} });
+    if (!agent.deployments.has(communityId)) agent.deployments.set(communityId, { communityId, runs: null, host: null, channels: null, status: null, answerChannels: [], evidence: [], signals: [], flags: {} });
     return agent.deployments.get(communityId);
   };
   const named = (agent, name, picture) => { if (!agent.name && name) agent.name = name; if (!agent.picture && picture) agent.picture = picture; };
@@ -7978,9 +7978,13 @@ function buildFleet(input) {
     if (!m.bot || !communities.has(m.communityId)) continue;
     const agent = agentFor(m.pubkey);
     named(agent, m.name, m.picture);
+    if (!agent.about && typeof m.about === "string" && m.about.trim()) agent.about = m.about.trim();
     if (!agent.owner && m.owner) agent.owner = { ...m.owner };
     const d = deploymentFor(agent, m.communityId);
     d.flags.member = true;
+    if (typeof m.channels === "number") d.channels = m.channels;
+    if (typeof m.status === "string" && m.status.trim()) d.status = m.status.trim();
+    if (Array.isArray(m.answerChannels) && m.answerChannels.length) d.answerChannels = m.answerChannels.map((c) => ({ id: c.id, name: c.name || c.id }));
     if (m.presence === "online") d.flags.online = true;
     if (m.typing) d.signals.push({ ms: fleetTime(m.typing.at), source: "buzz", working: true, where: { channelId: m.typing.channelId, threadId: m.typing.threadId } });
     if (m.activity) {
@@ -8094,6 +8098,9 @@ function finishAgent(agent, now, communities) {
       runs: d.host ? (d.host.kind === "cloud" ? "cloud" : "machine") : agent.runtime ?? "unknown",
       host: d.host,
       member: !!d.flags.member,
+      ...(d.channels != null ? { channels: d.channels } : {}),
+      ...(d.status ? { status: d.status } : {}),
+      ...(d.answerChannels?.length ? { answerChannels: d.answerChannels } : {}),
       state, health,
       evidence: evidence.map(({ health: h, source, at, text, where }) => ({ health: h, source, at, text, ...(where ? { where } : {}) })),
       lastSeen: last ? { at: fleetIso(last.ms), source: last.source } : null,
@@ -8111,6 +8118,7 @@ function finishAgent(agent, now, communities) {
     pubkey: agent.pubkey,
     name: agent.name ?? `${agent.pubkey.slice(0, 8)}…`,
     picture: agent.picture,
+    ...(agent.about ? { about: agent.about } : {}),
     owner: agent.owner ?? null,
     harness: agent.harness,
     model: agent.model,
@@ -8276,6 +8284,17 @@ function fleetActivity(session, now) {
   return found;
 }
 
+/** Whether a channel is a named, verified shared, writable channel on Buzz's ChannelSummary. */
+function fleetSharedWritableChannel(channel, pubkey, viewer) {
+  if (!channel?.id || !Array.isArray(channel.members) || !channel.members.includes(pubkey)) return false;
+  const name = typeof channel.name === "string" ? channel.name.trim() : "";
+  if (!name) return false;
+  if (viewer && !channel.members.includes(viewer) && channel.viewerMembership?.joined !== true) return false;
+  if (channel.readOnly || channel.archived || channel.cached) return false;
+  if (channel.viewerRole === "guest" || channel.type === "system") return false;
+  return true;
+}
+
 /** Reads one retained community session: its agent members with owner, channel count, status line,
  * typing, presence and (for this computer's own agents) their turns. `follow` keeps the presence
  * subscriptions and typing clocks; `mounted` false reads without subscribing to anything. */
@@ -8292,16 +8311,24 @@ function fleetCommunityMembers(communityId, session, { now, follow, viewer, moun
     if (!profile?.isAgent || !FLEET_KEY.test(pubkey)) return;
     let ownerKey = null;
     try { ownerKey = session.profiles.owner?.(pubkey) ?? profile.ownerPubkey ?? null; } catch { ownerKey = profile.ownerPubkey ?? null; }
-    const channels = roster.filter((channel) => Array.isArray(channel.members) && channel.members.includes(pubkey));
+    const channels = roster
+      .filter((channel) => Array.isArray(channel.members) && channel.members.includes(pubkey))
+      .sort((a, b) => (fleetMs(b.lastActivityAt) ?? 0) - (fleetMs(a.lastActivityAt) ?? 0) || String(a.name ?? a.id ?? "").localeCompare(String(b.name ?? b.id ?? "")));
     const lastChannelActivity = channels.reduce((latest, channel) => Math.max(latest, fleetMs(channel.lastActivityAt) ?? 0), 0);
     const typed = typing.get(pubkey);
     const turn = activity.get(pubkey);
     if (!typed) follow.typingStopped(communityId, pubkey);
+    const about = typeof profile.about === "string" && profile.about.trim() ? profile.about.trim() : undefined;
+    const answerChannels = channels
+      .filter((channel) => fleetSharedWritableChannel(channel, pubkey, viewer))
+      .map((channel) => ({ id: channel.id, name: channel.name.trim() }));
     members.push({
       communityId, pubkey, bot: true,
       name: profile.nameIsFallback ? undefined : profile.name, picture: profile.picture,
+      ...(about ? { about } : {}),
       owner: ownerKey ? { pubkey: ownerKey, name: profiles.get(ownerKey)?.name ?? (ownerKey === viewer ? "You" : undefined) } : undefined,
       channels: channels.length,
+      ...(answerChannels.length ? { answerChannels } : {}),
       status: statuses?.get?.(pubkey)?.text || undefined,
       typing: typed ? { channelId: typed.channelId, threadId: typed.threadRootId, at: follow.typingSince(communityId, pubkey, now) } : undefined,
       activity: turn,
@@ -9927,7 +9954,250 @@ function fleetSlot(ctx, bridge = {}) {
   };
 }
 
-export { fleetOpenTarget, fleetOpen, fleetJoins, fleetDeploy, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, FLEET_PAGE, FLEET_TITLE };
+/** Exact match against Buzz's real ComposerToolProps `scope` (`${relayUrl}:${viewer}`),
+ * never substring matching; falls back to relay snapshot only when `scope` is absent. */
+function fleetScopeMatches(expectedOrigin, expectedViewer, composerProps, relaySnap) {
+  const scopeStr = typeof composerProps?.scope === "string" ? composerProps.scope : "";
+  if (scopeStr === "disconnected") return false;
+  if (scopeStr) {
+    if (!expectedOrigin || !expectedViewer) return false;
+    return scopeStr === `${expectedOrigin}:${expectedViewer}`;
+  }
+  const activeViewer = relaySnap?.viewer ?? null;
+  const activeOrigin = relaySnap?.origin ?? null;
+  if (expectedViewer && activeViewer !== expectedViewer) return false;
+  if (expectedOrigin && activeOrigin !== expectedOrigin) return false;
+  return true;
+}
+
+/** Pure matcher for the one-time "Ask in #channel" composer mention handoff.
+ * Fails closed unless the conversation open succeeded, the request is unexpired
+ * and unconsumed, and scope (origin + viewer), channel, and thread all match. */
+function fleetMatchesAskTarget(pending, composerProps, relaySnap, now = Date.now()) {
+  if (!pending || !pending.opened || pending.consumed) return false;
+  if (now > pending.expiresAt) return false;
+  if (!composerProps || composerProps.disabled) return false;
+  if (!composerProps.channelId || composerProps.channelId !== pending.channelId) return false;
+  if ((composerProps.threadRootId ?? null) !== (pending.threadRootId ?? null)) return false;
+  return fleetScopeMatches(pending.communityOrigin, pending.viewer, composerProps, relaySnap);
+}
+
+function fleetInsertAccepted(result) {
+  if (result === false) return false;
+  if (result && typeof result === "object") {
+    if (result.ok === false || result.inserted === false) return false;
+    if (result.status === "failed" || result.status === "rejected" || result.status === "cancelled") return false;
+  }
+  return true;
+}
+
+/** One-time composer mention handoff for "Ask in #channel" via `ctx.conversation.registerTool`.
+ * 1. Opens the scoped conversation via `fleetOpen`.
+ * 2. Arms only after opening succeeds; failed/cancelled opens clear the pending slot.
+ * 3. Matches an existing recipient by pubkey (skipping duplicate insertMention).
+ * 4. Checks what `insertMention({ pubkey, name })` returns before focusing, and never sends. */
+function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), viewerKey, react, onNotice } = {}) {
+  const React = react ?? ctx?.react;
+  const ui = React ? buzzUi(React) : null;
+  let pending = null;
+  let activeNotice = null;
+  let seq = 0;
+  const listeners = new Set();
+  const noticeListeners = new Set();
+  if (typeof onNotice === "function") noticeListeners.add(onNotice);
+  const notify = () => {
+    for (const fn of [...listeners]) {
+      try { fn(); } catch {}
+    }
+  };
+  const emitNotice = (notice) => {
+    for (const fn of [...noticeListeners]) {
+      try { fn(notice); } catch {}
+    }
+  };
+  const noticeMatchesComposer = (notice, composerProps, relaySnap, ts) => {
+    if (!notice || ts > notice.expiresAt || !composerProps) return false;
+    if (!composerProps.channelId || composerProps.channelId !== notice.channelId) return false;
+    if ((composerProps.threadRootId ?? null) !== (notice.threadRootId ?? null)) return false;
+    if (!fleetScopeMatches(notice.communityOrigin, notice.viewer, composerProps, relaySnap)) return false;
+    const recipients = Array.isArray(composerProps.recipients) ? composerProps.recipients : [];
+    if (recipients.some((r) => String(r?.pubkey ?? "").toLowerCase() === notice.recipientPubkey)) return false;
+    return true;
+  };
+
+  const tryConsume = (composerProps) => {
+    if (!pending) return false;
+    const ts = now();
+    if (ts > pending.expiresAt) {
+      pending = null;
+      return false;
+    }
+    let relaySnap = null;
+    try { relaySnap = ctx?.relay?.snapshot?.() ?? null; } catch { relaySnap = null; }
+    if (!fleetMatchesAskTarget(pending, composerProps, relaySnap, ts)) return false;
+
+    const current = pending;
+    const recipient = current.recipient;
+    const wantKey = String(recipient.pubkey).toLowerCase();
+    const recipients = Array.isArray(composerProps.recipients) ? composerProps.recipients : [];
+    const alreadyMentioned = recipients.some((r) => String(r?.pubkey ?? "").toLowerCase() === wantKey);
+    if (alreadyMentioned) {
+      current.consumed = true;
+      pending = null;
+      try { composerProps.focus?.(); } catch {}
+      return true;
+    }
+    const failManual = () => {
+      current.consumed = true;
+      pending = null;
+      const message = `Channel opened. Mention ${recipient.name} to ask.`;
+      activeNotice = {
+        channelId: current.channelId,
+        threadRootId: current.threadRootId ?? null,
+        viewer: current.viewer ?? null,
+        communityOrigin: current.communityOrigin ?? null,
+        recipientPubkey: wantKey,
+        message,
+        expiresAt: now() + ttlMs,
+      };
+      emitNotice({
+        status: "manual-mention",
+        channelId: current.channelId,
+        channelName: current.channelName,
+        agentName: recipient.name,
+        message,
+      });
+      notify();
+      return false;
+    };
+    if (typeof composerProps.insertMention !== "function") return failManual();
+    let inserted;
+    try {
+      inserted = composerProps.insertMention({ pubkey: recipient.pubkey, name: recipient.name });
+    } catch {
+      return failManual();
+    }
+    if (!fleetInsertAccepted(inserted)) return failManual();
+    current.consumed = true;
+    pending = null;
+    try { composerProps.focus?.(); } catch {}
+    return true;
+  };
+
+  let unregister = null;
+  const hasComposerTool = Boolean(React && typeof ctx?.conversation?.registerTool === "function");
+  if (hasComposerTool) {
+    function AskAgentComposerTool(composerProps) {
+      const [, setTick] = React.useState(0);
+      React.useEffect(() => {
+        const wake = () => setTick((n) => n + 1);
+        listeners.add(wake);
+        return () => { listeners.delete(wake); };
+      }, []);
+      React.useEffect(() => {
+        tryConsume(composerProps);
+      });
+      let relaySnap = null;
+      try { relaySnap = ctx?.relay?.snapshot?.() ?? null; } catch { relaySnap = null; }
+      const ts = now();
+      if (activeNotice && ts > activeNotice.expiresAt) activeNotice = null;
+      if (activeNotice && noticeMatchesComposer(activeNotice, composerProps, relaySnap, ts)) {
+        return ui ? ui.Caption(activeNotice.message) : null;
+      }
+      return null;
+    }
+    try {
+      const reg = ctx.conversation.registerTool({
+        id: "black4-ask-agent",
+        title: "Black 4 Ask",
+        order: 99,
+        component: AskAgentComposerTool,
+      });
+      if (typeof reg === "function") unregister = reg;
+      else if (typeof reg?.dispose === "function") unregister = () => reg.dispose();
+    } catch {
+      unregister = null;
+    }
+  }
+
+  async function ask({ agent, target }) {
+    if (!agent?.pubkey || !target?.channelId) {
+      throw new Error("A verified channel and agent are required to ask in a channel.");
+    }
+    let relaySnap = null;
+    try { relaySnap = ctx?.relay?.snapshot?.() ?? null; } catch { relaySnap = null; }
+    const viewer = target.viewer ?? fleetViewer(ctx, viewerKey) ?? relaySnap?.viewer ?? null;
+    const communityOrigin = target.communityId ?? target.communityOrigin ?? relaySnap?.origin ?? null;
+    const profile = relaySnap?.session?.profiles?.snapshot?.()?.get?.(agent.pubkey);
+    const name = String(agent.name || profile?.displayName || profile?.name || profile?.username || agent.pubkey.slice(0, 8)).trim();
+    const requestId = ++seq;
+    const channelName = target.channelName ? String(target.channelName).replace(/^#/, "").trim() : undefined;
+    const entry = {
+      id: requestId,
+      viewer,
+      communityOrigin,
+      channelId: target.channelId,
+      channelName,
+      threadRootId: target.threadRootId ?? target.threadId ?? null,
+      recipient: { pubkey: agent.pubkey, name },
+      opened: false,
+      consumed: false,
+      expiresAt: now() + ttlMs,
+    };
+    pending = entry;
+    activeNotice = null;
+    try {
+      const openTarget = fleetOpenTarget({
+        communityId: communityOrigin,
+        channelId: target.channelId,
+        threadId: entry.threadRootId ?? undefined,
+      }, viewer);
+      const openedResult = await fleetOpen(ctx, openTarget, { strict: true });
+      if (openedResult?.status !== "opened") {
+        throw new Error("Buzz didn't confirm the channel opened.");
+      }
+      if (pending && pending.id === requestId) {
+        entry.opened = true;
+        entry.expiresAt = now() + ttlMs;
+        notify();
+      }
+      return {
+        ok: true,
+        via: hasComposerTool ? "composer-tool" : "navigation",
+        channelId: target.channelId,
+        channelName: target.channelName ? String(target.channelName).replace(/^#/, "") : undefined,
+        mention: `@${name}`,
+        target: openTarget,
+      };
+    } catch (error) {
+      if (pending && pending.id === requestId) pending = null;
+      throw error;
+    }
+  }
+
+  return {
+    hasComposerTool,
+    ask,
+    tryConsume,
+    subscribeNotice: (fn) => {
+      if (typeof fn !== "function") return () => {};
+      noticeListeners.add(fn);
+      return () => { noticeListeners.delete(fn); };
+    },
+    peek: () => (pending ? { ...pending, recipient: { ...pending.recipient } } : null),
+    clear: () => { pending = null; activeNotice = null; },
+    dispose: () => {
+      pending = null;
+      activeNotice = null;
+      listeners.clear();
+      noticeListeners.clear();
+      try { unregister?.(); } catch {}
+      unregister = null;
+    },
+  };
+}
+
+export { fleetOpenTarget, fleetOpen, fleetJoins, fleetDeploy, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, fleetMatchesAskTarget, fleetCreateAskHandoff, FLEET_PAGE, FLEET_TITLE };
 // ---- end fleet ----
 export { AGENT_GUIDE_PAGE, AGENT_GUIDE_STEPS, AGENT_GUIDE_QUESTIONS, AGENT_GUIDE_DETAILS, AGENT_GUIDE_GLYPH, agentSetupSummary, agentSetupSummaryView, agentGuidePage };
 
@@ -9975,10 +10245,12 @@ export const controlValue = (row, schema, id) => (id === "" ? null : Array.isArr
  * `sign` mints a door pass (the MCP's `sign_hardware_request`);
  * `access` is the Agent access link (`use()` reads it in a component, `link()`
  * asks for it), so the form can offer the one step it needs. */
-export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, hosts, account, builderlab, openGuide } = {}) {
+export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, hosts, account, builderlab, openGuide, hostCtx, askHandoff } = {}) {
   const React = ctx.react;
   const h = React.createElement;
-  const activeHosts = Array.isArray(hosts) && hosts.length ? hosts : MACHINES;
+  const activeHosts = account?.kind === "customer"
+    ? (Array.isArray(hosts) ? hosts : [])
+    : (Array.isArray(hosts) && hosts.length ? hosts : MACHINES);
   const hardwareHosts = activeHosts.filter((entry) => entry.kind !== "cloud");
   const cloudHosts = activeHosts.filter((entry) => entry.kind === "cloud");
   const resolveMachine = (value) => machineOf(value, activeHosts);
@@ -10581,10 +10853,127 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     return local ? local.split(/[._-]+/).filter(Boolean).map((part) => part[0].toUpperCase() + part.slice(1)).join(" ") : "Black 4";
   };
 
+  const buzzCtx = hostCtx ?? ctx;
+  const ownsHandoff = !askHandoff;
+  const handoff = askHandoff ?? fleetCreateAskHandoff(buzzCtx, { viewerKey, react: ctx.react });
+  if (ownsHandoff) ctx.effect?.(() => () => { try { handoff.dispose?.(); } catch {} });
+
+  const noopFollow = { typingStopped() {}, typingSince: () => Date.now(), presence() {} };
+  const readCommunityRoster = () => {
+    let relaySnap = null;
+    try { relaySnap = buzzCtx?.relay?.snapshot?.() ?? null; } catch { relaySnap = null; }
+    let reader = null;
+    try { reader = buzzCtx?.reflect?.get?.("communityReader") ?? null; } catch { reader = null; }
+    let readerSnap = null;
+    try { readerSnap = reader?.snapshot?.() ?? null; } catch { readerSnap = null; }
+    // Read selected membership first; fall back to relay origin only when communityReader is absent (older Buzz).
+    const selected = readerSnap ? (readerSnap.selected ?? null) : (relaySnap?.origin ?? null);
+    const viewer = readerSnap?.viewer ?? relaySnap?.viewer ?? viewerKey() ?? null;
+    let retained = null;
+    if (selected && viewer && typeof reader?.retained === "function") {
+      try { retained = reader.retained({ viewer, communityOrigin: selected }) ?? null; } catch { retained = null; }
+    }
+    const retainedMatches = Boolean(
+      retained && (!retained.viewer || !viewer || retained.viewer === viewer),
+    );
+    // Buzz resolves saved community aliases (e.g. "primary" -> "https://harbor.example") inside reader.retained().
+    // Use that viewer's returned origin for relay comparison, navigation, and exact composer scope.
+    const origin = (retainedMatches && typeof retained?.origin === "string" && retained.origin) ? retained.origin : selected;
+    const relayMatches = Boolean(
+      relaySnap && origin && relaySnap.origin === origin
+      && (!viewer || !relaySnap.viewer || relaySnap.viewer === viewer),
+    );
+    const membershipEntry = selected && Array.isArray(readerSnap?.memberships)
+      ? readerSnap.memberships.find((m) => m?.id === selected || (origin && m?.id === origin))
+      : null;
+    const session = (relayMatches ? relaySnap?.session : null)
+      ?? (retainedMatches ? retained?.session : null)
+      ?? null;
+    const name = session?.community?.name
+      ?? membershipEntry?.localName
+      ?? membershipEntry?.publishedName
+      ?? membershipEntry?.name
+      ?? null;
+    // Buzz can supply an empty session object while connecting or in error: check relay, retained, and roster status.
+    const connStatus = (relayMatches ? relaySnap?.status : null)
+      ?? (retainedMatches ? retained?.status : null)
+      ?? readerSnap?.status
+      ?? null;
+    let listStatus = null;
+    try { listStatus = session?.channels?.list?.()?.status ?? null; } catch { listStatus = null; }
+    const isLoading = connStatus === "loading"
+      || connStatus === "connecting"
+      || connStatus === "restoring"
+      || Boolean(retainedMatches && retained?.restoring)
+      || listStatus === "loading";
+    const isError = connStatus === "error"
+      || connStatus === "offline"
+      || connStatus === "disconnected"
+      || connStatus === "unavailable"
+      || listStatus === "error";
+    const status = isLoading
+      ? "loading"
+      : isError
+        ? "unavailable"
+        : (origin && session)
+          ? "ready"
+          : (origin || readerSnap || relaySnap) ? "unavailable" : "none";
+    const members = status === "ready"
+      ? fleetCommunityMembers(origin, session, { now: Date.now(), follow: noopFollow, viewer, mounted: false })
+      : [];
+    return { origin, viewer, name, members, session: status === "ready" ? session : null, rawSession: session, status };
+  };
+
+  const AskChannelActions = ({ agent, communityOrigin, onAsk }) => {
+    const [asking, setAsking] = React.useState(null);
+    const [askError, setAskError] = React.useState(null);
+    const channels = Array.isArray(agent.answerChannels) ? agent.answerChannels.filter((c) => c?.id) : [];
+    if (!communityOrigin || !channels.length || typeof onAsk !== "function") {
+      return Caption("No shared channel found");
+    }
+    const trigger = async (channel) => {
+      setAsking(channel.id);
+      setAskError(null);
+      try {
+        await onAsk(agent, channel);
+      } catch (error) {
+        setAskError(String(error?.message ?? error));
+      } finally {
+        setAsking(null);
+      }
+    };
+    return h(Stack, { gap: 2 },
+      h(Actions, null,
+        ...channels.slice(0, 3).map((channel, index) => h(Button, {
+          key: channel.id,
+          size: "sm",
+          variant: index === 0 ? "prominent" : "subtle",
+          loading: asking === channel.id,
+          disabled: Boolean(asking && asking !== channel.id),
+          onClick: () => void trigger(channel),
+        }, `Ask in #${String(channel.name || channel.id).replace(/^#/, "")}`))),
+      askError ? ErrorLine(askError) : null);
+  };
+
+  /** Read-only panel for a community agent the customer does not manage:
+   * shows its name, avatar, job, status, and "Ask in #channel" with no Edit/Settings. */
+  const CommunityAgent = ({ agent, communityOrigin, onAsk, onClose }) => {
+    const name = agent.name || agent.pubkey.slice(0, 8);
+    const meta = [
+      agent.owner?.name ? `By ${agent.owner.name}` : null,
+      agent.status || null,
+    ].filter(Boolean).join(" · ");
+    return h(AgentPanel, { name, picture: agent.picture, onClose },
+      h(AgentProfile, { name, picture: agent.picture, under: meta ? Caption(meta) : undefined },
+        h(Stack, null,
+          agent.about ? Line(agent.about) : null,
+          h(AskChannelActions, { agent, communityOrigin, onAsk }))));
+  };
+
   /** One open agent: Buzz's profile (picture, name, who made it, Change
    * avatar and Change name), then its Identity and Settings, the same ones
    * its maker sees in Buzz. */
-  const TeamAgent = ({ agent, onClose, onChanged }) => {
+  const TeamAgent = ({ agent, communityOrigin, onAsk, onClose, onChanged }) => {
     const [tab, setTab] = React.useState("identity");
     const [naming, setNaming] = React.useState(null); // { draft, saving, error }
     const [picking, setPicking] = React.useState(null); // { picture, saving, error }
@@ -10642,24 +11031,35 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
             h(Button, { disabled: picking.saving, onClick: () => setPicking(null) }, "Cancel"),
             h(Button, { variant: "prominent", loading: picking.saving, disabled: picking.picture === (agent.picture ?? null), onClick: savePicture }, "Save changes"))),
         h(Stack, null,
+          agent.about ? Line(agent.about) : null,
+          h(AskChannelActions, { agent, communityOrigin, onAsk }),
           agentSetupSummaryView(React, { summary: setupSummary, onOpenGuide: openGuide }),
           h(Tabs, { label: `${name} sections`, value: tab, onChange: setTab,
             items: [{ value: "identity", label: "Identity" }, { value: "settings", label: "Settings" }] }),
           h(GuardedSettings, { key: `${agent.pubkey}:${tab}`, agent: { pubkey: agent.pubkey }, settingsSection: tab === "identity" ? "identity" : "runtime", showSummary: false }))));
   };
 
-  /** The Black 4 team: every Black 4 hardware agent on every machine, for
-   * every staff member, drawn as Buzz's Agents page. Buzz lists only the
-   * agents this Buzz made; this shows everyone's, with who made each, and
-   * opens the same profile and settings for any of them. */
+  /** Customer "Agents in [community]" & shared cloud agents page.
+   * Shows every agent in the active community (with its job and "Ask in #channel"),
+   * while carrying forward 4-logo shared cloud agents with their settings and profile. */
   const AllAgents = () => {
     const { signedOut, reachable, epoch } = useBlack4();
-    const [rows, setRows] = React.useState({ loading: true, machines: [] });
+    const [rows, setRows] = React.useState({ loading: activeHosts.length > 0, machines: [] });
     const [selected, setSelected] = React.useState(null);
     const [show, setShow] = React.useState("team");
     const [revision, setRevision] = React.useState(0);
+    const [rosterTick, setRosterTick] = React.useState(0);
+    const [askError, setAskError] = React.useState(null);
+    const [askNotice, setAskNotice] = React.useState(null);
     const refresh = () => setRevision((value) => value + 1);
+    React.useEffect(() => handoff.subscribeNotice?.((notice) => {
+      if (notice?.message) setAskNotice(notice.message);
+    }), []);
     React.useEffect(() => {
+      if (!activeHosts.length) {
+        setRows({ loading: false, machines: [] });
+        return undefined;
+      }
       if (!reachable || !ask) return undefined;
       let live = true;
       setRows((prior) => ({ ...prior, loading: true }));
@@ -10674,37 +11074,186 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       return () => { live = false; };
     }, [reachable, epoch, revision]);
 
-    const customerCloudOnly = account?.kind === "customer" && cloudHosts.length > 0 && hardwareHosts.length === 0;
-    const primaryCloud = cloudHosts.length === 1 ? cloudHosts[0] : null;
-    const label = customerCloudOnly ? (primaryCloud?.label ?? "Black 4 Cloud") : "Black 4 Agents";
-    const all = rows.machines.flatMap(({ machine, agents }) => agents.map((agent) => ({ ...agent, machine })));
+    React.useEffect(() => {
+      const bump = () => setRosterTick((n) => n + 1);
+      const offs = [];
+      try { const off = buzzCtx?.relay?.subscribe?.(bump); if (typeof off === "function") offs.push(off); } catch {}
+      try { const off = buzzCtx?.reflect?.get?.("communityReader")?.subscribe?.(bump); if (typeof off === "function") offs.push(off); } catch {}
+      try {
+        const active = readCommunityRoster();
+        const sess = active.rawSession ?? active.session;
+        try { sess?.channels?.ensureList?.(); } catch {}
+        const offP = sess?.profiles?.subscribe?.(bump);
+        const offCL = sess?.channels?.subscribeList?.(bump);
+        const offC = sess?.channels?.subscribe?.(bump);
+        if (typeof offP === "function") offs.push(offP);
+        if (typeof offCL === "function") offs.push(offCL);
+        if (typeof offC === "function") offs.push(offC);
+      } catch {}
+      return () => { for (const off of offs) { try { off(); } catch {} } };
+    }, [rosterTick]);
+
+    const isCustomer = account?.kind === "customer";
+    const community = readCommunityRoster();
+    const byKey = new Map();
+    for (const member of community.members) {
+      byKey.set(String(member.pubkey).toLowerCase(), member);
+    }
+
+    const cloudList = rows.machines.flatMap(({ machine, agents }) => agents.map((agent) => {
+      const member = byKey.get(String(agent.pubkey).toLowerCase());
+      return {
+        ...agent,
+        machine,
+        isCloud: true,
+        inCommunity: Boolean(member),
+        about: member?.about ?? agent.about ?? undefined,
+        status: member?.status ?? undefined,
+        answerChannels: member?.answerChannels ?? [],
+        owner: member?.owner ?? undefined,
+      };
+    }));
+    const cloudKeys = new Set(cloudList.map((agent) => String(agent.pubkey).toLowerCase()));
+    const communityOnly = isCustomer
+      ? community.members
+        .filter((member) => !cloudKeys.has(String(member.pubkey).toLowerCase()))
+        .map((member) => ({
+          pubkey: member.pubkey,
+          name: member.name,
+          picture: member.picture,
+          about: member.about,
+          status: member.status,
+          owner: member.owner,
+          answerChannels: member.answerChannels ?? [],
+          activated: true,
+          isCloud: false,
+          inCommunity: true,
+          yours: member.owner?.name === "You",
+        }))
+      : [];
+
+    const all = [...cloudList, ...communityOnly];
     const shown = show === "yours" ? all.filter((agent) => agent.yours) : all;
+    const communityShown = isCustomer ? shown.filter((agent) => agent.inCommunity) : shown;
+    const cloudDirectoryShown = isCustomer ? shown.filter((agent) => agent.isCloud && !agent.inCommunity) : [];
     const open = all.find((agent) => agent.pubkey === selected);
     const failures = rows.machines.filter((row) => row.error);
-    const tabs = h(Tabs, { label: "Agent tabs", value: show, onChange: setShow,
-      items: [{ value: "team", label: "All agents" }, { value: "yours", label: "Made by you" }] });
+    const customerCloudOnly = isCustomer && cloudHosts.length > 0 && hardwareHosts.length === 0;
+    const primaryCloud = cloudHosts.length === 1 ? cloudHosts[0] : null;
+    const label = isCustomer && community.name
+      ? `Agents in ${community.name}`
+      : customerCloudOnly
+        ? (primaryCloud?.label ?? "Black 4 Cloud")
+        : "Black 4 Agents";
+
+    const runAsk = async (agent, channel) => {
+      setAskError(null);
+      setAskNotice(null);
+      try {
+        // Recheck live selected channel, both memberships, and write access on click before opening.
+        const fresh = readCommunityRoster();
+        const chLabel = `#${String(channel.name || channel.id).replace(/^#/, "")}`;
+        if (fresh.status !== "ready" || !fresh.origin || !fresh.session) {
+          setRosterTick((n) => n + 1);
+          throw new Error("This community isn't ready right now.");
+        }
+        const liveChannels = fresh.session.channels?.list?.()?.channels ?? [];
+        const liveChannel = liveChannels.find((c) => c?.id === channel.id) ?? null;
+        const freshMember = fresh.members.find((m) => String(m.pubkey).toLowerCase() === String(agent.pubkey).toLowerCase());
+        const verified = freshMember?.answerChannels?.find((c) => c.id === channel.id);
+        if (!verified) {
+          setRosterTick((n) => n + 1);
+          if (!liveChannel) throw new Error(`${chLabel} is no longer available.`);
+          const members = Array.isArray(liveChannel.members) ? liveChannel.members : [];
+          if (!members.includes(agent.pubkey)) throw new Error(`${agent.name || "This agent"} is no longer in ${chLabel}.`);
+          if (fresh.viewer && !members.includes(fresh.viewer) && liveChannel.viewerMembership?.joined !== true) throw new Error(`You are no longer a member of ${chLabel}.`);
+          throw new Error(`You no longer have write access to ${chLabel}.`);
+        }
+        return await handoff.ask({
+          agent,
+          target: {
+            communityId: fresh.origin,
+            channelId: verified.id,
+            channelName: verified.name,
+          },
+        });
+      } catch (error) {
+        setAskError(String(error?.message ?? error));
+        throw error;
+      }
+    };
+
+    const showTabs = activeHosts.length > 0 || all.some((agent) => agent.yours);
+    const tabs = showTabs
+      ? h(Tabs, { label: "Agent tabs", value: show, onChange: setShow,
+          items: [{ value: "team", label: "All agents" }, { value: "yours", label: "Made by you" }] })
+      : null;
     const createHint = primaryCloud
       ? `Make one in Agents → New agent → ${primaryCloud.label}. Every teammate sees it here.`
-      : "Make one in Agents → New agent → Black 4 hardware. Every staff member sees it here.";
+      : isCustomer
+        ? "Agents added to this community appear here with their job and channel."
+        : "Make one in Agents → New agent → Black 4 hardware. Every staff member sees it here.";
+    const detailOf = (agent) => {
+      if (isCustomer && agent.about) return agent.about;
+      if (agent.isCloud) return `${harnessLabel(agent.harness) ?? agent.harness} · ${personOf(agent.createdBy)}`;
+      return agent.about || agent.status || (agent.owner?.name ? `By ${agent.owner.name}` : "Community agent");
+    };
+    const renderCard = (agent) => {
+      const firstChannel = community.origin && agent.answerChannels?.[0]?.id ? agent.answerChannels[0] : null;
+      const menuItems = [
+        ...(firstChannel ? [{ label: `Ask in #${String(firstChannel.name || firstChannel.id).replace(/^#/, "")}`, onSelect: () => void runAsk(agent, firstChannel).catch(() => {}) }] : []),
+        ...(agent.isCloud ? [{ label: "Open settings", onSelect: () => setSelected(agent.pubkey) }] : []),
+        { label: "Copy public key", onSelect: () => void globalThis.navigator?.clipboard?.writeText?.(agent.pubkey) },
+      ];
+      return h(AgentCard, {
+        key: agent.pubkey,
+        name: agent.name || agent.pubkey.slice(0, 8),
+        picture: agent.picture,
+        selected: agent.pubkey === selected,
+        unavailable: agent.isCloud ? !agent.activated : false,
+        detail: detailOf(agent),
+        art: robot(),
+        badge: agent.isCloud
+          ? h(CardMark, { art: Mark(16), label: agent.machine.kind === "cloud" ? agent.machine.label : "Black 4", color: BLACK4_BLUE })
+          : undefined,
+        menu: h(Menu, { label: `Actions for ${agent.name || "agent"}`, items: menuItems }),
+        onSelect: () => setSelected((value) => (value === agent.pubkey ? null : agent.pubkey)),
+        onOpen: () => setSelected(agent.pubkey),
+      });
+    };
+    const cloudDirectoryTitle = primaryCloud ? `${primaryCloud.label} directory` : "Shared cloud directory";
     const body = signedOut && SignInPrompt ? h(SignInPrompt, null)
-      : rows.loading && !rows.machines.length ? Status("Loading agents…")
+      : (rows.loading || (isCustomer && community.status === "loading")) && !all.length ? Status("Loading agents…")
+      : isCustomer && community.status === "unavailable" && !all.length && !failures.length
+        ? h(EmptyState, { title: "Community agents unavailable", description: "Open or reconnect this community to see the agents here." })
       : h(Stack, null,
+        isCustomer && community.status === "loading" && all.length
+          ? Status("Loading community agents…")
+          : null,
+        isCustomer && community.status === "unavailable" && all.length
+          ? h(Notice, { title: "Community roster unavailable" }, Line("This community isn't connected yet. Showing your cloud directory."))
+          : null,
+        askNotice ? h(Notice, { title: "Channel opened" }, Line(askNotice)) : null,
+        askError ? h(Failure, { message: askError }) : null,
         ...failures.map((row) => h(Failure, { key: row.machine.id, message: `${row.machine.label}: ${row.error}`, retry: refresh })),
-        shown.length
-          ? h(AgentGrid, { label: "Agents", busy: rows.loading }, ...shown.map((agent) => h(AgentCard, { key: agent.pubkey,
-              name: agent.name || agent.pubkey.slice(0, 8), picture: agent.picture, selected: agent.pubkey === selected, unavailable: !agent.activated,
-              detail: `${harnessLabel(agent.harness) ?? agent.harness} · ${personOf(agent.createdBy)}`, art: robot(),
-              badge: h(CardMark, { art: Mark(16), label: agent.machine.kind === "cloud" ? agent.machine.label : "Black 4", color: BLACK4_BLUE }),
-              menu: h(Menu, { label: `Actions for ${agent.name || "agent"}`, items: [
-                { label: "Open settings", onSelect: () => setSelected(agent.pubkey) },
-                { label: "Copy public key", onSelect: () => void globalThis.navigator?.clipboard?.writeText?.(agent.pubkey) }] }),
-              onSelect: () => setSelected((value) => (value === agent.pubkey ? null : agent.pubkey)),
-              onOpen: () => setSelected(agent.pubkey) })))
-          : !failures.length && h(EmptyState, { title: show === "yours" ? "You have not made a cloud agent yet" : `No ${label} agents yet`,
-              description: createHint }));
+        communityShown.length
+          ? h(AgentGrid, { label: "Agents", busy: rows.loading }, ...communityShown.map(renderCard))
+          : !cloudDirectoryShown.length && !failures.length && h(EmptyState, { title: show === "yours" ? "You have not made a cloud agent yet" : `No ${label} yet`,
+              description: createHint }),
+        cloudDirectoryShown.length
+          ? h(Stack, { gap: 2 },
+              h(SectionTitle, { title: cloudDirectoryTitle }),
+              Caption("Not in this community yet — open settings or add them from Buzz."),
+              h(AgentGrid, { label: cloudDirectoryTitle, busy: rows.loading }, ...cloudDirectoryShown.map(renderCard)))
+          : null);
+    const side = !open
+      ? null
+      : open.isCloud
+        ? h(TeamAgent, { key: open.pubkey, agent: open, communityOrigin: community.origin, onAsk: runAsk, onClose: () => setSelected(null), onChanged: refresh })
+        : h(CommunityAgent, { key: open.pubkey, agent: open, communityOrigin: community.origin, onAsk: runAsk, onClose: () => setSelected(null) });
     return h(AgentBrowse, { label, art: Mark(16), tabs,
       action: openGuide ? h(Button, { size: "sm", variant: "subtle", onClick: openGuide }, "How Agents Work") : undefined,
-      side: open ? h(TeamAgent, { key: open.pubkey, agent: open, onClose: () => setSelected(null), onChanged: refresh }) : null }, body);
+      side }, body);
   };
 
   // A component that throws shows one sentence in its place and is reported,
@@ -10798,7 +11347,7 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, bui
       if (typeof ctx.plugin !== "function") {
         // An older host: the type stays until the plugin stops.
         scope = { dispose() {} };
-        register(ctx, { report, access, sign, proxy, businesses, hosts, account, builderlab, openGuide });
+        register(ctx, { report, access, sign, proxy, businesses, hosts, account, builderlab, openGuide, hostCtx: ctx });
         onChange?.();
         return;
       }
@@ -10806,7 +11355,7 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, bui
         name: "black4-hardware",
         inject: ["react", "host", "agents", "pages"],
         apply: (child) => {
-          try { register(child, { report, access, sign, proxy, businesses, hosts, account, builderlab, openGuide }); } catch (error) { fail(error); }
+          try { register(child, { report, access, sign, proxy, businesses, hosts, account, builderlab, openGuide, hostCtx: ctx }); } catch (error) { fail(error); }
         },
       });
       onChange?.();

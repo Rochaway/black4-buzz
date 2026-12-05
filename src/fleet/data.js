@@ -82,6 +82,17 @@ function fleetActivity(session, now) {
   return found;
 }
 
+/** Whether a channel is a named, verified shared, writable channel on Buzz's ChannelSummary. */
+function fleetSharedWritableChannel(channel, pubkey, viewer) {
+  if (!channel?.id || !Array.isArray(channel.members) || !channel.members.includes(pubkey)) return false;
+  const name = typeof channel.name === "string" ? channel.name.trim() : "";
+  if (!name) return false;
+  if (viewer && !channel.members.includes(viewer) && channel.viewerMembership?.joined !== true) return false;
+  if (channel.readOnly || channel.archived || channel.cached) return false;
+  if (channel.viewerRole === "guest" || channel.type === "system") return false;
+  return true;
+}
+
 /** Reads one retained community session: its agent members with owner, channel count, status line,
  * typing, presence and (for this computer's own agents) their turns. `follow` keeps the presence
  * subscriptions and typing clocks; `mounted` false reads without subscribing to anything. */
@@ -98,16 +109,24 @@ function fleetCommunityMembers(communityId, session, { now, follow, viewer, moun
     if (!profile?.isAgent || !FLEET_KEY.test(pubkey)) return;
     let ownerKey = null;
     try { ownerKey = session.profiles.owner?.(pubkey) ?? profile.ownerPubkey ?? null; } catch { ownerKey = profile.ownerPubkey ?? null; }
-    const channels = roster.filter((channel) => Array.isArray(channel.members) && channel.members.includes(pubkey));
+    const channels = roster
+      .filter((channel) => Array.isArray(channel.members) && channel.members.includes(pubkey))
+      .sort((a, b) => (fleetMs(b.lastActivityAt) ?? 0) - (fleetMs(a.lastActivityAt) ?? 0) || String(a.name ?? a.id ?? "").localeCompare(String(b.name ?? b.id ?? "")));
     const lastChannelActivity = channels.reduce((latest, channel) => Math.max(latest, fleetMs(channel.lastActivityAt) ?? 0), 0);
     const typed = typing.get(pubkey);
     const turn = activity.get(pubkey);
     if (!typed) follow.typingStopped(communityId, pubkey);
+    const about = typeof profile.about === "string" && profile.about.trim() ? profile.about.trim() : undefined;
+    const answerChannels = channels
+      .filter((channel) => fleetSharedWritableChannel(channel, pubkey, viewer))
+      .map((channel) => ({ id: channel.id, name: channel.name.trim() }));
     members.push({
       communityId, pubkey, bot: true,
       name: profile.nameIsFallback ? undefined : profile.name, picture: profile.picture,
+      ...(about ? { about } : {}),
       owner: ownerKey ? { pubkey: ownerKey, name: profiles.get(ownerKey)?.name ?? (ownerKey === viewer ? "You" : undefined) } : undefined,
       channels: channels.length,
+      ...(answerChannels.length ? { answerChannels } : {}),
       status: statuses?.get?.(pubkey)?.text || undefined,
       typing: typed ? { channelId: typed.channelId, threadId: typed.threadRootId, at: follow.typingSince(communityId, pubkey, now) } : undefined,
       activity: turn,

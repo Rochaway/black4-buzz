@@ -152,3 +152,23 @@ test("a live community whose roster couldn't be read can't show absence either",
   const scout = agent(buildFleet(input), "Scout");
   assert.equal(scout.can.deploy.destinations.find((d) => short(d.communityId) === "delta").membership, "unknown");
 });
+
+test("about, status, and answerChannels forward cleanly through buildFleet for community views", () => {
+  const input = fleetReviewInput();
+  input.members[0].about = "Daily sales and pricing answers";
+  input.members[0].status = "Ready in #sales";
+  input.members[0].channels = 2;
+  input.members[0].answerChannels = [
+    { id: "ch-sales", name: "sales" },
+    { id: "ch-general", name: "general" },
+  ];
+  const scout = agent(buildFleet(input), "Scout");
+  assert.equal(scout.about, "Daily sales and pricing answers");
+  const dep = scout.deployments.find((d) => d.communityId === input.members[0].communityId);
+  assert.equal(dep.channels, 2);
+  assert.equal(dep.status, "Ready in #sales");
+  assert.deepEqual(dep.answerChannels, [
+    { id: "ch-sales", name: "sales" },
+    { id: "ch-general", name: "general" },
+  ]);
+});
