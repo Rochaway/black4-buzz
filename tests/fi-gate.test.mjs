@@ -57,37 +57,47 @@ function issuer({ status = 200, error, pubkey = agent.pubkey, typ, lifetime = 36
 }
 
 test("an agent's NIP-98 proof for the gate is signed again for the community, method and payload unchanged", () => {
-  const event = agent.sign(27235, [["u", "http://127.0.0.1:4000/query?x=1"], ["method", "POST"], ["payload", sha("{}")]]);
-  const out = decodeAuth(resign(agent, nostrAuth(event), "https://acme.communities.example/query?x=1"));
+  const localUrl = "http://127.0.0.1:4000/query?x=1";
+  const event = agent.sign(27235, [["u", localUrl], ["method", "POST"], ["payload", sha("{}")]], "", 1700000000);
+  const header = nostrAuth(event);
+  const out = decodeAuth(resign(agent, header, COMMUNITY + "/query?x=1", localUrl));
   assert.ok(verifyEvent(out));
   assert.equal(out.pubkey, agent.pubkey);
+  assert.equal(out.created_at, event.created_at);
+  assert.equal(resign(agent, header, COMMUNITY + "/status", "http://127.0.0.1:4000/status"), header);
   assert.deepEqual(out.tags, [["u", "https://acme.communities.example/query?x=1"], ["method", "POST"], ["payload", sha("{}")]]);
 });
 
 test("an agent's Blossom upload authorization for the gate is signed again for the community's host, verb, hashes and expiry unchanged", () => {
+  const localUrl = "http://127.0.0.1:40013/media/upload";
+  const upstreamUrl = COMMUNITY + "/media/upload";
   const expiry = String(Math.floor(Date.now() / 1000) + 300);
-  const event = agent.sign(24242, [["t", "upload"], ["x", sha("blob")], ["expiration", expiry], ["server", "127.0.0.1:40013"]], "Upload photo.jpg");
-  const out = decodeAuth(resign(agent, nostrAuth(event), "https://acme.communities.example/media/upload"));
+  const event = agent.sign(24242, [["t", "upload"], ["x", sha("blob")], ["expiration", expiry], ["server", "127.0.0.1:40013"], ["server", "media.example"]], "Upload photo.jpg", 1700000000);
+  const out = decodeAuth(resign(agent, nostrAuth(event), upstreamUrl, localUrl));
   assert.ok(verifyEvent(out));
+  assert.equal(out.created_at, event.created_at);
   assert.equal(out.kind, 24242);
   assert.equal(out.pubkey, agent.pubkey);
   assert.equal(out.content, "Upload photo.jpg");
-  assert.deepEqual(out.tags, [["t", "upload"], ["x", sha("blob")], ["expiration", expiry], ["server", "acme.communities.example"]]);
+  assert.deepEqual(out.tags, [["t", "upload"], ["x", sha("blob")], ["expiration", expiry], ["server", "acme.communities.example"], ["server", "media.example"]]);
   const foreign = nostrAuth(other.sign(24242, [["t", "upload"], ["server", "127.0.0.1:40013"]]));
-  assert.equal(resign(agent, foreign, "https://acme.communities.example/media/upload"), foreign);
+  assert.equal(resign(agent, foreign, upstreamUrl, localUrl), foreign);
+  const otherServer = nostrAuth(agent.sign(24242, [["t", "upload"], ["server", "media.example"]]));
+  assert.equal(resign(agent, otherServer, upstreamUrl, localUrl), otherServer);
 });
 
 test("the gate signs nothing for another key, a forged proof or another kind", () => {
-  const foreign = nostrAuth(other.sign(27235, [["u", "http://127.0.0.1:4000/x"], ["method", "GET"]]));
-  assert.equal(resign(agent, foreign, "https://acme.communities.example/x"), foreign);
-  const forged = agent.sign(27235, [["u", "http://127.0.0.1:4000/x"], ["method", "GET"]]);
+  const localUrl = "http://127.0.0.1:4000/x";
+  const foreign = nostrAuth(other.sign(27235, [["u", localUrl], ["method", "GET"]]));
+  assert.equal(resign(agent, foreign, COMMUNITY + "/x", localUrl), foreign);
+  const forged = agent.sign(27235, [["u", localUrl], ["method", "GET"]]);
   forged.tags = [["u", "http://127.0.0.1:4000/admin"], ["method", "DELETE"]];
-  assert.equal(resign(agent, nostrAuth(forged), "https://x/admin"), nostrAuth(forged));
+  assert.equal(resign(agent, nostrAuth(forged), COMMUNITY + "/admin", "http://127.0.0.1:4000/admin"), nostrAuth(forged));
   const blossom = nostrAuth(agent.sign(24242, [["t", "upload"]]));
-  assert.equal(resign(agent, blossom, "https://x/upload"), blossom);
-  const note = nostrAuth(agent.sign(1, [["server", "127.0.0.1:40013"]]));
-  assert.equal(resign(agent, note, "https://x/upload"), note);
-  assert.equal(resign(agent, "Bearer abc", "https://x"), "Bearer abc");
+  assert.equal(resign(agent, blossom, COMMUNITY + "/x", localUrl), blossom);
+  const note = nostrAuth(agent.sign(1, [["server", "127.0.0.1:4000"]]));
+  assert.equal(resign(agent, note, COMMUNITY + "/x", localUrl), note);
+  assert.equal(resign(agent, "Bearer abc", COMMUNITY + "/x", localUrl), "Bearer abc");
 });
 
 test("assertions come from the grant with a fresh proof by the agent key, and are reused until shortly before they expire", async () => {
@@ -284,6 +294,27 @@ test("HTTP goes to the community with the header and the proof signed for the co
   }
 });
 
+test("an out-of-community request is rejected before obtaining an assertion or forwarding", async () => {
+  const calls = [];
+  const server = gate({
+    community: COMMUNITY, key: agent, authTag: AUTH_TAG,
+    assertion: async () => { calls.push("assertion"); return "fixture"; },
+    fetchImpl: async () => { calls.push("fetch"); return new Response(); },
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const status = await new Promise((resolve, reject) => {
+      http.get({ host: "127.0.0.1", port: server.address().port, path: "https://other.example/status" }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      }).on("error", reject);
+    });
+    assert.equal(status, 400);
+    assert.deepEqual(calls, []);
+  } finally {
+    server.close();
+  }
+});
 
 // ------------------------------------------------------------- enrolling
 const SESSION = "owner-session-" + "q".repeat(30);

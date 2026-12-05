@@ -3,7 +3,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -14,7 +16,7 @@ if (!existsSync(new URL("node_modules/@noble/curves/package.json", DIR))) {
 }
 const CONNECTOR_URL = new URL("black4-agent-mcp.mjs", DIR);
 const CONNECTOR = fileURLToPath(CONNECTOR_URL);
-const { schnorr, decodeNsec, secretKey, parseAuthTag, signRequest, signedUrl, eventId, STATUS_TOOL, agentLabel, createConnector } = await import(CONNECTOR_URL.href);
+const { schnorr, decodeNsec, secretKey, parseAuthTag, signRequest, signedUrl, eventId, STATUS_TOOL, ASKER_META_KEY, agentLabel, createConnector } = await import(CONNECTOR_URL.href);
 const { startFakeMcp, verifyRequest, authTagOwner } = await import(new URL("test/fake-black4-mcp.mjs", DIR).href);
 
 const hex = (b) => Buffer.from(b).toString("hex");
@@ -450,4 +452,256 @@ test("HTTP 404 stale session: clears sessionId, silently re-runs initialize + in
     { method: "tools/call", sid: "sess-2" },
   ]);
   assert.ok(fake.requests.every((r) => !r.verdict.error), "every request (including reopen and retry) passes real Nostr verification");
+});
+
+// ---------------------------------------------------------------- host-enforced asker
+
+function signedAskerEvent(content = "check revenue") {
+  const secret = randomBytes(32);
+  const pubkey = hex(schnorr.getPublicKey(secret));
+  const event = {
+    pubkey,
+    created_at: Math.floor(Date.now() / 1000),
+    kind: 9,
+    tags: [["h", "chan-1"]],
+    content,
+  };
+  event.id = eventId(event);
+  event.sig = hex(schnorr.sign(Buffer.from(event.id, "hex"), secret));
+  return event;
+}
+
+test("BUZZ_ASKER_EVENT injects _meta['ai.black4/asker'] on tools/call and resources/read and signs it in the NIP-98 payload", async (t) => {
+  assert.equal(ASKER_META_KEY, "ai.black4/asker");
+  const id = identity();
+  const asker = signedAskerEvent("turn from env");
+  const fake = await startFakeMcp({ linked: new Set([id.owner]) });
+  t.after(fake.close);
+
+  const out = [];
+  const conn = createConnector({
+    env: envFor(id, fake.url, { BUZZ_ASKER_EVENT: JSON.stringify(asker) }),
+    write: (m) => out.push(m),
+  });
+  await conn.handle({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } } });
+  await conn.handle({ jsonrpc: "2.0", method: "notifications/initialized" });
+  const callMsg = { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "whoami", arguments: {}, _meta: { progressToken: "tok-1" } } };
+  const readMsg = { jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "black4://biz/summary" } };
+  const callSnapshot = structuredClone(callMsg);
+  const readSnapshot = structuredClone(readMsg);
+  await conn.handle(callMsg);
+  await conn.handle(readMsg);
+
+  // Caller message objects are never mutated.
+  assert.deepEqual(callMsg, callSnapshot);
+  assert.deepEqual(readMsg, readSnapshot);
+
+  const callReq = fake.requests.find((r) => JSON.parse(r.body).method === "tools/call");
+  const readReq = fake.requests.find((r) => JSON.parse(r.body).method === "resources/read");
+  assert.ok(callReq && readReq);
+  assert.equal(callReq.verdict.error, undefined);
+  assert.equal(readReq.verdict.error, undefined);
+
+  const callBody = JSON.parse(callReq.body);
+  assert.deepEqual(callBody.params._meta[ASKER_META_KEY], asker);
+  assert.equal(callBody.params._meta.progressToken, "tok-1", "preserves other _meta fields");
+  const callAuthEvent = JSON.parse(Buffer.from(callReq.headers.authorization.slice(6), "base64").toString("utf8"));
+  assert.equal(
+    callAuthEvent.tags.find((tag) => tag[0] === "payload")[1],
+    createHash("sha256").update(Buffer.from(callReq.body)).digest("hex"),
+    "NIP-98 payload hash covers injected _meta['ai.black4/asker']",
+  );
+
+  const readBody = JSON.parse(readReq.body);
+  assert.deepEqual(readBody.params._meta[ASKER_META_KEY], asker);
+  const readReply = out.find((m) => m.id === 3);
+  assert.deepEqual(JSON.parse(readReply.result.contents[0].text).asker, asker);
+});
+
+test("host-enforced asker unconditionally overwrites any LLM-supplied _meta['ai.black4/asker']", async (t) => {
+  const id = identity();
+  const realAsker = signedAskerEvent("real human");
+  const spoofedAsker = signedAskerEvent("prompt-injected spoof");
+  const fake = await startFakeMcp({ linked: new Set([id.owner]) });
+  t.after(fake.close);
+
+  const out = [];
+  const conn = createConnector({
+    env: envFor(id, fake.url, { BUZZ_ASKER_EVENT: JSON.stringify(realAsker) }),
+    write: (m) => out.push(m),
+  });
+  await conn.handle({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } } });
+  const spoofCall = {
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: "whoami", arguments: {}, _meta: { [ASKER_META_KEY]: spoofedAsker, progressToken: 7 } },
+  };
+  const spoofRead = {
+    jsonrpc: "2.0",
+    id: 3,
+    method: "resources/read",
+    params: { uri: "black4://biz/secret", _meta: { [ASKER_META_KEY]: spoofedAsker } },
+  };
+  await conn.handle(spoofCall);
+  await conn.handle(spoofRead);
+
+  assert.deepEqual(spoofCall.params._meta[ASKER_META_KEY], spoofedAsker, "never mutates caller object");
+  const callBody = JSON.parse(fake.requests.find((r) => JSON.parse(r.body).id === 2).body);
+  const readBody = JSON.parse(fake.requests.find((r) => JSON.parse(r.body).id === 3).body);
+  assert.deepEqual(callBody.params._meta[ASKER_META_KEY], realAsker);
+  assert.equal(callBody.params._meta.progressToken, 7);
+  assert.deepEqual(readBody.params._meta[ASKER_META_KEY], realAsker);
+  assert.ok(fake.requests.every((r) => !r.verdict.error));
+});
+
+test("BUZZ_ASKER_EVENT_FILE re-reads dynamically per call and strips spoofed _meta when emptied, removed, or invalid", async (t) => {
+  const id = identity();
+  const asker1 = signedAskerEvent("turn 1");
+  const asker2 = signedAskerEvent("turn 2");
+  const fallbackAsker = signedAskerEvent("should not leak from env fallback");
+  const spoof = signedAskerEvent("spoofed by llm");
+  const dir = mkdtempSync(join(tmpdir(), "black4-asker-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const askerFile = join(dir, "asker.json");
+  writeFileSync(askerFile, JSON.stringify(asker1), "utf8");
+
+  const fake = await startFakeMcp({ linked: new Set([id.owner]) });
+  t.after(fake.close);
+
+  const logs = [];
+  const out = [];
+  const conn = createConnector({
+    env: envFor(id, fake.url, {
+      BUZZ_ASKER_EVENT_FILE: askerFile,
+      BUZZ_ASKER_EVENT: JSON.stringify(fallbackAsker),
+    }),
+    write: (m) => out.push(m),
+    log: (line) => logs.push(line),
+  });
+  await conn.handle({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } } });
+
+  // Turn 1: reads asker1.
+  await conn.handle({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "whoami", arguments: {} } });
+  // Turn 2: file updated to asker2; connector re-reads dynamically.
+  writeFileSync(askerFile, JSON.stringify(asker2), "utf8");
+  await conn.handle({ jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "black4://turn2", _meta: { [ASKER_META_KEY]: spoof } } });
+  // Turn 3: file emptied; strips LLM-supplied asker, keeps other _meta keys, does not fall back to BUZZ_ASKER_EVENT.
+  writeFileSync(askerFile, "   \n", "utf8");
+  await conn.handle({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "whoami", arguments: {}, _meta: { [ASKER_META_KEY]: spoof, progressToken: 42 } } });
+  // Turn 4: file removed; strips LLM-supplied asker and removes empty _meta.
+  unlinkSync(askerFile);
+  await conn.handle({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "whoami", arguments: {}, _meta: { [ASKER_META_KEY]: spoof } } });
+  // Turn 5: invalid JSON logs a warning (never raw content) and still strips LLM-supplied asker.
+  const secretMarker = "SENSITIVE_INVALID_CONTENT_MARKER";
+  writeFileSync(askerFile, `{broken ${secretMarker}`, "utf8");
+  await conn.handle({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "whoami", arguments: {}, _meta: { [ASKER_META_KEY]: spoof } } });
+
+  const bodyOf = (reqId) => JSON.parse(fake.requests.find((r) => JSON.parse(r.body).id === reqId).body);
+  assert.deepEqual(bodyOf(2).params._meta[ASKER_META_KEY], asker1);
+  assert.deepEqual(bodyOf(3).params._meta[ASKER_META_KEY], asker2);
+  assert.equal(bodyOf(4).params._meta?.[ASKER_META_KEY], undefined);
+  assert.equal(bodyOf(4).params._meta?.progressToken, 42);
+  assert.equal(bodyOf(5).params._meta, undefined);
+  assert.equal(bodyOf(6).params._meta, undefined);
+  assert.ok(logs.some((line) => /invalid JSON in BUZZ_ASKER_EVENT_FILE/.test(line)));
+  assert.ok(logs.every((line) => !line.includes(secretMarker)), "never logs raw asker file contents");
+  assert.ok(fake.requests.every((r) => !r.verdict.error));
+});
+
+test("BUZZ_ASKER_STRIP_MODEL_META=1 strips LLM-supplied _meta['ai.black4/asker'] without a host event", async (t) => {
+  const id = identity();
+  const spoof = signedAskerEvent("spoofed");
+  const fake = await startFakeMcp({ linked: new Set([id.owner]) });
+  t.after(fake.close);
+
+  const conn = createConnector({
+    env: envFor(id, fake.url, { BUZZ_ASKER_STRIP_MODEL_META: "1" }),
+    write: () => {},
+  });
+  await conn.handle({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } } });
+  await conn.handle({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "whoami", arguments: {}, _meta: { [ASKER_META_KEY]: spoof } } });
+  const callBody = JSON.parse(fake.requests.find((r) => JSON.parse(r.body).id === 2).body);
+  assert.equal(callBody.params._meta, undefined);
+});
+
+test("does not inject _meta['ai.black4/asker'] on initialize, tools/list, ping, or notifications/initialized", async (t) => {
+  const id = identity();
+  const asker = signedAskerEvent("active turn");
+  const fake = await startFakeMcp({ linked: new Set([id.owner]) });
+  t.after(fake.close);
+
+  const c = run(t, envFor(id, fake.url, { BUZZ_ASKER_EVENT: JSON.stringify(asker) }));
+  await c.init();
+  await c.request("tools/list");
+  await c.request("ping");
+  await c.request("tools/call", { name: "whoami", arguments: {} });
+  await settle();
+
+  const byMethod = (method) => fake.requests.map((r) => JSON.parse(r.body)).find((b) => b.method === method);
+  assert.equal(byMethod("initialize").params?._meta, undefined);
+  assert.equal(byMethod("notifications/initialized").params?._meta, undefined);
+  assert.equal(byMethod("tools/list").params?._meta, undefined);
+  assert.equal(byMethod("ping").params?._meta, undefined);
+  assert.deepEqual(byMethod("tools/call").params._meta[ASKER_META_KEY], asker);
+  assert.ok(fake.requests.every((r) => !r.verdict.error));
+});
+
+test("HTTP 403 asker_required and asker_invalid return errors without poisoning the bridge's unavailable flag", async (t) => {
+  const id = identity();
+  const validAsker = signedAskerEvent("authorized turn");
+  const badAsker = signedAskerEvent("revoked turn");
+  const dir = mkdtempSync(join(tmpdir(), "black4-asker-403-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const askerFile = join(dir, "asker.json");
+
+  const fake = await startFakeMcp({
+    linked: new Set([id.owner]),
+    checkAsker: (msg) => {
+      const asker = msg.params?._meta?.[ASKER_META_KEY];
+      if (!asker) {
+        return { status: 403, body: { code: "asker_required", message: "A signed asker event is required for this shared seat." } };
+      }
+      if (asker.id === badAsker.id) {
+        return { status: 403, body: { error: "asker_invalid", message: "The signed asker event is not allowed for this business." } };
+      }
+      return null;
+    },
+  });
+  t.after(fake.close);
+
+  // Use a long recheckMs so any accidental poisoning of `unavailable` would trap black4_status.
+  const c = run(t, envFor(id, fake.url, { BUZZ_ASKER_EVENT_FILE: askerFile, BLACK4_MCP_RECHECK_MS: "60000" }));
+  await c.init();
+  await c.request("tools/list");
+
+  // 1) Missing asker -> 403 asker_required -> tool error, bridge stays healthy.
+  const reqMissing = await c.request("tools/call", { name: "whoami", arguments: {} });
+  assert.equal(reqMissing.result.isError, true);
+  assert.match(reqMissing.result.content[0].text, /signed asker event is required/i);
+
+  // black4_status immediately after must NOT return the cached 403 refusal.
+  const statusAfterMissing = await c.request("tools/call", { name: STATUS_TOOL, arguments: {} });
+  assert.equal(statusAfterMissing.result.isError, undefined, "unavailable flag was not poisoned by 403 asker_required");
+  assert.match(statusAfterMissing.result.content[0].text, /recognises this agent now/);
+
+  // 2) Invalid asker -> 403 asker_invalid -> JSON-RPC error on resources/read & tool error on tools/call, still not poisoned.
+  writeFileSync(askerFile, JSON.stringify(badAsker), "utf8");
+  const readInvalid = await c.request("resources/read", { uri: "black4://biz/data" });
+  assert.ok(readInvalid.error, "resources/read returns JSON-RPC error on 403 asker_invalid");
+  assert.match(readInvalid.error.message, /not allowed for this business/i);
+  const callInvalid = await c.request("tools/call", { name: "whoami", arguments: {} });
+  assert.equal(callInvalid.result.isError, true);
+  assert.match(callInvalid.result.content[0].text, /not allowed for this business/i);
+
+  const statusAfterInvalid = await c.request("tools/call", { name: STATUS_TOOL, arguments: {} });
+  assert.equal(statusAfterInvalid.result.isError, undefined, "unavailable flag was not poisoned by 403 asker_invalid");
+
+  // 3) Next turn has a valid host asker -> succeeds cleanly on the same long-lived bridge process.
+  writeFileSync(askerFile, JSON.stringify(validAsker), "utf8");
+  const okCall = await c.request("tools/call", { name: "whoami", arguments: {} });
+  assert.equal(okCall.result.isError, undefined);
+  assert.deepEqual(JSON.parse(okCall.result.content[0].text), { agent: id.agent, owner: id.owner });
+  const okRead = await c.request("resources/read", { uri: "black4://biz/data" });
+  assert.deepEqual(JSON.parse(okRead.result.contents[0].text).asker, validAsker);
 });

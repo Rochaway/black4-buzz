@@ -1810,6 +1810,20 @@ test("customer Agents in [community]: shows each agent's job, carries 4-logo sha
   assert.doesNotMatch(textIn(cards[1]), /Northwind Cloud/);
   assert.match(textIn(cards[3]), /Northwind Cloud/);
 
+  // Search by the work and destination without knowing an agent's name.
+  const search = find(tree, (node) => node.props?.type === "search");
+  search.props.onChange({ target: { value: "#sales  INVENTORY" } });
+  const filtered = await settle(React.createElement(page.component));
+  const matches = all(filtered, (node) => node.props?.role === "gridcell");
+  assert.deepEqual(matches.map((c) => c.props["aria-label"]), ["Northwind Ops"]);
+  assert.ok(buttonsIn(matches[0]).some((b) => b.label === "Ask in #sales"));
+  search.props.onChange({ target: { value: "private-audit" } });
+  const noMatch = await settle(React.createElement(page.component));
+  assert.match(textIn(noMatch), /No matching agents/);
+  assert.ok(!buttonsIn(cards[2]).some((b) => b.label.startsWith("Ask in")));
+  search.props.onChange({ target: { value: "" } });
+  await settle(React.createElement(page.component));
+
   // 1. Clicking Field Helper opens read-only panel with Ask in #sales, triggers scoped conversation open,
   // and runs the draft-preserving mention handoff via the registered composer tool.
   cards[1].props.onClick({ target: { closest: () => null } });
@@ -1817,6 +1831,7 @@ test("customer Agents in [community]: shows each agent's job, carries 4-logo sha
   const peerPanel = find(peerOpen, (node) => node.props?.["aria-label"] === "Agent profile");
   assert.ok(peerPanel);
   assert.match(textIn(peerPanel), /Answers store-floor questions/);
+  assert.match(textIn(peerPanel), /Team unconfirmed/);
   assert.doesNotMatch(textIn(peerPanel), /Settings|Change name|Change avatar/);
   const askBtn = buttonsIn(peerPanel).find((b) => b.label === "Ask in #sales");
   assert.ok(askBtn, "community agent panel exposes Ask in #sales");
@@ -1862,6 +1877,25 @@ test("customer Agents in [community]: shows each agent's job, carries 4-logo sha
   find(standbyPanel, (node) => node.props?.role === "tab" && textIn(node).trim() === "Settings").props.onClick();
   const standbySettings = await settle(React.createElement(page.component));
   assert.ok(buttonsIn(find(standbySettings, (node) => node.props?.["aria-label"] === "Agent profile")).some((b) => b.label === "Restart"), "undeployed cloud agent keeps reachable Settings controls");
+
+  for (const name of ["returns", "shipping", "stores"]) {
+    channels.push({ id: name, name, members: [viewerKey, peerKey] });
+  }
+  const withChoices = await settle(React.createElement(page.component));
+  const helper = find(withChoices, (n) => n.props?.role === "gridcell" && n.props["aria-label"] === "Field Helper");
+  buttonsIn(helper).find((b) => b.label === "Choose a channel").click();
+  const withMore = await settle(React.createElement(page.component));
+  buttonsIn(withMore).find((b) => b.label === "Show 1 more channel").click();
+  const expanded = await settle(React.createElement(page.component));
+  const choices = find(expanded, (n) => n.props?.["aria-label"] === "Agent profile");
+  assert.equal(buttonsIn(choices).filter((b) => b.label.startsWith("Ask in")).length, 4);
+
+  // A channel and agent may exist in two communities. A stale card must never cross over.
+  hostCtx.relay.snapshot = () => ({ viewer: viewerKey, origin: "wss://other.example.org", session });
+  buttonsIn(matches[0]).find((b) => b.label === "Ask in #sales").click();
+  const moved = await settle(React.createElement(page.component));
+  assert.match(textIn(moved), /The community changed/);
+  assert.equal(opened.length, 1);
 });
 
 test("customer Agents in [community]: missing selected origin stays bound to selected origin and never falls back to another community", async (t) => {
