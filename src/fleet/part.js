@@ -37,6 +37,34 @@ function fleetViewer(ctx, viewerKey) {
   return viewer;
 }
 
+const FLEET_OPEN_REASONS = Object.freeze({
+  "invalid-target": "Buzz couldn't read that address", unavailable: "it isn't available right now", denied: "this account can't open it",
+  "not-found": "it wasn't found", timeout: "Buzz took too long", "host-error": "Buzz hit an error",
+});
+
+/** Opens a Buzz target and resolves only when Buzz says it opened. Buzz resolves (not throws) failed, cancelled and
+ * superseded visits; each becomes an error with Buzz's reason. A host without results (older Buzz) counts as opened. */
+async function fleetOpen(ctx, target) {
+  const result = await fleetNavigation(ctx).open(target);
+  if (!result || typeof result !== "object" || result.status === undefined || result.status === "opened") return result;
+  if (result.status === "failed") throw Object.assign(new Error(`Buzz couldn't open it: ${FLEET_OPEN_REASONS[result.reason] ?? result.reason ?? "unknown reason"}`), { reason: result.reason });
+  throw new Error(result.status === "cancelled" ? "Opening was cancelled, so nothing changed" : "Something else opened first, so nothing changed");
+}
+
+/** Joins this page asked for, by viewer, agent and destination, kept across remounts and navigation: "pending" until
+ * Buzz lists the agent there, then "confirmed". A pending join is never repeated. */
+function fleetJoins() {
+  const joins = new Map();
+  const listeners = new Set();
+  const key = (viewer, pubkey, communityId) => `${viewer ?? ""}|${pubkey}|${communityId}`;
+  const emit = () => { for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  return {
+    get: (viewer, pubkey, communityId) => joins.get(key(viewer, pubkey, communityId)) ?? null,
+    set: (viewer, pubkey, communityId, state) => { joins.set(key(viewer, pubkey, communityId), state); emit(); },
+    subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+  };
+}
+
 const fleetSelected = (ctx) => { try { return ctx.reflect?.get?.("communityReader")?.snapshot?.()?.selected ?? null; } catch { return null; } };
 
 /** Resolves once Buzz's selected community is `origin`, or throws after `ms`. */
@@ -55,20 +83,22 @@ function fleetAwaitSelected(ctx, origin, { ms = FLEET_SWITCH_MS, wait = (n) => n
  * 1. switch Buzz to the destination and wait until it is selected; 2. ask Buzz there whether it can join, and use
  * the key Buzz returns; 3. join once; 4. confirm (community, agent) membership. A join that succeeded without a
  * confirmation reports `confirmed: false`, so the screen offers Check membership instead of joining again. */
-async function fleetDeploy(ctx, { viewerKey, wait, switchMs } = {}, agent, communityId) {
+async function fleetDeploy(ctx, { viewerKey, wait, switchMs, joins } = {}, agent, communityId) {
   const agents = ctx.agents;
   if (typeof agents?.join !== "function" || typeof agents?.joinable !== "function") throw new Error("This Buzz can't add agents to communities from a plugin");
   const viewer = fleetViewer(ctx, viewerKey);
-  const nav = fleetNavigation(ctx);
+  if (joins?.get(viewer, agent.pubkey, communityId)) throw new Error(`${agent.name} was already added there: check its membership instead`);
   if (fleetSelected(ctx) !== communityId) {
-    await nav.open(fleetOpenTarget({ communityId, agentPubkey: agent.pubkey }, viewer));
+    await fleetOpen(ctx, fleetOpenTarget({ communityId, agentPubkey: agent.pubkey }, viewer));
     await fleetAwaitSelected(ctx, communityId, { wait, ...(switchMs ? { ms: switchMs } : {}) });
   }
   const entry = (agents.joinable() ?? []).find((candidate) => candidate.pubkey === agent.pubkey);
   if (!entry) throw new Error(`Buzz won't add ${agent.name} here: it may already be in it, or belong to another account`);
   if (fleetSelected(ctx) !== communityId) throw new Error("Buzz switched away before joining, so nothing was added");
   await agents.join(entry.key);
-  return { agent: agent.pubkey, communityId, confirmed: fleetMember(ctx, agent.pubkey, communityId) };
+  const confirmed = fleetMember(ctx, agent.pubkey, communityId);
+  joins?.set(viewer, agent.pubkey, communityId, confirmed ? "confirmed" : "pending");
+  return { agent: agent.pubkey, communityId, confirmed };
 }
 
 /** Whether Buzz lists this agent as running in that community now. */
@@ -84,19 +114,22 @@ function fleetMember(ctx, pubkey, communityId) {
 /** Opens Buzz's own agent editor for this agent (name, instructions, model, workspace), in the community picked. */
 function fleetEdit(ctx, { viewerKey } = {}, agent, communityId) {
   const viewer = fleetViewer(ctx, viewerKey);
-  const nav = fleetNavigation(ctx);
   const where = communityId ?? agent.deployments?.[0]?.communityId ?? null;
   const target = where
     ? fleetOpenTarget({ communityId: where, agentPubkey: agent.pubkey }, viewer)
     : { version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", route: { version: 1, params: { agent: agent.pubkey } } };
-  return nav.open(target);
+  return fleetOpen(ctx, target);
 }
 
 /** The collector as the screens read it: the last real fleet, never a sample. */
-function fleetStore(collector) {
+function fleetStore(collector, joins) {
   return {
     snapshot: () => ({ snapshot: collector.snapshot(), loading: !collector.snapshot(), error: null }),
-    subscribe: (fn) => collector.subscribe(() => fn()),
+    subscribe: (fn) => {
+      const off = collector.subscribe(() => fn());
+      const offJoins = joins?.subscribe?.(fn);
+      return () => { off(); offJoins?.(); };
+    },
     refresh: (options) => collector.refresh(options),
     dispose: () => collector.dispose(),
   };
@@ -107,12 +140,22 @@ function fleetPart(child, bridge = {}) {
   const React = child.react;
   const ui = buzzUi(React);
   const collector = fleetCollector(ctx, { call: bridge.call, hosts: bridge.hosts ?? [], askMachine: bridge.askMachine, viewerKey: bridge.viewerKey });
-  const store = fleetStore(collector);
+  const joins = bridge.joins ?? fleetJoins();
+  const store = fleetStore(collector, joins);
+  const viewer = () => fleetViewer(ctx, bridge.viewerKey);
+  // What the page had open, so leaving for Buzz and coming back lands on the same agent.
+  const memory = bridge.memory ?? { selectedPubkey: null, focusCommunity: null };
   const screens = fleetScreens(React, store, {
-    openTarget: (target) => fleetNavigation(ctx).open(fleetOpenTarget(target, fleetViewer(ctx, bridge.viewerKey))),
+    memory,
+    openTarget: (target) => fleetOpen(ctx, fleetOpenTarget(target, viewer())),
     editAgent: (agent, communityId) => fleetEdit(ctx, bridge, agent, communityId),
-    deployAgent: (agent, communityId) => fleetDeploy(ctx, bridge, agent, communityId),
-    checkMember: (pubkey, communityId) => fleetMember(ctx, pubkey, communityId),
+    deployAgent: (agent, communityId) => fleetDeploy(ctx, { ...bridge, joins }, agent, communityId),
+    joinState: (pubkey, communityId) => joins.get(viewer(), pubkey, communityId),
+    checkJoin: (pubkey, communityId) => {
+      const member = fleetMember(ctx, pubkey, communityId);
+      if (member) joins.set(viewer(), pubkey, communityId, "confirmed");
+      return member;
+    },
   });
   const { CommandCenterPage } = screens;
 
@@ -152,8 +195,11 @@ function fleetSlot(ctx, bridge = {}) {
   let scope = null;
   let part = null;
   let offered = false;
+  // Outlive the page and the scope: a join asked for stays pending until Buzz lists it, whatever remounts between.
+  const joins = fleetJoins();
+  const memory = { selectedPubkey: null, focusCommunity: null };
   const start = (child) => {
-    try { part = fleetPart(child, { ...bridge, ctx }); } catch (error) { bridge.report?.(error); }
+    try { part = fleetPart(child, { ...bridge, ctx, joins, memory }); } catch (error) { bridge.report?.(error); }
   };
   const withdraw = () => {
     if (!offered && !scope && !part) return;
@@ -194,4 +240,4 @@ function fleetSlot(ctx, bridge = {}) {
   };
 }
 
-export { fleetOpenTarget, fleetDeploy, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, FLEET_PAGE, FLEET_TITLE };
+export { fleetOpenTarget, fleetOpen, fleetJoins, fleetDeploy, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, FLEET_PAGE, FLEET_TITLE };

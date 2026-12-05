@@ -225,9 +225,10 @@ function finishAgent(agent, now, communities) {
     can: {
       edit: agent.editable ? { scope: "all-communities", communities: deployments.map((d) => d.communityId) } : { reason: editRefusal(agent) },
       // Where it could go. Eligibility is Buzz's to decide, in the destination, right before joining: this only lists
-      // communities it isn't known to be in. A community whose member list we can't read is "unknown", never eligible.
+      // communities it isn't known to be in. Only a live roster shows absence; cached, offline or unopened is "unknown",
+      // never eligible.
       deploy: agent.runtime === "this-mac" && agent.editable ? { destinations: [...communities.values()].filter((c) => !agent.deployments.has(c.id))
-        .map((c) => ({ communityId: c.id, membership: c.session === "live" || c.session === "cached" ? "absent" : "unknown" })) }
+        .map((c) => ({ communityId: c.id, membership: c.session === "live" ? "absent" : "unknown" })) }
         : { reason: deployRefusal(agent) },
     },
   };

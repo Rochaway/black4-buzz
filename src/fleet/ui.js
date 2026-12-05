@@ -187,14 +187,14 @@ function fleetScreens(React, store, bridge) {
     const data = useFleetStore();
     const snap = React.useMemo(() => fleetView(data.snapshot), [data.snapshot]);
     const now = snap?.at ?? Date.now();
-    const [focusCommunity, setFocusCommunity] = React.useState(null); // the deployment an issue pointed at
+    const memory = bridge.memory ?? {};
+    const [focusCommunity, setFocusCommunityState] = React.useState(memory.focusCommunity ?? null); // the deployment an issue pointed at
+    const setFocusCommunity = (value) => { memory.focusCommunity = value; setFocusCommunityState(value); };
     const [notice, setNotice] = React.useState(null); // { tone, text } from a jump, edit or deploy
     const [busy, setBusy] = React.useState(null);
-    const [pending, setPending] = React.useState(null); // a join Buzz accepted but hasn't confirmed
-    const checkPending = () => {
-      if (!pending) return;
-      if (bridge.checkMember?.(pending.pubkey, pending.communityId)) { say("ok", `${pending.name} is in ${pending.place}.`); setPending(null); store.refresh?.(); }
-      else say("danger", `${pending.name} isn't listed in ${pending.place} yet. Check again in a moment.`);
+    const checkJoin = (agent, communityId, place) => {
+      if (bridge.checkJoin?.(agent.pubkey, communityId)) { say("ok", `${agent.name} is in ${place}.`); store.refresh?.(); }
+      else say("danger", `${agent.name} isn't listed in ${place} yet. Check again in a moment.`);
     };
 
     // Filters, sorting, grouping, selection, community rail & palette state
@@ -211,7 +211,8 @@ function fleetScreens(React, store, bridge) {
     const [groupBy, setGroupBy] = React.useState("none");
     const [sort, setSort] = React.useState({ key: "severity", dir: "desc" });
 
-    const [selectedPubkey, setSelectedPubkey] = React.useState(null);
+    const [selectedPubkey, setSelectedPubkeyState] = React.useState(memory.selectedPubkey ?? null);
+    const setSelectedPubkey = (value) => { memory.selectedPubkey = value; setSelectedPubkeyState(value); };
     const [laneCollapsed, setLaneCollapsed] = React.useState(false);
     const [sourcesOpen, setSourcesOpen] = React.useState(false);
     const [paletteOpen, setPaletteOpen] = React.useState(false);
@@ -646,10 +647,9 @@ function fleetScreens(React, store, bridge) {
     const deployAgent = (agent, communityId) => {
       const place = communitiesById.get(communityId)?.name ?? communityId;
       runAction(`deploy:${agent.pubkey}:${communityId}`, () => bridge.deployAgent(agent, communityId), (result) => {
-        if (result?.confirmed) { store.refresh?.(); return `${agent.name} joined ${place}.`; }
-        // Joined, but Buzz doesn't list it there yet: offer a check, never a second join.
-        setPending({ pubkey: agent.pubkey, communityId, name: agent.name, place });
-        return `Buzz accepted ${agent.name} into ${place}, but doesn't list it there yet.`;
+        store.refresh?.();
+        // Joined, but Buzz doesn't list it there yet: the row offers a check, never a second join.
+        return result?.confirmed ? `${agent.name} joined ${place}.` : `Buzz accepted ${agent.name} into ${place}, but doesn't list it there yet.`;
       });
     };
     const drawer = selectedAgent ? (() => {
@@ -721,11 +721,18 @@ function fleetScreens(React, store, bridge) {
               ? (destinations.length ? h(Group, { layout: "rows" }, ...destinations.map((dest) => {
                 const place = communitiesById.get(dest.communityId)?.name ?? dest.communityId;
                 const id = `deploy:${agent.pubkey}:${dest.communityId}`;
+                const joined = bridge.joinState?.(agent.pubkey, dest.communityId) ?? null;
                 return h(Row, {
                   key: dest.communityId,
                   title: place,
-                  description: dest.membership === "unknown" ? "Membership unknown: this computer can't read who is in it right now." : "Buzz checks it can join there, then adds it with the same key and settings.",
-                  trailing: dest.membership === "unknown"
+                  description: joined === "confirmed" ? `${agent.name} is in ${place}.`
+                    : joined === "pending" ? `Added. Waiting for ${place} to list it.`
+                    : dest.membership === "unknown" ? "Membership unknown: this computer can't read who is in it right now." : "Same key and settings; its memory and Attention there start fresh.",
+                  trailing: joined === "confirmed"
+                    ? h(Button, { size: "sm", variant: "outline", onClick: () => jumpTo({ communityId: dest.communityId, agentPubkey: agent.pubkey }) }, `Open in ${place}`)
+                    : joined === "pending"
+                    ? h(Button, { size: "sm", variant: "outline", onClick: () => checkJoin(agent, dest.communityId, place) }, "Check membership")
+                    : dest.membership === "unknown"
                     ? h(Button, { size: "sm", variant: "ghost", onClick: () => store.refresh?.({ remote: true }) }, "Retry")
                     : h(Button, { size: "sm", variant: "outline", loading: busy === id, disabled: !!busy || typeof bridge.deployAgent !== "function", onClick: () => deployAgent(agent, dest.communityId) }, `Add to ${place}`),
                 });
@@ -821,7 +828,6 @@ function fleetScreens(React, store, bridge) {
           trailing: Caption(`Updated ${fleetFormatAge(snap.at, now)}`),
         }),
         notice ? h(ChipRow, null, notice.tone === "danger" ? Alert(notice.text) : Caption(notice.text),
-          pending ? h(Button, { size: "sm", variant: "outline", onClick: checkPending }, "Check membership") : null,
           h(IconButton, { label: "Dismiss", glyph: "x", onClick: () => setNotice(null) })) : null,
         sourcesOpen ? h(Notice, { title: "Telemetry sources" },
           ...sourceEntries.map((s) => h(ChipRow, { key: s.id },

@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { buildFleet, fleetView, fleetScreens, fleetOpenTarget, fleetDeploy, fleetPart, FLEET_PAGE, FLEET_TITLE } from "../plugins/black4/plugin.js";
+import { buildFleet, fleetView, fleetScreens, fleetOpenTarget, fleetDeploy, fleetJoins, fleetMember, fleetPart, FLEET_PAGE, FLEET_TITLE } from "../plugins/black4/plugin.js";
 import { fleetReviewInput } from "../src/fleet/fixtures.js";
 
 const VIEWER = "1".repeat(64);
@@ -68,17 +68,18 @@ test("the page renders the live fleet: Needs you lists the incident with its com
   assert.match(text, /Black 4 Agents · 2 in 3 communities/);
 });
 
-function deployCtx({ switches = true, joinable = true, listed = true } = {}) {
+function deployCtx({ switches = true, joinable = true, listed = true, visit = { status: "opened" } } = {}) {
   let selected = A;
   const joined = [];
   const running = [{ pubkey: SCOUT, relay: A }];
   const ctx = {
     reflect: { get: (name) => name === "navigation"
-      ? { open: async (target) => { ctx.opened = target; if (switches) selected = target.scope.communityOrigin; } }
+      ? { open: async (target) => { ctx.opened = target; if (switches) selected = target.scope.communityOrigin; return visit; } }
       : name === "communityReader" ? { snapshot: () => ({ viewer: VIEWER, selected }) } : undefined },
     agents: {
       joinable: () => (joinable && selected === B ? [{ pubkey: SCOUT, key: "buzz-key-1" }] : []),
       join: async (key) => { joined.push(key); if (listed) running.push({ pubkey: SCOUT, relay: `${B}/` }); return { notes: [] }; },
+      list: () => running.push({ pubkey: SCOUT, relay: B }),
       snapshot: () => ({ running }),
     },
   };
@@ -122,4 +123,25 @@ test("the dock entry is Black 4 Agents, and the shipped plugin carries no sample
   part.dispose();
   const shipped = readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8");
   assert.ok(!/fleetFixture|fleetReviewInput|example\.org/.test(shipped.slice(shipped.indexOf("// ---- fleet:"), shipped.indexOf("// ---- end fleet ----"))));
+});
+
+test("Buzz resolving the visit as failed, cancelled or superseded stops deploy before it joins, even if the community switched", async () => {
+  for (const visit of [{ status: "failed", reason: "denied" }, { status: "cancelled" }, { status: "superseded" }]) {
+    const { ctx, joined } = deployCtx({ visit });
+    await assert.rejects(fleetDeploy(ctx, opts, scout, B), /couldn't open it: this account can't open it|cancelled|Something else opened first/);
+    assert.deepEqual(joined, [], visit.status);
+  }
+});
+
+test("a pending join survives leaving the page: no second join, and a later check confirms it", async () => {
+  const joins = fleetJoins();
+  const { ctx, joined } = deployCtx({ listed: false });
+  const first = await fleetDeploy(ctx, { ...opts, joins }, scout, B);
+  assert.equal(first.confirmed, false);
+  assert.equal(joins.get(VIEWER, SCOUT, B), "pending");
+  // The page remounts (a new screen, same slot): Add again is refused, nothing joins twice.
+  await assert.rejects(fleetDeploy(ctx, { ...opts, joins }, scout, B), /already added there/);
+  assert.equal(joined.length, 1);
+  ctx.agents.list(); // the roster catches up
+  assert.equal(fleetMember(ctx, SCOUT, B), true);
 });

@@ -138,3 +138,10 @@ test("Needs you holds what's broken or stuck, each once: an agent that can't sta
   assert.equal(agent(fleet, "Quiet").health, "warning", "quiet still shows on the agent");
   assert.ok(!fleet.attention.some((i) => i.agentPubkey === quiet), "but doesn't call on a person");
 });
+
+test("a cached community with no live roster can't show absence: membership stays unknown", () => {
+  const input = fleetReviewInput();
+  input.communities.push({ id: "wss://delta.communities.example.org", name: "Delta Works", session: "cached" });
+  const scout = agent(buildFleet(input), "Scout");
+  assert.equal(scout.can.deploy.destinations.find((d) => short(d.communityId) === "delta").membership, "unknown");
+});
