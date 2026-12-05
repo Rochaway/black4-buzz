@@ -45,9 +45,19 @@ const worstHealth = (list) => list.reduce((worst, next) => (FLEET_HEALTH.indexOf
  *             agents?: [{ pubkey, name?, running: bool, lastTurnAt?, error?, harness?, model?, relays?: string[], businessId? }] }],
  *   businessNames?: Map<businessId, name>,   // list_businesses, to name a customer's agents
  *   owners?: Map<agentKey, { staff: bool, businessId? }>,  // owners verified by signature, as Black 4 knows them
+ *   waiting?: { items: [{ communityId, communityName, id, channelId, rootId?, threadOnly?, authorId, sender?, kind: dm|mention|thread|other,
+ *                         preview, createdAt: ms|null, unreadCount, open: { channelId, threadId? } }],
+ *               notCounted: [{ id, name, reason: not-connected|not-open|unreadable }] },  // Activity's unread, per community
  *   sources: { buzz, platform, hosts },
  * }
  */
+/** What waits on the viewer across every community Buzz could read, newest first; the rest named, never counted as zero. */
+function fleetWaiting(input) {
+  const items = Array.isArray(input?.items) ? input.items.filter((item) => item && item.id && item.channelId && item.communityId) : [];
+  const sorted = [...items].sort((a, b) => (fleetTime(b.createdAt) ?? 0) - (fleetTime(a.createdAt) ?? 0) || String(a.id).localeCompare(String(b.id)));
+  const notCounted = Array.isArray(input?.notCounted) ? input.notCounted.filter((c) => c && c.id).map((c) => ({ id: c.id, name: c.name ?? c.id, reason: c.reason ?? "unreadable" })) : [];
+  return { items: sorted, notCounted };
+}
 function buildFleet(input) {
   const now = input.now ?? Date.now();
   const communities = new Map((input.communities ?? []).map((c) => [c.id, { ...c, counts: { agents: 0, working: 0, unhealthy: 0, unknown: 0 } }]));
@@ -251,6 +261,7 @@ function buildFleet(input) {
     hosts: (input.hosts ?? []).map((h) => ({ id: h.id, label: h.label ?? h.id, kind: h.kind === "cloud" ? "cloud" : "hardware", healthy: h.healthy ?? null })),
     agents: out,
     attention: fleetAttention(out, input.hosts ?? [], [...communities.values()]),
+    waiting: fleetWaiting(input.waiting),
   };
 }
 
@@ -434,4 +445,4 @@ function fleetAttention(agents, hosts, communities) {
   return issues.sort((a, b) => (a.severity === b.severity ? 0 : a.severity === "down" ? -1 : 1));
 }
 
-export { buildFleet, FLEET_HEALTH, FLEET_RUNS_LABEL, FLEET_QUIET_MS, FLEET_RETIRED_MS, FLEET_STUCK_MS, FLEET_WORKING_MS };
+export { buildFleet, fleetWaiting, FLEET_HEALTH, FLEET_RUNS_LABEL, FLEET_QUIET_MS, FLEET_RETIRED_MS, FLEET_STUCK_MS, FLEET_WORKING_MS };

@@ -121,6 +121,37 @@ function fleetMatchesQuery(text, query) {
 
 const FLEET_HEALTH_RANK = { down: 0, warning: 1, unknown: 2, ok: 3 };
 
+/** What kind of conversation waits, in Activity's words. */
+function fleetKindLabel(kind) {
+  if (kind === "dm") return "DM";
+  if (kind === "mention") return "Mention";
+  if (kind === "thread") return "Thread reply";
+  return "Marked unread";
+}
+function fleetKindTone(kind) {
+  if (kind === "dm") return "working";
+  if (kind === "mention") return "warning";
+  if (kind === "thread") return "ok";
+  return "unknown";
+}
+/** A message preview as one or two lines: whitespace folded, cut at a word before `max` characters. */
+function fleetPreviewText(text, max = 110) {
+  const folded = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!folded) return "(no text)";
+  if (folded.length <= max) return folded;
+  const cut = folded.slice(0, max);
+  return `${cut.slice(0, Math.max(cut.lastIndexOf(" "), max - 20)).trimEnd()}…`;
+}
+/** "2 communities aren't connected, so their messages aren't counted here": what Waiting on you couldn't read. */
+function fleetWaitingNote(notCounted = []) {
+  const count = (reason) => notCounted.filter((c) => c.reason === reason).length;
+  const phrase = (n, state) => n ? `${n} ${n === 1 ? "community" : "communities"} ${n === 1 ? "isn't" : "aren't"} ${state}, so ${n === 1 ? "its" : "their"} messages aren't counted here` : null;
+  const unreadable = count("unreadable");
+  return [phrase(count("not-connected"), "connected"), phrase(count("not-open"), "open on this computer"),
+    unreadable ? `${unreadable} ${unreadable === 1 ? "community doesn't" : "communities don't"} share what's unread with plugins, so ${unreadable === 1 ? "its" : "their"} messages aren't counted here` : null]
+    .filter(Boolean).join("; ") || null;
+}
+
 /** Where each issue happened, as "agent@community": an agent stuck in Bravo doesn't put Alpha on the Needs you list. */
 function fleetIssuePlaces(attention = []) {
   const at = new Set();
@@ -219,7 +250,8 @@ function fleetView(fleet) {
     };
   });
   const sources = Object.fromEntries(Object.entries(fleet.sources ?? {}).map(([k, v]) => [k, { ...v, at: ms(v?.at) }]));
-  return { ...fleet, at: ms(fleet.at), agents, attention, sources };
+  const waiting = { items: (fleet.waiting?.items ?? []).map((item) => ({ ...item, createdAt: ms(item.createdAt) })), notCounted: fleet.waiting?.notCounted ?? [] };
+  return { ...fleet, at: ms(fleet.at), agents, attention, sources, waiting };
 }
 
 /** Command Center screens over a fleet snapshot store. */
@@ -277,6 +309,7 @@ function fleetScreens(React, store, bridge) {
     const [stateFilter, setStateFilter] = React.useState("all");
     const [runsFilter, setRunsFilter] = React.useState("all");
     const [teamFilter, setTeamFilter] = React.useState("all");
+    const [kindFilter, setKindFilter] = React.useState("all"); // Waiting on you: DMs, mentions, thread replies
     // Black 4 staff and each customer's agents sit in their own sections by default (Joey, 2026-12-05).
     const [groupBy, setGroupBy] = React.useState("team");
     // An alert that covers several agents (a host that won't answer) narrows the table to exactly those agents.
@@ -497,7 +530,7 @@ function fleetScreens(React, store, bridge) {
         : { key, dir: key === "name" || key === "runs" || key === "state" ? "asc" : "desc" });
     };
 
-    const hasFilters = Boolean(selectedCommunity || kpiFilter || issueFocus || healthFilter !== "all" || stateFilter !== "all" || runsFilter !== "all" || teamFilter !== "all" || query.trim());
+    const hasFilters = Boolean(selectedCommunity || kpiFilter || issueFocus || healthFilter !== "all" || stateFilter !== "all" || runsFilter !== "all" || teamFilter !== "all" || kindFilter !== "all" || query.trim());
     const clearFilters = () => {
       setSelectedCommunity(null);
       setKpiFilter(null);
@@ -506,8 +539,65 @@ function fleetScreens(React, store, bridge) {
       setStateFilter("all");
       setRunsFilter("all");
       setTeamFilter("all");
+      setKindFilter("all");
       setQuery("");
     };
+
+    // Waiting on you: Activity's unread (DMs, mentions, replies in followed threads) from every community Buzz has open
+    // here, newest first, in the same scope (a picked community) and search as the other views.
+    const waiting = snap?.waiting ?? { items: [], notCounted: [] };
+    const waitingItems = React.useMemo(() => {
+      const q = query.trim().toLowerCase();
+      return waiting.items.filter((item) => {
+        if (selectedCommunity && item.communityId !== selectedCommunity) return false;
+        if (kindFilter !== "all" && item.kind !== kindFilter) return false;
+        if (q) {
+          const who = item.sender?.name ?? agentsByKey.get(item.authorId)?.name ?? "";
+          if (!fleetMatchesQuery([who, item.preview, item.communityName, item.channelName, fleetKindLabel(item.kind)].join(" "), q)) return false;
+        }
+        return true;
+      });
+    }, [waiting, selectedCommunity, kindFilter, query, agentsByKey]);
+    const waitingNote = fleetWaitingNote(waiting.notCounted);
+    const waitingTarget = (item) => ({ communityId: item.communityId, ...item.open });
+    const waitingColumns = [
+      {
+        key: "from", label: "From", width: "24%",
+        render: ({ item }) => {
+          const agent = item.authorId ? agentsByKey.get(item.authorId) ?? null : null;
+          const isAgent = !!agent || item.sender?.agent === true;
+          const name = item.sender?.name ?? agent?.name ?? (item.authorId ? fleetShortKey(item.authorId) : "Unknown sender");
+          const where = item.kind === "dm" ? "Direct message" : item.channelName ? `#${item.channelName}` : null;
+          return h(AvatarCell, { avatar: h(Avatar, { name, picture: item.sender?.picture ?? agent?.picture, size: "tiny", shape: isAgent ? "squircle" : "circle" }) },
+            Strong(name),
+            isAgent ? h(FleetTeamBadge, { team: agent?.team ?? null }) : null,
+            where ? Caption(where) : null);
+        },
+      },
+      {
+        key: "kind", label: "Kind", width: "11%",
+        render: ({ item }) => h(StatusBadge, { tone: fleetKindTone(item.kind) }, fleetKindLabel(item.kind)),
+      },
+      {
+        key: "community", label: "Community", width: "14%",
+        render: ({ item }) => h(Badge, null, item.communityName),
+      },
+      {
+        key: "preview", label: "Message", wrap: true,
+        render: ({ item }) => Line(fleetPreviewText(item.preview)),
+      },
+      {
+        key: "when", label: "When", numeric: true, width: "7rem",
+        render: ({ item }) => Lines(
+          Strong(item.createdAt ? fleetFormatAge(item.createdAt, now) : "—"),
+          item.unreadCount > 1 ? Caption(`+${item.unreadCount - 1} more`) : null),
+      },
+      {
+        key: "open", label: "", align: "right", width: "2.5rem",
+        render: ({ item }) => h(IconButton, { label: `Open in ${item.communityName}`, glyph: "external",
+          onClick: (event) => { event.stopPropagation(); jumpTo(waitingTarget(item)); } }),
+      },
+    ];
 
     // Table rows & optional grouping
     const toTableRow = (agent) => ({ id: agent.pubkey, agent });
@@ -1023,7 +1113,8 @@ function fleetScreens(React, store, bridge) {
       return map;
     }, [allAgents]);
     const viewTabs = h(Tabs, { key: "view", label: "View", value: view, onChange: setView,
-      items: [{ value: "communities", label: `Communities (${snap?.communities?.length ?? 0})` }, { value: "agents", label: `Agents (${allAgents.length})` }] });
+      items: [{ value: "communities", label: `Communities (${snap?.communities?.length ?? 0})` }, { value: "agents", label: `Agents (${allAgents.length})` },
+        { value: "waiting", label: `Waiting on you (${waiting.items.length})` }] });
     const tileFor = (c) => {
       const rows = byCommunity.get(c.id) ?? [];
       const status = fleetTileStatus(c, rows);
@@ -1072,7 +1163,26 @@ function fleetScreens(React, store, bridge) {
     },
       viewTabs,
       h(SearchField, { key: "q", value: query, onChange: setQuery, inputRef: searchRef, label: "Search communities and agents", placeholder: "Search a community or agent…  /", width: "18rem" }));
-    const mainHeader = view === "communities" ? communitiesHeader : h(Toolbar, {
+    const waitingHeader = h(Toolbar, {
+      trailing: [
+        h(Fragment, { key: "count" }, Caption(`${waitingItems.length} of ${waiting.items.length}${scopeName ? ` in ${scopeName}` : ""}`)),
+        waitingNote && waiting.items.length ? h(Fragment, { key: "note" }, Caption(waitingNote)) : null,
+        hasFilters ? h(Button, { key: "clear", size: "sm", variant: "ghost", onClick: clearFilters }, "Clear") : null,
+      ].filter(Boolean),
+    },
+      viewTabs,
+      h(SearchField, { key: "q", value: query, onChange: setQuery, inputRef: searchRef, label: "Search what's waiting", placeholder: "Search sender, message, community…  /", width: "16rem" }),
+      h(Pill, {
+        key: "kind", label: "Kind filter", value: kindFilter, onChange: setKindFilter,
+        options: [
+          { id: "all", label: "Kind: All" },
+          { id: "dm", label: "DMs" },
+          { id: "mention", label: "Mentions" },
+          { id: "thread", label: "Thread replies" },
+          { id: "other", label: "Marked unread" },
+        ],
+      }));
+    const mainHeader = view === "communities" ? communitiesHeader : view === "waiting" ? waitingHeader : h(Toolbar, {
       trailing: [
         h(Fragment, { key: "count" }, Caption(`Showing ${sortedAgents.length} of ${scopeAgents.length}${scopeName ? ` in ${scopeName}` : ""}${issueFocus ? ` · ${issueFocus.label}` : ""}`)),
         retiredToggle,
@@ -1190,17 +1300,35 @@ function fleetScreens(React, store, bridge) {
         }),
       });
 
+      // Waiting on you: a row is one conversation; clicking it opens that conversation in its community.
+      const waitingTable = h(DataTable, {
+        label: "Waiting on you",
+        columns: waitingColumns,
+        rows: waitingItems.map((item) => ({ id: item.id, item })),
+        onSelect: (row) => jumpTo(waitingTarget(row.item)),
+        onActivate: (row) => jumpTo(waitingTarget(row.item)),
+        empty: h(EmptyState, {
+          glyph: "inbox",
+          title: waiting.items.length ? "No conversations match these filters"
+            : waitingNote ? "Nothing is waiting on you in the communities Buzz can read" : "Nothing is waiting on you",
+          description: waiting.items.length ? "Try clearing a filter or searching across all communities."
+            : waitingNote ?? "DMs, mentions of you and replies in threads you follow show up here, from every community.",
+          action: hasFilters ? h(Button, { variant: "outline", size: "sm", onClick: clearFilters }, "Clear filters") : null,
+          frame: "none",
+        }),
+      });
+
       content = h(CommandWorkspace, {
         label: "Command Center",
         strip,
         lane,
-        rail: view === "agents" ? rail : null,
-        railHeader: view === "agents" ? railHeader : null,
+        rail: view === "agents" || view === "waiting" ? rail : null,
+        railHeader: view === "agents" || view === "waiting" ? railHeader : null,
         main: view === "communities"
           ? (tileCommunities.length ? h(TileGrid, { label: "Communities" }, ...tileCommunities.map(tileFor))
             : h(EmptyState, { glyph: "robot", title: "No communities match", description: "Clear the filter or search to see every community.", frame: "none",
               action: hasFilters ? h(Button, { variant: "outline", size: "sm", onClick: clearFilters }, "Clear filters") : null }))
-          : table,
+          : view === "waiting" ? waitingTable : table,
         mainHeader,
         drawer,
       });
@@ -1228,4 +1356,4 @@ function fleetScreens(React, store, bridge) {
   return { CommandCenterPage };
 }
 
-export { fleetView, fleetScreens, fleetFormatAge, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetTeamCounts };
+export { fleetView, fleetScreens, fleetFormatAge, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetTeamCounts, fleetKindLabel, fleetPreviewText, fleetWaitingNote };

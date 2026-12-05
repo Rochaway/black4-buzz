@@ -666,11 +666,17 @@ function fleetPart(child, bridge = {}) {
   });
   const { CommandCenterPage } = screens;
 
+  /** The dock's count: agents that are down plus conversations waiting on the viewer across every community Buzz has
+   * open here, read from the snapshot the page already keeps (Buzz's own Activity badge counts the same way). */
   function FleetBadge() {
     const [, setTick] = React.useState(0);
     React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
-    const count = (store.snapshot()?.snapshot?.attention ?? []).filter((i) => i.severity === "down").length;
-    return count ? ui.CountBadge({ count, label: `${count} agents are down` }) : null;
+    const fleet = store.snapshot()?.snapshot;
+    const down = (fleet?.attention ?? []).filter((i) => i.severity === "down").length;
+    const waiting = fleet?.waiting?.items?.length ?? 0;
+    const count = down + waiting;
+    const label = [down ? `${down} ${down === 1 ? "agent is" : "agents are"} down` : null, waiting ? `${waiting} waiting on you` : null].filter(Boolean).join(" · ");
+    return count ? ui.CountBadge({ count, label }) : null;
   }
 
   const disposers = [];

@@ -8079,9 +8079,19 @@ const worstHealth = (list) => list.reduce((worst, next) => (FLEET_HEALTH.indexOf
  *             agents?: [{ pubkey, name?, running: bool, lastTurnAt?, error?, harness?, model?, relays?: string[], businessId? }] }],
  *   businessNames?: Map<businessId, name>,   // list_businesses, to name a customer's agents
  *   owners?: Map<agentKey, { staff: bool, businessId? }>,  // owners verified by signature, as Black 4 knows them
+ *   waiting?: { items: [{ communityId, communityName, id, channelId, rootId?, threadOnly?, authorId, sender?, kind: dm|mention|thread|other,
+ *                         preview, createdAt: ms|null, unreadCount, open: { channelId, threadId? } }],
+ *               notCounted: [{ id, name, reason: not-connected|not-open|unreadable }] },  // Activity's unread, per community
  *   sources: { buzz, platform, hosts },
  * }
  */
+/** What waits on the viewer across every community Buzz could read, newest first; the rest named, never counted as zero. */
+function fleetWaiting(input) {
+  const items = Array.isArray(input?.items) ? input.items.filter((item) => item && item.id && item.channelId && item.communityId) : [];
+  const sorted = [...items].sort((a, b) => (fleetTime(b.createdAt) ?? 0) - (fleetTime(a.createdAt) ?? 0) || String(a.id).localeCompare(String(b.id)));
+  const notCounted = Array.isArray(input?.notCounted) ? input.notCounted.filter((c) => c && c.id).map((c) => ({ id: c.id, name: c.name ?? c.id, reason: c.reason ?? "unreadable" })) : [];
+  return { items: sorted, notCounted };
+}
 function buildFleet(input) {
   const now = input.now ?? Date.now();
   const communities = new Map((input.communities ?? []).map((c) => [c.id, { ...c, counts: { agents: 0, working: 0, unhealthy: 0, unknown: 0 } }]));
@@ -8285,6 +8295,7 @@ function buildFleet(input) {
     hosts: (input.hosts ?? []).map((h) => ({ id: h.id, label: h.label ?? h.id, kind: h.kind === "cloud" ? "cloud" : "hardware", healthy: h.healthy ?? null })),
     agents: out,
     attention: fleetAttention(out, input.hosts ?? [], [...communities.values()]),
+    waiting: fleetWaiting(input.waiting),
   };
 }
 
@@ -8468,7 +8479,7 @@ function fleetAttention(agents, hosts, communities) {
   return issues.sort((a, b) => (a.severity === b.severity ? 0 : a.severity === "down" ? -1 : 1));
 }
 
-export { buildFleet, FLEET_HEALTH, FLEET_RUNS_LABEL, FLEET_QUIET_MS, FLEET_RETIRED_MS, FLEET_STUCK_MS, FLEET_WORKING_MS };
+export { buildFleet, fleetWaiting, FLEET_HEALTH, FLEET_RUNS_LABEL, FLEET_QUIET_MS, FLEET_RETIRED_MS, FLEET_STUCK_MS, FLEET_WORKING_MS };
 
 // ---- Command Center: live collectors -------------------------------------------
 // Fills buildFleet's inputs from what this Buzz already holds and what Black 4
@@ -8633,6 +8644,71 @@ function fleetCommunityMembers(communityId, session, { now, follow, viewer, moun
   }
   for (const member of members) delete member.recent;
   return members;
+}
+
+/** What kind of conversation waits, one word per row, in the order Activity's filters name them: a DM (the channel is
+ * one, whatever else the message is), a mention of you, a reply in a thread you follow, else something marked unread. */
+function fleetInboxKind(item, channel) {
+  if (channel?.channelType === "dm") return "dm";
+  if (item?.mentioned === true) return "mention";
+  if (item?.thread === true) return "thread";
+  return "other";
+}
+
+/** Where a row opens, the way Buzz's Activity opens it (InboxPage's tabTarget): a DM or a whole-channel row opens its
+ * channel, unless only its thread shows the unread; a Solo chat's own messages open whole; anything else opens its
+ * thread by root (or the message itself as root). */
+function fleetWaitingTarget(item, channel) {
+  const whole = ((item.target?.kind === "channel" || channel?.channelType === "dm") && item.threadOnly !== true)
+    || (channel?.channelType === "solo" && item.thread !== true);
+  return whole ? { channelId: item.channelId } : { channelId: item.channelId, threadId: item.rootId ?? item.messageId };
+}
+
+/** Whether a conversation counts as unread in Activity (inbox.ts hasUnread). */
+const fleetHasUnread = (item) => (typeof item?.unreadCount === "number" && item.unreadCount > 0) || item?.manual === true;
+
+/** One retained session's conversations that wait on the viewer, as Buzz's Activity counts them: every inbox row with
+ * unread (or marked unread), muted channels showing only their mention projection (useActivityMutes). Returns
+ * `readable: false` when this Buzz exposes no inbox for the session, so the community is reported, never counted as
+ * zero. Mutes come from the session's sidebar preferences; a cached copy is ignored, as Buzz ignores it. */
+function fleetCommunityWaiting(communityId, communityName, session) {
+  const unread = session?.unread;
+  if (typeof unread?.inbox !== "function") return { readable: false, items: [] };
+  let inbox;
+  try { inbox = unread.inbox(); } catch { inbox = undefined; }
+  if (!Array.isArray(inbox?.items)) return { readable: false, items: [] };
+  let muted = new Set();
+  try {
+    const prefs = session.sidebarPreferences?.snapshot?.();
+    if (prefs && !prefs.cached && Array.isArray(prefs.data?.muted)) muted = new Set(prefs.data.muted);
+  } catch { muted = new Set(); }
+  const channels = new Map();
+  try { for (const channel of session.channels?.list?.()?.channels ?? []) if (channel?.id) channels.set(channel.id, channel); } catch {}
+  let profiles;
+  try { profiles = session.profiles?.snapshot?.(); } catch { profiles = undefined; }
+  const items = [];
+  for (const row of inbox.items) {
+    if (!row?.id || !row.channelId) continue;
+    const item = row.target?.kind === "channel" || !muted.has(row.channelId) ? row : row.mention;
+    if (!item || !fleetHasUnread(item)) continue;
+    const channel = channels.get(item.channelId);
+    const authorId = item.workflowOwnerId ?? item.authorId;
+    const profile = typeof authorId === "string" ? profiles?.get?.(authorId) : undefined;
+    const channelName = typeof channel?.name === "string" && channel.name.trim() ? channel.name.trim() : undefined;
+    items.push({
+      communityId, communityName, id: `${communityId}|${item.id}`, itemId: item.id, channelId: item.channelId,
+      ...(item.rootId ? { rootId: item.rootId } : {}), ...(item.threadOnly ? { threadOnly: true } : {}),
+      authorId: authorId ?? null,
+      sender: profile ? { name: profile.nameIsFallback ? undefined : profile.name, picture: profile.picture, agent: profile.isAgent === true } : null,
+      ...(channelName ? { channelName } : {}),
+      kind: fleetInboxKind(item, channel),
+      preview: typeof item.preview === "string" ? item.preview : "",
+      createdAt: fleetMs(item.createdAt) ?? null,
+      unreadCount: typeof item.unreadCount === "number" ? item.unreadCount : 0,
+      open: fleetWaitingTarget(item, channel),
+    });
+  }
+  return { readable: true, items };
 }
 
 /** Presence subscriptions and typing clocks across sessions, released together. */
@@ -8815,6 +8891,9 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = 
     on(session.typing?.subscribe);
     on(session.statuses?.subscribe);
     on((fn) => session.agentActivity?.subscribe?.(fn));
+    // What waits on the viewer there, and which channels they muted.
+    on((fn) => session.unread?.subscribeInbox?.(fn));
+    on((fn) => session.sidebarPreferences?.subscribe?.(fn));
     try { session.channels?.ensureList?.(); } catch {}
     try { const release = session.agentActivity?.activate?.(); if (typeof release === "function") leases.set(session, release); } catch {}
     sessionOffs.set(session, () => { for (const off of offs) { try { off(); } catch {} } });
@@ -8844,6 +8923,9 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = 
     const seen = new Set();
     const notOpen = [];
     const offline = [];
+    // Conversations waiting on the viewer, and the communities whose inbox couldn't be read (never counted as zero).
+    const waiting = [];
+    const notCounted = [];
     for (const membership of inventory?.memberships ?? []) {
       if (!membership?.id) continue;
       let retained;
@@ -8855,9 +8937,18 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = 
       communities.push(community);
       if (session === "not-open") notOpen.push(name);
       if (session === "offline") offline.push(name);
-      if (session === "not-open" || session === "offline" || !retained?.session) { follow.drop(membership.id); continue; }
+      if (session === "not-open" || session === "offline" || !retained?.session) {
+        notCounted.push({ id: membership.id, name, reason: session === "offline" ? "not-connected" : "not-open" });
+        follow.drop(membership.id);
+        continue;
+      }
       seen.add(retained.session);
       watch(retained.session);
+      try {
+        const read = fleetCommunityWaiting(membership.id, name, retained.session);
+        if (read.readable) waiting.push(...read.items);
+        else notCounted.push({ id: membership.id, name, reason: "unreadable" });
+      } catch { notCounted.push({ id: membership.id, name, reason: "unreadable" }); }
       // Absence in a community is only known from a roster that was actually read.
       let readable = false;
       try { readable = typeof retained.session.profiles?.snapshot?.()?.forEach === "function"; } catch { readable = false; }
@@ -8881,6 +8972,7 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = 
     if (device.state !== "live") buzz = noted(buzz, device.note ?? "Buzz's agents are still loading");
     snapshot = buildFleet({
       now: at, viewer, communities, members, device: device.device, links: remote.links, seats: [], hosts: remote.hostRows, businessNames: remote.businessNames, owners,
+      waiting: { items: waiting, notCounted },
       sources: { buzz, platform: remote.platform, hosts: remote.hostsSource },
     });
     publish();
@@ -9017,7 +9109,7 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = 
   };
 }
 
-export { fleetCollector, fleetCommunityName, fleetSessionState, fleetLinks, fleetBusinesses, fleetBusinessNames, fleetHostAgent, fleetActivity, fleetCommunityMembers, FLEET_FAST_MS, FLEET_SLOW_MS, FLEET_PRESENCE_CAP };
+export { fleetCollector, fleetCommunityName, fleetSessionState, fleetLinks, fleetBusinesses, fleetBusinessNames, fleetHostAgent, fleetActivity, fleetCommunityMembers, fleetCommunityWaiting, fleetInboxKind, fleetWaitingTarget, FLEET_FAST_MS, FLEET_SLOW_MS, FLEET_PRESENCE_CAP };
 
 // ---- Team directory: the evidence fleetTeam needs, for any signed-in person --------
 // The customer's Agents page, the mention picker and message bylines label agents
@@ -9444,6 +9536,37 @@ function fleetMatchesQuery(text, query) {
 
 const FLEET_HEALTH_RANK = { down: 0, warning: 1, unknown: 2, ok: 3 };
 
+/** What kind of conversation waits, in Activity's words. */
+function fleetKindLabel(kind) {
+  if (kind === "dm") return "DM";
+  if (kind === "mention") return "Mention";
+  if (kind === "thread") return "Thread reply";
+  return "Marked unread";
+}
+function fleetKindTone(kind) {
+  if (kind === "dm") return "working";
+  if (kind === "mention") return "warning";
+  if (kind === "thread") return "ok";
+  return "unknown";
+}
+/** A message preview as one or two lines: whitespace folded, cut at a word before `max` characters. */
+function fleetPreviewText(text, max = 110) {
+  const folded = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!folded) return "(no text)";
+  if (folded.length <= max) return folded;
+  const cut = folded.slice(0, max);
+  return `${cut.slice(0, Math.max(cut.lastIndexOf(" "), max - 20)).trimEnd()}…`;
+}
+/** "2 communities aren't connected, so their messages aren't counted here": what Waiting on you couldn't read. */
+function fleetWaitingNote(notCounted = []) {
+  const count = (reason) => notCounted.filter((c) => c.reason === reason).length;
+  const phrase = (n, state) => n ? `${n} ${n === 1 ? "community" : "communities"} ${n === 1 ? "isn't" : "aren't"} ${state}, so ${n === 1 ? "its" : "their"} messages aren't counted here` : null;
+  const unreadable = count("unreadable");
+  return [phrase(count("not-connected"), "connected"), phrase(count("not-open"), "open on this computer"),
+    unreadable ? `${unreadable} ${unreadable === 1 ? "community doesn't" : "communities don't"} share what's unread with plugins, so ${unreadable === 1 ? "its" : "their"} messages aren't counted here` : null]
+    .filter(Boolean).join("; ") || null;
+}
+
 /** Where each issue happened, as "agent@community": an agent stuck in Bravo doesn't put Alpha on the Needs you list. */
 function fleetIssuePlaces(attention = []) {
   const at = new Set();
@@ -9542,7 +9665,8 @@ function fleetView(fleet) {
     };
   });
   const sources = Object.fromEntries(Object.entries(fleet.sources ?? {}).map(([k, v]) => [k, { ...v, at: ms(v?.at) }]));
-  return { ...fleet, at: ms(fleet.at), agents, attention, sources };
+  const waiting = { items: (fleet.waiting?.items ?? []).map((item) => ({ ...item, createdAt: ms(item.createdAt) })), notCounted: fleet.waiting?.notCounted ?? [] };
+  return { ...fleet, at: ms(fleet.at), agents, attention, sources, waiting };
 }
 
 /** Command Center screens over a fleet snapshot store. */
@@ -9600,6 +9724,7 @@ function fleetScreens(React, store, bridge) {
     const [stateFilter, setStateFilter] = React.useState("all");
     const [runsFilter, setRunsFilter] = React.useState("all");
     const [teamFilter, setTeamFilter] = React.useState("all");
+    const [kindFilter, setKindFilter] = React.useState("all"); // Waiting on you: DMs, mentions, thread replies
     // Black 4 staff and each customer's agents sit in their own sections by default (Joey, 2026-12-05).
     const [groupBy, setGroupBy] = React.useState("team");
     // An alert that covers several agents (a host that won't answer) narrows the table to exactly those agents.
@@ -9820,7 +9945,7 @@ function fleetScreens(React, store, bridge) {
         : { key, dir: key === "name" || key === "runs" || key === "state" ? "asc" : "desc" });
     };
 
-    const hasFilters = Boolean(selectedCommunity || kpiFilter || issueFocus || healthFilter !== "all" || stateFilter !== "all" || runsFilter !== "all" || teamFilter !== "all" || query.trim());
+    const hasFilters = Boolean(selectedCommunity || kpiFilter || issueFocus || healthFilter !== "all" || stateFilter !== "all" || runsFilter !== "all" || teamFilter !== "all" || kindFilter !== "all" || query.trim());
     const clearFilters = () => {
       setSelectedCommunity(null);
       setKpiFilter(null);
@@ -9829,8 +9954,65 @@ function fleetScreens(React, store, bridge) {
       setStateFilter("all");
       setRunsFilter("all");
       setTeamFilter("all");
+      setKindFilter("all");
       setQuery("");
     };
+
+    // Waiting on you: Activity's unread (DMs, mentions, replies in followed threads) from every community Buzz has open
+    // here, newest first, in the same scope (a picked community) and search as the other views.
+    const waiting = snap?.waiting ?? { items: [], notCounted: [] };
+    const waitingItems = React.useMemo(() => {
+      const q = query.trim().toLowerCase();
+      return waiting.items.filter((item) => {
+        if (selectedCommunity && item.communityId !== selectedCommunity) return false;
+        if (kindFilter !== "all" && item.kind !== kindFilter) return false;
+        if (q) {
+          const who = item.sender?.name ?? agentsByKey.get(item.authorId)?.name ?? "";
+          if (!fleetMatchesQuery([who, item.preview, item.communityName, item.channelName, fleetKindLabel(item.kind)].join(" "), q)) return false;
+        }
+        return true;
+      });
+    }, [waiting, selectedCommunity, kindFilter, query, agentsByKey]);
+    const waitingNote = fleetWaitingNote(waiting.notCounted);
+    const waitingTarget = (item) => ({ communityId: item.communityId, ...item.open });
+    const waitingColumns = [
+      {
+        key: "from", label: "From", width: "24%",
+        render: ({ item }) => {
+          const agent = item.authorId ? agentsByKey.get(item.authorId) ?? null : null;
+          const isAgent = !!agent || item.sender?.agent === true;
+          const name = item.sender?.name ?? agent?.name ?? (item.authorId ? fleetShortKey(item.authorId) : "Unknown sender");
+          const where = item.kind === "dm" ? "Direct message" : item.channelName ? `#${item.channelName}` : null;
+          return h(AvatarCell, { avatar: h(Avatar, { name, picture: item.sender?.picture ?? agent?.picture, size: "tiny", shape: isAgent ? "squircle" : "circle" }) },
+            Strong(name),
+            isAgent ? h(FleetTeamBadge, { team: agent?.team ?? null }) : null,
+            where ? Caption(where) : null);
+        },
+      },
+      {
+        key: "kind", label: "Kind", width: "11%",
+        render: ({ item }) => h(StatusBadge, { tone: fleetKindTone(item.kind) }, fleetKindLabel(item.kind)),
+      },
+      {
+        key: "community", label: "Community", width: "14%",
+        render: ({ item }) => h(Badge, null, item.communityName),
+      },
+      {
+        key: "preview", label: "Message", wrap: true,
+        render: ({ item }) => Line(fleetPreviewText(item.preview)),
+      },
+      {
+        key: "when", label: "When", numeric: true, width: "7rem",
+        render: ({ item }) => Lines(
+          Strong(item.createdAt ? fleetFormatAge(item.createdAt, now) : "—"),
+          item.unreadCount > 1 ? Caption(`+${item.unreadCount - 1} more`) : null),
+      },
+      {
+        key: "open", label: "", align: "right", width: "2.5rem",
+        render: ({ item }) => h(IconButton, { label: `Open in ${item.communityName}`, glyph: "external",
+          onClick: (event) => { event.stopPropagation(); jumpTo(waitingTarget(item)); } }),
+      },
+    ];
 
     // Table rows & optional grouping
     const toTableRow = (agent) => ({ id: agent.pubkey, agent });
@@ -10346,7 +10528,8 @@ function fleetScreens(React, store, bridge) {
       return map;
     }, [allAgents]);
     const viewTabs = h(Tabs, { key: "view", label: "View", value: view, onChange: setView,
-      items: [{ value: "communities", label: `Communities (${snap?.communities?.length ?? 0})` }, { value: "agents", label: `Agents (${allAgents.length})` }] });
+      items: [{ value: "communities", label: `Communities (${snap?.communities?.length ?? 0})` }, { value: "agents", label: `Agents (${allAgents.length})` },
+        { value: "waiting", label: `Waiting on you (${waiting.items.length})` }] });
     const tileFor = (c) => {
       const rows = byCommunity.get(c.id) ?? [];
       const status = fleetTileStatus(c, rows);
@@ -10395,7 +10578,26 @@ function fleetScreens(React, store, bridge) {
     },
       viewTabs,
       h(SearchField, { key: "q", value: query, onChange: setQuery, inputRef: searchRef, label: "Search communities and agents", placeholder: "Search a community or agent…  /", width: "18rem" }));
-    const mainHeader = view === "communities" ? communitiesHeader : h(Toolbar, {
+    const waitingHeader = h(Toolbar, {
+      trailing: [
+        h(Fragment, { key: "count" }, Caption(`${waitingItems.length} of ${waiting.items.length}${scopeName ? ` in ${scopeName}` : ""}`)),
+        waitingNote && waiting.items.length ? h(Fragment, { key: "note" }, Caption(waitingNote)) : null,
+        hasFilters ? h(Button, { key: "clear", size: "sm", variant: "ghost", onClick: clearFilters }, "Clear") : null,
+      ].filter(Boolean),
+    },
+      viewTabs,
+      h(SearchField, { key: "q", value: query, onChange: setQuery, inputRef: searchRef, label: "Search what's waiting", placeholder: "Search sender, message, community…  /", width: "16rem" }),
+      h(Pill, {
+        key: "kind", label: "Kind filter", value: kindFilter, onChange: setKindFilter,
+        options: [
+          { id: "all", label: "Kind: All" },
+          { id: "dm", label: "DMs" },
+          { id: "mention", label: "Mentions" },
+          { id: "thread", label: "Thread replies" },
+          { id: "other", label: "Marked unread" },
+        ],
+      }));
+    const mainHeader = view === "communities" ? communitiesHeader : view === "waiting" ? waitingHeader : h(Toolbar, {
       trailing: [
         h(Fragment, { key: "count" }, Caption(`Showing ${sortedAgents.length} of ${scopeAgents.length}${scopeName ? ` in ${scopeName}` : ""}${issueFocus ? ` · ${issueFocus.label}` : ""}`)),
         retiredToggle,
@@ -10513,17 +10715,35 @@ function fleetScreens(React, store, bridge) {
         }),
       });
 
+      // Waiting on you: a row is one conversation; clicking it opens that conversation in its community.
+      const waitingTable = h(DataTable, {
+        label: "Waiting on you",
+        columns: waitingColumns,
+        rows: waitingItems.map((item) => ({ id: item.id, item })),
+        onSelect: (row) => jumpTo(waitingTarget(row.item)),
+        onActivate: (row) => jumpTo(waitingTarget(row.item)),
+        empty: h(EmptyState, {
+          glyph: "inbox",
+          title: waiting.items.length ? "No conversations match these filters"
+            : waitingNote ? "Nothing is waiting on you in the communities Buzz can read" : "Nothing is waiting on you",
+          description: waiting.items.length ? "Try clearing a filter or searching across all communities."
+            : waitingNote ?? "DMs, mentions of you and replies in threads you follow show up here, from every community.",
+          action: hasFilters ? h(Button, { variant: "outline", size: "sm", onClick: clearFilters }, "Clear filters") : null,
+          frame: "none",
+        }),
+      });
+
       content = h(CommandWorkspace, {
         label: "Command Center",
         strip,
         lane,
-        rail: view === "agents" ? rail : null,
-        railHeader: view === "agents" ? railHeader : null,
+        rail: view === "agents" || view === "waiting" ? rail : null,
+        railHeader: view === "agents" || view === "waiting" ? railHeader : null,
         main: view === "communities"
           ? (tileCommunities.length ? h(TileGrid, { label: "Communities" }, ...tileCommunities.map(tileFor))
             : h(EmptyState, { glyph: "robot", title: "No communities match", description: "Clear the filter or search to see every community.", frame: "none",
               action: hasFilters ? h(Button, { variant: "outline", size: "sm", onClick: clearFilters }, "Clear filters") : null }))
-          : table,
+          : view === "waiting" ? waitingTable : table,
         mainHeader,
         drawer,
       });
@@ -10551,7 +10771,7 @@ function fleetScreens(React, store, bridge) {
   return { CommandCenterPage };
 }
 
-export { fleetView, fleetScreens, fleetFormatAge, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetTeamCounts };
+export { fleetView, fleetScreens, fleetFormatAge, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetTeamCounts, fleetKindLabel, fleetPreviewText, fleetWaitingNote };
 
 // ---- Command Center: page, live data, navigation, edit and deploy -----------
 // Staff open "Black 4 Agents" in the dock and land here: every agent in every community, live. Data comes only from
@@ -11221,11 +11441,17 @@ function fleetPart(child, bridge = {}) {
   });
   const { CommandCenterPage } = screens;
 
+  /** The dock's count: agents that are down plus conversations waiting on the viewer across every community Buzz has
+   * open here, read from the snapshot the page already keeps (Buzz's own Activity badge counts the same way). */
   function FleetBadge() {
     const [, setTick] = React.useState(0);
     React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
-    const count = (store.snapshot()?.snapshot?.attention ?? []).filter((i) => i.severity === "down").length;
-    return count ? ui.CountBadge({ count, label: `${count} agents are down` }) : null;
+    const fleet = store.snapshot()?.snapshot;
+    const down = (fleet?.attention ?? []).filter((i) => i.severity === "down").length;
+    const waiting = fleet?.waiting?.items?.length ?? 0;
+    const count = down + waiting;
+    const label = [down ? `${down} ${down === 1 ? "agent is" : "agents are"} down` : null, waiting ? `${waiting} waiting on you` : null].filter(Boolean).join(" · ");
+    return count ? ui.CountBadge({ count, label }) : null;
   }
 
   const disposers = [];
