@@ -280,7 +280,7 @@ const fleetHostRow = (host) => ({ id: host.id, label: host.label ?? host.id, kin
  * host's agentctl reply (bind the plugin's askMachine with its `ask` and host list); `viewerKey()` is this
  * Buzz's pubkey. Clocks are injectable for tests.
  */
-function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = null, now = () => Date.now(),
+function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = null, viewerStaff = () => false, now = () => Date.now(),
   setTimer = setTimeout, clearTimer = clearTimeout, setRepeat = setInterval, clearRepeat = clearInterval } = {}) {
   const listeners = new Set();
   let snapshot = null;
@@ -381,7 +381,7 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = 
     const device = fleetDevice(ctx.agents, viewer);
     if (device.state !== "live") buzz = noted(buzz, device.note ?? "Buzz's agents are still loading");
     snapshot = buildFleet({
-      now: at, viewer, communities, members, device: device.device, links: remote.links, seats: [], hosts: remote.hostRows, businessNames: remote.businessNames, owners,
+      now: at, viewer, communities, members, device: device.device, links: remote.links, seats: [], hosts: remote.hostRows, businessNames: remote.businessNames, owners, viewerStaff: (() => { try { return viewerStaff() === true; } catch { return false; } })(),
       sources: { buzz, platform: remote.platform, hosts: remote.hostsSource },
     });
     publish();

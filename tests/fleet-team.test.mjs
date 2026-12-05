@@ -25,8 +25,19 @@ test("where it runs decides first: a customer's cloud host, a Black 4 machine, t
   assert.equal(fleetTeamHeading(cloud), "Northwind agents");
   const commerce = fleetTeam({ host: { kind: "hardware" }, businessId: "biz-north", businessName: names });
   assert.equal(fleetTeamLabel(commerce), "Black 4 staff", "the Commerce Mac is Black 4's, whoever it answers");
-  assert.equal(fleetTeamLabel(fleetTeam({ place: "this-mac" })), "Black 4 staff");
+  assert.equal(fleetTeamLabel(fleetTeam({ place: "this-mac", viewerStaff: true })), "Black 4 staff", "a staff Buzz running it here");
+  assert.equal(fleetTeamLabel(fleetTeam({ place: "this-mac" })), "Team unconfirmed", "this Mac says where the viewer sits, not whose machine it is");
   assert.equal(fleetTeamLabel(fleetTeam({ host: { kind: "cloud" } })), "Customer agent", "an unnamed business still never reads as staff");
+});
+
+test("PMK's viewer cases: a customer laptop and a cloud agent with no business read the same wherever they're seen", () => {
+  const names = (id) => ({ "biz-alpha": "Alpha", "biz-bravo": "Bravo" })[id];
+  const laptop = { businessId: "biz-alpha", owner: { staff: true }, viewerStaff: true, businessName: names };
+  assert.equal(fleetTeamLabel(fleetTeam({ ...laptop, place: "this-mac" })), "Alpha agent", "seen on the laptop itself");
+  assert.equal(fleetTeamLabel(fleetTeam({ ...laptop, place: "someone-else" })), "Alpha agent", "seen from another computer");
+  const cloud = { host: { kind: "cloud" }, businessName: names };
+  assert.equal(fleetTeamLabel(fleetTeam({ ...cloud, communityBusiness: { id: "biz-alpha", name: "Alpha" } })), "Customer agent");
+  assert.equal(fleetTeamLabel(fleetTeam({ ...cloud, communityBusiness: { id: "biz-bravo", name: "Bravo" } })), "Customer agent", "a community switch never renames the team");
 });
 
 test("on someone else's computer the person decides: assigned business, then the owner Black 4 knows, else unconfirmed", () => {

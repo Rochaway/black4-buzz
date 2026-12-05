@@ -2163,6 +2163,7 @@ export function apply(ctx) {
     askMachine: hardwareProxy ? (host, req, opts = {}) => askMachine(hardwareProxy, host, req, { ...opts, hosts: resolvedHosts }) : undefined,
     viewerKey: () => viewerKey(),
     teams,
+    viewerStaff: () => state.account?.kind === "staff",
     icon: BLACK4_MARK,
     report: (error) => console.warn("[black4] Command Center failed:", error),
   });
@@ -7941,11 +7942,12 @@ function agentGuidePage(React, { openReviews, openSettings } = {}) {
  * @param {{
  *   host?: { kind: "cloud"|"hardware", businessId?: string } | null,  // the Black 4 host that runs it
  *   place?: "this-mac"|"hosted"|"someone-else"|null,                   // what this Buzz knows of where it runs
+ *   viewerStaff?: boolean,                                             // this Buzz is signed in to a Black 4 staff account
  *   businessId?: string|null,                                          // the business it is assigned to (answers, seat)
  *   owner?: { staff?: boolean, businessId?: string } | null,           // the owner as Black 4 knows them
  *   hostsComplete?: boolean,                                           // false while a host that might run it didn't answer
  *   businessName?: (id: string) => string|null|undefined,
- *   communityBusiness?: { id: string, name?: string } | null,          // the business that holds the community
+ *   communityBusiness?: { id: string, name?: string } | null,          // only names a business the evidence already gives
  * }} evidence
  * @returns {{ kind: "staff"|"customer"|"unconfirmed", business: {id: string|null, name: string|null}|null, why: string }}
  */
@@ -7955,17 +7957,18 @@ function fleetTeam(evidence = {}) {
     try { const name = evidence.businessName?.(id); if (typeof name === "string" && name.trim()) return name.trim(); } catch {}
     return evidence.communityBusiness?.id === id && evidence.communityBusiness.name ? evidence.communityBusiness.name : null;
   };
-  const customer = (id, why) => {
-    const businessId = id ?? evidence.communityBusiness?.id ?? null;
-    return { kind: "customer", business: { id: businessId, name: nameOf(businessId) }, why };
-  };
+  // The business comes only from the agent's own evidence, never from the community it is seen in: the same
+  // agent must read the same in every community (PMK, #119), so an unknown business stays "Customer agent".
+  const customer = (id, why) => ({ kind: "customer", business: { id: id ?? null, name: nameOf(id) }, why });
   const staff = (why) => ({ kind: "staff", business: null, why });
   const host = evidence.host ?? null;
   if (host?.kind === "cloud") return customer(host.businessId ?? evidence.businessId ?? null, "Runs on a cloud host Black 4 set up for a customer");
   if (host?.kind === "hardware") return staff("Runs on a Black 4 machine");
-  if (evidence.place === "this-mac") return staff("Runs on this Black 4 computer");
   if (evidence.businessId) return customer(evidence.businessId, "Assigned to a customer business");
   if (evidence.owner?.businessId) return customer(evidence.owner.businessId, "Its owner works for a customer");
+  // "This Mac" says where the viewer sits, not whose machine it is: it counts only for a viewer signed in as
+  // Black 4 staff, and only after an assigned business (a staff login on a customer laptop stays the customer's).
+  if (evidence.place === "this-mac" && evidence.viewerStaff === true) return staff("Runs on this computer, signed in to a Black 4 staff account");
   if (evidence.owner?.staff === true && evidence.hostsComplete !== false) return staff("Its owner is Black 4 staff");
   return { kind: "unconfirmed", business: null, why: evidence.owner?.staff === true
     ? "Its owner is Black 4 staff, but a customer cloud host didn't answer, so where it runs isn't confirmed"
@@ -8040,6 +8043,7 @@ const worstHealth = (list) => list.reduce((worst, next) => (FLEET_HEALTH.indexOf
  *             agents?: [{ pubkey, name?, running: bool, lastTurnAt?, error?, harness?, model?, relays?: string[], businessId? }] }],
  *   businessNames?: Map<businessId, name>,   // list_businesses, to name a customer's agents
  *   owners?: Map<agentKey, { staff: bool, businessId? }>,  // owners verified by signature, as Black 4 knows them
+ *   viewerStaff?: bool,   // this Buzz is signed in to a Black 4 staff account (whoami)
  *   sources: { buzz, platform, hosts },
  * }
  */
@@ -8170,6 +8174,7 @@ function buildFleet(input) {
       businessId: agent.businessIds.size === 1 ? [...agent.businessIds][0] : null,
       owner: checked ?? (ownerStaff === undefined ? null : { staff: ownerStaff }),
       hostsComplete,
+      viewerStaff: input.viewerStaff === true,
       businessName,
       communityBusiness: held.length === 1 ? { id: held[0], name: businessName(held[0]) } : null,
     });
@@ -8630,7 +8635,7 @@ const fleetHostRow = (host) => ({ id: host.id, label: host.label ?? host.id, kin
  * host's agentctl reply (bind the plugin's askMachine with its `ask` and host list); `viewerKey()` is this
  * Buzz's pubkey. Clocks are injectable for tests.
  */
-function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = null, now = () => Date.now(),
+function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = null, viewerStaff = () => false, now = () => Date.now(),
   setTimer = setTimeout, clearTimer = clearTimeout, setRepeat = setInterval, clearRepeat = clearInterval } = {}) {
   const listeners = new Set();
   let snapshot = null;
@@ -8731,7 +8736,7 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = 
     const device = fleetDevice(ctx.agents, viewer);
     if (device.state !== "live") buzz = noted(buzz, device.note ?? "Buzz's agents are still loading");
     snapshot = buildFleet({
-      now: at, viewer, communities, members, device: device.device, links: remote.links, seats: [], hosts: remote.hostRows, businessNames: remote.businessNames, owners,
+      now: at, viewer, communities, members, device: device.device, links: remote.links, seats: [], hosts: remote.hostRows, businessNames: remote.businessNames, owners, viewerStaff: (() => { try { return viewerStaff() === true; } catch { return false; } })(),
       sources: { buzz, platform: remote.platform, hosts: remote.hostsSource },
     });
     publish();
@@ -10463,7 +10468,7 @@ function fleetPart(child, bridge = {}) {
   const ctx = bridge.ctx ?? child; // data and navigation from the plugin; only the page lives in the child scope
   const React = child.react;
   const ui = buzzUi(React);
-  const collector = fleetCollector(ctx, { call: bridge.call, hosts: bridge.hosts ?? [], askMachine: bridge.askMachine, viewerKey: bridge.viewerKey, teams: bridge.teams ?? null });
+  const collector = fleetCollector(ctx, { call: bridge.call, hosts: bridge.hosts ?? [], askMachine: bridge.askMachine, viewerKey: bridge.viewerKey, teams: bridge.teams ?? null, viewerStaff: bridge.viewerStaff });
   const joins = bridge.joins ?? fleetJoins();
   const store = fleetStore(collector, joins);
   const viewer = () => fleetViewer(ctx, bridge.viewerKey);
