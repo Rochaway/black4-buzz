@@ -1569,11 +1569,62 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         meta ? h("span", { className: "text-caption text-subtle tabular-nums whitespace-nowrap shrink-0" }, meta) : null),
       trailing ? h("span", { className: "flex items-center gap-1 shrink-0" }, ...each(trailing)) : null);
 
+  /** A tone's ring color around an avatar: who is working, stuck or down, read at a glance. */
+  const TONE_RING = {
+    ok: "color-mix(in srgb, var(--affordance-success) 70%, var(--text-standard) 30%)",
+    working: "var(--text-navigation-unread)",
+    warning: "color-mix(in srgb, var(--affordance-danger) 60%, var(--text-standard) 25%)",
+    down: "var(--affordance-danger)",
+    stopped: "var(--border-prominent)",
+    unknown: "var(--border-standard)",
+  };
+  /** Overlapping agent avatars, each ringed in its status tone (Buzz's squircle agent avatars), then "+N". */
+  const AvatarStack = ({ items = [], max = 10, label }) => {
+    const shown = items.slice(0, max);
+    const more = items.length - shown.length;
+    return h("span", { "data-buzz-ui": "", role: "img", "aria-label": label ?? items.map((i) => i.label ?? i.name).join(", "),
+      style: { display: "inline-flex", alignItems: "center", paddingInlineStart: "4px", minHeight: "28px" } },
+      ...shown.map((item, i) => h("span", {
+        key: item.key ?? `${item.name}-${i}`, title: item.label ?? item.name,
+        style: { display: "inline-flex", marginInlineStart: i ? "-6px" : 0, borderRadius: "30%", position: "relative", zIndex: shown.length - i,
+          boxShadow: `0 0 0 2px var(--surface-panel), 0 0 0 4px ${TONE_RING[item.tone] ?? TONE_RING.unknown}`,
+          opacity: item.tone === "stopped" || item.tone === "unknown" ? 0.6 : 1 },
+      }, h(Avatar, { name: item.name, picture: item.picture, size: "tiny", shape: "squircle" }))),
+      more > 0 ? h("span", { className: "text-caption text-subtle tabular-nums", style: { marginInlineStart: "var(--space-2)" } }, `+${more}`) : null);
+  };
+  /** A community at a glance: name and status, its agents as rings, what's going on, and a way in. The whole card
+   * selects; `actions` sit beside it, never inside the button. */
+  const CommunityTile = ({ title, subtitle, status = null, avatars = null, stats = null, actions = null, selected = false, onSelect, tone = "unknown" }) =>
+    h("div", {
+      "data-buzz-ui": "",
+      style: { display: "flex", alignItems: "stretch", minWidth: 0, borderRadius: "var(--radius-panel, 12px)",
+        border: `1px solid ${tone === "down" ? "color-mix(in srgb, var(--affordance-danger) 55%, var(--border-standard))" : "var(--border-standard)"}`,
+        background: selected ? "var(--interaction-selected)" : "var(--surface-panel)" },
+    },
+      h("button", {
+        type: "button", onClick: onSelect, "aria-pressed": selected ? "true" : undefined,
+        style: { flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-3)",
+          background: "transparent", border: 0, textAlign: "left", cursor: "pointer", color: "inherit" },
+      },
+        h("span", { className: "flex items-center justify-between gap-2", style: { minWidth: 0 } },
+          h("span", { style: { display: "flex", flexDirection: "column", minWidth: 0 } },
+            h("span", { className: "text-body-lg text-standard", style: { fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, title),
+            subtitle ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, subtitle) : null),
+          status),
+        avatars ?? h("span", { className: "text-caption text-subtle", style: { minHeight: "28px", display: "flex", alignItems: "center" } }, "No agents seen"),
+        stats ? h("span", { className: "text-caption text-secondary", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, stats) : null),
+      actions ? h("span", { className: "flex flex-col items-center gap-1", style: { padding: "var(--space-2) var(--space-1)" } }, ...each(actions)) : null);
+  /** Tiles that fill the width and scale to dozens of communities. */
+  const TileGrid = ({ label, children }) =>
+    h("div", { role: "list", "aria-label": label, "data-buzz-ui": "",
+      style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(17.5rem, 1fr))", gap: "var(--space-3)", padding: "var(--space-3)", alignContent: "start" } },
+      ...each(children).map((child, i) => h("div", { role: "listitem", key: child?.key ?? i, style: { minWidth: 0 } }, child)));
+
   return { VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard,
-    StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow,
+    StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
     AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, glyphImage, COPIED, COPIED_FROM, AVATARS };
 }

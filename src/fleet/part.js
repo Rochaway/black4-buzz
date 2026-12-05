@@ -119,7 +119,9 @@ async function fleetDeploy(ctx, { viewerKey, wait, switchMs, joins } = {}, agent
     if (joined) {
       let eligible = false;
       try { eligible = fleetSelected(ctx) === communityId && (agents.joinable() ?? []).some((c) => c.pubkey === agent.pubkey); } catch { eligible = false; }
-      next = fleetMember(ctx, agent.pubkey, communityId) ? "confirmed" : eligible ? null : "pending";
+      // Buzz saying it added the agent outranks an eligibility list that may be stale after a failed refresh.
+      const added = /\bwas added\b/i.test(String(error?.message ?? ""));
+      next = fleetMember(ctx, agent.pubkey, communityId) ? "confirmed" : eligible && !added ? null : "pending";
     }
     joins?.set(viewer, agent.pubkey, communityId, next);
     throw error;

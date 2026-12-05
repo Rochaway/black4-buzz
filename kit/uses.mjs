@@ -105,7 +105,11 @@ export function collect() {
       h(ui.DataTable, { label: "Grouped", columns: [{ key: "name", label: "Agent" }], groups: [{ id: "g1", label: "Alpha", count: 1, tone: "ok", rows: [{ id: "a1", name: "Atlas" }] }] }),
       h(ui.CommandPalette, { open: true, query: "a", onQueryChange() {}, onClose() {}, groups: [{ label: "Agents", items: [{ id: "a1", title: "Atlas", subtitle: "Alpha", meta: "ok", tone: "ok" }] }] }),
       h(ui.CommandWorkspace, { strip: "s", lane: "l", rail: "r", railHeader: "rh", main: "m", mainHeader: "mh", drawer: "d" }),
-      h(ui.RailRow, { label: "Alpha", subtitle: "live", leading: h(ui.StatusDot, { tone: "ok" }), meta: "2/4", trailing: "t", selected: true, onClick() {} }));
+      h(ui.RailRow, { label: "Alpha", subtitle: "live", leading: h(ui.StatusDot, { tone: "ok" }), meta: "2/4", trailing: "t", selected: true, onClick() {} }),
+      h(ui.TileGrid, { label: "Communities" }, h(ui.CommunityTile, { title: "Alpha", subtitle: "Connected", tone: "down", selected: true, onSelect() {},
+        status: h(ui.StatusBadge, { tone: "down" }, "1 needs a look"), stats: "4 agents · 1 working", actions: "a",
+        avatars: h(ui.AvatarStack, { max: 1, items: [{ name: "Scout", tone: "working" }, { name: "Courier", tone: "down" }] }) }),
+        h(ui.CommunityTile, { title: "Bravo", onSelect() {} })));
   }
   const classes = new Set(), utilities = new Set(), attributes = new Set();
   for (const part of parts) walk(part, (node) => {

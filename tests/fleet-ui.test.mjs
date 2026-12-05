@@ -174,10 +174,8 @@ test("Buzz joining then throwing \"added but isn't shown yet\" stays on Check me
   const joins = fleetJoins();
   const { ctx, joined } = deployCtx({ listed: false });
   const join = ctx.agents.join;
-  let joinedHere = false;
-  ctx.agents.join = async (key) => { await join(key); joinedHere = true; throw new Error("Scout was added but isn't shown yet"); };
-  const joinable = ctx.agents.joinable;
-  ctx.agents.joinable = () => (joinedHere ? [] : joinable()); // Buzz no longer offers it: it's there, just not listed
+  ctx.agents.join = async (key) => { await join(key); throw new Error("Scout was added but isn't shown yet"); };
+  // Buzz's refresh failed, so its eligibility list is stale and still offers Scout across both clicks.
   await assert.rejects(fleetDeploy(ctx, { ...opts, joins }, scout, B), /isn't shown yet/);
   assert.equal(joins.get(VIEWER, SCOUT, B), "pending");
   await assert.rejects(fleetDeploy(ctx, { ...opts, joins }, scout, B), /already added there/);
