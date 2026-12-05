@@ -169,3 +169,27 @@ test("deploy needs Buzz to say it opened the destination; a host that reports no
   assert.deepEqual(joined, []);
   assert.equal(joins.get(VIEWER, SCOUT, B), null, "nothing reserved after a refusal: Add stays available");
 });
+
+test("Buzz joining then throwing \"added but isn't shown yet\" stays on Check membership: two clicks, one join, then confirmed", async () => {
+  const joins = fleetJoins();
+  const { ctx, joined } = deployCtx({ listed: false });
+  const join = ctx.agents.join;
+  let joinedHere = false;
+  ctx.agents.join = async (key) => { await join(key); joinedHere = true; throw new Error("Scout was added but isn't shown yet"); };
+  const joinable = ctx.agents.joinable;
+  ctx.agents.joinable = () => (joinedHere ? [] : joinable()); // Buzz no longer offers it: it's there, just not listed
+  await assert.rejects(fleetDeploy(ctx, { ...opts, joins }, scout, B), /isn't shown yet/);
+  assert.equal(joins.get(VIEWER, SCOUT, B), "pending");
+  await assert.rejects(fleetDeploy(ctx, { ...opts, joins }, scout, B), /already added there/);
+  assert.equal(joined.length, 1);
+  ctx.agents.list();
+  assert.equal(fleetMember(ctx, SCOUT, B), true);
+});
+
+test("a join Buzz refuses, with the agent still offered there, brings Add back", async () => {
+  const joins = fleetJoins();
+  const { ctx } = deployCtx({ listed: false });
+  ctx.agents.join = async () => { throw new Error("Scout is being deleted"); };
+  await assert.rejects(fleetDeploy(ctx, { ...opts, joins }, scout, B), /being deleted/);
+  assert.equal(joins.get(VIEWER, SCOUT, B), null);
+});

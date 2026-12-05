@@ -9600,9 +9600,16 @@ async function fleetDeploy(ctx, { viewerKey, wait, switchMs, joins } = {}, agent
     joined = true;
     await agents.join(entry.key);
   } catch (error) {
-    // Before Buzz was asked, nothing changed: release. If Buzz's join failed, it stays reserved only when Buzz lists
-    // the agent there anyway; otherwise Buzz refused it and the person can try again.
-    joins?.set(viewer, agent.pubkey, communityId, joined && fleetMember(ctx, agent.pubkey, communityId) ? "confirmed" : null);
+    // Before Buzz was asked, nothing changed: release. After, Buzz may have joined and thrown anyway ("added but isn't
+    // shown yet"): listed there is confirmed; Add comes back only when Buzz, still in that community, offers the agent
+    // as joinable again (a refusal); anything else stays on Check membership.
+    let next = null;
+    if (joined) {
+      let eligible = false;
+      try { eligible = fleetSelected(ctx) === communityId && (agents.joinable() ?? []).some((c) => c.pubkey === agent.pubkey); } catch { eligible = false; }
+      next = fleetMember(ctx, agent.pubkey, communityId) ? "confirmed" : eligible ? null : "pending";
+    }
+    joins?.set(viewer, agent.pubkey, communityId, next);
     throw error;
   }
   const confirmed = fleetMember(ctx, agent.pubkey, communityId);
