@@ -61,12 +61,12 @@ function buildFleet(input) {
   const agents = new Map();
   const agentFor = (pubkey) => {
     const key = String(pubkey).toLowerCase();
-    if (!agents.has(key)) agents.set(key, { pubkey: key, name: null, picture: null, owner: null, harness: null, model: null, black4: null,
+    if (!agents.has(key)) agents.set(key, { pubkey: key, name: null, picture: null, about: null, owner: null, harness: null, model: null, black4: null,
       runtime: null, editable: false, joinable: false, deployments: new Map(), identityEvidence: [] });
     return agents.get(key);
   };
   const deploymentFor = (agent, communityId) => {
-    if (!agent.deployments.has(communityId)) agent.deployments.set(communityId, { communityId, runs: null, host: null, evidence: [], signals: [], flags: {} });
+    if (!agent.deployments.has(communityId)) agent.deployments.set(communityId, { communityId, runs: null, host: null, channels: null, status: null, answerChannels: [], evidence: [], signals: [], flags: {} });
     return agent.deployments.get(communityId);
   };
   const named = (agent, name, picture) => { if (!agent.name && name) agent.name = name; if (!agent.picture && picture) agent.picture = picture; };
@@ -76,9 +76,13 @@ function buildFleet(input) {
     if (!m.bot || !communities.has(m.communityId)) continue;
     const agent = agentFor(m.pubkey);
     named(agent, m.name, m.picture);
+    if (!agent.about && typeof m.about === "string" && m.about.trim()) agent.about = m.about.trim();
     if (!agent.owner && m.owner) agent.owner = { ...m.owner };
     const d = deploymentFor(agent, m.communityId);
     d.flags.member = true;
+    if (typeof m.channels === "number") d.channels = m.channels;
+    if (typeof m.status === "string" && m.status.trim()) d.status = m.status.trim();
+    if (Array.isArray(m.answerChannels) && m.answerChannels.length) d.answerChannels = m.answerChannels.map((c) => ({ id: c.id, name: c.name || c.id }));
     if (m.presence === "online") d.flags.online = true;
     if (m.typing) d.signals.push({ ms: fleetTime(m.typing.at), source: "buzz", working: true, where: { channelId: m.typing.channelId, threadId: m.typing.threadId } });
     if (m.activity) {
@@ -190,6 +194,9 @@ function finishAgent(agent, now, communities) {
       runs: d.host ? (d.host.kind === "cloud" ? "cloud" : "machine") : agent.runtime ?? "unknown",
       host: d.host,
       member: !!d.flags.member,
+      ...(d.channels != null ? { channels: d.channels } : {}),
+      ...(d.status ? { status: d.status } : {}),
+      ...(d.answerChannels?.length ? { answerChannels: d.answerChannels } : {}),
       state, health,
       evidence: evidence.map(({ health: h, source, at, text, where }) => ({ health: h, source, at, text, ...(where ? { where } : {}) })),
       lastSeen: last ? { at: fleetIso(last.ms), source: last.source } : null,
@@ -206,6 +213,7 @@ function finishAgent(agent, now, communities) {
     pubkey: agent.pubkey,
     name: agent.name ?? `${agent.pubkey.slice(0, 8)}…`,
     picture: agent.picture,
+    ...(agent.about ? { about: agent.about } : {}),
     owner: agent.owner ?? null,
     harness: agent.harness,
     model: agent.model,

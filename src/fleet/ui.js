@@ -245,7 +245,8 @@ function fleetScreens(React, store, bridge) {
     return { snapshot: raw, loading: false, error: null };
   }
 
-  function CommandCenterPage() {
+  function CommandCenterPage(props = {}) {
+    const isCustomer = (props?.audience ?? bridge?.audience) === "customer";
     const data = useFleetStore();
     const snap = data.snapshot;
     const now = fleetEpoch(snap?.at) ?? Date.now();
@@ -283,6 +284,8 @@ function fleetScreens(React, store, bridge) {
     const [paletteOpen, setPaletteOpen] = React.useState(false);
     const [paletteQuery, setPaletteQuery] = React.useState("");
     const [copiedKey, setCopiedKey] = React.useState(null);
+    const [scopeState, setScopeState] = React.useState(() => (isCustomer ? "community" : (props?.scope ?? bridge?.defaultScope ?? "all")));
+    const activeScope = isCustomer ? "community" : (props?.scope ?? scopeState);
 
     const searchRef = React.useRef(null);
     const focusedRef = React.useRef(false);
@@ -398,11 +401,46 @@ function fleetScreens(React, store, bridge) {
       });
     };
 
+    const currentCommunity = React.useMemo(() => {
+      const list = snap?.communities ?? [];
+      const explicitId = typeof bridge?.currentCommunityId === "function" ? bridge.currentCommunityId() : bridge?.currentCommunityId;
+      if (explicitId) {
+        const match = list.find((c) => c.id === explicitId);
+        if (match) return match;
+      }
+      return list.find((c) => c.selected)
+        ?? (selectedCommunity ? list.find((c) => c.id === selectedCommunity) : null)
+        ?? list[0]
+        ?? null;
+    }, [snap, selectedCommunity]);
+    const currentCommunityId = currentCommunity?.id ?? (typeof bridge?.currentCommunityId === "function" ? bridge.currentCommunityId() : bridge?.currentCommunityId) ?? null;
+    const currentCommunityName = currentCommunity?.name ?? bridge?.currentCommunityName ?? "this community";
+    const effectiveCommunityId = activeScope === "community" ? currentCommunityId : selectedCommunity;
+
+    const answerChannelTarget = (agent, communityId = null) => {
+      if (!agent) return null;
+      const deps = fleetDeploymentsOf(agent);
+      const dep = (communityId ? deps.find((d) => d.communityId === communityId) : null) ?? deps[0];
+      if (!dep) return agentJumpTarget(agent, communityId);
+      const firstChannel = dep.answerChannels?.[0]?.id ?? dep.current?.channelId ?? null;
+      if (firstChannel) return { communityId: dep.communityId, channelId: firstChannel };
+      return { communityId: dep.communityId };
+    };
+
     // Fleet KPI counts (Unknown is NEVER folded into Healthy)
     const allAgents = snap?.agents ?? [];
+    const scopedAgents = React.useMemo(() => {
+      if (activeScope !== "community" || !currentCommunityId) return allAgents;
+      return allAgents.filter((a) => fleetDeploymentsOf(a).some((d) => d.communityId === currentCommunityId));
+    }, [allAgents, activeScope, currentCommunityId]);
+    const scopedAttention = React.useMemo(() => {
+      if (activeScope !== "community" || !currentCommunityId) return attentionList;
+      return attentionList.filter((i) => !i.communityId || i.communityId === currentCommunityId);
+    }, [attentionList, activeScope, currentCommunityId]);
+
     const kpiCounts = React.useMemo(() => {
       let attention = 0, working = 0, ok = 0, stopped = 0, unknown = 0, down = 0;
-      for (const a of allAgents) {
+      for (const a of scopedAgents) {
         if (a.health === "down") { attention += 1; down += 1; }
         else if (a.health === "warning") attention += 1;
         if (a.state === "working") working += 1;
@@ -410,8 +448,8 @@ function fleetScreens(React, store, bridge) {
         else if (a.state === "stopped") stopped += 1;
         else if (a.health === "ok") ok += 1;
       }
-      return { total: allAgents.length, attention, down, working, ok, stopped, unknown };
-    }, [allAgents]);
+      return { total: scopedAgents.length, attention, down, working, ok, stopped, unknown };
+    }, [scopedAgents]);
 
     const kpiSegments = [
       { id: "attention", label: "Needs you", count: kpiCounts.attention, tone: kpiCounts.down > 0 ? "down" : "warning", hint: "Down or warning deployments" },
@@ -452,9 +490,9 @@ function fleetScreens(React, store, bridge) {
     // Agent filtering & sorting
     const filteredAgents = React.useMemo(() => {
       const q = query.trim().toLowerCase();
-      return allAgents.filter((a) => {
+      return scopedAgents.filter((a) => {
         const deps = fleetDeploymentsOf(a);
-        if (selectedCommunity && !deps.some((d) => d.communityId === selectedCommunity)) return false;
+        if (effectiveCommunityId && !deps.some((d) => d.communityId === effectiveCommunityId)) return false;
         if (kpiFilter === "attention" && a.health !== "down" && a.health !== "warning") return false;
         if (kpiFilter === "working" && a.state !== "working") return false;
         if (kpiFilter === "ok" && (a.health !== "ok" || a.state === "stopped")) return false;
@@ -475,12 +513,12 @@ function fleetScreens(React, store, bridge) {
           const hostLabels = deps.map((d) => d.host?.label).filter(Boolean).join(" ");
           const issueText = (a.issues ?? []).map((e) => e.text).concat(a.reasons ?? []).join(" ");
           const workText = fleetWorkingOf(a).map((w) => w.summary).join(" ");
-          const hay = [a.name, a.pubkey, a.owner?.name, a.owner?.email, a.host?.label, hostLabels, a.runs, a.harness, a.model, workText, commNames, depEvidence, issueText].join(" ");
+          const hay = [a.name, a.about, a.pubkey, a.owner?.name, a.owner?.email, a.host?.label, hostLabels, a.runs, a.harness, a.model, workText, commNames, depEvidence, issueText].join(" ");
           if (!fleetMatchesQuery(hay, q)) return false;
         }
         return true;
       });
-    }, [allAgents, selectedCommunity, kpiFilter, healthFilter, stateFilter, runsFilter, query, communitiesById]);
+    }, [scopedAgents, effectiveCommunityId, kpiFilter, healthFilter, stateFilter, runsFilter, query, communitiesById]);
 
     const sortedAgents = React.useMemo(() => {
       const dir = sort.dir === "asc" ? 1 : -1;
@@ -627,13 +665,66 @@ function fleetScreens(React, store, bridge) {
       {
         key: "jump", label: "", align: "right", width: "2.5rem",
         render: ({ agent }) => {
-          const target = agentJumpTarget(agent, selectedCommunity);
+          const target = agentJumpTarget(agent, effectiveCommunityId);
           return h(IconButton, {
             label: `Open ${agent.name} in Buzz`,
             glyph: "external",
             disabled: !target,
             onClick: (event) => { event.stopPropagation(); jumpTo(target); },
           });
+        },
+      },
+    ];
+
+    const customerColumns = [
+      {
+        key: "name", label: "Agent", sortable: true, width: "24%",
+        render: ({ agent }) => h(ChipRow, null,
+          h(Avatar, { name: agent.name, picture: agent.picture, size: "tiny", shape: "squircle" }),
+          Lines(
+            Strong(agent.name),
+            Caption(agent.owner?.name ?? agent.owner?.email ?? fleetRunsLabel(agent.runs)))),
+      },
+      {
+        key: "job", label: "Job", sortable: false, width: "32%",
+        render: ({ agent }) => {
+          const dep = fleetDeploymentsOf(agent).find((d) => !currentCommunityId || d.communityId === currentCommunityId) ?? fleetDeploymentsOf(agent)[0] ?? null;
+          const job = agent.about || dep?.status || `Available in ${currentCommunityName}`;
+          const channelHint = dep?.answerChannels?.length
+            ? dep.answerChannels.slice(0, 2).map((c) => c.name).join(", ")
+            : null;
+          return Lines(
+            Line(job),
+            channelHint ? Caption(`Answers in ${channelHint}`) : null);
+        },
+      },
+      {
+        key: "status", label: "Status", sortable: true, width: "20%",
+        render: ({ agent }) => {
+          const dep = fleetDeploymentsOf(agent).find((d) => !currentCommunityId || d.communityId === currentCommunityId) ?? fleetDeploymentsOf(agent)[0] ?? null;
+          const tone = dep ? fleetDeploymentTone(dep) : fleetHealthTone(agent.health);
+          const label = dep
+            ? (dep.health === "down" || dep.health === "warning" ? fleetHealthLabel(dep.health) : fleetStateLabel(dep.state))
+            : fleetStateLabel(agent.state);
+          const detail = dep?.current?.summary ?? dep?.status ?? null;
+          return Lines(
+            h(StatusBadge, { tone }, label),
+            detail ? Caption(detail) : null);
+        },
+      },
+      {
+        key: "open", label: "", align: "right", width: "24%",
+        render: ({ agent }) => {
+          const target = answerChannelTarget(agent, currentCommunityId);
+          return h(Button, {
+            size: "sm",
+            variant: "outline",
+            disabled: !target,
+            onClick: (event) => {
+              event?.stopPropagation?.();
+              jumpTo(target);
+            },
+          }, "Open a channel where it answers");
         },
       },
     ];
@@ -964,20 +1055,30 @@ function fleetScreens(React, store, bridge) {
               h(Actions, null,
                 h(Button, { key: "back", variant: "outline", size: "sm", onClick: () => setDrawerMode("overview") }, "Back"))));
       } else {
-        // Overview mode: deployment-centric view + focused issue evidence + Edit & Deploy triggers
+        // Overview mode: customer community view vs staff deployment-centric view
+        const answerTarget = answerChannelTarget(selectedAgent, activeDeployment?.communityId ?? currentCommunityId);
+        const answerChannels = activeDeployment?.answerChannels ?? [];
+        const showEditAction = !isCustomer || caps.edit?.allowed;
+        const showDeployAction = !isCustomer || caps.deploy?.allowed;
         drawerBody = h(Stack, { gap: 4 },
           h(ChipRow, null,
             h(Avatar, { name: selectedAgent.name, picture: selectedAgent.picture, size: "compact", shape: "squircle" }),
             Lines(
               Strong(selectedAgent.name),
+              selectedAgent.about ? Line(selectedAgent.about) : null,
               Caption(`${selectedAgent.owner?.name ?? selectedAgent.owner?.email ?? "Unknown owner"}${selectedAgent.owner?.staff ? " · Staff" : ""}`),
-              Caption([selectedAgent.harness, selectedAgent.model].filter(Boolean).join(" · ") || "Unknown runtime"))),
+              !isCustomer ? Caption([selectedAgent.harness, selectedAgent.model].filter(Boolean).join(" · ") || "Unknown runtime") : null)),
 
-          // Edit agent & Deploy to community… always visible; disabled states explain why!
+          // Actions: in customer mode, channel-first and no Edit/Deploy for agents the viewer doesn't own.
           h(Stack, { gap: 2 },
             h(Actions, null,
-              h(Button, {
-                key: "edit", size: "sm", variant: caps.edit?.allowed ? "prominent" : "outline",
+              isCustomer ? h(Button, {
+                key: "open-answer-channel", size: "sm", variant: "prominent",
+                disabled: !answerTarget,
+                onClick: () => jumpTo(answerTarget),
+              }, "Open a channel where it answers") : null,
+              showEditAction ? h(Button, {
+                key: "edit", size: "sm", variant: !isCustomer && caps.edit?.allowed ? "prominent" : "outline",
                 disabled: !caps.edit?.allowed,
                 title: caps.edit?.reason ?? "Edit agent settings",
                 onClick: () => {
@@ -987,25 +1088,39 @@ function fleetScreens(React, store, bridge) {
                     startEditMode(selectedAgent);
                   }
                 },
-              }, "Edit agent"),
-              h(Button, {
+              }, "Edit agent") : null,
+              showDeployAction ? h(Button, {
                 key: "deploy", size: "sm", variant: "outline",
                 disabled: !caps.deploy?.allowed,
                 title: caps.deploy?.reason ?? "Deploy this agent to another community",
                 onClick: startDeployMode,
-              }, "Deploy to community…"),
-              h(Button, {
+              }, "Deploy to community…") : null,
+              !isCustomer ? h(Button, {
                 key: "copy-key", variant: "ghost", size: "sm",
                 onClick: () => {
                   try { globalThis.navigator?.clipboard?.writeText?.(selectedAgent.pubkey); } catch {}
                   setCopiedKey(selectedAgent.pubkey);
                 },
-              }, copiedKey === selectedAgent.pubkey ? "Copied pubkey" : fleetShortKey(selectedAgent.pubkey))),
-            !caps.edit?.allowed && caps.edit?.reason ? Caption(`Edit unavailable: ${caps.edit.reason}`) : null,
-            !caps.deploy?.allowed && caps.deploy?.reason ? Caption(`Deploy unavailable: ${caps.deploy.reason}`) : null),
+              }, copiedKey === selectedAgent.pubkey ? "Copied pubkey" : fleetShortKey(selectedAgent.pubkey)) : null),
+            !isCustomer && !caps.edit?.allowed && caps.edit?.reason ? Caption(`Edit unavailable: ${caps.edit.reason}`) : null,
+            !isCustomer && !caps.deploy?.allowed && caps.deploy?.reason ? Caption(`Deploy unavailable: ${caps.deploy.reason}`) : null),
 
-          // Per-community deployment switcher (so working in A + failing in B are both inspectable)
-          selectedDeployments.length
+          // Channels where this agent answers (shown in customer mode or when available)
+          isCustomer && answerChannels.length
+            ? h(Group, { layout: "rows" },
+              ...answerChannels.map((ch) => h(Row, {
+                key: ch.id,
+                title: ch.name,
+                description: `Answers in ${currentCommunityName}`,
+                trailing: h(Button, {
+                  size: "sm", variant: "outline",
+                  onClick: () => jumpTo({ communityId: activeDeployment?.communityId ?? currentCommunityId, channelId: ch.id }),
+                }, "Open"),
+              })))
+            : null,
+
+          // Per-community deployment switcher (staff only)
+          !isCustomer && selectedDeployments.length
             ? h(Stack, { gap: 2 },
               Caption(`Deployments (${selectedDeployments.length})`),
               h(ChipRow, null,
@@ -1098,7 +1213,7 @@ function fleetScreens(React, store, bridge) {
                 : Value(selectedAgent.black4.lastCalledAt ? `Called ${fleetFormatAge(selectedAgent.black4.lastCalledAt, now)} ago` : "Linked"),
             })) : null,
 
-          h(Disclosure, { title: `All communities (${selectedDeployments.length})`, defaultOpen: false },
+          !isCustomer ? h(Disclosure, { title: `All communities (${selectedDeployments.length})`, defaultOpen: false },
             h(Group, { layout: "rows" },
               ...selectedDeployments.map((dep) => {
                 const comm = communitiesById.get(dep.communityId);
@@ -1108,7 +1223,7 @@ function fleetScreens(React, store, bridge) {
                   description: `${fleetHealthLabel(dep.health)} · ${fleetStateLabel(dep.state)}`,
                   trailing: h(Button, { size: "sm", variant: "outline", onClick: () => jumpTo({ communityId: dep.communityId }) }, "Open"),
                 });
-              }))));
+              }))) : null);
       }
 
       drawer = h(Subview, {
@@ -1121,44 +1236,81 @@ function fleetScreens(React, store, bridge) {
       }, h(PanelBody, null, drawerBody));
     }
 
+    // Page heading & scope switch
+    const pageTitle = isCustomer ? `Agents in ${currentCommunityName}` : "Command Center";
+    const pageSubtitle = !isCustomer && activeScope === "community" ? currentCommunityName : null;
+
     // Header actions
-    const headerActions = [
-      typeof bridge?.openNewHardwareAgent === "function"
-        ? h(Button, {
-          key: "new-hardware", size: "sm", variant: "prominent",
-          onClick: () => bridge.openNewHardwareAgent(),
-        }, "New agent on a Black 4 machine")
-        : null,
-      typeof bridge?.openGuide === "function"
-        ? h(Button, {
-          key: "guide", size: "sm", variant: "subtle",
-          onClick: () => bridge.openGuide(),
-        }, "How Agents Work")
-        : null,
-      h(Button, {
-        key: "palette", size: "sm", variant: "outline",
-        onClick: () => setPaletteOpen(true),
-      }, h(ChipRow, null, "Jump", h(Kbd, null, "⌘K"))),
-      h(Button, {
-        key: "sources", size: "sm", variant: degradedSources.length ? "subtle" : "ghost",
-        onClick: () => setSourcesOpen((v) => !v),
-      }, h(ChipRow, null,
-        h(StatusDot, { tone: degradedSources.length ? "warning" : "ok", size: 7 }),
-        `${sourceEntries.length - degradedSources.length}/${sourceEntries.length} sources live`)),
-      h(IconButton, {
-        key: "refresh", label: "Refresh fleet", glyph: "refresh", large: true,
-        disabled: data.loading,
-        onClick: () => store.refresh?.({ remote: true }),
-      }),
-    ].filter(Boolean);
+    const headerActions = isCustomer
+      ? [
+        typeof bridge?.openGuide === "function"
+          ? h(Button, {
+            key: "guide", size: "sm", variant: "subtle",
+            onClick: () => bridge.openGuide(),
+          }, "How Agents Work")
+          : null,
+        h(IconButton, {
+          key: "refresh", label: "Refresh agents", glyph: "refresh", large: true,
+          disabled: data.loading,
+          onClick: () => store.refresh?.({ remote: true }),
+        }),
+      ].filter(Boolean)
+      : [
+        h(ChipRow, { key: "scope-switch" },
+          h(Button, {
+            key: "scope-community", size: "sm",
+            variant: activeScope === "community" ? "subtle" : "ghost",
+            onClick: () => setScopeState("community"),
+          }, "This community"),
+          h(Button, {
+            key: "scope-all", size: "sm",
+            variant: activeScope === "all" ? "subtle" : "ghost",
+            onClick: () => setScopeState("all"),
+          }, "All communities")),
+        typeof bridge?.openNewHardwareAgent === "function"
+          ? h(Button, {
+            key: "new-hardware", size: "sm", variant: "prominent",
+            onClick: () => bridge.openNewHardwareAgent(),
+          }, "New agent on a Black 4 machine")
+          : null,
+        typeof bridge?.openGuide === "function"
+          ? h(Button, {
+            key: "guide", size: "sm", variant: "subtle",
+            onClick: () => bridge.openGuide(),
+          }, "How Agents Work")
+          : null,
+        h(Button, {
+          key: "palette", size: "sm", variant: "outline",
+          onClick: () => setPaletteOpen(true),
+        }, h(ChipRow, null, "Jump", h(Kbd, null, "⌘K"))),
+        h(Button, {
+          key: "sources", size: "sm", variant: degradedSources.length ? "subtle" : "ghost",
+          onClick: () => setSourcesOpen((v) => !v),
+        }, h(ChipRow, null,
+          h(StatusDot, { tone: degradedSources.length ? "warning" : "ok", size: 7 }),
+          `${sourceEntries.length - degradedSources.length}/${sourceEntries.length} sources live`)),
+        h(IconButton, {
+          key: "refresh", label: "Refresh fleet", glyph: "refresh", large: true,
+          disabled: data.loading,
+          onClick: () => store.refresh?.({ remote: true }),
+        }),
+      ].filter(Boolean);
 
     // Table toolbar
-    const mainHeader = h(Toolbar, {
-      trailing: [
-        h(Fragment, { key: "count" }, Caption(`Showing ${sortedAgents.length} of ${allAgents.length}`)),
-        hasFilters ? h(Button, { key: "clear", size: "sm", variant: "ghost", onClick: clearFilters }, "Clear") : null,
-      ].filter(Boolean),
-    },
+    const mainHeader = isCustomer
+      ? h(Toolbar, {
+        trailing: [
+          h(Fragment, { key: "count" }, Caption(`${sortedAgents.length} ${sortedAgents.length === 1 ? "agent" : "agents"}`)),
+          query.trim() ? h(Button, { key: "clear", size: "sm", variant: "ghost", onClick: () => setQuery("") }, "Clear") : null,
+        ].filter(Boolean),
+      },
+      h(SearchField, { key: "q", value: query, onChange: setQuery, inputRef: searchRef, label: "Search agents", placeholder: `Search agents in ${currentCommunityName}…`, width: "18rem" }))
+      : h(Toolbar, {
+        trailing: [
+          h(Fragment, { key: "count" }, Caption(`Showing ${sortedAgents.length} of ${scopedAgents.length}`)),
+          hasFilters ? h(Button, { key: "clear", size: "sm", variant: "ghost", onClick: clearFilters }, "Clear") : null,
+        ].filter(Boolean),
+      },
       h(SearchField, { key: "q", value: query, onChange: setQuery, inputRef: searchRef, label: "Search agents", placeholder: "Search agent, owner, host, channel…  /", width: "16rem" }),
       h(Pill, {
         key: "group", label: "Group by", value: groupBy, onChange: setGroupBy,
@@ -1213,57 +1365,65 @@ function fleetScreens(React, store, bridge) {
     } else if (!snap) {
       content = h(PanelBody, null, h(Skeleton, { layout: "list" }));
     } else {
-      const strip = h(Fragment, null,
-        h(ActivityStrip, {
-          label: "Fleet status matrix",
-          segments: kpiSegments,
-          activeId: kpiFilter,
-          onSelect: setKpiFilter,
-          sparkline,
-          trailing: Caption(`Updated ${fleetFormatAge(snap.at, now)}`),
-        }),
-        sourcesOpen ? h(Notice, { title: "Telemetry sources" },
-          ...sourceEntries.map((s) => h(ChipRow, { key: s.id },
-            h(StatusBadge, { tone: fleetSourceTone(s.state) }, `${s.label}: ${s.state}`),
-            Caption(`${s.at ? fleetFormatAge(s.at, now) : "never"}${s.note ? ` · ${s.note}` : ""}`)))) : null);
+      const strip = isCustomer
+        ? null
+        : h(Fragment, null,
+          h(ActivityStrip, {
+            label: "Fleet status matrix",
+            segments: kpiSegments,
+            activeId: kpiFilter,
+            onSelect: setKpiFilter,
+            sparkline,
+            trailing: Caption(`Updated ${fleetFormatAge(snap.at, now)}`),
+          }),
+          sourcesOpen ? h(Notice, { title: "Telemetry sources" },
+            ...sourceEntries.map((s) => h(ChipRow, { key: s.id },
+              h(StatusBadge, { tone: fleetSourceTone(s.state) }, `${s.label}: ${s.state}`),
+              Caption(`${s.at ? fleetFormatAge(s.at, now) : "never"}${s.note ? ` · ${s.note}` : ""}`)))) : null);
 
-      const lane = h(AttentionLane, {
-        title: "Needs you",
-        items: attentionList,
-        collapsed: laneCollapsed,
-        onToggle: () => setLaneCollapsed((v) => !v),
-        onSelect: (issue) => {
-          if (issue.agentPubkey) openAgentDrawer(issue.agentPubkey, { communityId: issue.communityId ?? null, issue });
-          else if (issue.communityId) setSelectedCommunity(issue.communityId);
-        },
-        onJump: (issue) => jumpTo(issue.jump),
-      });
+      const lane = isCustomer
+        ? null
+        : h(AttentionLane, {
+          title: "Needs you",
+          items: scopedAttention,
+          collapsed: laneCollapsed,
+          onToggle: () => setLaneCollapsed((v) => !v),
+          onSelect: (issue) => {
+            if (issue.agentPubkey) openAgentDrawer(issue.agentPubkey, { communityId: issue.communityId ?? null, issue });
+            else if (issue.communityId) setSelectedCommunity(issue.communityId);
+          },
+          onJump: (issue) => jumpTo(issue.jump),
+        });
 
       const table = h(DataTable, {
-        label: "Fleet agents",
-        columns,
-        rows: tableGroups ? [] : sortedAgents.map(toTableRow),
-        groups: tableGroups,
+        label: isCustomer ? pageTitle : "Fleet agents",
+        columns: isCustomer ? customerColumns : columns,
+        rows: !isCustomer && tableGroups ? [] : sortedAgents.map(toTableRow),
+        groups: isCustomer ? null : tableGroups,
         sort,
         onSort: handleSort,
         selectedId: selectedPubkey,
-        onSelect: (row) => openAgentDrawer(row.id, { communityId: selectedCommunity }),
-        onActivate: (row) => openAgentDrawer(row.id, { communityId: selectedCommunity }),
+        onSelect: (row) => openAgentDrawer(row.id, { communityId: effectiveCommunityId }),
+        onActivate: (row) => openAgentDrawer(row.id, { communityId: effectiveCommunityId }),
         empty: h(EmptyState, {
           glyph: "robot",
-          title: allAgents.length ? "No agents match these filters" : "No agents discovered yet",
-          description: allAgents.length ? "Try clearing a filter or searching across all communities." : "Open a community or connect an agent host to see fleet activity.",
+          title: scopedAgents.length ? "No agents match these filters" : isCustomer ? `No agents in ${currentCommunityName} yet` : "No agents discovered yet",
+          description: scopedAgents.length
+            ? "Try clearing a filter or search term."
+            : isCustomer
+              ? "When your team adds an agent to this community, it will appear here."
+              : "Open a community or connect an agent host to see fleet activity.",
           action: hasFilters ? h(Button, { variant: "outline", size: "sm", onClick: clearFilters }, "Clear filters") : null,
           frame: "none",
         }),
       });
 
       content = h(CommandWorkspace, {
-        label: "Command Center",
+        label: pageTitle,
         strip,
         lane,
-        rail,
-        railHeader,
+        rail: activeScope === "all" && !isCustomer ? rail : null,
+        railHeader: activeScope === "all" && !isCustomer ? railHeader : null,
         main: table,
         mainHeader,
         drawer,
@@ -1271,14 +1431,14 @@ function fleetScreens(React, store, bridge) {
     }
 
     return h(Page, {
-      label: "Command Center",
+      label: pageTitle,
       fill: true,
-      header: h(PanelHeader, { title: "Command Center", glyph: "radar", actions: headerActions }),
+      header: h(PanelHeader, { title: pageTitle, subtitle: pageSubtitle, glyph: isCustomer ? "robot" : "radar", actions: headerActions }),
       onFocus: () => { focusedRef.current = true; },
       onBlur: (event) => { if (!event?.currentTarget?.contains?.(event.relatedTarget)) focusedRef.current = false; },
     },
       content,
-      h(CommandPalette, {
+      !isCustomer ? h(CommandPalette, {
         open: paletteOpen,
         onClose: () => { setPaletteOpen(false); setPaletteQuery(""); },
         query: paletteQuery,
@@ -1286,7 +1446,7 @@ function fleetScreens(React, store, bridge) {
         groups: paletteGroups,
         onSelect: onPaletteSelect,
         onJump: onPaletteJump,
-      }));
+      }) : null);
   }
 
   return { CommandCenterPage };

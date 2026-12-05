@@ -231,3 +231,67 @@ test("fleet: fleetOpenNavigation routes thread, channel, and community targets",
   assert.equal(opened[1].kind, "channel");
   assert.equal(opened[2].kind, "community");
 });
+
+test("fleet: customer community scope shows Agents in [community], job, status, Open a channel where it answers, and hides Edit/Deploy for non-owned agents", () => {
+  const snap = buildFleet(fleetReviewInput());
+  const store = makeStaticStore(snap);
+  const bravo = snap.communities.find((c) => c.name === "Bravo Goods");
+  const courier = snap.agents.find((a) => a.name === "Courier");
+  const opened = [];
+
+  // 1. Customer in Alpha Supply sees Agents in Alpha Supply, Scout's job & status, and Open a channel where it answers
+  const alphaTree = fleetScreens(stubReact(), store, {
+    audience: "customer",
+    defaultScope: "community",
+    openTarget: (t) => opened.push(t),
+  }).CommandCenterPage({ scope: "community", audience: "customer" });
+  const alphaText = walkText(alphaTree).join(" ");
+  assert.match(alphaText, /Agents in Alpha Supply/);
+  assert.doesNotMatch(alphaText, /Command Center/);
+  assert.doesNotMatch(alphaText, /All communities/);
+  assert.match(alphaText, /Scout/);
+  assert.match(alphaText, /Tracks weekly sales reports and inventory pacing/);
+  assert.match(alphaText, /Open a channel where it answers/);
+  assert.doesNotMatch(alphaText, /Courier/, "community scope only shows agents in the current community");
+
+  // 2. Customer inspecting a non-owned agent (Courier in Bravo Goods) sees no Edit/Deploy buttons
+  const bravoDrawerState = new Map([
+    [12, courier.pubkey],
+    [13, bravo.id],
+    [15, "overview"],
+  ]);
+  const bravoTree = fleetScreens(stubReact(bravoDrawerState), store, {
+    audience: "customer",
+    defaultScope: "community",
+    currentCommunityId: bravo.id,
+    openTarget: (t) => opened.push(t),
+  }).CommandCenterPage({ scope: "community", audience: "customer" });
+  const bravoText = walkText(bravoTree).join(" ");
+  assert.match(bravoText, /Agents in Bravo Goods/);
+  assert.match(bravoText, /Answers shipping and fulfillment questions/);
+  assert.match(bravoText, /Open a channel where it answers/);
+  assert.doesNotMatch(bravoText, /Edit agent/);
+  assert.doesNotMatch(bravoText, /Deploy to community/);
+});
+
+test("fleet: staff scope switch defaults to All communities and keeps Command Center heading when switched to This community", () => {
+  const snap = buildFleet(fleetReviewInput());
+  const store = makeStaticStore(snap);
+
+  // Default: All communities
+  const allTree = fleetScreens(stubReact(), store, { audience: "staff" }).CommandCenterPage();
+  const allText = walkText(allTree).join(" ");
+  assert.match(allText, /Command Center/);
+  assert.match(allText, /This community/);
+  assert.match(allText, /All communities/);
+  assert.match(allText, /Scout/);
+  assert.match(allText, /Courier/);
+
+  // Switched to This community (Alpha Supply): heading stays Command Center, community name appears beside it, only Alpha agents shown
+  const commTree = fleetScreens(stubReact(), store, { audience: "staff" }).CommandCenterPage({ scope: "community" });
+  const commText = walkText(commTree).join(" ");
+  assert.match(commText, /Command Center/);
+  assert.match(commText, /Alpha Supply/);
+  assert.match(commText, /Scout/);
+  assert.doesNotMatch(commText, /Courier/);
+});

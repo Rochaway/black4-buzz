@@ -1,7 +1,8 @@
 // ---- Fleet Command Center: live collector + navigation + page wiring -------
 // Connects `fleetCollector` (src/fleet/data.js) and `fleetScreens` (src/fleet/ui.js)
-// into the consolidated staff Command Center page on `black4-agents` (replacing
-// the legacy "Black 4 team" page for staff while customers keep their cloud page).
+// into the unified `black4-agents` dock page ("Black 4 Agents"): customers land
+// on the community scope ("Agents in [community]"), staff land on "Command Center"
+// with a "This community | All communities" scope switch (defaulting to All).
 
 function fleetOpenNavigation(ctx, target) {
   if (!target) return false;
@@ -82,6 +83,9 @@ function fleetCommandCenter(ctx, bridge = {}) {
   });
   const screens = fleetScreens(React, store, {
     ...bridge,
+    currentCommunityId: bridge.currentCommunityId ?? (() => {
+      try { return ctx.relay?.snapshot?.()?.origin ?? null; } catch { return null; }
+    }),
     openTarget: (target) => {
       if (typeof bridge.openTarget === "function") return bridge.openTarget(target);
       return fleetOpenNavigation(ctx, target);

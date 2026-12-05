@@ -500,14 +500,17 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * IconButton) first, the title, then `actions`. `glyph`: a dock page's own
    * title, drawn as Buzz's pages draw theirs (PanelHeaderLabel: inset, with
    * its icon), so it doesn't sit in the panel's corner. */
-  const PanelHeader = ({ title, navigation, actions, glyph }) =>
+  const PanelHeader = ({ title, subtitle = null, navigation, actions, glyph }) =>
     h("header", { "data-buzz-ui": "", className: "panel-header", "data-variant": "default" },
       navigation ?? null,
       h("div", { className: "panel-header-title" }, glyph
         ? h("div", { className: "panel-header-label" },
             ICON[glyph] ? h("span", { className: "panel-header-label-icon", "aria-hidden": true }, icon(ICON[glyph], 16)) : null,
-            h("h2", null, title))
-        : h("h2", { className: "text-label text-primary" }, title)),
+            h("h2", null, title),
+            subtitle ? h("span", { className: "text-caption text-secondary" }, subtitle) : null)
+        : h("div", { className: "panel-header-label" },
+            h("h2", { className: "text-label text-primary" }, title),
+            subtitle ? h("span", { className: "text-caption text-secondary" }, subtitle) : null)),
       actions ? h("div", { className: "panel-header-actions" }, ...each(actions)) : null);
 
   /** A dock page's surface (Panel.tsx, laid out as Shared notes' page):

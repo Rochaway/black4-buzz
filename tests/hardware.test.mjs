@@ -1295,8 +1295,9 @@ test("door: a door that is overloaded or broken says so with its own words", asy
   await assert.rejects(askMachine(d.ask, "commerce", { op: "list" }), /^Error: Could not reach the Commerce Mac: its door answered HTTP 503 \(too many requests in flight\)\.$/);
 });
 
-test("Command Center replaces Black 4 team on the staff dock mark, while customers keep their cloud agents page", async (t) => {
-  // 1. Staff: black4-agents dock page is Command Center with the same Black 4 mark.
+test("Black 4 Agents dock entry serves staff Command Center and customer Agents in [community] on the same route", async (t) => {
+  // 1. Staff: black4-agents dock page is titled "Black 4 Agents" with the Black 4 mark,
+  // and renders Command Center with the This community | All communities scope switch.
   const staff = hardwareOn((request) => {
     if (request.op === "list") return { ok: true, agents: [
       { pubkey: "a".repeat(64), name: "Chris Opus", harness: "claude", createdBy: "chris@example.com", running: true, activated: true, yours: false },
@@ -1305,49 +1306,33 @@ test("Command Center replaces Black 4 team on the staff dock mark, while custome
   });
   t.after(staff.unmount);
   const staffPage = staff.pages["black4-agents"];
-  assert.deepEqual([staffPage.title, staffPage.primary, staffPage.placement, staffPage.icon], ["Command Center", true, "dock", BLACK4_MARK]);
+  assert.deepEqual([staffPage.title, staffPage.primary, staffPage.placement, staffPage.icon], ["Black 4 Agents", true, "dock", BLACK4_MARK]);
   assert.match(BLACK4_MARK, /^data:image\/svg\+xml;base64,/);
   const staffTree = await staff.settle(staff.React.createElement(staffPage.component));
   assert.match(textIn(staffTree), /Command Center/);
+  assert.match(textIn(staffTree), /This community/);
+  assert.match(textIn(staffTree), /All communities/);
   assert.match(textIn(staffTree), /New agent on a Black 4 machine/);
   assert.match(textIn(staffTree), /Black 4 machines & cloud/);
 
-  // 2. Customer: black4-agents keeps the cloud agents page (AllAgents + TeamAgent profile/settings).
-  const profiles = [];
+  // 2. Customer: black4-agents uses the same "Black 4 Agents" dock label, lands on
+  // "Agents in Northwind", and keeps the shared cloud host's native type registration.
   const customerHost = { id: "northwind-cloud", label: "Northwind Cloud", kind: "cloud", door: "https://northwind-cloud.invalid", transport: "direct_door", canManage: true };
   const cust = hardwareOn((request) => {
     if (request.op === "list") return { ok: true, agents: [
-      { pubkey: "a".repeat(64), name: "Chris Opus", harness: "claude", createdBy: "chris@example.com", running: true, activated: true, yours: false,
-        picture: "https://dwwgwmfqqjotj.cloudfront.net/avatars/20260925T154625166Z/poster/gloopies/gloopies-3.png" },
+      { pubkey: "a".repeat(64), name: "Chris Opus", harness: "claude", createdBy: "chris@example.com", running: true, activated: true, yours: false },
       { pubkey: "b".repeat(64), name: "Queen Qwen", harness: "qwen", createdBy: "joey@example.com", running: false, activated: true, yours: true }] };
-    if (request.op === "profile") { profiles.push(request); return { ok: true }; }
     return fleet(request);
   }, { hosts: [customerHost], account: { kind: "customer", email: "owner@northwind.example" } });
   t.after(cust.unmount);
   const page = cust.pages["black4-agents"];
-  assert.deepEqual([page.title, page.primary, page.placement, page.icon], ["Northwind Cloud", true, "dock", BLACK4_MARK]);
+  assert.deepEqual([page.title, page.primary, page.placement, page.icon], ["Black 4 Agents", true, "dock", BLACK4_MARK]);
+  assert.equal(page.badge, undefined, "customers do not get the staff fleet attention badge");
   const tree = await cust.settle(cust.React.createElement(page.component));
-  const cards = all(tree, (node) => node.props?.role === "gridcell");
-  assert.deepEqual(cards.map((card) => card.props["aria-label"]), ["Chris Opus", "Queen Qwen"]);
-  assert.match(textIn(cards[0]), /Claude Code · Chris/);
-  assert.match(textIn(cards[0]), /Northwind Cloud/, "each card carries the cloud host mark");
-  assert.ok(find(tree, (node) => node.type === "style" && /b4copy-card-agentCard/.test(textIn(node))), "Buzz's own card rules, copied");
-  // Made by you: only the viewer's own.
-  const yours = find(tree, (node) => node.props?.role === "tab" && textIn(node).trim() === "Made by you");
-  yours.props.onClick();
-  const mine = await cust.settle(cust.React.createElement(page.component));
-  assert.deepEqual(all(mine, (node) => node.props?.role === "gridcell").map((card) => card.props["aria-label"]), ["Queen Qwen"]);
-  find(mine, (node) => node.props?.role === "tab" && textIn(node).trim() === "All agents").props.onClick();
-  const again = await cust.settle(cust.React.createElement(page.component));
-  all(again, (node) => node.props?.role === "gridcell")[0].props.onClick({ target: { closest: () => null } });
-  const opened = await cust.settle(cust.React.createElement(page.component));
-  const profile = find(opened, (node) => node.props?.["aria-label"] === "Agent profile");
-  assert.ok(profile, "the profile opens beside the cards");
-  assert.match(textIn(profile), /Made by Chris · Northwind Cloud · Running/);
-  assert.match(textIn(profile), /Identity/);
-  find(profile, (node) => node.props?.role === "tab" && textIn(node).trim() === "Settings").props.onClick();
-  const settings = await cust.settle(cust.React.createElement(page.component));
-  assert.ok(buttonsIn(find(settings, (node) => node.props?.["aria-label"] === "Agent profile")).some((button) => button.label === "Restart"), "its Settings, with Restart");
+  assert.match(textIn(tree), /Agents in Northwind/);
+  assert.doesNotMatch(textIn(tree), /Command Center/);
+  assert.doesNotMatch(textIn(tree), /New agent on a Black 4 machine/);
+  assert.equal(cust.type?.id, "cloud-northwind-cloud", "shared cloud host keeps its native create/settings registration");
 });
 
 // Fictional businesses: no customer names in this repository.
@@ -1494,7 +1479,7 @@ test("Black 4 Cloud: fetchAgentHosts + cloudTransport route through api.black4.a
     access: "full",
   });
   assert.equal(registeredPages.length, 1);
-  assert.equal(registeredPages[0].title, "Northwind Cloud");
+  assert.equal(registeredPages[0].title, "Black 4 Agents");
 });
 
 test("Black 4 Cloud: apply(ctx) calls GET /v1/agent-hosts via bound ctx.host.request and registers both cloud and hardware hosts", async (t) => {
