@@ -70,8 +70,8 @@ function fleetStateTone(state) {
 function fleetRunsLabel(runs) {
   if (runs === "this-mac") return "This Mac";
   if (runs === "hosted") return "Hosted";
-  if (runs === "machine") return "Machine";
-  if (runs === "cloud") return "Cloud";
+  if (runs === "machine") return "Black 4 machine";
+  if (runs === "cloud") return "Customer cloud";
   if (runs === "someone-else") return "Someone else";
   return "Unknown";
 }
@@ -160,6 +160,19 @@ function fleetTileHeadline(rows) {
   return `${first.agent.name}: ${why}${worst.length > 1 ? ` (+${worst.length - 1} more)` : ""}`;
 }
 
+/** "2 Northwind agents · 3 Black 4 staff": a community's agents by team, customers first. */
+function fleetTeamCounts(teams) {
+  const groups = new Map();
+  for (const team of teams) {
+    const key = fleetTeamKey(team);
+    if (!groups.has(key)) groups.set(key, { team, n: 0 });
+    groups.get(key).n += 1;
+  }
+  return [...groups.values()].sort((x, y) => fleetTeamRank(x.team) - fleetTeamRank(y.team))
+    .map(({ team, n }) => team?.kind === "staff" ? `${n} Black 4 staff` : team?.kind === "unconfirmed" ? `${n} team unconfirmed`
+      : `${n} ${n === 1 ? fleetTeamLabel(team) : fleetTeamHeading(team)}`).join(" · ");
+}
+
 /** The model's fleet (ISO times, health per deployment) as the screens read it: times in ms, each agent with its
  * deployments named, the conversation it's working in, and reasons that say which community they're from. */
 function fleetView(fleet) {
@@ -219,8 +232,13 @@ function fleetScreens(React, store, bridge) {
     Group, Row, Stack, Actions, CountBadge, ChipRow, Avatar, Notice, Failure,
     EmptyState, Skeleton, Lines, Line, Strong, Caption, Value, Alert,
     StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow,
-    AvatarStack, CommunityTile, TileGrid, Tabs,
+    AvatarStack, CommunityTile, TileGrid, Tabs, AvatarCell,
   } = ui;
+
+  /** The team beside an agent's name, the same words on every Black 4 screen. */
+  function FleetTeamBadge({ team }) {
+    return h(StatusBadge, { tone: fleetTeamTone(team), title: team?.why ?? "Black 4 can't confirm whose computer runs it" }, fleetTeamLabel(team));
+  }
 
   function useFleetStore() {
     const [, setTick] = React.useState(0);
@@ -258,7 +276,9 @@ function fleetScreens(React, store, bridge) {
     const [healthFilter, setHealthFilter] = React.useState("all");
     const [stateFilter, setStateFilter] = React.useState("all");
     const [runsFilter, setRunsFilter] = React.useState("all");
-    const [groupBy, setGroupBy] = React.useState("none");
+    const [teamFilter, setTeamFilter] = React.useState("all");
+    // Black 4 staff and each customer's agents sit in their own sections by default (Joey, 2026-12-05).
+    const [groupBy, setGroupBy] = React.useState("team");
     // An alert that covers several agents (a host that won't answer) narrows the table to exactly those agents.
     const [issueFocus, setIssueFocus] = React.useState(null); // { label, pubkeys: Set }
     const [sort, setSort] = React.useState({ key: "severity", dir: "desc" });
@@ -440,14 +460,15 @@ function fleetScreens(React, store, bridge) {
         if (healthFilter !== "all" && healthFilter !== "attention" && a.health !== healthFilter) return false;
         if (stateFilter !== "all" && a.state !== stateFilter) return false;
         if (runsFilter !== "all" && a.runs !== runsFilter) return false;
+        if (teamFilter !== "all" && (a.team?.kind ?? "unconfirmed") !== teamFilter) return false;
         if (q) {
           const commNames = (a.communities ?? []).map((c) => communitiesById.get(c.id)?.name ?? c.id).join(" ");
-          const hay = [a.name, a.pubkey, a.owner?.name, a.owner?.email, a.host?.label, a.runs, a.harness, a.model, a.current?.summary, commNames, ...(a.reasons ?? [])].join(" ");
+          const hay = [a.name, a.pubkey, fleetTeamLabel(a.team), a.owner?.name, a.owner?.email, a.host?.label, a.runs, a.harness, a.model, a.current?.summary, commNames, ...(a.reasons ?? [])].join(" ");
           if (!fleetMatchesQuery(hay, q)) return false;
         }
         return true;
       });
-    }, [allAgents, selectedCommunity, kpiFilter, issueFocus, healthFilter, stateFilter, runsFilter, query, communitiesById, needsYou]);
+    }, [allAgents, selectedCommunity, kpiFilter, issueFocus, healthFilter, stateFilter, runsFilter, teamFilter, query, communitiesById, needsYou]);
 
     const sortedAgents = React.useMemo(() => {
       const dir = sort.dir === "asc" ? 1 : -1;
@@ -473,7 +494,7 @@ function fleetScreens(React, store, bridge) {
         : { key, dir: key === "name" || key === "runs" || key === "state" ? "asc" : "desc" });
     };
 
-    const hasFilters = Boolean(selectedCommunity || kpiFilter || issueFocus || healthFilter !== "all" || stateFilter !== "all" || runsFilter !== "all" || query.trim());
+    const hasFilters = Boolean(selectedCommunity || kpiFilter || issueFocus || healthFilter !== "all" || stateFilter !== "all" || runsFilter !== "all" || teamFilter !== "all" || query.trim());
     const clearFilters = () => {
       setSelectedCommunity(null);
       setKpiFilter(null);
@@ -481,6 +502,7 @@ function fleetScreens(React, store, bridge) {
       setHealthFilter("all");
       setStateFilter("all");
       setRunsFilter("all");
+      setTeamFilter("all");
       setQuery("");
     };
 
@@ -496,7 +518,9 @@ function fleetScreens(React, store, bridge) {
         entry.rows.push({ ...toTableRow(agent), key: `${agent.pubkey}@${id}` });
       };
       for (const agent of sortedAgents) {
-        if (groupBy === "community") {
+        if (groupBy === "team") {
+          add(fleetTeamKey(agent.team), fleetTeamHeading(agent.team), fleetTeamTone(agent.team), agent.team?.kind === "unconfirmed" ? "Black 4 can't confirm whose computer runs these" : "", agent);
+        } else if (groupBy === "community") {
           const ids = selectedCommunity ? [selectedCommunity] : (agent.communities ?? []).map((c) => c.id);
           for (const id of ids.length ? ids : ["unassigned"]) {
             const comm = communitiesById.get(id);
@@ -505,7 +529,7 @@ function fleetScreens(React, store, bridge) {
         } else if (groupBy === "owner") {
           const ownerKey = agent.owner?.pubkey ?? agent.owner?.email ?? agent.owner?.name ?? "unknown-owner";
           const ownerLabel = agent.owner?.name ?? agent.owner?.email ?? "Unknown owner";
-          add(ownerKey, ownerLabel, agent.owner?.staff ? "working" : "ok", agent.owner?.staff ? "Staff" : "Customer", agent);
+          add(ownerKey, ownerLabel, agent.owner?.staff ? "working" : "ok", agent.owner?.staff ? "Black 4 staff" : "", agent);
         } else if (groupBy === "host") {
           const hostKey = agent.host?.id ?? agent.runs ?? "unknown";
           const hostLabel = fleetRunsOn(agent);
@@ -513,20 +537,23 @@ function fleetScreens(React, store, bridge) {
           add(hostKey, hostLabel, hostTone, agent.host?.needsApproval ? "Waiting for your approval" : agent.host?.healthy === false ? "Not answering" : "", agent);
         }
       }
-      return [...buckets.values()].map((g) => ({ ...g, count: g.rows.length }));
+      const groups = [...buckets.values()].map((g) => ({ ...g, count: g.rows.length }));
+      // A customer's own agents lead, then Black 4 staff, then the unconfirmed.
+      if (groupBy === "team") groups.sort((x, y) => fleetTeamRank(x.rows[0].agent.team) - fleetTeamRank(y.rows[0].agent.team) || x.label.localeCompare(y.label));
+      return groups;
     }, [groupBy, sortedAgents, selectedCommunity, communitiesById]);
 
     const columns = [
       {
-        key: "name", label: "Agent", sortable: true, width: "22%",
-        render: ({ agent }) => h(ChipRow, null,
-          h(Avatar, { name: agent.name, picture: agent.picture, size: "tiny", shape: "squircle" }),
-          Lines(
-            Strong(agent.name),
-            Caption(`${agent.owner?.name ?? agent.owner?.email ?? "Unknown owner"}${agent.owner?.staff ? " · Staff" : ""}`))),
+        key: "name", label: "Agent", sortable: true, width: "27%",
+        // The avatar keeps its place beside the name; the team sits on its own line under it, on every row.
+        render: ({ agent }) => h(AvatarCell, { avatar: h(Avatar, { name: agent.name, picture: agent.picture, size: "tiny", shape: "squircle" }) },
+          Strong(agent.name),
+          h(FleetTeamBadge, { team: agent.team }),
+          Caption(agent.owner?.name ?? agent.owner?.email ?? "Unknown owner")),
       },
       {
-        key: "health", label: "Health", sortable: true, width: "14%",
+        key: "health", label: "Health", sortable: true, width: "12%",
         render: ({ agent }) => agent.retired ? Lines(
           h(StatusBadge, { tone: "stopped", title: "Nothing runs it and nothing has been heard from it in 30 days" }, "Retired"),
           Caption(agent.retired.since ? `Last heard ${fleetFormatAge(Date.parse(agent.retired.since), now)} ago` : "No activity on record")) : Lines(
@@ -534,20 +561,20 @@ function fleetScreens(React, store, bridge) {
           agent.reasons?.[0] ? Caption(agent.reasons[0]) : null),
       },
       {
-        key: "state", label: "Activity", sortable: true, width: "18%",
+        key: "state", label: "Activity", sortable: true, width: "17%",
         render: ({ agent }) => Lines(
           h(StatusBadge, { tone: fleetStateTone(agent.state) }, fleetStateLabel(agent.state)),
           agent.current?.summary ? Caption(agent.current.summary) : null),
       },
       {
-        key: "runs", label: "Runs on", sortable: true, width: "14%",
+        key: "runs", label: "Runs on", sortable: true, width: "13%",
         // One label, like the other columns: where it runs, and only a problem with that place as a second word.
         render: ({ agent }) => agent.host?.healthy === false ? h(StatusBadge, { tone: "down", title: `${fleetRunsOn(agent)} isn't answering` }, fleetRunsOn(agent))
           : agent.host?.needsApproval ? h(StatusBadge, { tone: "warning", title: "Waiting for you to approve your Black 4 sign-in" }, fleetRunsOn(agent))
           : h(Badge, null, fleetRunsOn(agent)),
       },
       {
-        key: "communities", label: "Communities", sortable: true, width: "19%",
+        key: "communities", label: "Communities", sortable: true, width: "17%",
         render: ({ agent }) => {
           const list = agent.deployments ?? [];
           if (!list.length) return Caption(agent.black4 ? "Black 4 only" : "None");
@@ -605,7 +632,7 @@ function fleetScreens(React, store, bridge) {
           kind: "agent",
           agent: a,
           title: a.name,
-          subtitle: `${a.owner?.name ?? "Unknown owner"} · ${a.host?.label ?? fleetRunsLabel(a.runs)}`,
+          subtitle: `${fleetTeamLabel(a.team)} · ${a.owner?.name ?? "Unknown owner"} · ${a.host?.label ?? fleetRunsLabel(a.runs)}`,
           meta: `${fleetHealthLabel(a.health)} · ${fleetStateLabel(a.state)}`,
           tone: a.health === "down" || a.health === "warning" ? fleetHealthTone(a.health) : fleetStateTone(a.state),
         }));
@@ -805,7 +832,8 @@ function fleetScreens(React, store, bridge) {
           h(ChipRow, null,
             h(Avatar, { name: agent.name, picture: agent.picture, size: "compact", shape: "squircle" }),
             Lines(
-              Strong(`${agent.owner?.name ?? agent.owner?.email ?? "Unknown owner"}${agent.owner?.staff ? " · Staff" : ""}`),
+              h(ChipRow, null, h(FleetTeamBadge, { team: agent.team }), Strong(agent.owner?.name ?? agent.owner?.email ?? "Unknown owner")),
+              Caption(agent.team?.why ?? ""),
               Caption([fleetRunsLabel(agent.runs), agent.harness, agent.model].filter(Boolean).join(" · ")),
               agent.black4?.blocked ? Alert("Its key is blocked in Black 4") : null)),
 
@@ -883,7 +911,7 @@ function fleetScreens(React, store, bridge) {
         if (!map.has(d.communityId)) map.set(d.communityId, []);
         map.get(d.communityId).push({ agent, d });
       }
-      for (const list of map.values()) list.sort((x, y) => (FLEET_HEALTH_RANK[x.d.health] ?? 2) - (FLEET_HEALTH_RANK[y.d.health] ?? 2)
+      for (const list of map.values()) list.sort((x, y) => fleetTeamRank(x.agent.team) - fleetTeamRank(y.agent.team) || (FLEET_HEALTH_RANK[x.d.health] ?? 2) - (FLEET_HEALTH_RANK[y.d.health] ?? 2)
         || (x.d.state === "working" ? -1 : 0) - (y.d.state === "working" ? -1 : 0) || x.agent.name.localeCompare(y.agent.name));
       return map;
     }, [allAgents]);
@@ -904,10 +932,10 @@ function fleetScreens(React, store, bridge) {
         avatars: rows.length ? h(AvatarStack, { max: 8, label: `Agents in ${c.name}`, items: rows.map(({ agent, d }) => ({
           key: agent.pubkey, name: agent.name, picture: agent.picture,
           tone: d.health === "ok" ? fleetStateTone(d.state) : fleetHealthTone(d.health),
-          label: `${agent.name}: ${d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text ?? "needs a look" : d.current?.summary ?? fleetStateLabel(d.state)}`,
+          label: `${agent.name} (${fleetTeamLabel(agent.team)}): ${d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text ?? "needs a look" : d.current?.summary ?? fleetStateLabel(d.state)}`,
         })) }) : null,
         headline: fleetTileHeadline(rows),
-        stats: rows.length ? [`${rows.length} agent${rows.length === 1 ? "" : "s"}`, Number.isFinite(latest) ? `last seen ${fleetAgo(latest, now)}` : "not seen yet"].join(" · ") : null,
+        stats: rows.length ? [fleetTeamCounts(rows.map((r) => r.agent.team)), Number.isFinite(latest) ? `last seen ${fleetAgo(latest, now)}` : "not seen yet"].join(" · ") : null,
         selected: selectedCommunity === c.id,
         onSelect: () => { setSelectedCommunity(c.id); setView("agents"); },
         actions: [
@@ -949,10 +977,20 @@ function fleetScreens(React, store, bridge) {
       h(Pill, {
         key: "group", label: "Group by", value: groupBy, onChange: setGroupBy,
         options: [
+          { id: "team", label: "Group: Team" },
           { id: "none", label: "Group: None" },
           { id: "community", label: "Group: Community" },
           { id: "owner", label: "Group: Owner" },
           { id: "host", label: "Group: Runs on" },
+        ],
+      }),
+      h(Pill, {
+        key: "team", label: "Team filter", value: teamFilter, onChange: setTeamFilter,
+        options: [
+          { id: "all", label: "Team: All" },
+          { id: "customer", label: "Customer agents" },
+          { id: "staff", label: "Black 4 staff" },
+          { id: "unconfirmed", label: "Team unconfirmed" },
         ],
       }),
       h(Pill, {
@@ -983,8 +1021,8 @@ function fleetScreens(React, store, bridge) {
           { id: "all", label: "Runs: All" },
           { id: "this-mac", label: "This Mac" },
           { id: "hosted", label: "Hosted" },
-          { id: "machine", label: "Machine" },
-          { id: "cloud", label: "Cloud" },
+          { id: "machine", label: "Black 4 machine" },
+          { id: "cloud", label: "Customer cloud" },
           { id: "someone-else", label: "Someone else" },
           { id: "unknown", label: "Unknown" },
         ],
@@ -1083,4 +1121,4 @@ function fleetScreens(React, store, bridge) {
   return { CommandCenterPage };
 }
 
-export { fleetView, fleetScreens, fleetFormatAge, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline };
+export { fleetView, fleetScreens, fleetFormatAge, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetTeamCounts };

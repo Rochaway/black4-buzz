@@ -1801,6 +1801,11 @@ test("customer Agents in [community]: shows each agent's job, carries 4-logo sha
   assert.deepEqual(cards.map((card) => card.props["aria-label"]), ["Northwind Ops", "Field Helper", "Backroom Bot", "Standby Cloud"]);
   assert.match(textIn(cards[0]), /Daily inventory and order triage/);
   assert.match(textIn(cards[0]), /Northwind Cloud/);
+  // Each team in its own section, the customer's own agents first; every card names its team.
+  const grids = all(tree, (node) => node.props?.role === "grid").map((node) => node.props["aria-label"]);
+  assert.deepEqual(grids.slice(0, 2), ["Customer agents", "Team unconfirmed"]);
+  assert.match(textIn(cards[0]), /Customer agent/, "on the customer's cloud host: theirs, named once Black 4 lists the business");
+  assert.match(textIn(cards[1]), /Team unconfirmed/, "nothing checked says whose computer runs it");
   assert.match(textIn(cards[1]), /Answers store-floor questions/);
   assert.doesNotMatch(textIn(cards[1]), /Northwind Cloud/);
   assert.match(textIn(cards[3]), /Northwind Cloud/);
