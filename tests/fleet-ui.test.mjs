@@ -361,7 +361,7 @@ test("Ask in #channel opens the scoped conversation, pre-addresses via insertMen
   assert.equal(handoff.peek(), null, "cleared immediately on decline");
   assert.equal(focused, 1, "does not focus on decline");
   assert.equal(notices.length, 1);
-  assert.match(notices[0].message, /Opened #sales.*mention Scout yourself/i);
+  assert.equal(notices[0].message, "Channel opened. Mention Scout to ask.");
   // Second render without another click must NOT call insertMention again.
   assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: null, viewer: VIEWER, communityOrigin: A, recipients: [], insertMention: () => { declineCalls += 1; return true; }, focus: () => { focused += 1; } }), false);
   assert.equal(declineCalls, 1);
@@ -391,12 +391,15 @@ test("Ask in #channel opens the scoped conversation, pre-addresses via insertMen
   assert.equal(duplicateCalls, 0);
   assert.equal(focused, 2);
 
-  // 5. Cancelled and superseded opens both clear pending immediately so later visits never inject a stale mention.
+  // 5. Cancelled, superseded, and undefined opens all fail closed and clear pending immediately so later visits never inject a stale mention.
   openStatus = "cancelled";
   await assert.rejects(() => handoff.ask({ agent: { pubkey: SCOUT, name: "Scout" }, target: { communityId: A, channelId: "ch-sales" } }), /cancelled/i);
   assert.equal(handoff.peek(), null);
   openStatus = "superseded";
   await assert.rejects(() => handoff.ask({ agent: { pubkey: SCOUT, name: "Scout" }, target: { communityId: A, channelId: "ch-sales" } }), /opened first/i);
+  assert.equal(handoff.peek(), null);
+  openStatus = undefined;
+  await assert.rejects(() => handoff.ask({ agent: { pubkey: SCOUT, name: "Scout" }, target: { communityId: A, channelId: "ch-sales" } }), /confirm/i);
   assert.equal(handoff.peek(), null);
 
   // 6. TTL expiry fails closed.

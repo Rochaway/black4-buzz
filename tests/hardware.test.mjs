@@ -1963,10 +1963,126 @@ test("customer Agents in [community]: enforces canWrite(), rechecks write access
   const askBtns = buttonsIn(scoutPanel).filter((b) => /^Ask in #/.test(b.label));
   assert.deepEqual(askBtns.map((b) => b.label), ["Ask in #sales"]);
 
-  // Write access revoked before click: recheck on click refuses without opening!
+  // Write access revoked before click: recheck on click refuses without opening and explains why!
   writable = false;
   askBtns[0].click();
   const revoked = await settle(React.createElement(pages["black4-agents"].component));
   assert.equal(opened.length, 0, "does not open when write access was revoked before click");
-  assert.match(textIn(revoked), /No shared channel found/);
+  assert.match(textIn(revoked), /You no longer have write access to #sales\./);
+});
+
+test("customer Agents in [community]: switching communities never renders stale relay community, and connecting/error with empty session never says empty", async (t) => {
+  const viewerKey = "9".repeat(64);
+  const alphaOrigin = "wss://alpha.communities.example.org";
+  const bravoOrigin = "wss://bravo.communities.example.org";
+  const alphaScout = "a".repeat(64);
+  const alphaSession = {
+    community: { name: "Alpha Goods" },
+    profiles: { snapshot: () => new Map([[alphaScout, { isAgent: true, name: "Alpha Scout", about: "Alpha work" }]]), subscribe: () => () => {} },
+    channels: { list: () => ({ channels: [{ id: "ch-a", name: "general", members: [viewerKey, alphaScout] }] }), subscribeList: () => () => {} },
+    typing: { snapshot: () => [] },
+    statuses: { snapshot: () => new Map() },
+  };
+  const emptyBravoSession = {
+    community: { name: "Bravo Goods" },
+    profiles: { snapshot: () => new Map(), subscribe: () => () => {} },
+    channels: { list: () => ({ channels: [] }), subscribeList: () => () => {} },
+    typing: { snapshot: () => [] },
+    statuses: { snapshot: () => new Map() },
+  };
+
+  let bravoStatus = "connecting";
+  let relayState = { viewer: viewerKey, origin: alphaOrigin, status: "ready", session: alphaSession };
+  const listeners = new Set();
+  const hostCtx = {
+    relay: { snapshot: () => relayState, subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); } },
+    reflect: {
+      get: (name) => name === "communityReader"
+        ? {
+            snapshot: () => ({
+              status: "ready",
+              viewer: viewerKey,
+              selected: bravoOrigin,
+              memberships: [
+                { id: alphaOrigin, localName: "Alpha Goods" },
+                { id: bravoOrigin, localName: "Bravo Goods" },
+              ],
+            }),
+            retained: ({ communityOrigin }) => communityOrigin === bravoOrigin
+              ? { status: bravoStatus, session: emptyBravoSession }
+              : { status: "ready", session: alphaSession },
+            subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+          }
+        : undefined,
+    },
+    navigation: { open: async () => ({ status: "opened" }) },
+    conversation: { registerTool: () => () => {} },
+  };
+  const { pages, React, settle, unmount } = hardwareOn(fleet, {
+    hosts: [],
+    account: { kind: "customer", email: "owner@bravo.example" },
+    hostCtx,
+  });
+  t.after(unmount);
+
+  // 1. Bravo selected + connecting with Buzz's empty session object, while relay still names Alpha:
+  // must NOT show Alpha Goods / Alpha Scout, and must NOT say "No Agents in Bravo Goods yet".
+  const connectingTree = await settle(React.createElement(pages["black4-agents"].component));
+  const connectingText = textIn(connectingTree);
+  assert.doesNotMatch(connectingText, /Alpha Goods|Alpha Scout/);
+  assert.match(connectingText, /Agents in Bravo Goods/);
+  assert.match(connectingText, /Loading agents…/);
+  assert.doesNotMatch(connectingText, /No Agents in Bravo Goods yet/);
+
+  // 2. Bravo in error with empty session object: shows unavailable, never empty.
+  bravoStatus = "error";
+  relayState = { viewer: viewerKey, origin: bravoOrigin, status: "error", session: emptyBravoSession };
+  for (const fn of listeners) fn();
+  const errorTree = await settle(React.createElement(pages["black4-agents"].component));
+  const errorText = textIn(errorTree);
+  assert.match(errorText, /Community agents unavailable/);
+  assert.doesNotMatch(errorText, /No Agents in Bravo Goods yet/);
+});
+
+test("customer Agents in [community]: subscribes via subscribeList so channel role changes update live", async (t) => {
+  const viewerKey = "9".repeat(64);
+  const scoutKey = "a".repeat(64);
+  const origin = "wss://harbor.communities.example.org";
+  let role = "member";
+  let listListener = null;
+  const session = {
+    community: { name: "Harbor Bakery" },
+    profiles: { snapshot: () => new Map([[scoutKey, { isAgent: true, name: "Scout", about: "Daily reports" }]]), subscribe: () => () => {} },
+    channels: {
+      list: () => ({ channels: [{ id: "ch-sales", name: "sales", members: [viewerKey, scoutKey], role }] }),
+      subscribeList: (fn) => { listListener = fn; return () => { listListener = null; }; },
+    },
+    typing: { snapshot: () => [] },
+    statuses: { snapshot: () => new Map() },
+  };
+  const hostCtx = {
+    relay: { snapshot: () => ({ viewer: viewerKey, origin, status: "ready", session }), subscribe: () => () => {} },
+    navigation: { open: async () => ({ status: "opened" }) },
+    conversation: { registerTool: () => () => {} },
+  };
+  const { pages, React, settle, unmount } = hardwareOn(fleet, {
+    hosts: [],
+    account: { kind: "customer", email: "owner@harbor.example" },
+    hostCtx,
+  });
+  t.after(unmount);
+
+  const tree = await settle(React.createElement(pages["black4-agents"].component));
+  assert.equal(typeof listListener, "function", "subscribes to channels via subscribeList");
+  all(tree, (n) => n.props?.role === "gridcell")[0].props.onClick({ target: { closest: () => null } });
+  const openTree = await settle(React.createElement(pages["black4-agents"].component));
+  assert.ok(buttonsIn(find(openTree, (n) => n.props?.["aria-label"] === "Agent profile")).some((b) => b.label === "Ask in #sales"));
+
+  // Demote viewer to guest and fire subscribeList: panel updates immediately to No shared channel found.
+  role = "guest";
+  listListener();
+  const updatedTree = await settle(React.createElement(pages["black4-agents"].component));
+  const panel = find(updatedTree, (n) => n.props?.["aria-label"] === "Agent profile");
+  assert.match(textIn(panel), /No shared channel found/);
+  assert.equal(buttonsIn(panel).find((b) => /^Ask in #/.test(b.label)), undefined);
 });

@@ -359,13 +359,12 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
     const failManual = () => {
       current.consumed = true;
       pending = null;
-      const where = current.channelName ? `#${current.channelName}` : "the channel";
       emitNotice({
         status: "manual-mention",
         channelId: current.channelId,
         channelName: current.channelName,
         agentName: recipient.name,
-        message: `Opened ${where}, but couldn't add @${recipient.name} automatically — mention ${recipient.name} yourself.`,
+        message: `Channel opened. Mention ${recipient.name} to ask.`,
       });
       return false;
     };
@@ -443,7 +442,10 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
         channelId: target.channelId,
         threadId: entry.threadRootId ?? undefined,
       }, viewer);
-      await fleetOpen(ctx, openTarget);
+      const openedResult = await fleetOpen(ctx, openTarget, { strict: true });
+      if (openedResult?.status !== "opened") {
+        throw new Error("Buzz didn't confirm the channel opened.");
+      }
       if (pending && pending.id === requestId) {
         entry.opened = true;
         entry.expiresAt = now() + ttlMs;
