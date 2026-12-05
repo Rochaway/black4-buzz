@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { buildFleet, fleetView, fleetScreens, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetOpenTarget, fleetDeploy, fleetJoins, fleetMember, fleetPart, fleetCreateAskHandoff, fleetMatchesAskTarget, FLEET_PAGE, FLEET_TITLE } from "../plugins/black4/plugin.js";
+import { buildFleet, fleetView, fleetScreens, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetOpenTarget, fleetDeploy, fleetJoins, fleetMember, fleetPart, fleetCreateAskHandoff, fleetMatchesAskTarget, fleetPins, FLEET_PAGE, FLEET_TITLE } from "../plugins/black4/plugin.js";
 import { fleetReviewInput } from "../src/fleet/fixtures.js";
 
 const VIEWER = "1".repeat(64);
@@ -450,4 +450,36 @@ test("Ask in #channel matches real Buzz ComposerToolProps `scope` (`${origin}:${
   }), true);
   assert.deepEqual(inserted, [{ pubkey: SCOUT, name: "Scout" }]);
   handoff.dispose();
+});
+
+test("pins stay put: leaving the page keeps them, and a restart reads them back for the same person only", () => {
+  const fleet = buildFleet(fleetReviewInput());
+  const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh: () => {} };
+  // A React stub whose setters run their updater, so the page's own toggle code runs.
+  const react = () => ({ ...stubReact(), useState: (init) => { let v = typeof init === "function" ? init() : init; return [v, (next) => { v = typeof next === "function" ? next(v) : next; }]; } });
+  const findLabel = (node, label) => {
+    if (node == null || typeof node !== "object") return null;
+    if (Array.isArray(node)) { for (const c of node) { const f = findLabel(c, label); if (f) return f; } return null; }
+    if (node.props?.label === label || node.props?.["aria-label"] === label) return node;
+    if (typeof node.type === "function") return findLabel(node.type(node.props ?? {}), label);
+    return findLabel(node.props?.children ?? [], label);
+  };
+  const disk = new Map();
+  const storage = () => ({ getItem: (k) => disk.get(k) ?? null, setItem: (k, v) => disk.set(k, v), removeItem: (k) => disk.delete(k) });
+  const pinsFor = (who) => fleetPins(() => who, storage);
+  const memory = {};
+  const page = (mem, pins) => fleetScreens(react(), store, { memory: mem, pins }).CommandCenterPage({});
+
+  const first = page(memory, pinsFor(VIEWER));
+  const pin = findLabel(first, "Pin Bravo Goods");
+  assert.ok(pin, "each community offers Pin");
+  pin.props.onClick();
+
+  assert.ok(findLabel(page(memory, pinsFor(VIEWER)), "Unpin Bravo Goods"), "coming back to the page keeps the pin");
+  assert.ok(findLabel(page({}, pinsFor(VIEWER)), "Unpin Bravo Goods"), "a restart reads the pin back from this computer");
+  assert.ok(findLabel(page({}, pinsFor("2".repeat(64))), "Pin Bravo Goods"), "another Buzz identity on the same computer starts clean");
+
+  findLabel(page({}, pinsFor(VIEWER)), "Unpin Bravo Goods").props.onClick();
+  assert.ok(findLabel(page({}, pinsFor(VIEWER)), "Pin Bravo Goods"), "unpinning is saved too");
+  assert.equal(disk.size, 0, "no pins leaves nothing on disk");
 });

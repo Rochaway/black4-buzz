@@ -5191,8 +5191,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const TONE_DOT = {
     ok: { background: "color-mix(in srgb, var(--affordance-success) 82%, var(--text-standard) 18%)" },
     working: { background: "var(--text-navigation-unread)" },
-    warning: { background: "color-mix(in srgb, var(--affordance-danger) 55%, var(--affordance-success) 45%)" },
-    down: { background: "var(--affordance-danger)" },
+    // Dots and rings use the strong danger text colour: the danger affordance is a soft fill that vanishes on dark surfaces.
+    warning: { background: "color-mix(in srgb, var(--text-danger) 55%, var(--affordance-success) 45%)" },
+    down: { background: "var(--text-danger)" },
     stopped: { background: "var(--text-secondary)", opacity: 0.45 },
     unknown: { background: "transparent", border: "1.5px solid var(--text-secondary)", boxSizing: "border-box" },
   };
@@ -5552,8 +5553,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const TONE_RING = {
     ok: "color-mix(in srgb, var(--affordance-success) 70%, var(--text-standard) 30%)",
     working: "var(--text-navigation-unread)",
-    warning: "color-mix(in srgb, var(--affordance-danger) 60%, var(--text-standard) 25%)",
-    down: "var(--affordance-danger)",
+    warning: "color-mix(in srgb, var(--text-danger) 60%, var(--text-standard) 25%)",
+    down: "var(--text-danger)",
     stopped: "var(--border-prominent)",
     unknown: "var(--border-standard)",
   };
@@ -8906,7 +8907,12 @@ function fleetScreens(React, store, bridge) {
     const [selectedCommunity, setSelectedCommunity] = React.useState(null);
     const [communityQuery, setCommunityQuery] = React.useState("");
     const [communitySort, setCommunitySort] = React.useState("attention");
-    const [pinnedCommunities, setPinnedCommunities] = React.useState(() => new Set());
+    // Pins are the person's own layout: kept across leaving the page (memory) and across restarts (bridge.pins).
+    const [pinnedCommunities, setPinnedCommunities] = React.useState(() => {
+      let saved = memory.pinned;
+      if (!saved) { try { saved = bridge.pins?.get?.(); } catch { saved = null; } }
+      return new Set(Array.isArray(saved) ? saved.filter((id) => typeof id === "string") : []);
+    });
 
     const [query, setQuery] = React.useState("");
     const [kpiFilter, setKpiFilter] = React.useState(null);
@@ -9004,6 +9010,8 @@ function fleetScreens(React, store, bridge) {
         const next = new Set(prev);
         if (next.has(communityId)) next.delete(communityId);
         else next.add(communityId);
+        memory.pinned = [...next];
+        try { bridge.pins?.set?.(memory.pinned); } catch {}
         return next;
       });
     };
@@ -9849,6 +9857,21 @@ function fleetStore(collector, joins) {
   };
 }
 
+/** Pinned communities on this computer, per Buzz identity: the device's localStorage, quietly absent when blocked. */
+function fleetPins(viewer, storage = () => globalThis.localStorage) {
+  const key = () => { const who = viewer(); return who ? `black4.fleet.pins.v1:${who}` : null; };
+  return {
+    get() {
+      const k = key(); if (!k) return [];
+      try { const list = JSON.parse(storage()?.getItem(k) ?? "[]"); return Array.isArray(list) ? list.filter((id) => typeof id === "string") : []; } catch { return []; }
+    },
+    set(ids) {
+      const k = key(); if (!k) return;
+      try { if (ids.length) storage()?.setItem(k, JSON.stringify(ids)); else storage()?.removeItem(k); } catch {}
+    },
+  };
+}
+
 function fleetPart(child, bridge = {}) {
   const ctx = bridge.ctx ?? child; // data and navigation from the plugin; only the page lives in the child scope
   const React = child.react;
@@ -9861,6 +9884,7 @@ function fleetPart(child, bridge = {}) {
   const memory = bridge.memory ?? { selectedPubkey: null, focusCommunity: null };
   const screens = fleetScreens(React, store, {
     memory,
+    pins: bridge.pins ?? fleetPins(viewer),
     openTarget: (target) => fleetOpen(ctx, fleetOpenTarget(target, viewer())),
     editAgent: (agent, communityId) => fleetEdit(ctx, bridge, agent, communityId),
     deployAgent: (agent, communityId) => fleetDeploy(ctx, { ...bridge, joins }, agent, communityId),
@@ -10197,7 +10221,7 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
   };
 }
 
-export { fleetOpenTarget, fleetOpen, fleetJoins, fleetDeploy, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, fleetMatchesAskTarget, fleetCreateAskHandoff, FLEET_PAGE, FLEET_TITLE };
+export { fleetOpenTarget, fleetOpen, fleetJoins, fleetPins, fleetDeploy, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, fleetMatchesAskTarget, fleetCreateAskHandoff, FLEET_PAGE, FLEET_TITLE };
 // ---- end fleet ----
 export { AGENT_GUIDE_PAGE, AGENT_GUIDE_STEPS, AGENT_GUIDE_QUESTIONS, AGENT_GUIDE_DETAILS, AGENT_GUIDE_GLYPH, agentSetupSummary, agentSetupSummaryView, agentGuidePage };
 

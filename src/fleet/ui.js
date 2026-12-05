@@ -241,7 +241,12 @@ function fleetScreens(React, store, bridge) {
     const [selectedCommunity, setSelectedCommunity] = React.useState(null);
     const [communityQuery, setCommunityQuery] = React.useState("");
     const [communitySort, setCommunitySort] = React.useState("attention");
-    const [pinnedCommunities, setPinnedCommunities] = React.useState(() => new Set());
+    // Pins are the person's own layout: kept across leaving the page (memory) and across restarts (bridge.pins).
+    const [pinnedCommunities, setPinnedCommunities] = React.useState(() => {
+      let saved = memory.pinned;
+      if (!saved) { try { saved = bridge.pins?.get?.(); } catch { saved = null; } }
+      return new Set(Array.isArray(saved) ? saved.filter((id) => typeof id === "string") : []);
+    });
 
     const [query, setQuery] = React.useState("");
     const [kpiFilter, setKpiFilter] = React.useState(null);
@@ -339,6 +344,8 @@ function fleetScreens(React, store, bridge) {
         const next = new Set(prev);
         if (next.has(communityId)) next.delete(communityId);
         else next.add(communityId);
+        memory.pinned = [...next];
+        try { bridge.pins?.set?.(memory.pinned); } catch {}
         return next;
       });
     };
