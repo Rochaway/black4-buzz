@@ -21,14 +21,21 @@
 // buzz-acp, and BUZZ_ACP_DISPLAY_NAME (the agent's name, sent as
 // X-Black4-Agent); BLACK4_MCP_URL (default https://api.black4.ai/mcp),
 // BLACK4_MCP_TOOLS (default: every tool, as for any agent), BLACK4_MCP_TIMEOUT_MS
-// (default 15 minutes). Nothing is read from disk. The key, the attestation
-// and the signed header are never logged.
+// (default 15 minutes). Host-enforced asker proof (outside LLM control):
+// BUZZ_ASKER_EVENT_FILE (path to a JSON file containing the current turn's
+// signed Nostr triggering event, re-read on every tools/call and resources/read;
+// missing/empty means no active asker; invalid/unreadable JSON logs a warning
+// and acts as no active asker), BUZZ_ASKER_EVENT (JSON string fallback when
+// BUZZ_ASKER_EVENT_FILE is unset), and BUZZ_ASKER_STRIP_MODEL_META=1. Whenever
+// any host asker setting is configured, the bridge unconditionally overwrites
+// or strips any LLM-supplied params._meta["ai.black4/asker"] before signing.
+// The key, attestation, signed header and asker event contents are never logged.
 //
 // `black4-agent-mcp --call <tool>` makes one call as the agent instead and
 // prints one JSON line (agentctl asks get_buzz_audience this way).
 import { createHash, randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { schnorr } from "@noble/curves/secp256k1.js";
 
@@ -36,6 +43,9 @@ export { schnorr };
 
 export const DEFAULT_URL = "https://api.black4.ai/mcp";
 export const STATUS_TOOL = "black4_status";
+export const ASKER_META_KEY = "ai.black4/asker";
+const ASKER_METHODS = new Set(["tools/call", "resources/read"]);
+const TURN_SCOPED_AUTH_CODES = new Set(["asker_required", "asker_invalid"]);
 const VERSION = "1.0.0";
 const HEX64 = /^[0-9a-f]{64}$/;
 
@@ -143,18 +153,36 @@ async function serverMessage(res) {
 }
 
 /** The server's own words and its machine-readable code (e.g.
- * "agent_unseated"), if it gave them. */
+ * "agent_unseated", "asker_required"), if it gave them. */
 async function serverReply(res) {
   let text = "";
   try { text = (await res.text()).slice(0, 4000); } catch { /* none */ }
   try {
     const body = JSON.parse(text);
     const pick = body?.error_description ?? body?.message ?? body?.error?.message ?? body?.error;
-    const code = typeof body?.code === "string" && /^[a-z0-9_]{1,64}$/.test(body.code) ? body.code : undefined;
+    const rawCode = body?.code ?? body?.error?.code ?? (typeof body?.error === "string" ? body.error : undefined);
+    const code = typeof rawCode === "string" && /^[a-z0-9_]{1,64}$/.test(rawCode) ? rawCode : undefined;
     if (typeof pick === "string" && pick.trim()) return { message: plain(pick), code };
     return { message: plain(text), code };
   } catch { /* not JSON */ }
   return { message: plain(text) };
+}
+
+/** Parse a host-provided asker event JSON string. Logs a concise warning (never
+ * the raw contents) and returns null if invalid or not a JSON object. */
+function parseAskerEvent(raw, source, log) {
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    log(`ignoring invalid JSON in ${source}`);
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    log(`ignoring non-object JSON in ${source}`);
+    return null;
+  }
+  return parsed;
 }
 
 /** A header-safe agent name: printable ASCII, spaces collapsed, at most 80
@@ -178,6 +206,69 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
   const agentName = agentLabel(env.BUZZ_ACP_DISPLAY_NAME);
   // The status tool asks Black 4 again at most this often (tests shorten it).
   const recheckMs = Number(env.BLACK4_MCP_RECHECK_MS) >= 0 && env.BLACK4_MCP_RECHECK_MS ? Number(env.BLACK4_MCP_RECHECK_MS) : 30_000;
+  // Host-enforced asker proof (outside LLM control): BUZZ_ASKER_EVENT_FILE is
+  // re-read per tools/call and resources/read; BUZZ_ASKER_EVENT is the fallback
+  // when BUZZ_ASKER_EVENT_FILE is unset. Whenever either or
+  // BUZZ_ASKER_STRIP_MODEL_META=1 is configured, any LLM-supplied
+  // params._meta["ai.black4/asker"] is unconditionally overwritten or stripped.
+  const askerEventFile = String(env.BUZZ_ASKER_EVENT_FILE ?? "").trim() || null;
+  const askerEventEnvRaw = String(env.BUZZ_ASKER_EVENT ?? "").trim() || null;
+  const askerEventEnv = !askerEventFile && askerEventEnvRaw
+    ? parseAskerEvent(askerEventEnvRaw, "BUZZ_ASKER_EVENT", log)
+    : null;
+  const hostOwnsAsker = Boolean(askerEventFile || askerEventEnvRaw || env.BUZZ_ASKER_STRIP_MODEL_META === "1");
+
+  /** Read the current turn's host-provided asker event, or null when none is active. */
+  function readHostAsker() {
+    if (askerEventFile) {
+      let text;
+      try {
+        text = readFileSync(askerEventFile, "utf8");
+      } catch (error) {
+        if (error?.code !== "ENOENT") {
+          log(`could not read BUZZ_ASKER_EVENT_FILE: ${plain(error?.code || error?.message || "read error", 120)}`);
+        }
+        return null;
+      }
+      if (!text.trim()) return null;
+      return parseAskerEvent(text, "BUZZ_ASKER_EVENT_FILE", log);
+    }
+    return askerEventEnv;
+  }
+
+  /** Return a cloned message with host-enforced params._meta["ai.black4/asker"]
+   * injected (or stripped when the host owns asker and none is active) for
+   * tools/call and resources/read. Never mutates caller's message object. */
+  function applyHostAsker(message) {
+    if (!hostOwnsAsker || !message || typeof message !== "object" || !ASKER_METHODS.has(message.method)) {
+      return message;
+    }
+    const askerEvent = readHostAsker();
+    const hasObjectParams = Boolean(message.params && typeof message.params === "object" && !Array.isArray(message.params));
+    const baseParams = hasObjectParams ? message.params : {};
+    const hasObjectMeta = Boolean(baseParams._meta && typeof baseParams._meta === "object" && !Array.isArray(baseParams._meta));
+    if (askerEvent) {
+      const baseMeta = hasObjectMeta ? baseParams._meta : {};
+      return {
+        ...message,
+        params: {
+          ...baseParams,
+          _meta: {
+            ...baseMeta,
+            [ASKER_META_KEY]: askerEvent,
+          },
+        },
+      };
+    }
+    if (hasObjectMeta && Object.hasOwn(baseParams._meta, ASKER_META_KEY)) {
+      const { [ASKER_META_KEY]: _dropped, ...restMeta } = baseParams._meta;
+      const nextParams = { ...baseParams };
+      if (Object.keys(restMeta).length > 0) nextParams._meta = restMeta;
+      else delete nextParams._meta;
+      return { ...message, params: nextParams };
+    }
+    return message;
+  }
 
   let secret, authTag, setupProblem;
   try {
@@ -270,9 +361,12 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
     if (message?.method === "initialize" && !reopened && message.params && typeof message.params === "object") {
       initParams = message.params;
     }
+    // Inject/strip host-enforced _meta["ai.black4/asker"] before serializing so
+    // the NIP-98 payload SHA-256 signs the exact outbound bytes.
+    const outbound = applyHostAsker(message);
     // A trailing newline on reopen/retry keeps valid JSON while giving a
     // distinct SHA-256 payload so same-second retries never trip replay checks.
-    const body = Buffer.from(JSON.stringify(message) + (reopened ? "\n" : ""));
+    const body = Buffer.from(JSON.stringify(outbound) + (reopened ? "\n" : ""));
     const canRetry = RETRYABLE_METHODS.has(message?.method);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error("timeout")), timeoutMs);
@@ -413,7 +507,8 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
     }
     if (!isRequest) return;
     const sentence = sentenceFor(result);
-    if (result.kind === "auth" || result.kind === "unreachable") { unavailable = sentence; lastCheck = now(); }
+    const turnScopedAuth = result.kind === "auth" && result.status === 403 && TURN_SCOPED_AUTH_CODES.has(result.code);
+    if ((result.kind === "auth" && !turnScopedAuth) || result.kind === "unreachable") { unavailable = sentence; lastCheck = now(); }
     if (message.method === "tools/call") return write({ jsonrpc: "2.0", id: message.id, result: textResult(sentence, true) });
     if (["initialize", "tools/list", "ping"].includes(message.method) && (result.kind === "auth" || result.kind === "unreachable")) {
       return answerLocally(message, sentence);
