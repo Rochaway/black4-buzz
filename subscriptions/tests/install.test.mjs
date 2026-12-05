@@ -43,21 +43,31 @@ for (const [platform,id,after] of [['MacIntel','install',/Connected to your Clau
  });
 }
 
-test('Windows moves very large Claude system prompts to stdin to stay under the command-line limit',async()=>{
+for(const accepts of [true,false]) test(`Windows keeps long Claude system instructions in initialize (accepted: ${accepts})`,async()=>{
  const previous=Object.getOwnPropertyDescriptor(globalThis,'navigator');
  Object.defineProperty(globalThis,'navigator',{value:{platform:'Win32',userAgent:''},configurable:true});
  try{
   const bigSystem='S'.repeat(25000);
-  let type,cleanup,seenArgs,seenStdin;
+  let type,cleanup,seenArgs,seenStdin,seenInit,restored=false,acknowledged=false;
   apply({react:{createElement(){}},effect:f=>cleanup=f(),agents:{harness:{
-   conversation:async()=>({key:'thread'}),turnPrompt:async()=>({text:'hi',cursor:'c',restore(){}}),
+   conversation:async()=>({key:'thread'}),turnPrompt:async()=>({text:'hi',cursor:'c',restore(){restored=true;}}),
    systemPrompt:async()=>bigSystem,tools:()=>async()=>({result:{}}),reply:async()=>{}
   },register:t=>type=t},host:{resolveDirectory:async()=>'C:\\Users\\test\\.buzz',serveMcp:async()=>({url:'http://127.0.0.1:1/mcp',headers:[],close:async()=>{}}),
    spawn:async(id,o)=>{seenArgs=o.args;let resolve;const exited=new Promise(r=>resolve=r);
-    return{exited,kill:async()=>resolve(1),end:async input=>{seenStdin=input;o.onStdout(JSON.stringify({session_id:'s1',result:'ok'}));resolve(0);}};}}});
-  await type.run({agent:{key:'a'},config:{model:'opus'},signal:new AbortController().signal,current:()=>true});
+    return{exited,kill:async()=>resolve(1),write:async line=>{
+      seenInit=JSON.parse(line);
+      const ack=JSON.stringify({type:'control_response',response:{subtype:accepts?'success':'error',request_id:seenInit.request_id}})+'\n';
+      o.onStdout(ack.slice(0,9));o.onStdout(ack.slice(9));
+    },end:async input=>{seenStdin=JSON.parse(input);o.onStdout(JSON.stringify({type:'result',session_id:'s1',result:'ok'})+'\n');resolve(0);}};}}});
+  const run=type.run({agent:{key:'a'},config:{model:'opus'},signal:new AbortController().signal,current:()=>true,acknowledged(){acknowledged=true;}});
+  if(accepts)await run;else await assert.rejects(run,/initialize/);
   assert(!seenArgs.includes('--system-prompt'),'large system prompt stays off Windows argv');
-  assert.equal(seenStdin,bigSystem+'\n\nhi');
+  assert(!seenArgs.includes(bigSystem));
+  assert.deepEqual(seenInit.request,{subtype:'initialize',systemPrompt:bigSystem});
+  assert.equal(acknowledged,accepts);
+  assert.equal(restored,!accepts);
+  if(accepts)assert.deepEqual(seenStdin.message,{role:'user',content:'hi'});
+  else assert.equal(seenStdin,undefined);
   cleanup();
  }finally{if(previous)Object.defineProperty(globalThis,'navigator',previous);else delete globalThis.navigator;}
 });
