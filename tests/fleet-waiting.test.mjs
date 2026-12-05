@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fleetCollector, fleetCommunityWaiting, fleetInboxKind, fleetWaitingTarget, fleetWaiting, buildFleet, fleetView, fleetScreens, fleetPart,
-  fleetKindLabel, fleetPreviewText, fleetWaitingNote, FLEET_FAST_MS } from "../plugins/black4/plugin.js";
+  fleetKindLabel, fleetPreviewText, fleetWaitingNote, fleetWaitingCount, fleetWaitingRailCount, fleetSenderTeamLabel, fleetTeam, FLEET_FAST_MS } from "../plugins/black4/plugin.js";
 
 const key = (c) => c.repeat(64);
 const VIEWER = key("1"), OTHER = key("2"), SCOUT = key("a"), PAT = key("d"), MESSAGE = (c) => c.repeat(64);
@@ -281,6 +281,99 @@ test("the empty state says Nothing is waiting on you only when every community w
   assert.equal(fleetPreviewText(""), "(no text)");
   const long = fleetPreviewText(`${"word ".repeat(40)}end`, 60);
   assert.ok(long.length <= 61 && long.endsWith("…") && !long.includes("  "), long);
+});
+
+/** Every element including the function components themselves, so a RailRow's own props can be read. */
+function components(node, out = []) {
+  if (node == null || typeof node !== "object") return out;
+  if (Array.isArray(node)) { for (const c of node) components(c, out); return out; }
+  out.push(node);
+  if (typeof node.type === "function") return components(node.type(node.props ?? {}), out);
+  for (const c of node.props?.children ?? []) components(c, out);
+  return out;
+}
+/** A React stub that keeps state between renders, so a click can pick a community and the page renders again. */
+function statefulReact() {
+  const states = [];
+  let i = 0, inPage = false;
+  const plain = stubReact();
+  // Only the page's own hooks keep state; kit parts expanded while reading the tree start fresh each time.
+  const react = { ...plain, useState: (init) => {
+    if (!inPage) return plain.useState(init);
+    const at = i++;
+    if (!(at in states)) states[at] = typeof init === "function" ? init() : init;
+    return [states[at], (v) => { states[at] = typeof v === "function" ? v(states[at]) : v; }];
+  } };
+  return { react, render: (Page) => { i = 0; inPage = true; try { return Page({}); } finally { inPage = false; } } };
+}
+
+test("on Waiting on you the rail counts unread conversations per community, an unreadable community reads Unavailable and opens in Buzz", () => {
+  const STAFF = key("b"), BRAVO_AGENT = key("c");
+  const item = (id, communityId, communityName, authorId, minutesAgo, extra = {}) => ({ id, communityId, communityName, authorId, preview: `Message ${id}`,
+    createdAt: seconds(minutesAgo), unreadCount: 1, kind: "mention", channelId: "ch", channelName: "general", ...extra });
+  const opened = [];
+  const fleet = buildFleet({
+    now: START,
+    communities: [{ id: A, name: "Alpha Supply", session: "live" }, { id: B, name: "Bravo Goods", session: "live" }, { id: C, name: "Charlie Farms", session: "live" }],
+    members: [],
+    hosts: [{ id: "m1", label: "Machine One", kind: "hardware", healthy: true, checkedAt: new Date(START).toISOString(), agents: [{ pubkey: STAFF, name: "Ledger", running: true, relays: [A] }] }],
+    waiting: {
+      items: [item("w1", A, "Alpha Supply", STAFF, 1), item("w2", A, "Alpha Supply", PAT, 2, { sender: { name: "Pat" } }), item("w3", B, "Bravo Goods", PAT, 3, { sender: { name: "Pat" } })],
+      notCounted: [{ id: C, name: "Charlie Farms", reason: "not-connected" }],
+    },
+  });
+  const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh: () => {} };
+  const { react, render } = statefulReact();
+  const { CommandCenterPage } = fleetScreens(react, store, { memory: { view: "waiting" }, openTarget: (t) => { opened.push(t); return true; } });
+
+  let tree = render(CommandCenterPage);
+  const text = textOf(tree);
+  assert.match(text, /3 unread conversations across 2 communities/, "the header counts conversations and communities, not 3 of 3");
+  assert.doesNotMatch(text, /\b3 of 3\b/);
+  const railRow = (t, name) => components(t).find((n) => n.props?.label === name && typeof n.props?.onClick === "function" && "meta" in n.props);
+  assert.equal(railRow(tree, "Alpha Supply").props.meta, "2 unread");
+  assert.equal(railRow(tree, "Bravo Goods").props.meta, "1 unread");
+  assert.equal(railRow(tree, "Charlie Farms").props.meta, "Unavailable", "an unreadable community is never 0 unread");
+  assert.match(railRow(tree, "Charlie Farms").props.subtitle, /Not connected/);
+  assert.equal(components(tree).find((n) => typeof n.props?.label === "string" && n.props.label.startsWith("All communities"))?.props.meta, "3 unread");
+  // Sender team: a staff agent reads "Black 4 staff agent"; a person carries no team badge.
+  const rows = walk(tree).filter((n) => n.type === "tr" && "aria-selected" in n.props).map(textOf);
+  assert.match(rows.find((r) => /Message w1/.test(r)), /Black 4 staff agent/);
+  assert.doesNotMatch(rows.find((r) => /Message w2/.test(r)), /staff|agent|Team unconfirmed/i, "a human sender stays unbadged");
+
+  // Picking the unavailable community says how to see it and offers Open in Buzz, not "No conversations match".
+  railRow(tree, "Charlie Farms").props.onClick();
+  tree = render(CommandCenterPage);
+  const scoped = textOf(tree);
+  assert.match(scoped, /Open Charlie Farms in Buzz to see its unread conversations/);
+  assert.doesNotMatch(scoped, /No conversations match these filters/);
+  assert.match(scoped, /Unread in Charlie Farms can't be counted here/);
+  assert.doesNotMatch(scoped, /0 unread conversations in Charlie Farms/, "never a zero for a community that couldn't be read");
+  const open = walk(tree).find((n) => typeof n.props?.onClick === "function" && textOf(n) === "Open in Buzz");
+  assert.ok(open, "the empty state has Open in Buzz");
+
+  // A readable community picked on its own reads in its own terms.
+  railRow(tree, "Charlie Farms").props.onClick(); // unpick
+  tree = render(CommandCenterPage);
+  railRow(tree, "Alpha Supply").props.onClick();
+  assert.match(textOf(render(CommandCenterPage)), /2 unread conversations in Alpha Supply/);
+});
+
+test("the header and rail counts are worded for one, many, filters and nothing at all", () => {
+  const items = [{ communityId: A }, { communityId: A }, { communityId: B }];
+  assert.equal(fleetWaitingCount(items), "3 unread conversations across 2 communities");
+  assert.equal(fleetWaitingCount([{ communityId: A }]), "1 unread conversation across 1 community");
+  assert.equal(fleetWaitingCount([]), "No unread conversations");
+  assert.equal(fleetWaitingCount(items, items.slice(0, 1), { filtered: true }), "Showing 1 of 3 unread conversations");
+  assert.equal(fleetWaitingCount(items, items.slice(0, 2), { scopeId: A, scopeName: "Alpha Supply" }), "2 unread conversations in Alpha Supply");
+  assert.equal(fleetWaitingCount(items, items.slice(0, 1), { scopeId: A, scopeName: "Alpha Supply", filtered: true }), "Showing 1 of 2 unread conversations in Alpha Supply");
+  const waiting = { items, notCounted: [{ id: C, reason: "unreadable" }] };
+  assert.equal(fleetWaitingRailCount(waiting, A), "2 unread");
+  assert.equal(fleetWaitingRailCount(waiting, D), "0 unread");
+  assert.equal(fleetWaitingRailCount(waiting, C), "Unavailable");
+  assert.equal(fleetSenderTeamLabel(fleetTeam({ host: { kind: "hardware" } })), "Black 4 staff agent");
+  assert.equal(fleetSenderTeamLabel(fleetTeam({ host: { kind: "cloud", businessId: "b" }, businessName: () => "Bravo Goods" })), "Bravo Goods agent");
+  assert.equal(fleetSenderTeamLabel(null), "Team unconfirmed");
 });
 
 test("the list stays live: an inbox change is read on the fast clock, and leaving the page lets the inbox go", async () => {
