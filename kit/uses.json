@@ -393,6 +393,7 @@
     "--surface-inset",
     "--surface-panel",
     "--text-body-sm-size",
+    "--text-danger",
     "--text-mono",
     "--text-mono--line-height",
     "--text-navigation-unread",

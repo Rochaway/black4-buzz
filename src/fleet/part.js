@@ -165,6 +165,21 @@ function fleetStore(collector, joins) {
   };
 }
 
+/** Pinned communities on this computer, per Buzz identity: the device's localStorage, quietly absent when blocked. */
+function fleetPins(viewer, storage = () => globalThis.localStorage) {
+  const key = () => { const who = viewer(); return who ? `black4.fleet.pins.v1:${who}` : null; };
+  return {
+    get() {
+      const k = key(); if (!k) return [];
+      try { const list = JSON.parse(storage()?.getItem(k) ?? "[]"); return Array.isArray(list) ? list.filter((id) => typeof id === "string") : []; } catch { return []; }
+    },
+    set(ids) {
+      const k = key(); if (!k) return;
+      try { if (ids.length) storage()?.setItem(k, JSON.stringify(ids)); else storage()?.removeItem(k); } catch {}
+    },
+  };
+}
+
 function fleetPart(child, bridge = {}) {
   const ctx = bridge.ctx ?? child; // data and navigation from the plugin; only the page lives in the child scope
   const React = child.react;
@@ -177,6 +192,7 @@ function fleetPart(child, bridge = {}) {
   const memory = bridge.memory ?? { selectedPubkey: null, focusCommunity: null };
   const screens = fleetScreens(React, store, {
     memory,
+    pins: bridge.pins ?? fleetPins(viewer),
     openTarget: (target) => fleetOpen(ctx, fleetOpenTarget(target, viewer())),
     editAgent: (agent, communityId) => fleetEdit(ctx, bridge, agent, communityId),
     deployAgent: (agent, communityId) => fleetDeploy(ctx, { ...bridge, joins }, agent, communityId),
@@ -513,4 +529,4 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
   };
 }
 
-export { fleetOpenTarget, fleetOpen, fleetJoins, fleetDeploy, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, fleetMatchesAskTarget, fleetCreateAskHandoff, FLEET_PAGE, FLEET_TITLE };
+export { fleetOpenTarget, fleetOpen, fleetJoins, fleetPins, fleetDeploy, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, fleetMatchesAskTarget, fleetCreateAskHandoff, FLEET_PAGE, FLEET_TITLE };

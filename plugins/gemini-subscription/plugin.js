@@ -1400,8 +1400,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const TONE_DOT = {
     ok: { background: "color-mix(in srgb, var(--affordance-success) 82%, var(--text-standard) 18%)" },
     working: { background: "var(--text-navigation-unread)" },
-    warning: { background: "color-mix(in srgb, var(--affordance-danger) 55%, var(--affordance-success) 45%)" },
-    down: { background: "var(--affordance-danger)" },
+    // Dots and rings use the strong danger text colour: the danger affordance is a soft fill that vanishes on dark surfaces.
+    warning: { background: "color-mix(in srgb, var(--text-danger) 55%, var(--affordance-success) 45%)" },
+    down: { background: "var(--text-danger)" },
     stopped: { background: "var(--text-secondary)", opacity: 0.45 },
     unknown: { background: "transparent", border: "1.5px solid var(--text-secondary)", boxSizing: "border-box" },
   };
@@ -1761,8 +1762,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const TONE_RING = {
     ok: "color-mix(in srgb, var(--affordance-success) 70%, var(--text-standard) 30%)",
     working: "var(--text-navigation-unread)",
-    warning: "color-mix(in srgb, var(--affordance-danger) 60%, var(--text-standard) 25%)",
-    down: "var(--affordance-danger)",
+    warning: "color-mix(in srgb, var(--text-danger) 60%, var(--text-standard) 25%)",
+    down: "var(--text-danger)",
     stopped: "var(--border-prominent)",
     unknown: "var(--border-standard)",
   };
