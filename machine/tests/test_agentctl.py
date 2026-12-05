@@ -531,6 +531,88 @@ class Requests(Base):
         self.assertEqual(self.req(op="instructions.get", pubkey=d.name)["instructions"], "Be brief.")
 
 
+
+class Definitions(Base):
+    """One specialist built once and deployed to many communities: an agent per
+    community, each made from the same definition, each reporting which saved
+    revision it runs so the screen can say who is current."""
+    def deploy(self, community, revision=1, name="Specialist"):
+        r = self.req(op="provision", name=name, community=community,
+                     config={"instructions": "Answer in English.", "definition": {"id": "sp-orders", "revision": revision}})
+        self.assertTrue(r["ok"], r)
+        d = self.a.AGENTS / r["pubkey"]
+        s = self.a.read_settings(d)
+        s["auth"] = ["auth", "a" * 64, "", "b" * 128]
+        self.a.write_settings(d, s)
+        return d
+
+    def rows(self):
+        return {row["pubkey"]: row for row in self.req(op="list")["agents"]}
+
+    def test_one_definition_in_two_communities_reports_who_is_current(self):
+        self.sign_in()
+        alpha, bravo = self.deploy("wss://alpha.example.com"), self.deploy("wss://bravo.example.com")
+        rows = self.rows()
+        self.assertEqual((rows[alpha.name]["community"], rows[bravo.name]["community"]), ("https://alpha.example.com", "https://bravo.example.com"))
+        self.assertEqual(rows[alpha.name]["definition"], {"id": "sp-orders", "revision": 1, "appliedRevision": None, "profilePending": False}, "saved, not running yet")
+        self.assertTrue(self.req(op="start", pubkey=alpha.name)["ok"])
+        self.assertEqual(self.rows()[alpha.name]["definition"]["appliedRevision"], 1, "running what it was started with")
+        # Joey saves once; Bravo is not running (its host was offline).
+        before = self.a.running(alpha)
+        r = self.req(op="definition.apply", pubkey=alpha.name, definition={"id": "sp-orders", "revision": 2},
+                     name="Order Specialist", instructions="Answer in Spanish.")
+        self.assertEqual((r["ok"], r["applied"], r["definition"]["appliedRevision"], r["profilePublished"]), (True, "now", 2, True), r)
+        self.assertNotEqual(self.a.running(alpha), before, "restarted on it")
+        self.assertEqual((alpha / "instructions.md").read_text(), "Answer in Spanish.")
+        self.assertEqual(self.wait_env(alpha)["BUZZ_ACP_DISPLAY_NAME"], "Order Specialist")
+        rows = self.rows()
+        self.assertEqual((rows[alpha.name]["definition"]["appliedRevision"], rows[bravo.name]["definition"]["revision"]), (2, 1),
+                         "Alpha updated, Bravo pending")
+        # Bravo comes back and the screen sends the same save; sending it again changes nothing.
+        self.assertTrue(self.req(op="start", pubkey=bravo.name)["ok"])
+        r = self.req(op="definition.apply", pubkey=bravo.name, definition={"id": "sp-orders", "revision": 2},
+                     name="Order Specialist", instructions="Answer in Spanish.")
+        self.assertEqual((r["applied"], r["definition"]["appliedRevision"]), ("now", 2))
+        pid = self.a.running(bravo)
+        again = self.req(op="definition.apply", pubkey=bravo.name, definition={"id": "sp-orders", "revision": 2}, instructions="Answer in Spanish.")
+        self.assertEqual((again["applied"], again["definition"]["appliedRevision"]), ("already", 2))
+        older = self.req(op="definition.apply", pubkey=bravo.name, definition={"id": "sp-orders", "revision": 1}, instructions="Answer in English.")
+        self.assertEqual(older["applied"], "already", "an older save never wins over a newer one")
+        self.assertEqual(self.a.running(bravo), pid, "no restart for a revision it has")
+        self.assertEqual(self.a.read_settings(bravo)["instructions"], "Answer in Spanish.")
+        # A profile that did not reach the relay is shown as pending, revision or not.
+        write_exe(self.a.BIN / "buzz", "#!/bin/sh\necho relay did not answer >&2\nexit 1\n")
+        r = self.req(op="definition.apply", pubkey=bravo.name, definition={"id": "sp-orders", "revision": 3}, name="Orders")
+        self.assertEqual((r["applied"], r["profilePublished"], r["definition"]["appliedRevision"], r["definition"]["profilePending"]), ("now", False, 3, True))
+
+    def test_a_save_mid_turn_waits_and_an_unactivated_agent_keeps_it_for_its_start(self):
+        self.sign_in()
+        agent = self.deploy("wss://alpha.example.com")
+        (self.home / "turn.txt").write_text("x")
+        self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
+        pid = self.a.running(agent)
+        time.sleep(0.5)
+        spawned = []
+        self.a.spawn_apply = lambda d: spawned.append(d.name)
+        r = self.req(op="definition.apply", pubkey=agent.name, definition={"id": "sp-orders", "revision": 2}, instructions="Be brief.")
+        self.assertEqual((r["applied"], r["applies"], r["definition"]["appliedRevision"]), ("after-turn", "after the turn in flight", 1))
+        self.assertEqual((self.a.running(agent), spawned), (pid, [agent.name]), "the reply being written is never cut")
+        self.assertNotIn("profilePublished", r, "name and picture unchanged")
+        pending = self.req(op="provision", name="Specialist", community="wss://bravo.example.com",
+                           config={"definition": {"id": "sp-orders", "revision": 1}})["pubkey"]
+        r = self.req(op="definition.apply", pubkey=pending, definition={"id": "sp-orders", "revision": 2}, name="Order Specialist")
+        self.assertEqual((r["applied"], r["definition"]), ("saved", {"id": "sp-orders", "revision": 2, "appliedRevision": None, "profilePending": False}))
+        self.assertNotIn("profilePublished", r, "no profile before it is activated")
+
+    def test_bad_definitions_are_refused(self):
+        agent = self.deploy("wss://alpha.example.com")
+        for bad in (None, "sp", {"id": "", "revision": 1}, {"id": "sp orders", "revision": 1}, {"id": "sp", "revision": 0},
+                    {"id": "sp", "revision": True}, {"id": "sp", "revision": "2"}):
+            self.assertFalse(self.req(op="definition.apply", pubkey=agent.name, definition=bad)["ok"], bad)
+        self.assertFalse(self.req(op="definition.apply", pubkey=agent.name, definition={"id": "sp", "revision": 2}, name=" ")["ok"])
+        self.assertFalse(self.req(op="provision", name="X", community="wss://r.example.com", config={"definition": {"id": "sp"}})["ok"])
+        self.assertEqual(self.a.read_settings(agent)["definition"], {"id": "sp-orders", "revision": 1}, "nothing saved")
+
 class MachineStatus(Base):
     def test_reports_six_harnesses_and_claude_signed_out(self):
         r = self.req(op="machine.status")

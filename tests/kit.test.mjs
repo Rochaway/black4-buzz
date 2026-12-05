@@ -62,7 +62,10 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
     "Glyph", "HeaderTab", "InfoCard", "Menu", "NameActions", "NameInput", "Picture", "glyphImage",
     // Reviews
     "ChangeTable", "Checkbox", "Chip", "ChipRow", "DecisionBar", "DiffText", "Frame", "ListGroup", "MediaPair", "MessageCard", "MessageRow", "SelectRow", "Skeleton",
-    "Split", "Surface", "Avatar", "Byline", "Canvas", "CanvasImage", "QuietLine", "Question", "Permits", "Article", "Layers"].sort());
+    "Split", "Surface", "Avatar", "Byline", "Canvas", "CanvasImage", "QuietLine", "Question", "Permits", "Article", "Layers",
+    // Fleet / Command Center
+    "StatusDot", "StatusBadge", "Kbd", "ActivityStrip", "AttentionLane", "DataTable", "CommandPalette", "CommandWorkspace", "RailRow",
+    "AvatarStack", "CommunityTile", "TileGrid", "AvatarCell"].sort());
   // A variant Buzz does not style draws the default, never an unstyled control.
   assert.equal(ui.Button({ variant: "glassy", size: "xl", shape: "round", children: "B" }).props["data-variant"], "subtle");
   assert.equal(ui.Button({ variant: "glassy", size: "xl", shape: "round", children: "B" }).props["data-size"], "md");

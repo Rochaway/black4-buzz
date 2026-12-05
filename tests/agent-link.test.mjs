@@ -90,7 +90,8 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
   const addType = register ?? ((type) => { types.add(type); return () => types.delete(type); });
   const cleanups = [];
   const relayListeners = new Set();
-  const relay = { viewer, origin };
+  const relay = { viewer, origin, session: {} };
+  let teamMark;
   // Children sit in props as well, as React keeps them, for components that render their children.
   const h = (type, props, ...children) => { const kids = children.flat(); return { type, props: { ...(props ?? {}), children: kids }, children: kids }; };
   const ctx = {
@@ -98,10 +99,10 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
     agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.add(tool.name); toolMap.set(tool.name, tool); return () => { tools.delete(tool.name); toolMap.delete(tool.name); }; }, register: (type) => { addType(type); }, ...moreAgents },
     settingsCards: { register: (value) => { card = value; } },
     pages: { register() {} }, panels: { register() {} },
-    conversation: { registerLink() {}, registerLinkPreview() {} },
+    conversation: { registerLink() {}, registerLinkPreview() {}, registerIdentityMark(mark) { if (mark.id === "black4-team") teamMark = mark; } },
     browser: { available: false },
     relay: {
-      snapshot: () => ({ status: "ready", viewer: relay.viewer, origin: relay.origin, session: {} }),
+      snapshot: () => ({ status: "ready", viewer: relay.viewer, origin: relay.origin, session: relay.session }),
       subscribe: (listener) => { relayListeners.add(listener); return () => relayListeners.delete(listener); },
     },
     effect: (fn) => { const off = fn(); if (off) cleanups.push(off); },
@@ -114,6 +115,11 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
       // Reviews runs in its own scope too; it injects only what it draws with.
       if (name === "black4-reviews") {
         assert.deepEqual(inject, ["react", "pages", "panels", "conversation"]);
+        start(Object.create(ctx));
+        return { dispose() {} };
+      }
+      if (name === "black4-command-center") {
+        assert.deepEqual(inject, ["react", "pages"]);
         start(Object.create(ctx));
         return { dispose() {} };
       }
@@ -131,6 +137,7 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
   const whole = () => expand(card.component());
   return {
     view,
+    teamMark,
     whole,
     types,
     tools,
@@ -432,6 +439,18 @@ test("a hardware component that throws while rendering shows one sentence and is
   assert.match(texts(boundary.render()).join(""), /Black 4 hardware could not show its form\. See Settings → Black 4\./);
   assert.match(ui.wholeText(), /Black 4 hardware is unavailable in this Buzz: useSyncExternalStore is not a function/);
   warn.mock.restore();
+});
+
+test("signing out clears an already visible team mark in the installed plugin", async (t) => {
+  const pubkey = "cd".repeat(32);
+  const ui = await harness(t, server(), {
+    origin: "wss://fixture.example",
+    agentctl: () => ({ ok: true, agents: [{ pubkey, name: "Fixture agent" }] }),
+  });
+  const mark = () => ui.teamMark.component({ pubkey, profiles: { snapshot: () => new Map([[pubkey, { isAgent: true }]]) } });
+  await until(() => mark() !== null, { what: "the signed-in host agent's mark" });
+  await ui.clickAnywhere("Sign out");
+  assert.equal(mark(), null);
 });
 
 test("the hardware type reaches the Commerce Mac through its door, with a pass minted as the signed-in person", async (t) => {

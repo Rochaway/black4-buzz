@@ -11,6 +11,7 @@ export const MODULES = [
   { name: "reviews", files: ["src/reviews/logos.js", "src/reviews/data.js", "src/reviews/ui.js", "src/reviews/part.js"] },
   { name: "updates", files: ["src/updates/watch.js"] },
   { name: "guide", files: ["src/guide/agent-guide.js"] },
+  { name: "fleet", files: ["src/fleet/team.js", "src/fleet/model.js", "src/fleet/data.js", "src/fleet/team-directory.js", "src/fleet/ui.js", "src/fleet/part.js"] },
 ];
 export const TARGET = "plugins/black4/plugin.js";
 export const begin = (name) => `// ---- ${name}: stamped from src/${name}/ by \`npm run build\`; edit it there ----`;
