@@ -589,6 +589,18 @@ staff member changes its instructions, model, heartbeat and how it answers,
 and restarts it. An agent always runs on its maker's own sign-in, whoever
 changes it; only its maker (or an admin) removes it.
 
+**Black 4 Agents** in the dock (staff only) shows every community this
+computer joined at once: **Communities** (one tile each), **Agents** (every
+agent, by team) and **Waiting on you**, the messages waiting on you across
+all of them, counted the way Buzz's own Activity counts them: DMs, mentions
+of you and replies in threads you follow, newest first, each with who sent
+it, which community, and a line of the message. Muted channels show only
+what mentions you, as in Activity. Clicking a row opens that conversation
+in its community. Only communities Buzz has open on this computer are read;
+the tab says how many aren't connected, so their messages aren't counted,
+and never shows a zero for them. The dock badge adds what waits to the
+agents that are down.
+
 ## Whom an agent answers
 
 Staff and customers share one Buzz community (Joey, 2026-11-17), so every

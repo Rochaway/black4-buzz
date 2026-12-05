@@ -163,6 +163,71 @@ function fleetCommunityMembers(communityId, session, { now, follow, viewer, moun
   return members;
 }
 
+/** What kind of conversation waits, one word per row, in the order Activity's filters name them: a DM (the channel is
+ * one, whatever else the message is), a mention of you, a reply in a thread you follow, else something marked unread. */
+function fleetInboxKind(item, channel) {
+  if (channel?.channelType === "dm") return "dm";
+  if (item?.mentioned === true) return "mention";
+  if (item?.thread === true) return "thread";
+  return "other";
+}
+
+/** Where a row opens, the way Buzz's Activity opens it (InboxPage's tabTarget): a DM or a whole-channel row opens its
+ * channel, unless only its thread shows the unread; a Solo chat's own messages open whole; anything else opens its
+ * thread by root (or the message itself as root). */
+function fleetWaitingTarget(item, channel) {
+  const whole = ((item.target?.kind === "channel" || channel?.channelType === "dm") && item.threadOnly !== true)
+    || (channel?.channelType === "solo" && item.thread !== true);
+  return whole ? { channelId: item.channelId } : { channelId: item.channelId, threadId: item.rootId ?? item.messageId };
+}
+
+/** Whether a conversation counts as unread in Activity (inbox.ts hasUnread). */
+const fleetHasUnread = (item) => (typeof item?.unreadCount === "number" && item.unreadCount > 0) || item?.manual === true;
+
+/** One retained session's conversations that wait on the viewer, as Buzz's Activity counts them: every inbox row with
+ * unread (or marked unread), muted channels showing only their mention projection (useActivityMutes). Returns
+ * `readable: false` when this Buzz exposes no inbox for the session, so the community is reported, never counted as
+ * zero. Mutes come from the session's sidebar preferences; a cached copy is ignored, as Buzz ignores it. */
+function fleetCommunityWaiting(communityId, communityName, session) {
+  const unread = session?.unread;
+  if (typeof unread?.inbox !== "function") return { readable: false, items: [] };
+  let inbox;
+  try { inbox = unread.inbox(); } catch { inbox = undefined; }
+  if (!Array.isArray(inbox?.items)) return { readable: false, items: [] };
+  let muted = new Set();
+  try {
+    const prefs = session.sidebarPreferences?.snapshot?.();
+    if (prefs && !prefs.cached && Array.isArray(prefs.data?.muted)) muted = new Set(prefs.data.muted);
+  } catch { muted = new Set(); }
+  const channels = new Map();
+  try { for (const channel of session.channels?.list?.()?.channels ?? []) if (channel?.id) channels.set(channel.id, channel); } catch {}
+  let profiles;
+  try { profiles = session.profiles?.snapshot?.(); } catch { profiles = undefined; }
+  const items = [];
+  for (const row of inbox.items) {
+    if (!row?.id || !row.channelId) continue;
+    const item = row.target?.kind === "channel" || !muted.has(row.channelId) ? row : row.mention;
+    if (!item || !fleetHasUnread(item)) continue;
+    const channel = channels.get(item.channelId);
+    const authorId = item.workflowOwnerId ?? item.authorId;
+    const profile = typeof authorId === "string" ? profiles?.get?.(authorId) : undefined;
+    const channelName = typeof channel?.name === "string" && channel.name.trim() ? channel.name.trim() : undefined;
+    items.push({
+      communityId, communityName, id: `${communityId}|${item.id}`, itemId: item.id, channelId: item.channelId,
+      ...(item.rootId ? { rootId: item.rootId } : {}), ...(item.threadOnly ? { threadOnly: true } : {}),
+      authorId: authorId ?? null,
+      sender: profile ? { name: profile.nameIsFallback ? undefined : profile.name, picture: profile.picture, agent: profile.isAgent === true } : null,
+      ...(channelName ? { channelName } : {}),
+      kind: fleetInboxKind(item, channel),
+      preview: typeof item.preview === "string" ? item.preview : "",
+      createdAt: fleetMs(item.createdAt) ?? null,
+      unreadCount: typeof item.unreadCount === "number" ? item.unreadCount : 0,
+      open: fleetWaitingTarget(item, channel),
+    });
+  }
+  return { readable: true, items };
+}
+
 /** Presence subscriptions and typing clocks across sessions, released together. */
 function fleetFollowers(notify) {
   const presence = new Map(); // communityId -> Map(pubkey -> off)
@@ -343,6 +408,9 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = 
     on(session.typing?.subscribe);
     on(session.statuses?.subscribe);
     on((fn) => session.agentActivity?.subscribe?.(fn));
+    // What waits on the viewer there, and which channels they muted.
+    on((fn) => session.unread?.subscribeInbox?.(fn));
+    on((fn) => session.sidebarPreferences?.subscribe?.(fn));
     try { session.channels?.ensureList?.(); } catch {}
     try { const release = session.agentActivity?.activate?.(); if (typeof release === "function") leases.set(session, release); } catch {}
     sessionOffs.set(session, () => { for (const off of offs) { try { off(); } catch {} } });
@@ -372,6 +440,9 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = 
     const seen = new Set();
     const notOpen = [];
     const offline = [];
+    // Conversations waiting on the viewer, and the communities whose inbox couldn't be read (never counted as zero).
+    const waiting = [];
+    const notCounted = [];
     for (const membership of inventory?.memberships ?? []) {
       if (!membership?.id) continue;
       let retained;
@@ -383,9 +454,18 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = 
       communities.push(community);
       if (session === "not-open") notOpen.push(name);
       if (session === "offline") offline.push(name);
-      if (session === "not-open" || session === "offline" || !retained?.session) { follow.drop(membership.id); continue; }
+      if (session === "not-open" || session === "offline" || !retained?.session) {
+        notCounted.push({ id: membership.id, name, reason: session === "offline" ? "not-connected" : "not-open" });
+        follow.drop(membership.id);
+        continue;
+      }
       seen.add(retained.session);
       watch(retained.session);
+      try {
+        const read = fleetCommunityWaiting(membership.id, name, retained.session);
+        if (read.readable) waiting.push(...read.items);
+        else notCounted.push({ id: membership.id, name, reason: "unreadable" });
+      } catch { notCounted.push({ id: membership.id, name, reason: "unreadable" }); }
       // Absence in a community is only known from a roster that was actually read.
       let readable = false;
       try { readable = typeof retained.session.profiles?.snapshot?.()?.forEach === "function"; } catch { readable = false; }
@@ -409,6 +489,7 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = 
     if (device.state !== "live") buzz = noted(buzz, device.note ?? "Buzz's agents are still loading");
     snapshot = buildFleet({
       now: at, viewer, communities, members, device: device.device, links: remote.links, seats: [], hosts: remote.hostRows, businessNames: remote.businessNames, owners,
+      waiting: { items: waiting, notCounted },
       sources: { buzz, platform: remote.platform, hosts: remote.hostsSource },
     });
     publish();
@@ -545,4 +626,4 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = 
   };
 }
 
-export { fleetCollector, fleetCommunityName, fleetSessionState, fleetLinks, fleetBusinesses, fleetBusinessNames, fleetHostAgent, fleetActivity, fleetCommunityMembers, FLEET_FAST_MS, FLEET_SLOW_MS, FLEET_PRESENCE_CAP };
+export { fleetCollector, fleetCommunityName, fleetSessionState, fleetLinks, fleetBusinesses, fleetBusinessNames, fleetHostAgent, fleetActivity, fleetCommunityMembers, fleetCommunityWaiting, fleetInboxKind, fleetWaitingTarget, FLEET_FAST_MS, FLEET_SLOW_MS, FLEET_PRESENCE_CAP };
