@@ -552,3 +552,97 @@ test("fleet: staff scope switch defaults to All communities and keeps Command Ce
   assert.match(commText, /Scout/);
   assert.doesNotMatch(commText, /Courier/);
 });
+
+test("fleet: full community names distinguish Harbor Bakery vs Harbor Supply and clicking Needs attention in Harbor Supply opens its thread", () => {
+  const now = Date.parse("2026-12-05T09:00:00Z");
+  const ago = (minutes) => new Date(now - minutes * 60000).toISOString();
+  const bakeryId = "wss://harbor-bakery.communities.example.org";
+  const supplyId = "wss://harbor-supply.communities.example.org";
+  const scoutKey = "a".repeat(64);
+  const snap = buildFleet({
+    now,
+    communities: [
+      { id: bakeryId, name: "Harbor Bakery", session: "live", selected: true },
+      { id: supplyId, name: "Harbor Supply", session: "live" },
+    ],
+    members: [
+      {
+        communityId: bakeryId, pubkey: scoutKey, name: "Scout", bot: true,
+        owner: { pubkey: "1".repeat(64), name: "Joey" },
+        activity: { at: ago(45), channelId: "ch-bakery", threadId: "th-bakery", summary: "Checking pastry inventory", running: true },
+      },
+      {
+        communityId: supplyId, pubkey: scoutKey, name: "Scout", bot: true,
+        owner: { pubkey: "1".repeat(64), name: "Joey" },
+        activity: { at: ago(55), channelId: "ch-supply", threadId: "th-supply", summary: "Reconciling supply invoices", running: true },
+      },
+    ],
+    device: [{ pubkey: scoutKey, name: "Scout", harness: "claude", place: "here", relays: [bakeryId, supplyId], editable: true, joinable: true }],
+    links: [], seats: [], hosts: [],
+    sources: { buzz: { state: "live", at: ago(0) }, platform: { state: "live", at: ago(0) }, hosts: { state: "live", at: ago(0) } },
+  });
+
+  // Stateful React stub so clicking the row button updates state without preselecting the drawer
+  const states = new Map();
+  const makeInteractiveReact = () => {
+    let idx = 0;
+    return {
+      Fragment: "fragment",
+      createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children: children.flat(Infinity) } }),
+      useState: (init) => {
+        const slot = idx++;
+        if (!states.has(slot)) states.set(slot, typeof init === "function" ? init() : init);
+        return [states.get(slot), (next) => states.set(slot, typeof next === "function" ? next(states.get(slot)) : next)];
+      },
+      useMemo: (fn) => fn(),
+      useRef: (current) => ({ current }),
+      useId: () => "id",
+      useEffect: () => {},
+      useLayoutEffect: () => {},
+    };
+  };
+  const findButton = (node, labelPattern) => {
+    if (!node || typeof node !== "object") return null;
+    if (Array.isArray(node)) {
+      for (const item of node) { const found = findButton(item, labelPattern); if (found) return found; }
+      return null;
+    }
+    if (typeof node.type === "function") return findButton(node.type(node.props ?? {}), labelPattern);
+    if (typeof node.props?.onClick === "function" && labelPattern.test(walkText(node).join(" ").trim())) return node;
+    for (const child of node.props?.children ?? []) {
+      const found = findButton(child, labelPattern);
+      if (found) return found;
+    }
+    return null;
+  };
+
+  const openedTargets = [];
+  const store = makeStaticStore(snap);
+  const renderPage = () => fleetScreens(makeInteractiveReact(), store, {
+    openTarget: (target) => { openedTargets.push(target); return Promise.resolve({ ok: true }); },
+  }).CommandCenterPage();
+
+  // 1. Initial render (no preselected drawer): both full community names are distinct
+  const initialTree = renderPage();
+  const initialText = walkText(initialTree).join(" ");
+  assert.match(initialText, /Needs attention in Harbor Bakery/);
+  assert.match(initialText, /Needs attention in Harbor Supply/);
+
+  // 2. Click "Needs attention in Harbor Supply" directly on the row
+  const supplyBtn = findButton(initialTree, /^Needs attention in Harbor Supply$/);
+  assert.ok(supplyBtn, "Harbor Supply deployment button is clickable");
+  supplyBtn.props.onClick({ stopPropagation() {} });
+
+  // 3. Re-render: inspector opens on Harbor Supply and "Open affected conversation" routes to th-supply
+  const drawerTree = renderPage();
+  const drawerText = walkText(drawerTree).join(" ");
+  assert.match(drawerText, /Deployment · Harbor Supply/);
+  assert.match(drawerText, /55 minutes/);
+  const openConvBtn = findButton(drawerTree, /^Open affected conversation$/);
+  assert.ok(openConvBtn, "Open affected conversation button is present in Harbor Supply drawer");
+  openConvBtn.props.onClick();
+
+  assert.deepEqual(openedTargets, [
+    { communityId: supplyId, channelId: "ch-supply", threadId: "th-supply" },
+  ]);
+});

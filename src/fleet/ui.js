@@ -168,12 +168,12 @@ function fleetCapabilitiesOf(agent) {
 }
 
 function fleetDeploymentSummary(dep, commName) {
-  const shortName = String(commName ?? dep?.communityId ?? "").split(" ")[0] || commName;
-  if (dep?.health === "down" || dep?.health === "warning" || dep?.state === "stuck") return `Needs attention in ${shortName}`;
-  if (dep?.state === "working") return `Working in ${shortName}`;
-  if (dep?.state === "stopped") return `Stopped in ${shortName}`;
-  if (dep?.health === "unknown") return `Unknown in ${shortName}`;
-  return `Idle in ${shortName}`;
+  const fullName = String(commName ?? dep?.communityId ?? "").trim() || String(dep?.communityId ?? "");
+  if (dep?.health === "down" || dep?.health === "warning" || dep?.state === "stuck") return `Needs attention in ${fullName}`;
+  if (dep?.state === "working") return `Working in ${fullName}`;
+  if (dep?.state === "stopped") return `Stopped in ${fullName}`;
+  if (dep?.health === "unknown") return `Unknown in ${fullName}`;
+  return `Idle in ${fullName}`;
 }
 
 function fleetNormalizeIssue(issue, idx = 0) {
