@@ -153,6 +153,14 @@ function directory({ audience, hostAgents = [], hostFails = false, profiles = []
   return { dir, calls, reads };
 }
 const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((r) => setImmediate(r)); };
+/** Waits (real time, up to 10 s) for `ready()`: signature checks are BigInt work a slow CI runner takes a while over. */
+async function until(ready, what) {
+  const stop = Date.now() + 10_000;
+  while (!ready()) {
+    if (Date.now() > stop) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
 
 test("customer side: any signed-in person gets the same answer from hosts, Black 4's audience and checked owners", async () => {
   const staff = keypair(), customer = keypair(), spoofed = keypair();
@@ -164,11 +172,11 @@ test("customer side: any signed-in person gets the same answer from hosts, Black
     profiles: [attested(staffAgent, staff), attested(customerAgent, customer), attested(liar, staff, { signer: spoofed })],
   });
   assert.equal(dir.teamOf(cloudAgent.pubkey), null, "nothing read yet: no label rather than a wrong one");
-  await settle();
+  await until(() => dir.teamOf(cloudAgent.pubkey), "Black 4 and the hosts to answer");
   assert.equal(fleetTeamLabel(dir.teamOf(cloudAgent.pubkey)), "Northwind agent");
   assert.equal(dir.teamOf(staffAgent.pubkey), null, "its profile is being read");
   dir.teamOf(customerAgent.pubkey); dir.teamOf(liar.pubkey);
-  await settle();
+  await until(() => [staffAgent, customerAgent, liar].every((a) => dir.teamOf(a.pubkey)), "the three profiles to be checked");
   assert.equal(fleetTeamLabel(dir.teamOf(staffAgent.pubkey)), "Black 4 staff");
   assert.equal(fleetTeamLabel(dir.teamOf(customerAgent.pubkey)), "Northwind agent");
   assert.equal(fleetTeamLabel(dir.teamOf(liar.pubkey)), "Team unconfirmed", "a staff key in an auth tag someone else signed");
@@ -182,7 +190,7 @@ test("customer side: a host that didn't answer leaves a staff-owned agent unconf
   const { dir } = directory({ audience: [{ pubkey: staff.pubkey, kind: "staff" }], hostFails: true, profiles: [attested(agent, staff)] });
   await settle();
   dir.teamOf(agent.pubkey);
-  await settle();
+  await until(() => dir.teamOf(agent.pubkey), "the profile to be checked");
   assert.equal(fleetTeamLabel(dir.teamOf(agent.pubkey)), "Team unconfirmed");
 
   const out = fleetTeamDirectory({ call: async () => { throw Object.assign(new Error("signed out"), { code: "offline" }); }, later: (fn) => queueMicrotask(fn) });
@@ -236,7 +244,7 @@ test("Buzz's own screens: the mention picker's identity mark and the byline mark
   const profiles = { snapshot: () => new Map([[agent.pubkey, { isAgent: true, ownerPubkey: staff.pubkey }], [staff.pubkey, { name: "Joey" }]]) };
   const session = { profiles, readRemote: async () => [attested(agent, staff)] };
   dir.teamOf(agent.pubkey);
-  await settle();
+  await until(() => dir.teamOf(agent.pubkey), "the profile to be checked");
   const text = (node) => JSON.stringify(node ?? null);
   const drawn = (C, props) => { const out = C(props); return out && typeof out.type === "function" ? out.type(out.props) : out; };
   assert.match(text(drawn(registered.mark.component, { pubkey: agent.pubkey, profiles })), /Black 4 staff/);
