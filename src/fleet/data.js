@@ -244,6 +244,15 @@ function fleetBusinesses(data) {
   for (const [host, business] of byHost) if (!business) byHost.delete(host);
   return byHost;
 }
+/** list_businesses as businessId -> name, to name a customer's agents. */
+function fleetBusinessNames(data) {
+  const names = new Map();
+  for (const row of data?.businesses ?? []) {
+    if (typeof row?.businessId !== "string") continue;
+    names.set(row.businessId, typeof row.name === "string" && row.name.trim() ? row.name.trim() : row.businessId);
+  }
+  return names;
+}
 /** One agentctl `list` row as the model's host agent. `heartbeat` is minutes between wakes, never a
  * time: a last turn comes only from a field that is one. `respondTo` is an audience, not a relay. */
 function fleetHostAgent(row) {
@@ -251,12 +260,15 @@ function fleetHostAgent(row) {
   const error = row.keepsStopping ? "Keeps stopping" : signin?.required && !signin.renews ? "Needs its sign-in renewed" : typeof row.modelProblem === "string" && row.modelProblem ? row.modelProblem : undefined;
   const lastTurnAt = fleetMs(row.lastTurnAt ?? row.lastActiveAt ?? row.heartbeatAt ?? (typeof row.heartbeat === "string" ? row.heartbeat : null));
   const relays = Array.isArray(row.relays) ? row.relays.filter((r) => typeof r === "string") : typeof row.community === "string" ? [row.community] : [];
+  // The business it answers for: assigned to a customer, whichever machine runs it.
+  const businessId = row.respondTo === "business" ? row.audience?.businessId ?? row.businessId : undefined;
   return {
     pubkey: row.pubkey.toLowerCase(), name: typeof row.name === "string" ? row.name : undefined, running: row.running === true,
     harness: typeof row.harness === "string" ? row.harness : undefined, model: typeof row.model === "string" && row.model ? row.model : undefined,
     ...(lastTurnAt ? { lastTurnAt: fleetIsoAt(lastTurnAt) } : {}),
     ...(error ? { error } : {}),
     ...(relays.length ? { relays } : {}),
+    ...(typeof businessId === "string" && businessId ? { businessId } : {}),
   };
 }
 const fleetHostRow = (host) => ({ id: host.id, label: host.label ?? host.id, kind: host.kind === "hardware" ? "hardware" : "cloud",
@@ -268,7 +280,7 @@ const fleetHostRow = (host) => ({ id: host.id, label: host.label ?? host.id, kin
  * host's agentctl reply (bind the plugin's askMachine with its `ask` and host list); `viewerKey()` is this
  * Buzz's pubkey. Clocks are injectable for tests.
  */
-function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = () => Date.now(),
+function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = null, now = () => Date.now(),
   setTimer = setTimeout, clearTimer = clearTimeout, setRepeat = setInterval, clearRepeat = clearInterval } = {}) {
   const listeners = new Set();
   let snapshot = null;
@@ -280,11 +292,12 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
   let tick = null;
   let readerOff = null;
   let agentsOff = null;
+  let teamsOff = null;
   const sessionOffs = new Map(); // session -> () => void
   const leases = new Map(); // session -> release its agentActivity
   const follow = fleetFollowers(() => queue());
   const waiting = (note) => ({ state: "partial", at: null, note });
-  let remote = { at: 0, inFlight: null, links: [], businesses: new Map(), hostRows: [],
+  let remote = { at: 0, inFlight: null, links: [], businesses: new Map(), businessNames: new Map(), hostRows: [],
     platform: waiting("Asking Black 4…"), hostsSource: waiting("Asking the hosts…") };
 
   // An optional service, read the way Buzz's guide says, never injected.
@@ -328,6 +341,7 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
     else if (inventory.status !== "ready") buzz = noted(buzz, inventory.status === "unavailable" ? (inventory.error || "Buzz has no relay here") : "Buzz is still loading its communities");
     const communities = [];
     const members = [];
+    const owners = new Map();
     const seen = new Set();
     const notOpen = [];
     const offline = [];
@@ -348,7 +362,17 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
       // Absence in a community is only known from a roster that was actually read.
       let readable = false;
       try { readable = typeof retained.session.profiles?.snapshot?.()?.forEach === "function"; } catch { readable = false; }
-      try { members.push(...fleetCommunityMembers(membership.id, retained.session, { now: at, follow, viewer: inventory.viewer, mounted })); community.roster = readable ? "read" : "unread"; }
+      try {
+        const read = fleetCommunityMembers(membership.id, retained.session, { now: at, follow, viewer: inventory.viewer, mounted });
+        members.push(...read);
+        // Owners verified by signature (the team directory reads each agent's profile once), as Black 4 knows them.
+        if (teams) for (const m of read) {
+          const owner = teams.ownerOf(m.pubkey, retained.session);
+          const known = owner ? teams.ownerTeam(owner) : null;
+          if (known) owners.set(String(m.pubkey).toLowerCase(), known);
+        }
+        community.roster = readable ? "read" : "unread";
+      }
       catch (error) { community.roster = "unread"; buzz = noted(buzz, `${name}: ${fleetText(error)}`); }
     }
     for (const session of [...sessionOffs.keys()]) if (!seen.has(session)) unwatch(session);
@@ -357,7 +381,7 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
     const device = fleetDevice(ctx.agents, viewer);
     if (device.state !== "live") buzz = noted(buzz, device.note ?? "Buzz's agents are still loading");
     snapshot = buildFleet({
-      now: at, viewer, communities, members, device: device.device, links: remote.links, seats: [], hosts: remote.hostRows,
+      now: at, viewer, communities, members, device: device.device, links: remote.links, seats: [], hosts: remote.hostRows, businessNames: remote.businessNames, owners,
       sources: { buzz, platform: remote.platform, hosts: remote.hostsSource },
     });
     publish();
@@ -380,9 +404,10 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
     const parsed = (read, map) => { try { if (read.status === "rejected") throw read.reason; return map(fleetAnswer(read.value)); } catch (error) { failures.push(error); return undefined; } };
     const links = parsed(linksRead, fleetLinks);
     const businesses = parsed(businessesRead, fleetBusinesses);
-    if (!failures.length) return { links, businesses, platform: { state: "live", at } };
-    if (failures.every(fleetSignedOut)) return { links: [], businesses: new Map(), platform: { state: "signed-out", at, note: "Sign in to Black 4 to see its agent keys" } };
-    return { ...(links ? { links } : {}), ...(businesses ? { businesses } : {}),
+    const businessNames = businesses ? fleetBusinessNames(fleetAnswer(businessesRead.value)) : undefined;
+    if (!failures.length) return { links, businesses, businessNames, platform: { state: "live", at } };
+    if (failures.every(fleetSignedOut)) return { links: [], businesses: new Map(), businessNames: new Map(), platform: { state: "signed-out", at, note: "Sign in to Black 4 to see its agent keys" } };
+    return { ...(links ? { links } : {}), ...(businesses ? { businesses, businessNames } : {}),
       platform: { state: failures.length === 2 ? "error" : "partial", at, note: `Black 4 didn't answer: ${fleetText(failures[0])}` } };
   };
   /** Every authorized host's `list`, in parallel; a host that fails keeps its last agents and says so. */
@@ -434,6 +459,7 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
     mounted = true;
     try { readerOff = reader()?.subscribe?.(() => queue()) ?? null; } catch { readerOff = null; }
     try { agentsOff = ctx.agents?.subscribe?.(() => queue()) ?? null; } catch { agentsOff = null; }
+    try { teamsOff = teams?.subscribe?.(() => queue()) ?? null; } catch { teamsOff = null; }
     // Retained readiness and presence can change without an event; hosts and Black 4 age on their own clock.
     tick = setRepeat(() => {
       if (now() - remote.at >= FLEET_SLOW_MS) void readRemote();
@@ -448,6 +474,7 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
     if (buildTimer) { clearTimer(buildTimer); buildTimer = null; }
     try { readerOff?.(); } catch {} readerOff = null;
     try { agentsOff?.(); } catch {} agentsOff = null;
+    try { teamsOff?.(); } catch {} teamsOff = null;
     for (const session of [...sessionOffs.keys()]) unwatch(session);
     follow.dispose();
   };
@@ -491,4 +518,4 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
   };
 }
 
-export { fleetCollector, fleetCommunityName, fleetSessionState, fleetLinks, fleetBusinesses, fleetHostAgent, fleetActivity, fleetCommunityMembers, FLEET_FAST_MS, FLEET_SLOW_MS, FLEET_PRESENCE_CAP };
+export { fleetCollector, fleetCommunityName, fleetSessionState, fleetLinks, fleetBusinesses, fleetBusinessNames, fleetHostAgent, fleetActivity, fleetCommunityMembers, FLEET_FAST_MS, FLEET_SLOW_MS, FLEET_PRESENCE_CAP };
