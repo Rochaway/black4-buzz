@@ -265,3 +265,33 @@ test("Edit from a community opens the editor in that community, not the agent's 
   await edit.props.onClick();
   assert.deepEqual(edits, [A]);
 });
+
+test("a tile shows its newest reading even when a quieter agent ranks first", () => {
+  const at = Date.parse("2026-12-05T08:00:00Z");
+  const C = "wss://cedar.communities.example.org";
+  const agent = (pubkey, name, health, seen) => ({ pubkey, name, runs: "local", deployments: [{ communityId: C, health, state: "idle",
+    evidence: health === "warning" ? [{ health: "warning", source: "buzz", text: "Quiet for 2 hours" }] : [], lastSeen: { at: seen, source: "buzz" } }] });
+  const fleet = { at: new Date(at).toISOString(), communities: [{ id: C, name: "Cedar Goods", session: "live" }], attention: [],
+    agents: [agent("b".repeat(64), "Older", "warning", "2026-12-05T06:00:00Z"), agent("c".repeat(64), "Newer", "ok", "2026-12-05T07:59:30Z")] };
+  const view = fleetView(fleet);
+  assert.equal(tileRows(view, C).length, 2);
+  const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh: () => {} };
+  const text = walkText(fleetScreens(stubReact(), store, { memory: { view: "communities" } }).CommandCenterPage({})).join(" ");
+  assert.match(text, /Older: Quiet for 2 hours/, "the warning agent still leads the tile");
+  assert.match(text, /last seen 30s ago/);
+});
+
+test("a stuck turn Buzz couldn't place offers Open in the community, never Open the conversation", () => {
+  const input = fleetReviewInput();
+  const C = "wss://cedar.communities.example.org";
+  input.communities.push({ id: C, name: "Cedar Goods", session: "live", roster: "read" });
+  input.device[0].relays.push(C);
+  input.members.push({ communityId: C, pubkey: SCOUT, name: "Scout", bot: true, activity: { at: new Date(input.now - 50 * 60000).toISOString(), summary: "Stuck", running: true } });
+  const fleet = buildFleet(input);
+  const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh: () => {} };
+  const page = fleetScreens(stubReact(), store, { memory: { selectedPubkey: SCOUT, focusCommunity: C, view: "agents" } }).CommandCenterPage({});
+  const text = walkText(page).join(" ");
+  assert.match(text, /Needs a look in Cedar Goods/);
+  assert.equal(findButton(page, "Open the conversation"), null);
+  assert.ok(findButton(page, "Open in Cedar Goods"));
+});

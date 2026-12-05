@@ -9343,7 +9343,8 @@ function fleetScreens(React, store, bridge) {
       const ordered = chosen ? [chosen, ...deployments.filter((d) => d !== chosen)] : deployments;
       const focusBad = focus && (focus.health === "down" || focus.health === "warning");
       const canEdit = !!agent.can?.edit?.scope && typeof bridge.editAgent === "function";
-      const where = focus ? (focus.evidence.find((e) => e.where)?.where ?? (focus.current?.channelId ? { channelId: focus.current.channelId, threadId: focus.current.threadId } : null)) : null;
+      // Only a place with a channel is a conversation: a stuck turn Buzz couldn't place ({channelId: null}) keeps "Open in".
+      const where = focus ? (focus.evidence.find((e) => e.where?.channelId)?.where ?? (focus.current?.channelId ? { channelId: focus.current.channelId, threadId: focus.current.threadId } : null)) : null;
       const destinations = agent.can?.deploy?.destinations ?? null;
       return h(Subview, {
         header: h(PanelHeader, {
@@ -9463,7 +9464,9 @@ function fleetScreens(React, store, bridge) {
     const tileFor = (c) => {
       const rows = byCommunity.get(c.id) ?? [];
       const status = fleetTileStatus(c, rows);
-      const latest = rows.map((r) => r.d.lastSeen?.at).filter(Boolean).sort((a, b) => b - a)[0];
+      // Newest reading by time, whatever order the rows are in (severity first) and whether times arrive as ms or ISO.
+      const latest = rows.map((r) => { const t = r.d.lastSeen?.at; return typeof t === "number" ? t : Date.parse(t ?? ""); })
+        .filter(Number.isFinite).reduce((a, b) => Math.max(a, b), -Infinity);
       return h(CommunityTile, {
         key: c.id,
         title: c.name,
@@ -9476,7 +9479,7 @@ function fleetScreens(React, store, bridge) {
           label: `${agent.name}: ${d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text ?? "needs a look" : d.current?.summary ?? fleetStateLabel(d.state)}`,
         })) }) : null,
         headline: fleetTileHeadline(rows),
-        stats: rows.length ? [`${rows.length} agent${rows.length === 1 ? "" : "s"}`, latest ? `last seen ${fleetAgo(latest, now)}` : "not seen yet"].join(" · ") : null,
+        stats: rows.length ? [`${rows.length} agent${rows.length === 1 ? "" : "s"}`, Number.isFinite(latest) ? `last seen ${fleetAgo(latest, now)}` : "not seen yet"].join(" · ") : null,
         selected: selectedCommunity === c.id,
         onSelect: () => { setSelectedCommunity(c.id); setView("agents"); },
         actions: [
