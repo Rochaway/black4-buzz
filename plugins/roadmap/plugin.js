@@ -48,7 +48,16 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     lock: ["M5 13a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v6a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-6z", "M11 16a1 1 0 1 0 2 0a1 1 0 1 0 -2 0", "M8 11v-4a4 4 0 1 1 8 0v4"],
     circleDot: ["M12 12m-1 0a1 1 0 1 0 2 0a1 1 0 1 0 -2 0", "M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0"],
     arrowRight: ["M5 12l14 0", "M13 18l6 -6", "M13 6l6 6"],
-    circleCheck: ["M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0", "M9 12l2 2l4 -4"] };
+    circleCheck: ["M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0", "M9 12l2 2l4 -4"],
+    // bulb (How Agents Work: "now I get it")
+    bulb: ["M3 12h1m8 -9v1m8 8h1m-15.4 -6.4l.7 .7m12.1 -.7l-.7 .7", "M9 16a5 5 0 1 1 6 0a3.5 3.5 0 0 0 -1 3a2 2 0 0 1 -4 0a3.5 3.5 0 0 0 -1 -3", "M9.7 17l4.6 0"],
+    // external-link, pin, server, radar (Command Center), terminal, copy
+    external: ["M12 6h-6a2 2 0 0 0 -2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-6", "M11 13l9 -9", "M15 4h5v5"],
+    pin: ["M15 4.5l-4 4l-4 1.5l-1.5 1.5l7 7l1.5 -1.5l1.5 -4l4 -4", "M9 15l-4.5 4.5", "M14.5 4l5.5 5.5"],
+    server: ["M3 4m0 3a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v2a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3z", "M3 12m0 3a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v2a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3z", "M7 8l0 .01", "M7 16l0 .01"],
+    radar: ["M21 12h-8a1 1 0 1 0 -1 1v8a9 9 0 0 0 9 -9", "M16 9a5 5 0 1 0 -7 7", "M20.486 9a9 9 0 1 0 -11.482 11.495"],
+    terminal: ["M5 7l5 5l-5 5", "M12 19l7 0"],
+    copy: ["M7 7m0 2.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z", "M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1"] };
   const h = React.createElement;
   const Fragment = React.Fragment;
   /** The variants each part takes, all ones Buzz styles (kit/uses.json
@@ -485,6 +494,15 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("img", { src: picture, alt: "", width: 14, height: 14, style: { display: "block", width: "14px", height: "14px", objectFit: "contain" } }))
         : glyph && ICON[glyph] ? h("span", { className: "buzz-value-chip-icon", "aria-hidden": true }, icon(ICON[glyph], 12)) : null,
       h("span", { className: "buzz-value-chip-text", title: title ?? (typeof label === "string" ? label : undefined) }, label));
+  /** An explainer card in Diffs' card frame: a glyph on the inset tile, an
+   * eyebrow, a title and its body (a step in a flow, a question's answer). */
+  const InfoCard = ({ glyph, eyebrow, title, children }) =>
+    h("article", { "data-buzz-ui": "", style: { ...card, display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-4)" } },
+      glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", placeItems: "center", width: "var(--size-control)", height: "var(--size-control)",
+        borderRadius: "var(--radius-control)", background: "var(--surface-inset)", color: "var(--text-standard)" } }, icon(ICON[glyph], 18)) : null,
+      eyebrow ? h("span", { className: "text-caption text-subtle" }, eyebrow) : null,
+      title ? h("h3", { className: "m-0 text-label text-standard" }, title) : null,
+      ...each(children));
   /** Chips in a row that wraps. */
   const ChipRow = ({ children }) => h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } }, ...each(children));
 
@@ -695,6 +713,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const MessageCard = ({ label, children }) =>
     h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, style: { ...card, display: "grid" } }, ...each(children));
   /** One row in a message's card: the question, its live state, Open or custom actions. */
+  /** A table cell's identity: the avatar held beside its lines (as MessageRow lays out its avatar), never wrapped above them. */
+  const AvatarCell = ({ avatar, children }) =>
+    h("div", { style: { display: "flex", alignItems: "flex-start", gap: "var(--space-2)", minWidth: 0 } },
+      avatar ? h("span", { style: { flex: "none", display: "grid" } }, avatar) : null,
+      h("span", { style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } }, ...each(children)));
   const MessageRow = ({ title, subtitle, avatar, thumbnail, loading = false, onOpen, openLabel = "Open", actions }) =>
     h("div", { style: { display: "flex", alignItems: "center", gap: "var(--space-3)", padding: "var(--space-2) var(--space-3)", minWidth: 0 } },
       thumbnail ? h("img", { src: thumbnail, alt: "", style: { width: "4.5rem", height: "3.25rem", objectFit: "cover", objectPosition: "top", flex: "none", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)" } })
@@ -1193,10 +1216,430 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const Alert = (text) => h("span", { role: "alert", className: "text-danger" }, text);
   const Code = (text) => h("code", { className: "text-body tabular-nums", style: { letterSpacing: "0.08em" } }, text);
 
+  // ---- Fleet / Command Center primitives (status matrix, activity strip, data table, command palette, 3-pane workspace) ----
+  const TONE_DOT = {
+    ok: { background: "color-mix(in srgb, var(--affordance-success) 82%, var(--text-standard) 18%)" },
+    working: { background: "var(--text-navigation-unread)" },
+    // Dots and rings use the strong danger text colour: the danger affordance is a soft fill that vanishes on dark surfaces.
+    warning: { background: "color-mix(in srgb, var(--text-danger) 55%, var(--affordance-success) 45%)" },
+    down: { background: "var(--text-danger)" },
+    stopped: { background: "var(--text-secondary)", opacity: 0.45 },
+    unknown: { background: "transparent", border: "1.5px solid var(--text-secondary)", boxSizing: "border-box" },
+  };
+  const TONE_BADGE = {
+    ok: { background: "var(--affordance-success)", color: "var(--text-standard)", border: "1px solid transparent" },
+    working: { background: "color-mix(in srgb, var(--text-navigation-unread) 16%, transparent)", color: "var(--text-standard)", border: "1px solid color-mix(in srgb, var(--text-navigation-unread) 32%, transparent)" },
+    warning: { background: "color-mix(in srgb, var(--affordance-danger) 14%, var(--affordance-success) 10%)", color: "var(--text-standard)", border: "1px solid color-mix(in srgb, var(--affordance-danger) 30%, var(--border-standard))" },
+    down: { background: "var(--affordance-danger)", color: "var(--text-standard)", border: "1px solid transparent" },
+    stopped: { background: "var(--surface-inset)", color: "var(--text-secondary)", border: "1px solid var(--border-standard)" },
+    unknown: { background: "transparent", color: "var(--text-secondary)", border: "1px dashed var(--border-prominent)" },
+  };
+
+  /** Compact semantic status indicator. `unknown` renders as a hollow ring so it is never confused with ok. */
+  const StatusDot = ({ tone = "unknown", label, size = 8 }) => {
+    const style = TONE_DOT[tone] ?? TONE_DOT.unknown;
+    return h("span", {
+      role: label ? "img" : undefined, "aria-label": label, "aria-hidden": label ? undefined : true, title: label,
+      style: { display: "inline-block", flex: "none", width: `${size}px`, height: `${size}px`, borderRadius: "var(--radius-pill)", ...style },
+    });
+  };
+
+  /** Semantic status pill (`ok | working | warning | down | stopped | unknown`). */
+  const StatusBadge = ({ tone = "unknown", children, title }) => {
+    const style = TONE_BADGE[tone] ?? TONE_BADGE.unknown;
+    return h("span", {
+      title, className: "text-caption whitespace-nowrap",
+      style: { display: "inline-flex", alignItems: "center", justifySelf: "start", width: "fit-content", gap: "var(--space-1)", padding: "1px var(--space-2)",
+        borderRadius: "var(--radius-pill)", fontWeight: 500, lineHeight: 1.5, ...style },
+    }, h(StatusDot, { tone, size: 7 }), children);
+  };
+
+  /** Keycap hint (⌘K, /, ↵). */
+  const Kbd = ({ children }) =>
+    h("kbd", {
+      className: "font-mono text-caption text-subtle whitespace-nowrap",
+      style: { display: "inline-flex", alignItems: "center", justifyContent: "center", padding: "0 var(--space-1)",
+        minWidth: "1.25rem", height: "1.25rem", borderRadius: "var(--radius-control)",
+        background: "var(--surface-inset)", border: "1px solid var(--border-standard)" },
+    }, children);
+
+  /** Fleet top strip: clickable KPI status matrix + proportional distribution bar + optional sparkline. */
+  const ActivityStrip = ({ label = "Fleet summary", lead = null, segments = [], activeId = null, onSelect, sparkline = null, trailing = null }) => {
+    const total = segments.reduce((sum, seg) => sum + (Number(seg.count) || 0), 0);
+    const maxSpark = sparkline?.length ? Math.max(1, ...sparkline.map((b) => Number(b.value) || 0)) : 1;
+    return h("div", {
+      role: "region", "aria-label": label,
+      style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-2) var(--space-3)",
+        borderBottom: "1px solid var(--border-standard)", background: "var(--surface-panel)" },
+    },
+      h("div", { className: "flex flex-wrap items-center justify-between gap-2" },
+        h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } },
+          lead ? h("span", { className: "text-label-sm text-standard whitespace-nowrap", style: { marginRight: "var(--space-1)" } }, lead) : null,
+          ...segments.map((seg) => {
+            const active = activeId === seg.id;
+            return h("button", {
+              key: seg.id, type: "button", title: seg.hint, "aria-pressed": active,
+              onClick: () => onSelect?.(active ? null : seg.id),
+              className: "text-caption whitespace-nowrap tabular-nums",
+              style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1)", padding: "var(--space-1) var(--space-2)",
+                borderRadius: "var(--radius-pill)", cursor: onSelect ? "pointer" : "default",
+                background: active ? "var(--interaction-selected)" : "var(--surface-inset)",
+                color: "var(--text-standard)",
+                border: active ? "1px solid var(--border-prominent)" : "1px solid var(--border-standard)" },
+            },
+              h(StatusDot, { tone: seg.tone, size: 7 }),
+              h("strong", { className: "tabular-nums", style: { fontWeight: 600 } }, String(seg.count ?? 0)),
+              h("span", { className: "text-subtle" }, seg.label));
+          })),
+        h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } },
+          sparkline?.length ? h("div", {
+            "aria-label": "Activity distribution", title: "Active agents across top communities",
+            style: { display: "inline-flex", alignItems: "flex-end", gap: "2px", height: "1.25rem", padding: "0 var(--space-1)" },
+          }, ...sparkline.map((bucket, idx) => {
+            const pct = Math.max(14, Math.round(((Number(bucket.value) || 0) / maxSpark) * 100));
+            const barStyle = TONE_DOT[bucket.tone ?? "working"] ?? TONE_DOT.working;
+            return h("span", {
+              key: bucket.id ?? idx, title: `${bucket.label}: ${bucket.value}`,
+              style: { width: "4px", height: `${pct}%`, borderRadius: "2px", ...barStyle },
+            });
+          })) : null,
+          trailing ?? null)),
+      total > 0 ? h("div", {
+        "aria-hidden": true,
+        style: { display: "flex", height: "4px", width: "100%", borderRadius: "var(--radius-pill)", overflow: "hidden",
+          background: "var(--surface-inset)", gap: "1px" },
+      }, ...segments.filter((s) => (Number(s.count) || 0) > 0).map((seg) => {
+        const fill = seg.tone === "unknown"
+          ? { background: "var(--border-prominent)" }
+          : (TONE_DOT[seg.tone] ?? TONE_DOT.stopped);
+        return h("span", {
+          key: seg.id, title: `${seg.label}: ${seg.count}`,
+          style: { flex: `${seg.count} 0 0`, minWidth: "3px", ...fill },
+        });
+      })) : null);
+  };
+
+  /** Compact "Needs you" attention lane above the fleet table. */
+  const AttentionLane = ({ title = "Needs you", countLabel = null, items = [], onSelect, onAction, onJump, collapsed = false, onToggle, limit = 6 }) => {
+    const [all, setAll] = React.useState(false);
+    if (!items.length) return null;
+    const shown = collapsed ? [] : all ? items : items.slice(0, limit);
+    const overflow = items.length - shown.length;
+    return h("section", {
+      "aria-label": title,
+      style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-2) var(--space-3)",
+        borderBottom: "1px solid var(--border-standard)",
+        background: "color-mix(in srgb, var(--affordance-danger) 6%, var(--surface-panel))" },
+    },
+      h("div", { className: "flex items-center justify-between gap-2" },
+        h("div", { className: "flex items-center gap-2" },
+          h(StatusDot, { tone: items.some((i) => i.severity === "down") ? "down" : "warning", size: 8 }),
+          h("span", { className: "text-label-sm text-standard" }, title),
+          h("span", { className: "text-caption text-subtle tabular-nums" }, countLabel ? countLabel(items.length) : String(items.length))),
+        onToggle ? h(Button, { variant: "ghost", size: "sm", onClick: onToggle }, collapsed ? `Show (${items.length})` : "Hide") : null),
+      !collapsed ? h("div", {
+        style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(18rem, 1fr))", gap: "var(--space-2)" },
+      }, ...shown.map((item, idx) => h("div", {
+        key: item.id ?? `${item.title}-${idx}`,
+        // What happened, what to do (it may wrap), then the action on its own line: the button never squeezes the words.
+        style: { display: "flex", flexDirection: "column", alignItems: "stretch", gap: "var(--space-2)",
+          padding: "var(--space-2) var(--space-3)", borderRadius: "var(--radius-control)",
+          background: "var(--surface-panel)", border: "1px solid var(--border-standard)", minWidth: 0 },
+      },
+        h("button", {
+          type: "button", onClick: () => onSelect?.(item),
+          style: { display: "flex", flexDirection: "column", gap: "2px", minWidth: 0, flex: 1, textAlign: "left",
+            background: "transparent", border: 0, padding: 0, cursor: "pointer", color: "inherit" },
+        },
+          h("span", { className: "flex items-center gap-1 text-label-sm text-standard", style: { minWidth: 0 } },
+            h(StatusDot, { tone: item.severity === "down" ? "down" : "warning", size: 7 }),
+            h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.title)),
+          item.detail ? h("span", { className: "text-caption text-subtle",
+            style: { overflow: "hidden", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, item.detail) : null),
+        (item.action && onAction) || (item.jump && onJump) ? h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-1)" } },
+          item.action && onAction ? h(Button, { size: "sm", variant: "outline", onClick: () => onAction(item) }, item.action) : null,
+          item.jump && onJump ? h(IconButton, { label: `Open ${item.title}`, glyph: "external", onClick: () => onJump(item) }) : null) : null))) : null,
+      !collapsed && (overflow > 0 || all) && items.length > limit
+        ? h("span", null, h(Button, { variant: "ghost", size: "sm", onClick: () => setAll((v) => !v) }, all ? "Show fewer" : `Show ${overflow} more`))
+        : null);
+  };
+
+  /** Dense sticky-header sortable & groupable DataTable for 100-500+ rows. */
+  const DataTable = ({ label = "Data table", columns = [], rows = [], groups = null, sort = null, onSort, selectedId = null, onSelect, onActivate, empty = null }) => {
+    const flatRows = groups ? groups.flatMap((g) => g.rows) : rows;
+    const onKeyDown = (event) => {
+      if (!flatRows.length) return;
+      const idx = flatRows.findIndex((r) => r.id === selectedId);
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        const next = flatRows[Math.min(idx + 1, flatRows.length - 1)] ?? flatRows[0];
+        if (next) onSelect?.(next);
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        const prev = flatRows[Math.max(idx - 1, 0)] ?? flatRows[0];
+        if (prev) onSelect?.(prev);
+      } else if (event.key === "Enter" && idx >= 0) {
+        event.preventDefault();
+        onActivate?.(flatRows[idx]);
+      }
+    };
+    if (!flatRows.length) return empty ?? h(EmptyState, { glyph: "inbox", title: "Nothing matches", frame: "none" });
+    const renderRow = (row) => {
+      const selected = row.id === selectedId;
+      return h("tr", {
+        key: row.key ?? row.id, "aria-selected": selected, tabIndex: selected ? 0 : -1,
+        onClick: () => onSelect?.(row), onDoubleClick: () => onActivate?.(row),
+        style: { height: "2.75rem", cursor: "pointer",
+          background: selected ? "var(--interaction-selected)" : "transparent",
+          borderBottom: "1px solid var(--border-standard)" },
+      }, ...columns.map((col) => h("td", {
+        key: col.key,
+        className: col.numeric ? "tabular-nums" : undefined,
+        style: { padding: "var(--space-1) var(--space-2)", verticalAlign: "middle",
+          textAlign: col.align ?? "left", width: col.width, maxWidth: col.maxWidth, minWidth: col.minWidth,
+          overflow: "hidden", textOverflow: "ellipsis", whiteSpace: col.wrap ? "normal" : "nowrap" },
+      }, col.render ? col.render(row) : (row[col.key] ?? ""))));
+    };
+    return h("div", {
+      role: "region", "aria-label": label, tabIndex: 0, onKeyDown,
+      style: { flex: 1, minHeight: 0, overflow: "auto", outline: "none" },
+    },
+      h("table", { style: { width: "100%", borderCollapse: "collapse", tableLayout: "fixed" } },
+        h("thead", null,
+          h("tr", { style: { borderBottom: "1px solid var(--border-standard)" } },
+            ...columns.map((col) => {
+              const sorted = sort?.key === col.key;
+              return h("th", {
+                key: col.key, scope: "col",
+                "aria-sort": sorted ? (sort.dir === "asc" ? "ascending" : "descending") : "none",
+                style: { position: "sticky", top: 0, zIndex: 1, background: "var(--surface-panel)",
+                  padding: "var(--space-2)", textAlign: col.align ?? "left", width: col.width,
+                  borderBottom: "1px solid var(--border-standard)", fontWeight: 500 },
+              }, col.sortable && onSort
+                ? h("button", {
+                  type: "button", onClick: () => onSort(col.key),
+                  className: "text-caption text-subtle whitespace-nowrap",
+                  style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1)", background: "transparent",
+                    border: 0, padding: 0, cursor: "pointer", color: sorted ? "var(--text-standard)" : undefined, fontWeight: sorted ? 600 : 500 },
+                }, col.label, sorted ? icon(sort.dir === "asc" ? ICON.up : ICON.down, 12) : null)
+                : h("span", { className: "text-caption text-subtle whitespace-nowrap" }, col.label));
+            }))),
+        h("tbody", null,
+          ...(groups
+            ? groups.flatMap((group) => [
+              h("tr", { key: `group-${group.id}`, style: { background: "var(--surface-inset)", borderBottom: "1px solid var(--border-standard)" } },
+                h("td", { colSpan: columns.length, style: { padding: "var(--space-1) var(--space-2)" } },
+                  h("div", { className: "flex items-center justify-between gap-2" },
+                    h("span", { className: "flex items-center gap-2 text-label-sm text-standard" },
+                      group.tone ? h(StatusDot, { tone: group.tone, size: 7 }) : null,
+                      group.label,
+                      h("span", { className: "text-caption text-subtle tabular-nums" }, String(group.count ?? group.rows.length))),
+                    group.meta ? h("span", { className: "text-caption text-subtle" }, group.meta) : null))),
+              ...group.rows.map(renderRow),
+            ])
+            : rows.map(renderRow)))));
+  };
+
+  /** ⌘K Quick Jump Command Palette using native popover="manual". */
+  const CommandPalette = ({ open = false, onClose, query = "", onQueryChange, placeholder = "Jump to agent, community, or host…", groups = [], empty = "No matches", onSelect, onJump }) => {
+    const popup = React.useRef(null);
+    const input = React.useRef(null);
+    const flat = groups.flatMap((g) => g.items.map((item) => ({ ...item, _group: g.label })));
+    const [activeIdx, setActiveIdx] = React.useState(0);
+    React.useEffect(() => { setActiveIdx(0); }, [query, open]);
+    React.useLayoutEffect(() => {
+      const node = popup.current;
+      if (!node || typeof document === "undefined") return undefined;
+      if (!open) { try { node.hidePopover?.(); } catch {} return undefined; }
+      Object.assign(node.style, {
+        position: "fixed", margin: "0", inset: "auto",
+        top: "min(14vh, 6.5rem)", left: "50%", transform: "translateX(-50%)",
+        width: "min(36rem, calc(100vw - 2rem))", maxHeight: "min(70vh, 32rem)",
+      });
+      try { node.showPopover?.(); } catch {}
+      input.current?.focus?.({ preventScroll: true });
+      const away = (event) => { if (!node.contains(event.target)) onClose?.(); };
+      const keys = (event) => { if (event.key === "Escape") { event.stopPropagation(); event.preventDefault(); onClose?.(); } };
+      document.addEventListener("pointerdown", away, true);
+      document.addEventListener("keydown", keys, true);
+      return () => { document.removeEventListener("pointerdown", away, true); document.removeEventListener("keydown", keys, true); };
+    }, [open]);
+    const handleKeyDown = (event) => {
+      if (event.key === "ArrowDown") { event.preventDefault(); setActiveIdx((i) => Math.min(i + 1, Math.max(0, flat.length - 1))); }
+      else if (event.key === "ArrowUp") { event.preventDefault(); setActiveIdx((i) => Math.max(i - 1, 0)); }
+      else if (event.key === "Enter" && flat[activeIdx]) {
+        event.preventDefault();
+        if (event.metaKey || event.ctrlKey) onJump?.(flat[activeIdx]);
+        else onSelect?.(flat[activeIdx]);
+        onClose?.();
+      }
+    };
+    let cursor = -1;
+    return h("div", {
+      ref: popup, popover: "manual", role: "dialog", "aria-label": "Command palette",
+      "data-buzz-ui": "",
+      style: { display: open ? "flex" : "none", flexDirection: "column", overflow: "hidden",
+        background: "var(--surface-panel)", color: "var(--text-standard)",
+        border: "1px solid var(--border-prominent)", borderRadius: "var(--radius-container)",
+        boxShadow: "var(--shadow-sm)" },
+      onKeyDown: handleKeyDown,
+    },
+      h("div", { style: { display: "flex", alignItems: "center", gap: "var(--space-2)", padding: "var(--space-2) var(--space-3)",
+        borderBottom: "1px solid var(--border-standard)" } },
+        icon(ICON.search, 16, { className: "text-subtle shrink-0" }),
+        h("input", {
+          ref: input, type: "search", value: query, placeholder, "aria-label": placeholder,
+          onChange: (event) => onQueryChange?.(event.target.value),
+          className: "text-body-sm text-standard",
+          style: { flex: 1, minWidth: 0, border: 0, outline: "none", background: "transparent", color: "var(--text-standard)" },
+        }),
+        h(Kbd, null, "Esc")),
+      h("div", { role: "listbox", style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-2)" } },
+        !flat.length
+          ? h("div", { className: "text-body-sm text-subtle text-center", style: { padding: "var(--space-6)" } }, empty)
+          : groups.filter((g) => g.items.length).map((group) => h("div", { key: group.label, style: { marginBlockEnd: "var(--space-2)" } },
+            h("div", { className: "text-caption text-subtle", style: { padding: "var(--space-1) var(--space-2)", fontWeight: 600 } }, group.label),
+            ...group.items.map((item) => {
+              cursor += 1;
+              const myIdx = cursor;
+              const active = myIdx === activeIdx;
+              return h("button", {
+                key: item.id, type: "button", role: "option", "aria-selected": active,
+                onMouseEnter: () => setActiveIdx(myIdx),
+                onClick: (event) => { if (event.metaKey || event.ctrlKey) onJump?.(item); else onSelect?.(item); onClose?.(); },
+                style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)",
+                  width: "100%", textAlign: "left", padding: "var(--space-2)", border: 0,
+                  borderRadius: "var(--radius-control)", cursor: "pointer",
+                  background: active ? "var(--interaction-selected)" : "transparent", color: "var(--text-standard)" },
+              },
+                h("span", { className: "flex items-center gap-2", style: { minWidth: 0, flex: 1 } },
+                  item.tone ? h(StatusDot, { tone: item.tone, size: 7 }) : null,
+                  h("span", { style: { display: "flex", flexDirection: "column", minWidth: 0 } },
+                    h("span", { className: "text-label-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.title),
+                    item.subtitle ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.subtitle) : null)),
+                item.meta ? h("span", { className: "text-caption text-subtle whitespace-nowrap" }, item.meta) : null);
+            })))),
+      h("div", { className: "flex flex-wrap items-center justify-between gap-2 text-caption text-subtle",
+        style: { padding: "var(--space-2) var(--space-3)", borderTop: "1px solid var(--border-standard)", background: "var(--surface-inset)" } },
+        h("span", { className: "flex items-center gap-2" }, h(Kbd, null, "↑↓"), "Navigate", h(Kbd, null, "↵"), "Focus", h(Kbd, null, "⌘↵"), "Open in Buzz"),
+        h("span", { className: "tabular-nums" }, `${flat.length} results`)));
+  };
+
+  /** Responsive 3-pane Command Center workspace (top strip, attention lane, left community rail, center main, right agent drawer). */
+  const CommandWorkspace = ({ label = "Command Center", strip = null, lane = null, rail = null, railHeader = null, railLabel = "Communities", main = null, mainHeader = null, drawer = null, drawerLabel = "Agent details" }) => {
+    const box = React.useRef(null);
+    const [width, setWidth] = React.useState(1280);
+    React.useLayoutEffect(() => {
+      const node = box.current;
+      if (!node || typeof ResizeObserver !== "function") return undefined;
+      const update = () => setWidth(node.clientWidth || 1280);
+      update();
+      const watch = new ResizeObserver(update);
+      watch.observe(node);
+      return () => watch.disconnect();
+    }, []);
+    const narrow = width < 760;
+    const compactRail = width < 1040;
+    const pane = { display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 };
+    return h("div", { ref: box, "data-buzz-ui": "", role: "region", "aria-label": label, style: { display: "flex", flexDirection: "column", flex: 1, minWidth: 0, minHeight: 0 } },
+      strip,
+      lane,
+      h("div", { style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },
+        rail && !compactRail && !(narrow && drawer) ? h("aside", {
+          "aria-label": railLabel,
+          style: { ...pane, flex: "0 0 17.5rem", borderRight: "1px solid var(--border-standard)", background: "var(--surface-panel)" },
+        },
+          railHeader ? h("div", { style: { flex: "0 0 auto", padding: "var(--space-2)", borderBottom: "1px solid var(--border-standard)" } }, railHeader) : null,
+          h("div", { style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-2)" } }, rail)) : null,
+        !(narrow && drawer) ? h("div", { style: { ...pane, flex: 1 } },
+          mainHeader ? h("div", { style: { flex: "0 0 auto" } }, mainHeader) : null,
+          h("div", { style: { ...pane, flex: 1 } }, main)) : null,
+        drawer ? h("aside", {
+          "aria-label": drawerLabel,
+          style: { ...pane, flex: narrow ? 1 : "0 0 min(25rem, 38%)", borderLeft: narrow ? undefined : "1px solid var(--border-standard)", background: "var(--surface-panel)" },
+        }, drawer) : null));
+  };
+
+  /** A compact rail row with a clickable main button and sibling trailing actions (never nests buttons). */
+  const RailRow = ({ label, subtitle, leading, meta, trailing, selected = false, onClick }) =>
+    h("div", {
+      "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
+      style: { display: "flex", alignItems: "center", gap: "var(--space-1)", paddingInlineEnd: "var(--space-1)",
+        borderRadius: "var(--radius-control)", background: selected ? "var(--interaction-selected)" : "transparent" },
+    },
+      h("button", {
+        type: "button", "data-variant": "row", "data-multiline": subtitle ? "" : undefined, "data-buzz-ui": "",
+        className: "navigation-item", "data-selected": selected ? "" : undefined, "aria-current": selected ? "true" : undefined,
+        onClick,
+        style: { flex: 1, minWidth: 0, display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)",
+          padding: "var(--space-1) var(--space-2)", background: "transparent", border: 0, textAlign: "left", cursor: "pointer" },
+      },
+        h("span", { className: "flex items-center gap-2", style: { minWidth: 0, flex: 1 } },
+          leading ?? null,
+          h("span", { style: { display: "flex", flexDirection: "column", minWidth: 0 } },
+            h("span", { className: "text-label-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, label),
+            subtitle ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, subtitle) : null)),
+        meta ? h("span", { className: "text-caption text-subtle tabular-nums whitespace-nowrap shrink-0" }, meta) : null),
+      trailing ? h("span", { className: "flex items-center gap-1 shrink-0" }, ...each(trailing)) : null);
+
+  /** A tone's ring color around an avatar: who is working, stuck or down, read at a glance. */
+  const TONE_RING = {
+    ok: "color-mix(in srgb, var(--affordance-success) 70%, var(--text-standard) 30%)",
+    working: "var(--text-navigation-unread)",
+    warning: "color-mix(in srgb, var(--text-danger) 60%, var(--text-standard) 25%)",
+    down: "var(--text-danger)",
+    stopped: "var(--border-prominent)",
+    unknown: "var(--border-standard)",
+  };
+  /** Agent avatars in a row, each ringed in its status tone (Buzz's squircle agent avatars), then "+N". They sit
+   * apart rather than overlapping so every ring and initial stays readable. */
+  const AvatarStack = ({ items = [], max = 10, label }) => {
+    const shown = items.slice(0, max);
+    const more = items.length - shown.length;
+    return h("span", { "data-buzz-ui": "", role: "img", "aria-label": label ?? items.map((i) => i.label ?? i.name).join(", "),
+      style: { display: "inline-flex", alignItems: "center", paddingInlineStart: "4px", minHeight: "28px" } },
+      ...shown.map((item, i) => h("span", {
+        key: item.key ?? `${item.name}-${i}`, title: item.label ?? item.name,
+        style: { display: "inline-flex", marginInlineStart: i ? "8px" : 0, borderRadius: "30%",
+          boxShadow: `0 0 0 2px var(--surface-panel), 0 0 0 4px ${TONE_RING[item.tone] ?? TONE_RING.unknown}`,
+          opacity: item.tone === "stopped" || item.tone === "unknown" ? 0.6 : 1 },
+      }, h(Avatar, { name: item.name, picture: item.picture, size: "tiny", shape: "squircle" }))),
+      more > 0 ? h("span", { className: "text-caption text-subtle tabular-nums", style: { marginInlineStart: "var(--space-2)" } }, `+${more}`) : null);
+  };
+  /** A community at a glance: name and status, a headline naming who needs a look and why, its agents as rings, and a way in. The whole card
+   * selects; `actions` sit beside it, never inside the button. */
+  const CommunityTile = ({ title, subtitle, status = null, headline = null, avatars = null, stats = null, actions = null, selected = false, onSelect, tone = "unknown" }) =>
+    h("div", {
+      "data-buzz-ui": "",
+      style: { display: "flex", alignItems: "stretch", minWidth: 0, borderRadius: "var(--radius-panel, 12px)",
+        border: `1px solid ${tone === "down" ? "color-mix(in srgb, var(--affordance-danger) 55%, var(--border-standard))" : "var(--border-standard)"}`,
+        background: selected ? "var(--interaction-selected)" : "var(--surface-panel)" },
+    },
+      h("button", {
+        type: "button", onClick: onSelect, "aria-pressed": selected ? "true" : undefined,
+        style: { flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-3)",
+          background: "transparent", border: 0, textAlign: "left", cursor: "pointer", color: "inherit" },
+      },
+        h("span", { className: "flex items-center justify-between gap-2", style: { minWidth: 0 } },
+          h("span", { style: { display: "flex", flexDirection: "column", minWidth: 0 } },
+            h("span", { className: "text-body-lg text-standard", style: { fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, title),
+            subtitle ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, subtitle) : null),
+          status),
+        headline ? h("span", { className: "text-body-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, title: headline }, headline) : null,
+        avatars ?? h("span", { className: "text-caption text-subtle", style: { minHeight: "28px", display: "flex", alignItems: "center" } }, "No agents seen"),
+        stats ? h("span", { className: "text-caption text-secondary", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, stats) : null),
+      actions ? h("span", { className: "flex flex-col items-center gap-1", style: { padding: "var(--space-2) var(--space-1)" } }, ...each(actions)) : null);
+  /** Tiles that fill the width and scale to dozens of communities. */
+  const TileGrid = ({ label, children }) =>
+    h("div", { role: "list", "aria-label": label, "data-buzz-ui": "",
+      style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(17.5rem, 1fr))", gap: "var(--space-3)", padding: "var(--space-3)", alignContent: "start" } },
+      ...each(children).map((child, i) => h("div", { role: "listitem", key: child?.key ?? i, style: { minWidth: 0 } }, child)));
+
   return { VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
-    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, DiffText, ChangeTable, MediaPair, DecisionBar, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard,
+    StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
     AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, glyphImage, COPIED, COPIED_FROM, AVATARS };
 }

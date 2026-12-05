@@ -23,7 +23,10 @@ a plugin in this repository, one folder each under `plugins/`:
 Black 4 (goals, context, metrics, skills, Reviews) as you, Reviews shows up
 in Buzz's dock, and **Send to Black 4** (in message menus, Reviews, and
 Settings → Black 4) lets anyone send roadmap requests or product feedback
-straight to Black 4 without installing Roadmap. Black 4 staff also get
+straight to Black 4 without installing Roadmap. When an agent posts a
+**Black 4 feedback draft**, replying **Send to Black 4** sends that draft as
+written, with your own sign-in, and shows the receipt under your reply.
+Black 4 staff also get
 **Black 4 hardware** in Buzz's New agent dialog, for agents that run on a
 Black 4 machine and keep working while your computer is off.
 

@@ -3052,6 +3052,16 @@ def start(d):
         return _start(d)
 
 
+def start_unless_running(d):
+    """The supervisor's start. An op (activate, a saved change) may be starting
+    this agent at this moment, before its pid is written, so the supervisor saw
+    it down. Once the op's start holds no lock, the agent runs: a second start
+    would cut the first off, gate and all, along with anything the op still
+    sends through that gate (its profile). None when it is running."""
+    with agent_lock(d):
+        return None if running(d) else _start(d)
+
+
 def as_agent(d, s=None):
     """Point the sign-in paths at this agent's creator, for one agent's work
     (the supervisor's pass covers everyone's agents)."""
@@ -3209,7 +3219,8 @@ def _start(d):
     # BUZZ_ACP_MODEL only for Antigravity: see "model and effort" above.
     env.update(model_env)
     write_private(d / "launch.json", json.dumps({**{k: picked.get(k) for k in ("model", "effort", "note", "checked")}, "compactAt": compact_at,
-                                                 "audience": gate["fingerprint"], "gate": {"respondTo": gate["respondTo"], "keys": len(gate["keys"])}}))
+                                                 "audience": gate["fingerprint"], "gate": {"respondTo": gate["respondTo"], "keys": len(gate["keys"])},
+                                                 **({"definition": s["definition"]} if s.get("definition") else {})}))
     cap_log(d / "agent.log", AGENT_LOG_CAP)
     # buzz-acp writes to agent.raw.log; the log filter follows it into
     # agent.log (see "an agent changing itself"). The filter for the previous
@@ -3830,6 +3841,7 @@ def recheck_launch(d, s):
 
 AUDIENCE_SPAWNED = {}  # pubkey -> when this supervisor last started its refresh
 DROPS_SPAWNED = {}     # pubkey -> when this supervisor last started `agentctl dropped`
+PROFILE_SPAWNED = {}   # pubkey -> when this supervisor last started `agentctl profile`
 
 
 def supervise_pass(now=None):
@@ -3855,6 +3867,10 @@ def supervise_pass(now=None):
         if running(d):
             if r and now - r.get("at", now) > HEALTHY_AFTER: (d / "restarts.json").unlink(missing_ok=True)
             recheck_launch(d, s)
+            # Its name and picture again, when they did not go out, out of band.
+            if profile_pending(d) and now - PROFILE_SPAWNED.get(d.name, 0) >= PROFILE_RETRY:
+                PROFILE_SPAWNED[d.name] = now
+                spawn_profile(d)
             # Its list again about every 10 minutes (every minute while it has none), out of band.
             if respond_to(s) in AUDIENCE_MODES and audience_due(d, now) and now - AUDIENCE_SPAWNED.get(d.name, 0) >= AUDIENCE_RETRY:
                 AUDIENCE_SPAWNED[d.name] = now
@@ -3864,7 +3880,9 @@ def supervise_pass(now=None):
         if known_bad(slot_of(s.get("harness") or "claude", pays_of(s))): continue  # waits for a sign-in
         delay = min(max(r.get("delay", 0) * 2, 5), RESTART_MAX_DELAY)
         try:
-            log_line("supervisor", f"started {d.name[:8]} pid {start(d)}")
+            pid = start_unless_running(d)
+            if pid is None: continue  # an op started it meanwhile
+            log_line("supervisor", f"started {d.name[:8]} pid {pid}")
         except NeedsSignin:
             # Waiting for its owner's Connect is not stopping: no restart is
             # counted; it is looked at again in five minutes.
@@ -4554,12 +4572,75 @@ def buzz(d, *args):
     return subprocess.run([str(BIN / "buzz"), *args], env=env, capture_output=True, text=True, timeout=30)
 
 
+# ---------------------------------------------------------------- definitions
+# A specialist is built once and deployed to many communities: one agent (one
+# key, one folder) per community, each made from the same definition. The
+# screen that keeps the definition (the Black 4 plugin, in its owner's Buzz)
+# numbers every save; the machine records which revision each agent has saved
+# and which it runs, so "who is current" is read back, never assumed, and a
+# save sent again (a host that was offline) changes nothing twice.
+
+DEFINITION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$")
+DEFINITION_FIELDS = ("name", "picture", "instructions", "model", "effort")
+
+
+def checked_definition(value):
+    """{id, revision}, or None for none."""
+    if value is None: return None
+    if not isinstance(value, dict): fail("definition is {id, revision}")
+    did, rev = value.get("id"), value.get("revision")
+    if not isinstance(did, str) or not DEFINITION_ID.match(did): fail("definition id is 1 to 80 letters, digits, _ . : or -")
+    if not isinstance(rev, int) or isinstance(rev, bool) or not 1 <= rev <= 2**53: fail("definition revision is a whole number from 1")
+    return {"id": did, "revision": rev}
+
+
+def definition_view(d, s):
+    """The definition an agent was made from: the revision it has saved, and
+    appliedRevision, the one it is running (what it was started with; null
+    while it is stopped or still runs an earlier one)."""
+    saved = s.get("definition")
+    if not isinstance(saved, dict): return None
+    ran = ((read_json(d / "launch.json") if running(d) else None) or {}).get("definition") or {}
+    applied = ran.get("revision") if ran.get("id") == saved.get("id") else None
+    # profilePending: its name and picture have not reached its community yet
+    # (the supervisor sends them again), so what people see may lag the revision.
+    return {"id": saved.get("id"), "revision": saved.get("revision"), "appliedRevision": applied, "profilePending": profile_pending(d)}
+
+
 def publish_profile(d):
+    """Sends the agent's name and picture to its community. How it went is kept
+    in profile.json: one that failed (a gate cut off by a restart, a relay that
+    did not answer) is sent again by the supervisor while the agent runs, since
+    without it Buzz shows the agent as a bare key and mentions of it as one."""
     s = read_settings(d)
     args = ["users", "set-profile", "--name", s["name"]]
     if s.get("picture"): args += ["--avatar", s["picture"]]
-    done = buzz(d, *args)
-    return done.returncode == 0, (done.stderr or done.stdout)[-300:]
+    try:
+        done = buzz(d, *args)
+        ok, detail = done.returncode == 0, (done.stderr or done.stdout)[-300:]
+    except (OSError, subprocess.TimeoutExpired, Fail) as e:
+        ok, detail = False, str(e)[-300:]
+    if d.exists(): write_private(d / "profile.json", json.dumps({"ok": ok, "at": int(time.time())}))
+    return ok, detail
+
+
+PROFILE_RETRY = 300  # seconds between the supervisor's tries at a profile that did not go out
+
+
+def profile_pending(d):
+    """True when the agent's last profile publish failed."""
+    return (read_json(d / "profile.json", {}) or {}).get("ok") is False
+
+
+def spawn_profile(d):
+    """Starts `agentctl profile <pubkey>` detached; it outlives the supervisor's pass."""
+    env = {**base_env(), **root_env()}
+    if os.environ.get("AGENTCTL_NO_CRON"): env["AGENTCTL_NO_CRON"] = "1"
+    try:
+        subprocess.Popen([PYTHON, str(SELF), "profile", d.name], env=env, cwd=str(private_dir(RUN)),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
 
 
 def owner_of(settings):
@@ -4788,8 +4869,8 @@ def sync_platform_signin():
 
 # ---------------------------------------------------------------- requests
 
-CHANGES = {"remove", "activate", "profile", "instructions.set", "settings.set", "start", "heartbeat.set", "signin.grant", "signin.forget"}
-SELF_APPLY = {"profile", "instructions.set", "settings.set", "start", "heartbeat.set"}  # restart later when the agent asks
+CHANGES = {"remove", "activate", "profile", "instructions.set", "settings.set", "start", "heartbeat.set", "signin.grant", "signin.forget", "definition.apply"}
+SELF_APPLY = {"profile", "instructions.set", "settings.set", "start", "heartbeat.set", "definition.apply"}  # restart later when the agent asks
 
 
 def model_fields(s, cache=None, d=None):
@@ -4913,6 +4994,7 @@ def handle(req):
             fail("This runner is for customer-facing agents only (access platform).")
         elif audience == "business":
             fail(BUSINESS_NEEDS_PLATFORM)
+        definition = checked_definition(config.get("definition"))
         secret = secrets.token_hex(32)
         while not 0 < int(secret, 16) < N: secret = secrets.token_hex(32)
         pubkey = pubkey_of(secret)
@@ -4925,6 +5007,7 @@ def handle(req):
             "community": community,
             "harness": harness, "pays": pays, "model": model, "effort": effort, "compactAt": compact_at,
             "instructions": config.get("instructions") or "",
+            **({"definition": definition} if definition else {}),
             "respondTo": audience, **({"businessId": business} if business else {}), "access": access,
             "createdAt": int(time.time()), "createdBy": CALLER,
         })
@@ -4946,7 +5029,8 @@ def handle(req):
                          "respondTo": respond_to(s), "audience": audience_view(d, s), "activated": bool(s.get("auth")), "running": bool(running(d)),
                          "keepsStopping": keeps_stopping(d), "createdBy": s.get("createdBy"), "heartbeat": heartbeat_minutes(s),
                          "picture": s.get("picture"), "owner": owner_of(s), "yours": bool(CALLER) and s.get("createdBy") == CALLER,
-                         "access": access_of(s), "signin": signin_view(d, s), **model_fields(s, cache.setdefault(ACCOUNT, {}), d)})
+                         "access": access_of(s), "signin": signin_view(d, s), "community": s.get("community"),
+                         "definition": definition_view(d, s), **model_fields(s, cache.setdefault(ACCOUNT, {}), d)})
         return {"ok": True, "agents": rows + platform_rows("list"), "release": release_view()}
 
     d = folder(req.get("pubkey"))
@@ -4955,7 +5039,7 @@ def handle(req):
     me = CALLER is None and op in SELF_APPLY and d.exists() and inside_agent(d)
     later = {"applies": "after this turn"} if me else {}
     # Asked for in person: the supervisor's backoff starts over.
-    if op in ("start", "activate", "instructions.set", "settings.set") and d.exists(): (d / "restarts.json").unlink(missing_ok=True)
+    if op in ("start", "activate", "instructions.set", "settings.set", "definition.apply") and d.exists(): (d / "restarts.json").unlink(missing_ok=True)
     if op == "remove":
         if d.exists():
             with agent_lock(d): stop(d)
@@ -5049,6 +5133,46 @@ def handle(req):
             applied = apply_change(d, me, locked=True) if s.get("auth") else {}
         return {"ok": True, **applied}
 
+    if op == "definition.apply":
+        # One save of the definition the agent is made from, all at once: the
+        # fields sent (name, picture, instructions, model, effort) and its
+        # revision. A revision it already has changes nothing, so the screen
+        # sends it again until it reads appliedRevision back.
+        wanted = checked_definition(req.get("definition"))
+        if not wanted: fail("definition is {id, revision}")
+        fields = {k: req[k] for k in DEFINITION_FIELDS if k in req}
+        if "name" in fields:
+            fields["name"] = str(fields["name"] or "").strip()
+            if not fields["name"] or len(fields["name"]) > 128: fail("name is required (128 characters at most)")
+        if "picture" in fields and fields["picture"] is not None and not isinstance(fields["picture"], str): fail("picture is a web address")
+        if "instructions" in fields: fields["instructions"] = str(fields["instructions"] or "")[:20000]
+        with agent_lock(d):
+            s = read_settings(d)
+            have = s.get("definition") if isinstance(s.get("definition"), dict) else {}
+            if have.get("id") == wanted["id"] and (have.get("revision") or 0) >= wanted["revision"]:
+                return {"ok": True, "applied": "already", "definition": definition_view(d, s)}
+            profile = any(k in fields and fields[k] != s.get(k) for k in ("name", "picture"))
+            if "model" in fields or "effort" in fields:
+                s["model"], s["effort"] = checked_choice(s.get("harness") or "claude", fields.get("model", s.get("model")),
+                                                         fields.get("effort", s.get("effort")), pays_of(s))
+            for k in ("name", "picture", "instructions"):
+                if k in fields: s[k] = fields[k]
+            s["definition"] = wanted
+            write_settings(d, s)
+            # applied: "now" (restarted on it), "after-turn" (once the turn in
+            # flight ends) or "saved" (from its next start).
+            if not s.get("auth"): label, applied = "saved", {"applies": "when it is activated"}
+            else:
+                try:
+                    applied = apply_change(d, me, locked=True)
+                    label = "after-turn" if applied else "now"
+                except NeedsSignin: label, applied = "saved", {"applies": "once its owner connects it", **waiting_for_signin(d)}
+        # Its name and picture go to its community now; one that does not go
+        # out is sent again by the supervisor (profile.json).
+        published = publish_profile(d)[0] if profile and s.get("auth") else None
+        return {"ok": True, "applied": label, **applied,
+                "definition": definition_view(d, read_settings(d)), **({} if published is None else {"profilePublished": published})}
+
     if op == "settings.set":
         # The agent's model and effort ("" is the harness's default here), how
         # it pays ("subscription" or "key"; "" settles the machine's default
@@ -5134,7 +5258,7 @@ def handle(req):
                 "name": s.get("name"), "harness": s.get("harness"), "pays": pays_of(s), "respondTo": respond_to(s), "audience": audience_view(d, s), "allow": s.get("allow") or [],
                 "keepsStopping": keeps_stopping(d), "restarts": r.get("count", 0), "access": access_of(s), **model_fields(s, d=d),
                 "createdBy": s.get("createdBy"), "yours": bool(CALLER) and s.get("createdBy") == CALLER,
-                "owner": owner_of(s), "signin": signin_view(d, s),
+                "owner": owner_of(s), "signin": signin_view(d, s), "community": s.get("community"), "definition": definition_view(d, s),
                 **({"nextRestart": int(r["next"])} if r.get("next") and not running(d) else {}),
                 "log": log_tail(d, 1500)}
 
@@ -5431,6 +5555,12 @@ def main(argv=None):
         return refresh_audience(AGENTS / argv[1]) and None
     if argv[:1] == ["renew-signin"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
         return renew_signin(AGENTS / argv[1])
+    if argv[:1] == ["profile"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
+        d = AGENTS / argv[1]
+        as_agent(d)
+        ok, detail = publish_profile(d)
+        if not ok: log_line("supervisor", f"profile of {d.name[:8]} did not go out: {detail[:200]}")
+        return None
     if argv[:1] == ["dropped"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
         return handle_dropped(AGENTS / argv[1])
     if argv[:1] == ["list"] and len(argv) == 1: sys.exit(print_list())

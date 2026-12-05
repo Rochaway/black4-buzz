@@ -158,6 +158,7 @@ function reviewScreens(React, store, bridge) {
     // The goals it serves: the review's own, else as the queue lists them.
     const own = reviewGoalsOf(item.goals ?? review.goals);
     const goals = own.length ? own : reviewListed(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key)?.goals ?? [];
+    const assignee = reviewAssigneeOf(review, item);
     return h(Disclosure, { title: "Details" },
       h(Stack, { gap: 4 },
         h(Group, null,
@@ -175,6 +176,7 @@ function reviewScreens(React, store, bridge) {
           // The byline already names the maker when Black 4 sends `producer`.
           row("Made by", item.producer ?? review.producer ? "" : reviewMadeBy(item.madeBy ?? review.madeBy)),
           row("Asked by", item.requestedBy),
+          row("Assigned to", assignee.assignedToMe ? "You" : assignee.name),
           row("Job", origin.jobName || origin.jobId),
           row("Goal", goals.map((goal) => goal.title).join(" · ")),
           row("Version", `${item.version}${review.title ? ` of ${review.title}` : ""}`)),
@@ -314,9 +316,12 @@ function reviewScreens(React, store, bridge) {
 
     // What approving writes to, from the pinned request: top right, beside the position.
     const destination = item ? reviewDestination(item) : null;
+    const itemAssignee = item ? reviewAssigneeOf(review, item) : null;
+    const assigneeLabel = itemAssignee ? reviewAssigneeLabel({ assignedToMe: itemAssignee.assignedToMe, assigneeName: itemAssignee.name }) : "";
     const header = (title) => h(PanelHeader, { title,
       navigation: onBack ? h(IconButton, { label: "Back to the queue", glyph: "back", large: true, onClick: onBack }) : null,
       actions: [
+        assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel }) : null,
         destination ? h(Chip, { key: "writes", label: destination.name, picture: destination.logo ?? undefined,
           title: destination.state === "known" ? `Approving changes ${destination.system}` : destination.name }) : null,
         step && step.position ? Caption(`${step.position} of ${step.total}`) : null,
@@ -363,10 +368,27 @@ function reviewScreens(React, store, bridge) {
   };
   const receiptWords = (receipt) => receipt ? reviewState(null, receipt).text + (receipt.state === "failed" ? " · didn't save" : receipt.state === "unknown" ? " · unconfirmed" : receipt.state === "conflict" ? " · changed" : "") : "";
 
-  /** The Customer and Goal menus over a queue, and the names of what they chose. */
-  function queueMenus({ queue, filter, onFilter, goal = REVIEW_ALL_GOALS, goals, onGoal, attention = [] }) {
+  /** The Assignee, Customer, and Goal menus over a queue, and the names of what they chose. */
+  function queueMenus({ queue, filter, onFilter, goal = REVIEW_ALL_GOALS, goals, onGoal, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, attention = [] }) {
     const filterName = filter ? (reviewBusinessCounts(store.queue).find((business) => business.businessId === filter)?.businessName
       ?? reviewGroups(queue).find((group) => group.businessId === filter)?.businessName ?? attention[0]?.businessName ?? bridge.businessName?.(filter) ?? "this business") : "";
+    const hasAssignees = reviewHasAssignees(store.queue ?? queue) || reviewHasAssignees(queue);
+    const mineCount = hasAssignees
+      ? reviewOrder(queue).filter((entry) => (!filter || entry.businessId === filter) && reviewServes(entry, goal) && entry.assignedToMe === true).length
+      : 0;
+    const assigneePicker = onAssignee && (hasAssignees || assignee === REVIEW_ASSIGNEE_MINE)
+      ? h(Tabs, {
+        key: "assignee",
+        variant: "segmented",
+        label: "Assignee",
+        value: assignee,
+        onChange: onAssignee,
+        items: [
+          { value: REVIEW_ASSIGNEE_ALL, label: "All" },
+          { value: REVIEW_ASSIGNEE_MINE, label: mineCount ? `Assigned to me · ${mineCount}` : "Assigned to me" },
+        ],
+      })
+      : null;
     // The Goal filter, only when some review here serves a goal.
     const goalPicker = goals?.goals?.length && onGoal ? h(ui.Pill, { key: "goal", label: "Goal", value: goal, onChange: onGoal, title: "Work the decisions behind one goal first",
       options: [{ id: REVIEW_ALL_GOALS, label: "All goals" },
@@ -382,21 +404,23 @@ function reviewScreens(React, store, bridge) {
       ...(filter && !businesses.some((business) => business.businessId === filter) ? [{ id: filter, label: `${filterName} · 0` }] : [])];
     const customerPicker = onFilter && (businesses.length > 1 || filter) ? h(ui.Pill, { key: "customer", label: "Customer", value: filter ?? REVIEW_ALL_CUSTOMERS,
       onChange: (value) => onFilter(value === REVIEW_ALL_CUSTOMERS ? null : value), title: "Work one customer's decisions", options: customerOptions }) : null;
-    return { filterName, goalName, customerPicker, goalPicker };
+    return { filterName, goalName, assigneePicker, customerPicker, goalPicker };
   }
 
   /** The list: approved work that needs a push (quiet, at the top), then
    * every waiting item grouped by business. Selection is explicit. */
-  function QueueList({ queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, filters = true }) {
+  function QueueList({ queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, filters = true }) {
     useStore();
     const groups = reviewGroups(queue).filter((group) => !filter || group.businessId === filter)
-      .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal)) })).filter((group) => group.items.length);
+      .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee)) })).filter((group) => group.items.length);
     const attention = [...(queue.stalled ?? []).map((entry) => ({ ...entry, why: `Not started · ${entry.waitingOn ? `waiting on ${entry.waitingOn}` : "nobody has picked it up"}` })),
       ...(queue.blocked ?? []).map((entry) => ({ ...entry, why: entry.note ? `Blocked · ${entry.note}` : "Blocked" }))]
-      .filter((entry) => (!filter || entry.businessId === filter) && (goal === REVIEW_ALL_GOALS || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal)));
-    const { filterName, goalName, customerPicker, goalPicker } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, attention });
+      .filter((entry) => (!filter || entry.businessId === filter)
+        && (goal === REVIEW_ALL_GOALS || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal))
+        && reviewMatchesAssignee(entry, assignee));
+    const { filterName, goalName, assigneePicker, customerPicker, goalPicker } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, assignee, onAssignee, attention });
     return h(Stack, { gap: 4 },
-      filters && (customerPicker || goalPicker) ? h(Actions, null, customerPicker, goalPicker) : null,
+      filters && (assigneePicker || customerPicker || goalPicker) ? h(Actions, null, assigneePicker, customerPicker, goalPicker) : null,
       attention.length ? h(ListGroup, { label: "Approved, not finished", count: attention.length },
         ...attention.map((entry) => h(SelectRow, { key: `a${entry.decisionId}`, title: entry.title, subtitle: entry.why, meta: entry.age, quiet: true,
           selected: selectedId === reviewItemId(entry.businessId, entry.assetId, entry.key),
@@ -408,7 +432,9 @@ function reviewScreens(React, store, bridge) {
           const { maker } = reviewByline(null, entry);
           const profile = maker.pubkey ? bridge.profile?.(maker.pubkey) : null;
           const kind = store.pictureKind(entry.businessId, entry.assetId, entry.key);
-          return h(SelectRow, { key: entry.id, title: question, subtitle: notes?.get(entry.id) || receiptWords(receipt) || `${bylineWords(null, entry)}${stake ? ` · ${stake}` : ""}`, meta: entry.age,
+          const assigned = reviewAssigneeLabel(entry);
+          const defaultSubtitle = [assigned, bylineWords(null, entry), stake].filter(Boolean).join(" · ");
+          return h(SelectRow, { key: entry.id, title: question, subtitle: notes?.get(entry.id) || receiptWords(receipt) || defaultSubtitle, meta: entry.age,
             avatar: h(Avatar, { name: profile?.name || maker.name, picture: profile?.picture, size: "small", shape: maker.agent ? "squircle" : "circle" }),
             thumbnail: store.queuePicture(entry) ?? (kind ? store.picture(entry.businessId, entry.assetId, entry.key, kind) : null),
             selected: selectedId === entry.id,
@@ -416,15 +442,15 @@ function reviewScreens(React, store, bridge) {
             onPick: onPick ? (value) => onPick(entry.id, value) : undefined,
             onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) });
         }))),
-      !groups.length && !attention.length ? h(EmptyState, { glyph: "inbox", title: goalName ? `Nothing waiting for ${goalName}` : filter ? `Nothing waiting for ${filterName}` : "Nothing is waiting for you", frame: "none" }) : null,
+      !groups.length && !attention.length ? h(EmptyState, { glyph: "inbox", title: assignee === REVIEW_ASSIGNEE_MINE ? "Nothing assigned to you" : goalName ? `Nothing waiting for ${goalName}` : filter ? `Nothing waiting for ${filterName}` : "Nothing is waiting for you", frame: "none" }) : null,
       queue.truncated ? Note(`Showing ${queue.listed} of ${queue.total}. Decide some to see the rest.`) : null);
   }
 
-  /** The Customer and Goal menus alone, for a page that keeps them above its scrolling list. */
-  function QueueFilters({ queue, filter, onFilter, goal, goals, onGoal }) {
+  /** The Assignee, Customer, and Goal menus alone, for a page that keeps them above its scrolling list. */
+  function QueueFilters({ queue, filter, onFilter, goal, goals, onGoal, assignee = REVIEW_ASSIGNEE_ALL, onAssignee }) {
     useStore();
-    const { customerPicker, goalPicker } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal });
-    return customerPicker || goalPicker ? h(Actions, null, customerPicker, goalPicker) : null;
+    const { assigneePicker, customerPicker, goalPicker } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, assignee, onAssignee });
+    return assigneePicker || customerPicker || goalPicker ? h(Actions, null, assigneePicker, customerPicker, goalPicker) : null;
   }
 
   /** Decides the picked items together (approve, or reject with one reason

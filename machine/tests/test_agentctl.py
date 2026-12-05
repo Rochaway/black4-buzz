@@ -402,6 +402,8 @@ class Base(unittest.TestCase):
         self.a.agent_path = lambda: f"{bin_}:/usr/bin:/bin"
         # Sign-in checks run in this process, not in a detached `agentctl check`.
         self.a.spawn_check = lambda harness: self.a.run_check(harness)
+        # A profile sent again runs in the test that asks for it, never detached.
+        self.a.spawn_profile = lambda d: None
         # Likewise the Claude and Qwen model listings: tests make them with refresh_models.
         self.a.spawn_models_refresh = lambda harness="claude": None
         self.crontab = ""  # never the test computer's own crontab
@@ -528,6 +530,88 @@ class Requests(Base):
         self.assertTrue(self.req(op="instructions.set", pubkey=d.name, instructions="Be brief.")["ok"])
         self.assertEqual(self.req(op="instructions.get", pubkey=d.name)["instructions"], "Be brief.")
 
+
+
+class Definitions(Base):
+    """One specialist built once and deployed to many communities: an agent per
+    community, each made from the same definition, each reporting which saved
+    revision it runs so the screen can say who is current."""
+    def deploy(self, community, revision=1, name="Specialist"):
+        r = self.req(op="provision", name=name, community=community,
+                     config={"instructions": "Answer in English.", "definition": {"id": "sp-orders", "revision": revision}})
+        self.assertTrue(r["ok"], r)
+        d = self.a.AGENTS / r["pubkey"]
+        s = self.a.read_settings(d)
+        s["auth"] = ["auth", "a" * 64, "", "b" * 128]
+        self.a.write_settings(d, s)
+        return d
+
+    def rows(self):
+        return {row["pubkey"]: row for row in self.req(op="list")["agents"]}
+
+    def test_one_definition_in_two_communities_reports_who_is_current(self):
+        self.sign_in()
+        alpha, bravo = self.deploy("wss://alpha.example.com"), self.deploy("wss://bravo.example.com")
+        rows = self.rows()
+        self.assertEqual((rows[alpha.name]["community"], rows[bravo.name]["community"]), ("https://alpha.example.com", "https://bravo.example.com"))
+        self.assertEqual(rows[alpha.name]["definition"], {"id": "sp-orders", "revision": 1, "appliedRevision": None, "profilePending": False}, "saved, not running yet")
+        self.assertTrue(self.req(op="start", pubkey=alpha.name)["ok"])
+        self.assertEqual(self.rows()[alpha.name]["definition"]["appliedRevision"], 1, "running what it was started with")
+        # Joey saves once; Bravo is not running (its host was offline).
+        before = self.a.running(alpha)
+        r = self.req(op="definition.apply", pubkey=alpha.name, definition={"id": "sp-orders", "revision": 2},
+                     name="Order Specialist", instructions="Answer in Spanish.")
+        self.assertEqual((r["ok"], r["applied"], r["definition"]["appliedRevision"], r["profilePublished"]), (True, "now", 2, True), r)
+        self.assertNotEqual(self.a.running(alpha), before, "restarted on it")
+        self.assertEqual((alpha / "instructions.md").read_text(), "Answer in Spanish.")
+        self.assertEqual(self.wait_env(alpha)["BUZZ_ACP_DISPLAY_NAME"], "Order Specialist")
+        rows = self.rows()
+        self.assertEqual((rows[alpha.name]["definition"]["appliedRevision"], rows[bravo.name]["definition"]["revision"]), (2, 1),
+                         "Alpha updated, Bravo pending")
+        # Bravo comes back and the screen sends the same save; sending it again changes nothing.
+        self.assertTrue(self.req(op="start", pubkey=bravo.name)["ok"])
+        r = self.req(op="definition.apply", pubkey=bravo.name, definition={"id": "sp-orders", "revision": 2},
+                     name="Order Specialist", instructions="Answer in Spanish.")
+        self.assertEqual((r["applied"], r["definition"]["appliedRevision"]), ("now", 2))
+        pid = self.a.running(bravo)
+        again = self.req(op="definition.apply", pubkey=bravo.name, definition={"id": "sp-orders", "revision": 2}, instructions="Answer in Spanish.")
+        self.assertEqual((again["applied"], again["definition"]["appliedRevision"]), ("already", 2))
+        older = self.req(op="definition.apply", pubkey=bravo.name, definition={"id": "sp-orders", "revision": 1}, instructions="Answer in English.")
+        self.assertEqual(older["applied"], "already", "an older save never wins over a newer one")
+        self.assertEqual(self.a.running(bravo), pid, "no restart for a revision it has")
+        self.assertEqual(self.a.read_settings(bravo)["instructions"], "Answer in Spanish.")
+        # A profile that did not reach the relay is shown as pending, revision or not.
+        write_exe(self.a.BIN / "buzz", "#!/bin/sh\necho relay did not answer >&2\nexit 1\n")
+        r = self.req(op="definition.apply", pubkey=bravo.name, definition={"id": "sp-orders", "revision": 3}, name="Orders")
+        self.assertEqual((r["applied"], r["profilePublished"], r["definition"]["appliedRevision"], r["definition"]["profilePending"]), ("now", False, 3, True))
+
+    def test_a_save_mid_turn_waits_and_an_unactivated_agent_keeps_it_for_its_start(self):
+        self.sign_in()
+        agent = self.deploy("wss://alpha.example.com")
+        (self.home / "turn.txt").write_text("x")
+        self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
+        pid = self.a.running(agent)
+        time.sleep(0.5)
+        spawned = []
+        self.a.spawn_apply = lambda d: spawned.append(d.name)
+        r = self.req(op="definition.apply", pubkey=agent.name, definition={"id": "sp-orders", "revision": 2}, instructions="Be brief.")
+        self.assertEqual((r["applied"], r["applies"], r["definition"]["appliedRevision"]), ("after-turn", "after the turn in flight", 1))
+        self.assertEqual((self.a.running(agent), spawned), (pid, [agent.name]), "the reply being written is never cut")
+        self.assertNotIn("profilePublished", r, "name and picture unchanged")
+        pending = self.req(op="provision", name="Specialist", community="wss://bravo.example.com",
+                           config={"definition": {"id": "sp-orders", "revision": 1}})["pubkey"]
+        r = self.req(op="definition.apply", pubkey=pending, definition={"id": "sp-orders", "revision": 2}, name="Order Specialist")
+        self.assertEqual((r["applied"], r["definition"]), ("saved", {"id": "sp-orders", "revision": 2, "appliedRevision": None, "profilePending": False}))
+        self.assertNotIn("profilePublished", r, "no profile before it is activated")
+
+    def test_bad_definitions_are_refused(self):
+        agent = self.deploy("wss://alpha.example.com")
+        for bad in (None, "sp", {"id": "", "revision": 1}, {"id": "sp orders", "revision": 1}, {"id": "sp", "revision": 0},
+                    {"id": "sp", "revision": True}, {"id": "sp", "revision": "2"}):
+            self.assertFalse(self.req(op="definition.apply", pubkey=agent.name, definition=bad)["ok"], bad)
+        self.assertFalse(self.req(op="definition.apply", pubkey=agent.name, definition={"id": "sp", "revision": 2}, name=" ")["ok"])
+        self.assertFalse(self.req(op="provision", name="X", community="wss://r.example.com", config={"definition": {"id": "sp"}})["ok"])
+        self.assertEqual(self.a.read_settings(agent)["definition"], {"id": "sp-orders", "revision": 1}, "nothing saved")
 
 class MachineStatus(Base):
     def test_reports_six_harnesses_and_claude_signed_out(self):
@@ -3768,6 +3852,9 @@ if sys.argv[1:3] == ["messages", "get"]:
     print(open(path).read() if os.path.exists(path) else "[]")
 elif sys.argv[1:3] == ["messages", "send"]:
     print(json.dumps({{"event_id": "f" * 64, "accepted": True}}))
+elif sys.argv[1:3] == ["users", "set-profile"] and os.path.exists(os.path.join(home, "refuse-profile")):
+    print('{{"error":"network_error","retryable":true}}', file=sys.stderr)
+    sys.exit(1)
 """
 
 
@@ -4132,6 +4219,52 @@ class SignInEnrollment(Base):
         [call] = profiles()
         self.assertIn(self.a.read_settings(d)["name"], call["argv"])
         self.assertEqual(call["relay"], "http://127.0.0.1:40404", "through the gate, with the new grant")
+
+    def test_a_profile_that_did_not_go_out_is_sent_again_while_the_agent_runs(self):
+        # 2026-12-04: a new agent whose owner's session the machine kept was
+        # started, but its profile publish failed and nothing sent it again,
+        # so Buzz showed it as a bare key and mentions of it as one.
+        self.required_here()
+        self.assertTrue(self.a.keep_session("a" * 64, SESSION, time.time() + 20 * 86400))
+        write_exe(self.a.BIN / "buzz", FAKE_BUZZ_CLI)
+        (self.home / "refuse-profile").write_text("1")
+        d = self.make_agent(activate=False)
+        r = self.req(op="activate", pubkey=d.name, auth=["auth", "a" * 64, "", "b" * 128], community="wss://relay.example.com")
+        self.assertTrue(r["pid"], r)
+        self.assertFalse(r["profilePublished"])
+        self.assertTrue(self.a.profile_pending(d))
+        (self.home / "refuse-profile").unlink()
+        spawned = []
+        self.a.spawn_profile = lambda d: spawned.append(d.name)
+        self.a.spawn_audience = self.a.spawn_dropped = lambda d: None
+        self.a.spawn_renew = lambda d, now: None
+        now = time.time()
+        self.a.supervise_pass(now=now)
+        self.assertEqual(spawned, [d.name])
+        self.a.supervise_pass(now=now + 1)
+        self.assertEqual(spawned, [d.name], "not again before PROFILE_RETRY")
+        # What the spawned `agentctl profile <pubkey>` does.
+        self.a.main(["profile", d.name])
+        self.assertFalse(self.a.profile_pending(d))
+        last = [c for c in self.buzz_calls() if c["argv"][:2] == ["users", "set-profile"]][-1]
+        self.assertEqual(last["relay"], "http://127.0.0.1:40404", "through the gate")
+        self.a.supervise_pass(now=now + 1000)
+        self.assertEqual(spawned, [d.name], "a profile that went out is left alone")
+
+    def test_the_supervisor_leaves_alone_an_agent_an_op_is_starting(self):
+        # An op's start (activate, a saved change) holds the agent's lock and
+        # has not written its pid yet. The supervisor sees the agent down; a
+        # second start would cut the op's off, gate and all.
+        import threading
+        d = self.make_agent()
+        with self.a.agent_lock(d):
+            sup = threading.Thread(target=self.a.supervise_pass); sup.start()
+            time.sleep(0.5)  # the supervisor saw it down and waits for the lock
+            pid = self.a._start(d)
+        sup.join(20)
+        self.assertFalse(sup.is_alive())
+        self.assertEqual(self.a.running(d), pid, "still the op's start")
+        self.assertFalse(self.a.restarts(d), "no restart counted")
 
     def buzz_calls(self):
         f = self.home / "buzz-calls.txt"

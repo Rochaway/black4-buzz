@@ -195,10 +195,10 @@ log "7. Deploying Black 4 machine runtime via deploy.sh over IAP SSH"
 # Stream the same deploy bundle over IAP SSH and run setup.sh.
 (
   cd "$REPO_ROOT"
-  COPYFILE_DISABLE=1 tar -czf - \
-    machine/setup.sh machine/agentctl machine/door.mjs machine/qwen-account.mjs \
-    machine/pins.json machine/staff.json machine/platform-user.sh \
-    bridge/black4-agent-mcp/black4-agent-mcp.mjs bridge/black4-agent-mcp/package.json bridge/black4-agent-mcp/package-lock.json
+  # The machine files: one list, shared with deploy.sh and agentctl self-update.
+  FILES=$(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' machine/release-files.txt)
+  # shellcheck disable=SC2086  # one path per word, by design
+  COPYFILE_DISABLE=1 tar -czf - $FILES
 ) | g compute ssh "$VM_NAME" --zone "$ZONE" --tunnel-through-iap --command \
   "set -e; R=\$HOME/workforce; S=\$R/.staging; rm -rf \"\$S\"; mkdir -p \"\$S\"; tar -xzf - -C \"\$S\"; BLACK4_WORKFORCE_ROOT=\"\$R\" MACHINE_NAME='${SLUG}' sh \"\$S/machine/setup.sh\""
 

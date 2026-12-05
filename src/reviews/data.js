@@ -98,16 +98,77 @@ function reviewListed(queue) {
   const out = [];
   for (const review of queue?.reviews ?? []) {
     for (const item of review.items ?? []) {
+      const assignee = reviewAssigneeOf(review, item);
       out.push({ id: reviewItemId(review.businessId, review.assetId, item.key), businessId: review.businessId, businessName: review.businessName,
         assetId: review.assetId, reviewTitle: review.title, key: item.key, version: item.version, title: item.title, question: item.question,
         stake: item.stake, age: item.age, brief: item.brief, workType: item.workType, threadId: item.threadId ?? review.threadId ?? null,
         madeBy: item.madeBy ?? review.madeBy ?? null, requestedBy: item.requestedBy ?? review.requestedBy ?? null, job: item.job ?? review.job ?? null,
         producer: item.producer ?? review.producer ?? null, origin: item.origin ?? review.origin ?? null,
+        assigneeUserId: assignee.userId, assigneeName: assignee.name, assignedToMe: assignee.assignedToMe,
         capture: item.capture && typeof item.capture === "object" ? item.capture : review.capture && typeof review.capture === "object" ? review.capture : null,
         goals: reviewGoalsOf(item.goals ?? review.goals), replaces: reviewReplaces(review) });
     }
   }
   return out;
+}
+
+// ---- assignees: scope Reviews & notifications to what belongs to you --------
+const REVIEW_ASSIGNEE_ALL = "all";
+const REVIEW_ASSIGNEE_MINE = "mine";
+
+/** Normalizes assignee metadata from a review/item (gracefully null when an
+ * older API omits it). Supports flat (`assigneeUserId`, `assigneeName`,
+ * `assignedToMe`) and structured (`assignee: { userId, name, email }`) forms. */
+function reviewAssigneeOf(review, item) {
+  const rawUserId = item?.assigneeUserId ?? item?.assignee?.userId ?? item?.assignee?.id
+    ?? review?.assigneeUserId ?? review?.assignee?.userId ?? review?.assignee?.id;
+  const userId = typeof rawUserId === "string" && rawUserId.trim() ? rawUserId.trim().slice(0, 120) : null;
+  const rawName = item?.assigneeName ?? item?.assignee?.name ?? item?.assignee?.email
+    ?? review?.assigneeName ?? review?.assignee?.name ?? review?.assignee?.email;
+  const name = typeof rawName === "string" && rawName.trim() ? plain(rawName, 120) || null : null;
+  const assignedToMe = typeof item?.assignedToMe === "boolean"
+    ? item.assignedToMe
+    : typeof review?.assignedToMe === "boolean"
+      ? review.assignedToMe
+      : null;
+  return { userId, name, assignedToMe };
+}
+
+/** Human-readable assignee label for a row or item, or "" when unassigned/absent. */
+function reviewAssigneeLabel(entry) {
+  if (!entry) return "";
+  const assignedToMe = typeof entry.assignedToMe === "boolean" ? entry.assignedToMe : null;
+  const name = typeof entry.assigneeName === "string" && entry.assigneeName.trim()
+    ? entry.assigneeName.trim()
+    : reviewAssigneeOf(null, entry).name;
+  if (assignedToMe === true) return "Assigned to you";
+  if (name) return `Assigned to ${name}`;
+  return "";
+}
+
+/** True when the queue carries assignee metadata from the server. */
+function reviewHasAssignees(queue) {
+  if (!queue || typeof queue !== "object") return false;
+  if (Number.isInteger(queue.assignedToMe) || Number.isInteger(queue.assignedToMeCount)) return true;
+  return reviewListed(queue).some((entry) => entry.assignedToMe !== null || Boolean(entry.assigneeUserId) || Boolean(entry.assigneeName));
+}
+
+/** Whether an entry matches the active assignee filter ("all" or "mine"). */
+function reviewMatchesAssignee(entry, assignee = REVIEW_ASSIGNEE_ALL) {
+  if (!assignee || assignee === REVIEW_ASSIGNEE_ALL) return true;
+  if (assignee === REVIEW_ASSIGNEE_MINE) return entry?.assignedToMe === true;
+  return true;
+}
+
+/** Whether a review item should trigger an unread notification for the current
+ * user: true when assigned to them, unassigned, or when assignee metadata is
+ * absent (backward-compatible); false when explicitly assigned to someone else. */
+function reviewNotifyRelevant(entry) {
+  if (!entry || typeof entry !== "object") return false;
+  const assignee = reviewAssigneeOf(null, entry);
+  if (assignee.assignedToMe === true) return true;
+  if (assignee.userId || assignee.name) return false;
+  return true;
 }
 
 // ---- goals: work the reviews behind one goal first ----------------------------------
@@ -152,9 +213,10 @@ function reviewServes(entry, goal) {
   return !!entry.goals?.some((candidate) => candidate.path === goal);
 }
 /** What a person works through, in queue order: one business (or all), one
- * goal (or all). Next, previous, bulk approve and the counts use this. */
-function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS } = {}) {
-  return reviewOrder(queue).filter((entry) => (!businessId || entry.businessId === businessId) && reviewServes(entry, goal));
+ * goal (or all), and one assignee scope (all or mine). Next, previous, bulk
+ * approve and the counts use this. */
+function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL } = {}) {
+  return reviewOrder(queue).filter((entry) => (!businessId || entry.businessId === businessId) && reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee));
 }
 
 /** The queue grouped by business, in the order businesses first appear. */
