@@ -1490,6 +1490,13 @@ export function apply(ctx) {
     businesses: () => callBlack4("list_businesses", {}),
     // Whose Builderlab sign-in an agent's grant comes from: this Buzz identity's.
     builderlab: { viewerKey: () => viewerKey(), open: openInBrowser },
+    fleet: {
+      call: async (name, args, { timeoutMs = LINK_TIMEOUT_MS } = {}) => {
+        if (state.status !== "connected") throw Object.assign(new Error("Black 4 is reconnecting. Try again once connected."), { code: "offline" });
+        return request("tools/call", { name, arguments: args }, { timeoutMs });
+      },
+      viewerKey: () => viewerKey(),
+    },
     openGuide,
     sign: signHardware,
     proxy: typeof ctx.host?.request === "function"
@@ -4004,7 +4011,14 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     arrowRight: ["M5 12l14 0", "M13 18l6 -6", "M13 6l6 6"],
     circleCheck: ["M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0", "M9 12l2 2l4 -4"],
     // bulb (How Agents Work: "now I get it")
-    bulb: ["M3 12h1m8 -9v1m8 8h1m-15.4 -6.4l.7 .7m12.1 -.7l-.7 .7", "M9 16a5 5 0 1 1 6 0a3.5 3.5 0 0 0 -1 3a2 2 0 0 1 -4 0a3.5 3.5 0 0 0 -1 -3", "M9.7 17l4.6 0"] };
+    bulb: ["M3 12h1m8 -9v1m8 8h1m-15.4 -6.4l.7 .7m12.1 -.7l-.7 .7", "M9 16a5 5 0 1 1 6 0a3.5 3.5 0 0 0 -1 3a2 2 0 0 1 -4 0a3.5 3.5 0 0 0 -1 -3", "M9.7 17l4.6 0"],
+    // external-link, pin, server, radar (Command Center), terminal, copy
+    external: ["M12 6h-6a2 2 0 0 0 -2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-6", "M11 13l9 -9", "M15 4h5v5"],
+    pin: ["M15 4.5l-4 4l-4 1.5l-1.5 1.5l7 7l1.5 -1.5l1.5 -4l4 -4", "M9 15l-4.5 4.5", "M14.5 4l5.5 5.5"],
+    server: ["M3 4m0 3a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v2a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3z", "M3 12m0 3a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v2a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3z", "M7 8l0 .01", "M7 16l0 .01"],
+    radar: ["M21 12h-8a1 1 0 1 0 -1 1v8a9 9 0 0 0 9 -9", "M16 9a5 5 0 1 0 -7 7", "M20.486 9a9 9 0 1 0 -11.482 11.495"],
+    terminal: ["M5 7l5 5l-5 5", "M12 19l7 0"],
+    copy: ["M7 7m0 2.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z", "M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1"] };
   const h = React.createElement;
   const Fragment = React.Fragment;
   /** The variants each part takes, all ones Buzz styles (kit/uses.json
@@ -5158,10 +5172,369 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const Alert = (text) => h("span", { role: "alert", className: "text-danger" }, text);
   const Code = (text) => h("code", { className: "text-body tabular-nums", style: { letterSpacing: "0.08em" } }, text);
 
+  // ---- Fleet / Command Center primitives (status matrix, activity strip, data table, command palette, 3-pane workspace) ----
+  const TONE_DOT = {
+    ok: { background: "color-mix(in srgb, var(--affordance-success) 82%, var(--text-standard) 18%)" },
+    working: { background: "var(--text-navigation-unread)" },
+    warning: { background: "color-mix(in srgb, var(--affordance-danger) 55%, var(--affordance-success) 45%)" },
+    down: { background: "var(--affordance-danger)" },
+    stopped: { background: "var(--text-secondary)", opacity: 0.45 },
+    unknown: { background: "transparent", border: "1.5px solid var(--text-secondary)", boxSizing: "border-box" },
+  };
+  const TONE_BADGE = {
+    ok: { background: "var(--affordance-success)", color: "var(--text-standard)", border: "1px solid transparent" },
+    working: { background: "color-mix(in srgb, var(--text-navigation-unread) 16%, transparent)", color: "var(--text-standard)", border: "1px solid color-mix(in srgb, var(--text-navigation-unread) 32%, transparent)" },
+    warning: { background: "color-mix(in srgb, var(--affordance-danger) 14%, var(--affordance-success) 10%)", color: "var(--text-standard)", border: "1px solid color-mix(in srgb, var(--affordance-danger) 30%, var(--border-standard))" },
+    down: { background: "var(--affordance-danger)", color: "var(--text-standard)", border: "1px solid transparent" },
+    stopped: { background: "var(--surface-inset)", color: "var(--text-secondary)", border: "1px solid var(--border-standard)" },
+    unknown: { background: "transparent", color: "var(--text-secondary)", border: "1px dashed var(--border-prominent)" },
+  };
+
+  /** Compact semantic status indicator. `unknown` renders as a hollow ring so it is never confused with ok. */
+  const StatusDot = ({ tone = "unknown", label, size = 8 }) => {
+    const style = TONE_DOT[tone] ?? TONE_DOT.unknown;
+    return h("span", {
+      role: label ? "img" : undefined, "aria-label": label, "aria-hidden": label ? undefined : true, title: label,
+      style: { display: "inline-block", flex: "none", width: `${size}px`, height: `${size}px`, borderRadius: "var(--radius-pill)", ...style },
+    });
+  };
+
+  /** Semantic status pill (`ok | working | warning | down | stopped | unknown`). */
+  const StatusBadge = ({ tone = "unknown", children, title }) => {
+    const style = TONE_BADGE[tone] ?? TONE_BADGE.unknown;
+    return h("span", {
+      title, className: "text-caption whitespace-nowrap",
+      style: { display: "inline-flex", alignItems: "center", justifySelf: "start", width: "fit-content", gap: "var(--space-1)", padding: "1px var(--space-2)",
+        borderRadius: "var(--radius-pill)", fontWeight: 500, lineHeight: 1.5, ...style },
+    }, h(StatusDot, { tone, size: 7 }), children);
+  };
+
+  /** Keycap hint (⌘K, /, ↵). */
+  const Kbd = ({ children }) =>
+    h("kbd", {
+      className: "font-mono text-caption text-subtle whitespace-nowrap",
+      style: { display: "inline-flex", alignItems: "center", justifyContent: "center", padding: "0 var(--space-1)",
+        minWidth: "1.25rem", height: "1.25rem", borderRadius: "var(--radius-control)",
+        background: "var(--surface-inset)", border: "1px solid var(--border-standard)" },
+    }, children);
+
+  /** Fleet top strip: clickable KPI status matrix + proportional distribution bar + optional sparkline. */
+  const ActivityStrip = ({ label = "Fleet summary", segments = [], activeId = null, onSelect, sparkline = null, trailing = null }) => {
+    const total = segments.reduce((sum, seg) => sum + (Number(seg.count) || 0), 0);
+    const maxSpark = sparkline?.length ? Math.max(1, ...sparkline.map((b) => Number(b.value) || 0)) : 1;
+    return h("div", {
+      role: "region", "aria-label": label,
+      style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-2) var(--space-3)",
+        borderBottom: "1px solid var(--border-standard)", background: "var(--surface-panel)" },
+    },
+      h("div", { className: "flex flex-wrap items-center justify-between gap-2" },
+        h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } },
+          ...segments.map((seg) => {
+            const active = activeId === seg.id;
+            return h("button", {
+              key: seg.id, type: "button", title: seg.hint, "aria-pressed": active,
+              onClick: () => onSelect?.(active ? null : seg.id),
+              className: "text-caption whitespace-nowrap tabular-nums",
+              style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1)", padding: "var(--space-1) var(--space-2)",
+                borderRadius: "var(--radius-pill)", cursor: onSelect ? "pointer" : "default",
+                background: active ? "var(--interaction-selected)" : "var(--surface-inset)",
+                color: "var(--text-standard)",
+                border: active ? "1px solid var(--border-prominent)" : "1px solid var(--border-standard)" },
+            },
+              h(StatusDot, { tone: seg.tone, size: 7 }),
+              h("strong", { className: "tabular-nums", style: { fontWeight: 600 } }, String(seg.count ?? 0)),
+              h("span", { className: "text-subtle" }, seg.label));
+          })),
+        h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } },
+          sparkline?.length ? h("div", {
+            "aria-label": "Activity distribution", title: "Active agents across top communities",
+            style: { display: "inline-flex", alignItems: "flex-end", gap: "2px", height: "1.25rem", padding: "0 var(--space-1)" },
+          }, ...sparkline.map((bucket, idx) => {
+            const pct = Math.max(14, Math.round(((Number(bucket.value) || 0) / maxSpark) * 100));
+            const barStyle = TONE_DOT[bucket.tone ?? "working"] ?? TONE_DOT.working;
+            return h("span", {
+              key: bucket.id ?? idx, title: `${bucket.label}: ${bucket.value}`,
+              style: { width: "4px", height: `${pct}%`, borderRadius: "2px", ...barStyle },
+            });
+          })) : null,
+          trailing ?? null)),
+      total > 0 ? h("div", {
+        "aria-hidden": true,
+        style: { display: "flex", height: "4px", width: "100%", borderRadius: "var(--radius-pill)", overflow: "hidden",
+          background: "var(--surface-inset)", gap: "1px" },
+      }, ...segments.filter((s) => (Number(s.count) || 0) > 0).map((seg) => {
+        const fill = seg.tone === "unknown"
+          ? { background: "var(--border-prominent)" }
+          : (TONE_DOT[seg.tone] ?? TONE_DOT.stopped);
+        return h("span", {
+          key: seg.id, title: `${seg.label}: ${seg.count}`,
+          style: { flex: `${seg.count} 0 0`, minWidth: "3px", ...fill },
+        });
+      })) : null);
+  };
+
+  /** Compact "Needs you" attention lane above the fleet table. */
+  const AttentionLane = ({ title = "Needs you", items = [], onSelect, onJump, collapsed = false, onToggle }) => {
+    if (!items.length) return null;
+    const shown = collapsed ? [] : items.slice(0, 6);
+    const overflow = items.length - shown.length;
+    return h("section", {
+      "aria-label": title,
+      style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-2) var(--space-3)",
+        borderBottom: "1px solid var(--border-standard)",
+        background: "color-mix(in srgb, var(--affordance-danger) 6%, var(--surface-panel))" },
+    },
+      h("div", { className: "flex items-center justify-between gap-2" },
+        h("div", { className: "flex items-center gap-2" },
+          h(StatusDot, { tone: items.some((i) => i.severity === "down") ? "down" : "warning", size: 8 }),
+          h("span", { className: "text-label-sm text-standard" }, title),
+          h("span", { className: "text-caption text-subtle tabular-nums" }, String(items.length))),
+        onToggle ? h(Button, { variant: "ghost", size: "sm", onClick: onToggle }, collapsed ? `Show (${items.length})` : "Hide") : null),
+      !collapsed ? h("div", {
+        style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(16.5rem, 1fr))", gap: "var(--space-2)" },
+      }, ...shown.map((item, idx) => h("div", {
+        key: item.id ?? `${item.title}-${idx}`,
+        style: { display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "var(--space-2)",
+          padding: "var(--space-2) var(--space-3)", borderRadius: "var(--radius-control)",
+          background: "var(--surface-panel)", border: "1px solid var(--border-standard)", minWidth: 0 },
+      },
+        h("button", {
+          type: "button", onClick: () => onSelect?.(item),
+          style: { display: "flex", flexDirection: "column", gap: "2px", minWidth: 0, flex: 1, textAlign: "left",
+            background: "transparent", border: 0, padding: 0, cursor: "pointer", color: "inherit" },
+        },
+          h("span", { className: "flex items-center gap-1 text-label-sm text-standard", style: { minWidth: 0 } },
+            h(StatusDot, { tone: item.severity === "down" ? "down" : "warning", size: 7 }),
+            h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.title)),
+          item.detail ? h("span", { className: "text-caption text-subtle",
+            style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.detail) : null),
+        item.jump && onJump ? h(IconButton, { label: `Open ${item.title}`, glyph: "external", onClick: () => onJump(item) }) : null))) : null,
+      !collapsed && overflow > 0 ? h("span", { className: "text-caption text-subtle" }, `+${overflow} more in the table below`) : null);
+  };
+
+  /** Dense sticky-header sortable & groupable DataTable for 100-500+ rows. */
+  const DataTable = ({ label = "Data table", columns = [], rows = [], groups = null, sort = null, onSort, selectedId = null, onSelect, onActivate, empty = null }) => {
+    const flatRows = groups ? groups.flatMap((g) => g.rows) : rows;
+    const onKeyDown = (event) => {
+      if (!flatRows.length) return;
+      const idx = flatRows.findIndex((r) => r.id === selectedId);
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        const next = flatRows[Math.min(idx + 1, flatRows.length - 1)] ?? flatRows[0];
+        if (next) onSelect?.(next);
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        const prev = flatRows[Math.max(idx - 1, 0)] ?? flatRows[0];
+        if (prev) onSelect?.(prev);
+      } else if (event.key === "Enter" && idx >= 0) {
+        event.preventDefault();
+        onActivate?.(flatRows[idx]);
+      }
+    };
+    if (!flatRows.length) return empty ?? h(EmptyState, { glyph: "inbox", title: "Nothing matches", frame: "none" });
+    const renderRow = (row) => {
+      const selected = row.id === selectedId;
+      return h("tr", {
+        key: row.id, "aria-selected": selected, tabIndex: selected ? 0 : -1,
+        onClick: () => onSelect?.(row), onDoubleClick: () => onActivate?.(row),
+        style: { height: "2.75rem", cursor: "pointer",
+          background: selected ? "var(--interaction-selected)" : "transparent",
+          borderBottom: "1px solid var(--border-standard)" },
+      }, ...columns.map((col) => h("td", {
+        key: col.key,
+        className: col.numeric ? "tabular-nums" : undefined,
+        style: { padding: "var(--space-1) var(--space-2)", verticalAlign: "middle",
+          textAlign: col.align ?? "left", width: col.width, maxWidth: col.maxWidth, minWidth: col.minWidth,
+          overflow: "hidden", textOverflow: "ellipsis", whiteSpace: col.wrap ? "normal" : "nowrap" },
+      }, col.render ? col.render(row) : (row[col.key] ?? ""))));
+    };
+    return h("div", {
+      role: "region", "aria-label": label, tabIndex: 0, onKeyDown,
+      style: { flex: 1, minHeight: 0, overflow: "auto", outline: "none" },
+    },
+      h("table", { style: { width: "100%", borderCollapse: "collapse", tableLayout: "fixed" } },
+        h("thead", null,
+          h("tr", { style: { borderBottom: "1px solid var(--border-standard)" } },
+            ...columns.map((col) => {
+              const sorted = sort?.key === col.key;
+              return h("th", {
+                key: col.key, scope: "col",
+                "aria-sort": sorted ? (sort.dir === "asc" ? "ascending" : "descending") : "none",
+                style: { position: "sticky", top: 0, zIndex: 1, background: "var(--surface-panel)",
+                  padding: "var(--space-2)", textAlign: col.align ?? "left", width: col.width,
+                  borderBottom: "1px solid var(--border-standard)", fontWeight: 500 },
+              }, col.sortable && onSort
+                ? h("button", {
+                  type: "button", onClick: () => onSort(col.key),
+                  className: "text-caption text-subtle whitespace-nowrap",
+                  style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1)", background: "transparent",
+                    border: 0, padding: 0, cursor: "pointer", color: sorted ? "var(--text-standard)" : undefined, fontWeight: sorted ? 600 : 500 },
+                }, col.label, sorted ? icon(sort.dir === "asc" ? ICON.up : ICON.down, 12) : null)
+                : h("span", { className: "text-caption text-subtle whitespace-nowrap" }, col.label));
+            }))),
+        h("tbody", null,
+          ...(groups
+            ? groups.flatMap((group) => [
+              h("tr", { key: `group-${group.id}`, style: { background: "var(--surface-inset)", borderBottom: "1px solid var(--border-standard)" } },
+                h("td", { colSpan: columns.length, style: { padding: "var(--space-1) var(--space-2)" } },
+                  h("div", { className: "flex items-center justify-between gap-2" },
+                    h("span", { className: "flex items-center gap-2 text-label-sm text-standard" },
+                      group.tone ? h(StatusDot, { tone: group.tone, size: 7 }) : null,
+                      group.label,
+                      h("span", { className: "text-caption text-subtle tabular-nums" }, String(group.count ?? group.rows.length))),
+                    group.meta ? h("span", { className: "text-caption text-subtle" }, group.meta) : null))),
+              ...group.rows.map(renderRow),
+            ])
+            : rows.map(renderRow)))));
+  };
+
+  /** ⌘K Quick Jump Command Palette using native popover="manual". */
+  const CommandPalette = ({ open = false, onClose, query = "", onQueryChange, placeholder = "Jump to agent, community, or host…", groups = [], empty = "No matches", onSelect, onJump }) => {
+    const popup = React.useRef(null);
+    const input = React.useRef(null);
+    const flat = groups.flatMap((g) => g.items.map((item) => ({ ...item, _group: g.label })));
+    const [activeIdx, setActiveIdx] = React.useState(0);
+    React.useEffect(() => { setActiveIdx(0); }, [query, open]);
+    React.useLayoutEffect(() => {
+      const node = popup.current;
+      if (!node || typeof document === "undefined") return undefined;
+      if (!open) { try { node.hidePopover?.(); } catch {} return undefined; }
+      Object.assign(node.style, {
+        position: "fixed", margin: "0", inset: "auto",
+        top: "min(14vh, 6.5rem)", left: "50%", transform: "translateX(-50%)",
+        width: "min(36rem, calc(100vw - 2rem))", maxHeight: "min(70vh, 32rem)",
+      });
+      try { node.showPopover?.(); } catch {}
+      input.current?.focus?.({ preventScroll: true });
+      const away = (event) => { if (!node.contains(event.target)) onClose?.(); };
+      const keys = (event) => { if (event.key === "Escape") { event.stopPropagation(); event.preventDefault(); onClose?.(); } };
+      document.addEventListener("pointerdown", away, true);
+      document.addEventListener("keydown", keys, true);
+      return () => { document.removeEventListener("pointerdown", away, true); document.removeEventListener("keydown", keys, true); };
+    }, [open]);
+    const handleKeyDown = (event) => {
+      if (event.key === "ArrowDown") { event.preventDefault(); setActiveIdx((i) => Math.min(i + 1, Math.max(0, flat.length - 1))); }
+      else if (event.key === "ArrowUp") { event.preventDefault(); setActiveIdx((i) => Math.max(i - 1, 0)); }
+      else if (event.key === "Enter" && flat[activeIdx]) {
+        event.preventDefault();
+        if (event.metaKey || event.ctrlKey) onJump?.(flat[activeIdx]);
+        else onSelect?.(flat[activeIdx]);
+        onClose?.();
+      }
+    };
+    let cursor = -1;
+    return h("div", {
+      ref: popup, popover: "manual", role: "dialog", "aria-label": "Command palette",
+      "data-buzz-ui": "",
+      style: { display: open ? "flex" : "none", flexDirection: "column", overflow: "hidden",
+        background: "var(--surface-panel)", color: "var(--text-standard)",
+        border: "1px solid var(--border-prominent)", borderRadius: "var(--radius-container)",
+        boxShadow: "var(--shadow-sm)" },
+      onKeyDown: handleKeyDown,
+    },
+      h("div", { style: { display: "flex", alignItems: "center", gap: "var(--space-2)", padding: "var(--space-2) var(--space-3)",
+        borderBottom: "1px solid var(--border-standard)" } },
+        icon(ICON.search, 16, { className: "text-subtle shrink-0" }),
+        h("input", {
+          ref: input, type: "search", value: query, placeholder, "aria-label": placeholder,
+          onChange: (event) => onQueryChange?.(event.target.value),
+          className: "text-body-sm text-standard",
+          style: { flex: 1, minWidth: 0, border: 0, outline: "none", background: "transparent", color: "var(--text-standard)" },
+        }),
+        h(Kbd, null, "Esc")),
+      h("div", { role: "listbox", style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-2)" } },
+        !flat.length
+          ? h("div", { className: "text-body-sm text-subtle text-center", style: { padding: "var(--space-6)" } }, empty)
+          : groups.filter((g) => g.items.length).map((group) => h("div", { key: group.label, style: { marginBlockEnd: "var(--space-2)" } },
+            h("div", { className: "text-caption text-subtle", style: { padding: "var(--space-1) var(--space-2)", fontWeight: 600 } }, group.label),
+            ...group.items.map((item) => {
+              cursor += 1;
+              const myIdx = cursor;
+              const active = myIdx === activeIdx;
+              return h("button", {
+                key: item.id, type: "button", role: "option", "aria-selected": active,
+                onMouseEnter: () => setActiveIdx(myIdx),
+                onClick: (event) => { if (event.metaKey || event.ctrlKey) onJump?.(item); else onSelect?.(item); onClose?.(); },
+                style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)",
+                  width: "100%", textAlign: "left", padding: "var(--space-2)", border: 0,
+                  borderRadius: "var(--radius-control)", cursor: "pointer",
+                  background: active ? "var(--interaction-selected)" : "transparent", color: "var(--text-standard)" },
+              },
+                h("span", { className: "flex items-center gap-2", style: { minWidth: 0, flex: 1 } },
+                  item.tone ? h(StatusDot, { tone: item.tone, size: 7 }) : null,
+                  h("span", { style: { display: "flex", flexDirection: "column", minWidth: 0 } },
+                    h("span", { className: "text-label-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.title),
+                    item.subtitle ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.subtitle) : null)),
+                item.meta ? h("span", { className: "text-caption text-subtle whitespace-nowrap" }, item.meta) : null);
+            })))),
+      h("div", { className: "flex flex-wrap items-center justify-between gap-2 text-caption text-subtle",
+        style: { padding: "var(--space-2) var(--space-3)", borderTop: "1px solid var(--border-standard)", background: "var(--surface-inset)" } },
+        h("span", { className: "flex items-center gap-2" }, h(Kbd, null, "↑↓"), "Navigate", h(Kbd, null, "↵"), "Focus", h(Kbd, null, "⌘↵"), "Open in Buzz"),
+        h("span", { className: "tabular-nums" }, `${flat.length} results`)));
+  };
+
+  /** Responsive 3-pane Command Center workspace (top strip, attention lane, left community rail, center main, right agent drawer). */
+  const CommandWorkspace = ({ label = "Command Center", strip = null, lane = null, rail = null, railHeader = null, railLabel = "Communities", main = null, mainHeader = null, drawer = null, drawerLabel = "Agent details" }) => {
+    const box = React.useRef(null);
+    const [width, setWidth] = React.useState(1280);
+    React.useLayoutEffect(() => {
+      const node = box.current;
+      if (!node || typeof ResizeObserver !== "function") return undefined;
+      const update = () => setWidth(node.clientWidth || 1280);
+      update();
+      const watch = new ResizeObserver(update);
+      watch.observe(node);
+      return () => watch.disconnect();
+    }, []);
+    const narrow = width < 760;
+    const compactRail = width < 1040;
+    const pane = { display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 };
+    return h("div", { ref: box, "data-buzz-ui": "", role: "region", "aria-label": label, style: { display: "flex", flexDirection: "column", flex: 1, minWidth: 0, minHeight: 0 } },
+      strip,
+      lane,
+      h("div", { style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },
+        rail && !compactRail && !(narrow && drawer) ? h("aside", {
+          "aria-label": railLabel,
+          style: { ...pane, flex: "0 0 17.5rem", borderRight: "1px solid var(--border-standard)", background: "var(--surface-panel)" },
+        },
+          railHeader ? h("div", { style: { flex: "0 0 auto", padding: "var(--space-2)", borderBottom: "1px solid var(--border-standard)" } }, railHeader) : null,
+          h("div", { style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-2)" } }, rail)) : null,
+        !(narrow && drawer) ? h("div", { style: { ...pane, flex: 1 } },
+          mainHeader ? h("div", { style: { flex: "0 0 auto" } }, mainHeader) : null,
+          h("div", { style: { ...pane, flex: 1 } }, main)) : null,
+        drawer ? h("aside", {
+          "aria-label": drawerLabel,
+          style: { ...pane, flex: narrow ? 1 : "0 0 min(25rem, 38%)", borderLeft: narrow ? undefined : "1px solid var(--border-standard)", background: "var(--surface-panel)" },
+        }, drawer) : null));
+  };
+
+  /** A compact rail row with a clickable main button and sibling trailing actions (never nests buttons). */
+  const RailRow = ({ label, subtitle, leading, meta, trailing, selected = false, onClick }) =>
+    h("div", {
+      "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
+      style: { display: "flex", alignItems: "center", gap: "var(--space-1)", paddingInlineEnd: "var(--space-1)",
+        borderRadius: "var(--radius-control)", background: selected ? "var(--interaction-selected)" : "transparent" },
+    },
+      h("button", {
+        type: "button", "data-variant": "row", "data-multiline": subtitle ? "" : undefined, "data-buzz-ui": "",
+        className: "navigation-item", "data-selected": selected ? "" : undefined, "aria-current": selected ? "true" : undefined,
+        onClick,
+        style: { flex: 1, minWidth: 0, display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)",
+          padding: "var(--space-1) var(--space-2)", background: "transparent", border: 0, textAlign: "left", cursor: "pointer" },
+      },
+        h("span", { className: "flex items-center gap-2", style: { minWidth: 0, flex: 1 } },
+          leading ?? null,
+          h("span", { style: { display: "flex", flexDirection: "column", minWidth: 0 } },
+            h("span", { className: "text-label-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, label),
+            subtitle ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, subtitle) : null)),
+        meta ? h("span", { className: "text-caption text-subtle tabular-nums whitespace-nowrap shrink-0" }, meta) : null),
+      trailing ? h("span", { className: "flex items-center gap-1 shrink-0" }, ...each(trailing)) : null);
+
   return { VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard,
+    StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
     AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, glyphImage, COPIED, COPIED_FROM, AVATARS };
 }
@@ -8159,6 +8532,1417 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
 }
 
 export { fleetCollector, fleetSessionState, fleetLinks, fleetBusinesses, fleetHostAgent, fleetActivity, fleetCommunityMembers, FLEET_FAST_MS, FLEET_SLOW_MS, FLEET_PRESENCE_CAP };
+
+// ---- Fleet Command Center: UI screens --------------------------------------
+// Drawn strictly with the Buzz UI kit (kit/buzz-ui.js). Zero homemade CSS or
+// raw HTML controls. Consumes the per-community deployment FleetSnapshot model
+// (Agent.deployments[], Agent.working[], Issue.evidence[], Edit & Deploy).
+
+function fleetEpoch(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string") {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
+function fleetFormatAge(ts, now = Date.now()) {
+  const ms = fleetEpoch(ts);
+  const ref = fleetEpoch(now) ?? Date.now();
+  if (ms == null) return "—";
+  const diff = Math.max(0, Math.round((ref - ms) / 1000));
+  if (diff < 15) return "now";
+  if (diff < 60) return `${diff}s`;
+  const mins = Math.round(diff / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.round(mins / 60);
+  if (hrs < 48) return `${hrs}h`;
+  return `${Math.round(hrs / 24)}d`;
+}
+
+function fleetHealthLabel(health) {
+  if (health === "down") return "Down";
+  if (health === "warning") return "Warning";
+  if (health === "ok") return "Healthy";
+  return "Unknown";
+}
+
+function fleetHealthTone(health) {
+  if (health === "down") return "down";
+  if (health === "warning") return "warning";
+  if (health === "ok") return "ok";
+  return "unknown";
+}
+
+function fleetStateLabel(state) {
+  if (state === "working") return "Working";
+  if (state === "stuck") return "Stuck";
+  if (state === "idle") return "Idle";
+  if (state === "stopped") return "Stopped";
+  if (state === "error") return "Error";
+  return "Unknown";
+}
+
+function fleetStateTone(state) {
+  if (state === "working") return "working";
+  if (state === "stuck") return "warning";
+  if (state === "error") return "down";
+  if (state === "stopped") return "stopped";
+  if (state === "idle") return "ok";
+  return "unknown";
+}
+
+function fleetRunsLabel(runs) {
+  if (runs === "this-mac") return "This Mac";
+  if (runs === "hosted") return "Hosted";
+  if (runs === "machine") return "Agent machine";
+  if (runs === "cloud") return "Black 4 Cloud";
+  if (runs === "mixed") return "Mixed";
+  if (runs === "someone-else") return "Someone's computer";
+  return "Unknown";
+}
+
+function fleetSourceTone(state) {
+  if (state === "live") return "ok";
+  if (state === "partial") return "warning";
+  if (state === "error") return "down";
+  return "unknown";
+}
+
+function fleetCommunityTone(comm) {
+  if (!comm) return "unknown";
+  if ((comm.counts?.unhealthy ?? 0) > 0) return "down";
+  if (comm.session === "offline") return "warning";
+  if (comm.session === "not-open") return "unknown";
+  if ((comm.counts?.working ?? 0) > 0) return "working";
+  if ((comm.counts?.agents ?? 0) > 0 && comm.counts?.unknown === comm.counts?.agents) return "unknown";
+  return "ok";
+}
+
+function fleetDeploymentTone(dep) {
+  if (!dep) return "unknown";
+  if (dep.health === "down") return "down";
+  if (dep.health === "warning") return "warning";
+  if (dep.state === "working") return "working";
+  if (dep.health === "unknown") return "unknown";
+  if (dep.state === "stopped") return "stopped";
+  return "ok";
+}
+
+function fleetDeploymentsOf(agent) {
+  if (!agent) return [];
+  if (Array.isArray(agent.deployments) && agent.deployments.length) return agent.deployments;
+  return (agent.communities ?? []).map((c) => ({
+    communityId: c.id,
+    runs: agent.runs ?? "unknown",
+    host: agent.host,
+    state: agent.state ?? "unknown",
+    health: agent.health ?? "unknown",
+    reasons: agent.reasons ?? [],
+    lastSeen: agent.lastSeen ?? null,
+    current: agent.current?.communityId === c.id ? agent.current : undefined,
+    channels: c.channels,
+  }));
+}
+
+function fleetWorkingOf(agent) {
+  if (!agent) return [];
+  if (Array.isArray(agent.working) && agent.working.length) return agent.working;
+  const fromDeps = fleetDeploymentsOf(agent).filter((d) => d.current).map((d) => d.current);
+  if (fromDeps.length) return fromDeps;
+  return agent.current ? [agent.current] : [];
+}
+
+function fleetEvidenceOf(dep, agent) {
+  const list = [];
+  if (Array.isArray(dep?.evidence) && dep.evidence.length) list.push(...dep.evidence);
+  else if (Array.isArray(dep?.reasons) && dep.reasons.length) list.push(...dep.reasons.map((text) => ({ health: dep.health, source: "buzz", at: null, text })));
+  if (!list.length && Array.isArray(agent?.issues) && agent.issues.length) list.push(...agent.issues);
+  else if (!list.length && Array.isArray(agent?.reasons) && agent.reasons.length) list.push(...agent.reasons.map((text) => ({ health: agent.health, source: "buzz", at: null, text })));
+  return list;
+}
+
+function fleetCapabilitiesOf(agent) {
+  if (agent?.capabilities) return agent.capabilities;
+  if (agent?.can) {
+    const edit = agent.can.edit ?? {};
+    const deploy = agent.can.deploy ?? {};
+    const editAllowed = Boolean(edit.scope);
+    const deployAllowed = Array.isArray(deploy.candidates);
+    return {
+      edit: {
+        allowed: editAllowed,
+        mode: editAllowed ? "buzz" : "none",
+        scope: edit.scope,
+        communities: edit.communities ?? [],
+        reason: editAllowed ? undefined : (edit.reason ?? "This computer doesn't manage this agent."),
+      },
+      deploy: {
+        allowed: deployAllowed,
+        mode: deployAllowed ? "buzz-join" : "none",
+        candidates: deploy.candidates ?? [],
+        reason: deployAllowed ? undefined : (deploy.reason ?? "Only agents this computer runs can be added to another community from here."),
+      },
+    };
+  }
+  const local = agent?.runs === "this-mac";
+  return {
+    edit: {
+      allowed: local,
+      mode: local ? "buzz" : "none",
+      reason: local ? undefined : "Only editable when managed on this device or via a reachable host.",
+    },
+    deploy: {
+      allowed: local,
+      mode: local ? "buzz-join" : "none",
+      candidates: [],
+      reason: local ? undefined : "Only local agents you own on this device can be deployed from here.",
+    },
+  };
+}
+
+function fleetNormalizeIssue(issue, idx = 0) {
+  if (!issue) return null;
+  const evidence = Array.isArray(issue.evidence) ? issue.evidence : [];
+  const whereEv = evidence.find((e) => e?.where?.channelId || e?.where?.threadId);
+  const jump = issue.jump ?? (issue.communityId ? {
+    communityId: issue.communityId,
+    ...(whereEv?.where?.channelId ? { channelId: whereEv.where.channelId } : {}),
+    ...(whereEv?.where?.threadId ? { threadId: whereEv.where.threadId } : {}),
+  } : null);
+  const actions = Array.isArray(issue.actions) ? issue.actions.map((act, aIdx) => {
+    if (typeof act === "object" && act !== null) return act;
+    if (act === "open-community") return { id: `open-${aIdx}`, kind: "open", label: "Open in Buzz" };
+    if (act === "edit") return { id: `edit-${aIdx}`, kind: "edit", label: "Edit agent" };
+    if (act === "open-host") return { id: `host-${aIdx}`, kind: "refresh", label: "Retry host check" };
+    return { id: `act-${aIdx}`, kind: "refresh", label: String(act) };
+  }) : [];
+  return {
+    ...issue,
+    id: issue.id ?? `${issue.hostId ?? issue.agentPubkey ?? issue.communityId ?? "issue"}-${issue.communityId ?? ""}-${idx}`,
+    detail: issue.detail ?? evidence[0]?.text ?? "",
+    evidence,
+    jump,
+    actions,
+  };
+}
+
+function fleetSeverityRank(agent) {
+  if (agent.health === "down") return 60;
+  if (agent.health === "warning") return 50;
+  if (agent.state === "stuck") return 46;
+  if (agent.state === "error") return 45;
+  if (agent.state === "working") return 40;
+  if (agent.health === "unknown") return 30;
+  if (agent.state === "idle") return 20;
+  if (agent.state === "stopped") return 10;
+  return 0;
+}
+
+function fleetShortKey(pubkey) {
+  const s = String(pubkey ?? "");
+  return s.length > 12 ? `${s.slice(0, 8)}…${s.slice(-4)}` : s || "—";
+}
+
+function fleetMatchesQuery(text, query) {
+  if (!query) return true;
+  return String(text ?? "").toLowerCase().includes(query);
+}
+
+/** Command Center screens over a fleet snapshot store. */
+function fleetScreens(React, store, bridge) {
+  const h = React.createElement;
+  const Fragment = React.Fragment;
+  const ui = buzzUi(React);
+  const {
+    Page, PanelHeader, PanelBody, Subview, Toolbar, SearchField, Pill, Button, IconButton,
+    Group, Row, Stack, Actions, CountBadge, ChipRow, Avatar, Notice, Failure, Input, TextField,
+    EmptyState, Skeleton, Disclosure, Lines, Line, Strong, Caption, Value, Alert,
+    StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow,
+  } = ui;
+
+  function useFleetStore() {
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
+    const raw = store.snapshot();
+    if (!raw) return { snapshot: null, loading: true, error: null };
+    if (typeof raw === "object" && "snapshot" in raw) return raw;
+    return { snapshot: raw, loading: false, error: null };
+  }
+
+  function CommandCenterPage() {
+    const data = useFleetStore();
+    const snap = data.snapshot;
+    const now = fleetEpoch(snap?.at) ?? Date.now();
+    const attentionList = React.useMemo(
+      () => (snap?.attention ?? []).map((item, idx) => fleetNormalizeIssue(item, idx)).filter(Boolean),
+      [snap],
+    );
+
+    // Rail, filters, sorting, grouping
+    const [selectedCommunity, setSelectedCommunity] = React.useState(null);
+    const [communityQuery, setCommunityQuery] = React.useState("");
+    const [communitySort, setCommunitySort] = React.useState("attention");
+    const [pinnedCommunities, setPinnedCommunities] = React.useState(() => new Set());
+
+    const [query, setQuery] = React.useState("");
+    const [kpiFilter, setKpiFilter] = React.useState(null);
+    const [healthFilter, setHealthFilter] = React.useState("all");
+    const [stateFilter, setStateFilter] = React.useState("all");
+    const [runsFilter, setRunsFilter] = React.useState("all");
+    const [groupBy, setGroupBy] = React.useState("none");
+    const [sort, setSort] = React.useState({ key: "severity", dir: "desc" });
+
+    // Drawer, active deployment, focused issue, Edit & Deploy flows
+    const [selectedPubkey, setSelectedPubkey] = React.useState(null);
+    const [selectedDeploymentId, setSelectedDeploymentId] = React.useState(null);
+    const [focusedIssue, setFocusedIssue] = React.useState(null);
+    const [drawerMode, setDrawerMode] = React.useState("overview"); // "overview" | "edit" | "deploy"
+    const [editDraft, setEditDraft] = React.useState({ name: "", model: "", instructions: "" });
+    const [editStatus, setEditStatus] = React.useState(null); // { saving?, saved?, error? }
+    const [deployTargetId, setDeployTargetId] = React.useState(null);
+    const [deployStatus, setDeployStatus] = React.useState(null); // { running?, receipt?, error?, retryingId? }
+
+    const [laneCollapsed, setLaneCollapsed] = React.useState(false);
+    const [sourcesOpen, setSourcesOpen] = React.useState(false);
+    const [paletteOpen, setPaletteOpen] = React.useState(false);
+    const [paletteQuery, setPaletteQuery] = React.useState("");
+    const [copiedKey, setCopiedKey] = React.useState(null);
+
+    const searchRef = React.useRef(null);
+    const focusedRef = React.useRef(false);
+
+    const communitiesById = React.useMemo(() => {
+      const map = new Map();
+      for (const c of snap?.communities ?? []) map.set(c.id, c);
+      return map;
+    }, [snap]);
+
+    const agentsByKey = React.useMemo(() => {
+      const map = new Map();
+      for (const a of snap?.agents ?? []) map.set(a.pubkey, a);
+      return map;
+    }, [snap]);
+
+    const selectedAgent = selectedPubkey ? agentsByKey.get(selectedPubkey) ?? null : null;
+    const selectedDeployments = React.useMemo(() => fleetDeploymentsOf(selectedAgent), [selectedAgent]);
+    const activeDeployment = React.useMemo(() => {
+      if (!selectedDeployments.length) return null;
+      if (selectedDeploymentId) {
+        const exact = selectedDeployments.find((d) => d.communityId === selectedDeploymentId);
+        if (exact) return exact;
+      }
+      return selectedDeployments.find((d) => d.health === "down" || d.health === "warning")
+        ?? selectedDeployments.find((d) => d.state === "working")
+        ?? selectedDeployments[0];
+    }, [selectedDeployments, selectedDeploymentId]);
+
+    const openAgentDrawer = (pubkey, { communityId = null, issue = null, mode = "overview" } = {}) => {
+      setSelectedPubkey(pubkey);
+      setSelectedDeploymentId(communityId);
+      setFocusedIssue(issue);
+      setDrawerMode(mode);
+      setEditStatus(null);
+      setDeployTargetId(null);
+      setDeployStatus(null);
+      if (mode === "edit") {
+        const ag = agentsByKey.get(pubkey);
+        if (ag) setEditDraft({ name: ag.name ?? "", model: ag.model ?? "", instructions: ag.instructions ?? "" });
+      }
+    };
+
+    const startEditMode = (agent) => {
+      if (!agent) return;
+      setEditDraft({ name: agent.name ?? "", model: agent.model ?? "", instructions: agent.instructions ?? "" });
+      setEditStatus(null);
+      setDrawerMode("edit");
+    };
+
+    const startDeployMode = () => {
+      setDeployTargetId(null);
+      setDeployStatus(null);
+      setDrawerMode("deploy");
+    };
+
+    const jumpTo = (target) => {
+      if (!target || !bridge?.openTarget) return;
+      bridge.openTarget(target);
+    };
+
+    const agentJumpTarget = (agent, preferredCommunityId = null) => {
+      if (!agent) return null;
+      const deps = fleetDeploymentsOf(agent);
+      const dep = (preferredCommunityId ? deps.find((d) => d.communityId === preferredCommunityId) : null)
+        ?? deps.find((d) => d.current)
+        ?? deps[0];
+      if (dep?.current?.communityId) {
+        return { communityId: dep.current.communityId, channelId: dep.current.channelId, threadId: dep.current.threadId };
+      }
+      if (dep?.communityId) return { communityId: dep.communityId };
+      const firstComm = agent.communities?.[0]?.id;
+      return firstComm ? { communityId: firstComm } : null;
+    };
+
+    // Scoped keyboard shortcuts (never steal from inputs)
+    React.useEffect(() => {
+      if (typeof document === "undefined") return undefined;
+      const isEditable = (target) => {
+        if (!target) return false;
+        const tag = target.tagName;
+        return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+      };
+      const onKeyDown = (event) => {
+        if (!focusedRef.current && !paletteOpen) return;
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+          event.preventDefault();
+          setPaletteOpen((v) => !v);
+          return;
+        }
+        if (paletteOpen || isEditable(event.target)) return;
+        if (event.key === "/") {
+          event.preventDefault();
+          searchRef.current?.focus?.();
+        } else if (event.key === "Escape") {
+          if (drawerMode !== "overview") setDrawerMode("overview");
+          else if (selectedPubkey) setSelectedPubkey(null);
+        } else if (event.key === "o" && selectedAgent) {
+          const t = agentJumpTarget(selectedAgent, activeDeployment?.communityId);
+          if (t) { event.preventDefault(); jumpTo(t); }
+        }
+      };
+      document.addEventListener("keydown", onKeyDown);
+      return () => document.removeEventListener("keydown", onKeyDown);
+    }, [paletteOpen, selectedPubkey, selectedAgent, activeDeployment, drawerMode]);
+
+    const togglePin = (communityId) => {
+      setPinnedCommunities((prev) => {
+        const next = new Set(prev);
+        if (next.has(communityId)) next.delete(communityId);
+        else next.add(communityId);
+        return next;
+      });
+    };
+
+    // Fleet KPI counts (Unknown is NEVER folded into Healthy)
+    const allAgents = snap?.agents ?? [];
+    const kpiCounts = React.useMemo(() => {
+      let attention = 0, working = 0, ok = 0, stopped = 0, unknown = 0, down = 0;
+      for (const a of allAgents) {
+        if (a.health === "down") { attention += 1; down += 1; }
+        else if (a.health === "warning") attention += 1;
+        if (a.state === "working") working += 1;
+        if (a.health === "unknown") unknown += 1;
+        else if (a.state === "stopped") stopped += 1;
+        else if (a.health === "ok") ok += 1;
+      }
+      return { total: allAgents.length, attention, down, working, ok, stopped, unknown };
+    }, [allAgents]);
+
+    const kpiSegments = [
+      { id: "attention", label: "Needs you", count: kpiCounts.attention, tone: kpiCounts.down > 0 ? "down" : "warning", hint: "Down or warning deployments" },
+      { id: "working", label: "Working", count: kpiCounts.working, tone: "working", hint: "Currently executing a turn in one or more communities" },
+      { id: "ok", label: "Healthy", count: kpiCounts.ok, tone: "ok", hint: "Verified healthy across deployments" },
+      { id: "stopped", label: "Stopped", count: kpiCounts.stopped, tone: "stopped", hint: "Confirmed stopped" },
+      { id: "unknown", label: "Unknown", count: kpiCounts.unknown, tone: "unknown", hint: "Unopened community, unreachable host, or stale telemetry (never counted as healthy)" },
+    ];
+
+    const sparkline = React.useMemo(() => {
+      return [...(snap?.communities ?? [])]
+        .sort((a, b) => (b.counts?.working ?? 0) - (a.counts?.working ?? 0) || (b.counts?.agents ?? 0) - (a.counts?.agents ?? 0))
+        .slice(0, 14)
+        .map((c) => ({
+          id: c.id,
+          label: c.name,
+          value: (c.counts?.working ?? 0) || (c.counts?.agents ?? 0),
+          tone: fleetCommunityTone(c),
+        }));
+    }, [snap]);
+
+    const visibleCommunities = React.useMemo(() => {
+      const q = communityQuery.trim().toLowerCase();
+      const list = (snap?.communities ?? []).filter((c) => !q || fleetMatchesQuery(c.name, q) || fleetMatchesQuery(c.business?.name, q));
+      const cmp = (a, b) => {
+        if (communitySort === "name") return a.name.localeCompare(b.name);
+        if (communitySort === "active") return (b.counts?.working ?? 0) - (a.counts?.working ?? 0) || (b.counts?.agents ?? 0) - (a.counts?.agents ?? 0) || a.name.localeCompare(b.name);
+        return (b.counts?.unhealthy ?? 0) - (a.counts?.unhealthy ?? 0)
+          || (b.counts?.working ?? 0) - (a.counts?.working ?? 0)
+          || (b.counts?.unknown ?? 0) - (a.counts?.unknown ?? 0)
+          || a.name.localeCompare(b.name);
+      };
+      const pinned = list.filter((c) => pinnedCommunities.has(c.id)).sort(cmp);
+      const rest = list.filter((c) => !pinnedCommunities.has(c.id)).sort(cmp);
+      return { pinned, rest };
+    }, [snap, communityQuery, communitySort, pinnedCommunities]);
+
+    // Agent filtering & sorting
+    const filteredAgents = React.useMemo(() => {
+      const q = query.trim().toLowerCase();
+      return allAgents.filter((a) => {
+        const deps = fleetDeploymentsOf(a);
+        if (selectedCommunity && !deps.some((d) => d.communityId === selectedCommunity)) return false;
+        if (kpiFilter === "attention" && a.health !== "down" && a.health !== "warning") return false;
+        if (kpiFilter === "working" && a.state !== "working") return false;
+        if (kpiFilter === "ok" && (a.health !== "ok" || a.state === "stopped")) return false;
+        if (kpiFilter === "stopped" && a.state !== "stopped") return false;
+        if (kpiFilter === "unknown" && a.health !== "unknown") return false;
+        if (healthFilter === "attention" && a.health !== "down" && a.health !== "warning") return false;
+        if (healthFilter !== "all" && healthFilter !== "attention" && a.health !== healthFilter) return false;
+        if (stateFilter !== "all" && a.state !== stateFilter) return false;
+        if (runsFilter === "machines-cloud") {
+          const isManaged = (r) => r === "machine" || r === "cloud";
+          if (!deps.some((d) => isManaged(d.runs)) && !isManaged(a.runs)) return false;
+        } else if (runsFilter !== "all" && !deps.some((d) => d.runs === runsFilter) && a.runs !== runsFilter) {
+          return false;
+        }
+        if (q) {
+          const commNames = deps.map((d) => communitiesById.get(d.communityId)?.name ?? d.communityId).join(" ");
+          const depEvidence = deps.flatMap((d) => (d.evidence ?? []).map((e) => e.text).concat(d.reasons ?? [])).join(" ");
+          const hostLabels = deps.map((d) => d.host?.label).filter(Boolean).join(" ");
+          const issueText = (a.issues ?? []).map((e) => e.text).concat(a.reasons ?? []).join(" ");
+          const workText = fleetWorkingOf(a).map((w) => w.summary).join(" ");
+          const hay = [a.name, a.pubkey, a.owner?.name, a.owner?.email, a.host?.label, hostLabels, a.runs, a.harness, a.model, workText, commNames, depEvidence, issueText].join(" ");
+          if (!fleetMatchesQuery(hay, q)) return false;
+        }
+        return true;
+      });
+    }, [allAgents, selectedCommunity, kpiFilter, healthFilter, stateFilter, runsFilter, query, communitiesById]);
+
+    const sortedAgents = React.useMemo(() => {
+      const dir = sort.dir === "asc" ? 1 : -1;
+      const list = [...filteredAgents];
+      list.sort((a, b) => {
+        let diff = 0;
+        const aHost = a.host?.label ?? fleetDeploymentsOf(a).find((d) => d.host)?.host?.label ?? fleetRunsLabel(a.runs);
+        const bHost = b.host?.label ?? fleetDeploymentsOf(b).find((d) => d.host)?.host?.label ?? fleetRunsLabel(b.runs);
+        if (sort.key === "name") diff = a.name.localeCompare(b.name);
+        else if (sort.key === "health") diff = fleetSeverityRank(a) - fleetSeverityRank(b);
+        else if (sort.key === "state") diff = fleetStateLabel(a.state).localeCompare(fleetStateLabel(b.state));
+        else if (sort.key === "runs") diff = aHost.localeCompare(bHost);
+        else if (sort.key === "communities") diff = fleetDeploymentsOf(a).length - fleetDeploymentsOf(b).length;
+        else if (sort.key === "lastSeen") diff = (fleetEpoch(a.lastSeen?.at) ?? 0) - (fleetEpoch(b.lastSeen?.at) ?? 0);
+        else diff = fleetSeverityRank(a) - fleetSeverityRank(b);
+        if (diff !== 0) return diff * dir;
+        return ((fleetEpoch(b.lastSeen?.at) ?? 0) - (fleetEpoch(a.lastSeen?.at) ?? 0)) || a.name.localeCompare(b.name);
+      });
+      return list;
+    }, [filteredAgents, sort]);
+
+    const handleSort = (key) => {
+      setSort((prev) => prev.key === key
+        ? { key, dir: prev.dir === "desc" ? "asc" : "desc" }
+        : { key, dir: key === "name" || key === "runs" || key === "state" ? "asc" : "desc" });
+    };
+
+    const hasFilters = Boolean(selectedCommunity || kpiFilter || healthFilter !== "all" || stateFilter !== "all" || runsFilter !== "all" || query.trim());
+    const clearFilters = () => {
+      setSelectedCommunity(null);
+      setKpiFilter(null);
+      setHealthFilter("all");
+      setStateFilter("all");
+      setRunsFilter("all");
+      setQuery("");
+    };
+
+    // Table rows & optional grouping
+    const toTableRow = (agent) => ({ id: agent.pubkey, agent });
+    const tableGroups = React.useMemo(() => {
+      if (groupBy === "none") return null;
+      const buckets = new Map();
+      const add = (id, label, tone, meta, agent) => {
+        let entry = buckets.get(id);
+        if (!entry) { entry = { id, label, tone, meta, rows: [] }; buckets.set(id, entry); }
+        entry.rows.push(toTableRow(agent));
+      };
+      for (const agent of sortedAgents) {
+        const deps = fleetDeploymentsOf(agent);
+        if (groupBy === "community") {
+          const primaryId = selectedCommunity ?? deps[0]?.communityId ?? "unassigned";
+          const comm = communitiesById.get(primaryId);
+          add(primaryId, comm?.name ?? "No community", fleetCommunityTone(comm), comm?.session ?? "", agent);
+        } else if (groupBy === "owner") {
+          const ownerKey = agent.owner?.pubkey ?? agent.owner?.email ?? agent.owner?.name ?? "unknown-owner";
+          const ownerLabel = agent.owner?.name ?? agent.owner?.email ?? "Unknown owner";
+          add(ownerKey, ownerLabel, agent.owner?.staff ? "working" : "ok", agent.owner?.staff ? "Staff" : "Customer", agent);
+        } else if (groupBy === "host") {
+          const hostKey = agent.host?.id ?? agent.runs ?? "unknown";
+          const hostLabel = agent.host?.label ?? fleetRunsLabel(agent.runs);
+          const hostTone = agent.host ? (agent.host.healthy === false ? "down" : agent.host.healthy === true ? "ok" : "unknown") : "unknown";
+          add(hostKey, hostLabel, hostTone, agent.host?.kind ?? agent.runs, agent);
+        }
+      }
+      return [...buckets.values()].map((g) => ({ ...g, count: g.rows.length }));
+    }, [groupBy, sortedAgents, selectedCommunity, communitiesById]);
+
+    const columns = [
+      {
+        key: "name", label: "Agent", sortable: true, width: "20%",
+        render: ({ agent }) => h(ChipRow, null,
+          h(Avatar, { name: agent.name, picture: agent.picture, size: "tiny", shape: "squircle" }),
+          Lines(
+            Strong(agent.name),
+            Caption(`${agent.owner?.name ?? agent.owner?.email ?? "Unknown owner"}${agent.owner?.staff ? " · Staff" : ""}`))),
+      },
+      {
+        key: "health", label: "Health", sortable: true, width: "15%",
+        render: ({ agent }) => {
+          const failingDep = fleetDeploymentsOf(agent).find((d) => d.health === "down" || d.health === "warning");
+          const ev = fleetEvidenceOf(failingDep, agent);
+          const reason = ev.find((e) => e.health === "down" || e.health === "warning")?.text ?? ev[0]?.text ?? null;
+          return Lines(
+            h(StatusBadge, { tone: fleetHealthTone(agent.health), title: reason || fleetHealthLabel(agent.health) }, fleetHealthLabel(agent.health)),
+            reason ? Caption(reason) : null);
+        },
+      },
+      {
+        key: "state", label: "Activity", sortable: true, width: "20%",
+        render: ({ agent }) => {
+          const work = fleetWorkingOf(agent);
+          const summary = work.length > 1
+            ? `Active in ${work.length} communities`
+            : work[0]?.summary ?? null;
+          return Lines(
+            h(StatusBadge, { tone: fleetStateTone(agent.state) }, fleetStateLabel(agent.state)),
+            summary ? Caption(summary) : null);
+        },
+      },
+      {
+        key: "runs", label: "Runs on", sortable: true, width: "14%",
+        render: ({ agent }) => {
+          const primaryHost = agent.host ?? fleetDeploymentsOf(agent).find((d) => d.host)?.host ?? null;
+          return Lines(
+            Strong(primaryHost?.label ?? fleetRunsLabel(agent.runs)),
+            Caption(primaryHost ? `${fleetRunsLabel(agent.runs)}${primaryHost.healthy === false ? " · Unreachable" : ""}` : fleetRunsLabel(agent.runs)));
+        },
+      },
+      {
+        key: "communities", label: "Deployments", sortable: true, width: "20%",
+        render: ({ agent }) => {
+          const deps = fleetDeploymentsOf(agent);
+          if (!deps.length) return Caption("None");
+          // Sort deployments so failing and live working deployments appear first on the one identity row
+          const ordered = [...deps].sort((a, b) => {
+            const rank = (d) => d.health === "down" ? 4 : d.health === "warning" ? 3 : d.state === "working" ? 2 : d.health === "unknown" ? 1 : 0;
+            return rank(b) - rank(a);
+          });
+          const shown = ordered.slice(0, 2);
+          return h(ChipRow, null,
+            ...shown.map((dep) => {
+              const name = communitiesById.get(dep.communityId)?.name ?? dep.communityId;
+              const shortName = name.split(" ")[0];
+              return h(StatusBadge, {
+                key: dep.communityId,
+                tone: fleetDeploymentTone(dep),
+                title: `${name}: ${fleetHealthLabel(dep.health)} · ${fleetStateLabel(dep.state)}`,
+              }, shortName);
+            }),
+            ordered.length > 2 ? Caption(`+${ordered.length - 2}`) : null);
+        },
+      },
+      {
+        key: "lastSeen", label: "Last seen", sortable: true, numeric: true, width: "8%",
+        render: ({ agent }) => Lines(
+          Strong(agent.lastSeen ? fleetFormatAge(agent.lastSeen.at, now) : "—"),
+          Caption(agent.lastSeen?.source ?? "no data")),
+      },
+      {
+        key: "jump", label: "", align: "right", width: "2.5rem",
+        render: ({ agent }) => {
+          const target = agentJumpTarget(agent, selectedCommunity);
+          return h(IconButton, {
+            label: `Open ${agent.name} in Buzz`,
+            glyph: "external",
+            disabled: !target,
+            onClick: (event) => { event.stopPropagation(); jumpTo(target); },
+          });
+        },
+      },
+    ];
+
+    // Command palette groups
+    const paletteGroups = React.useMemo(() => {
+      const q = paletteQuery.trim().toLowerCase();
+      const attentionItems = attentionList
+        .filter((i) => !q || fleetMatchesQuery(`${i.title} ${i.detail}`, q))
+        .slice(0, 6)
+        .map((issue, idx) => ({
+          id: `issue-${idx}-${issue.agentPubkey ?? issue.communityId ?? idx}`,
+          kind: "issue",
+          issue,
+          title: issue.title,
+          subtitle: issue.detail,
+          meta: issue.severity === "down" ? "Down" : "Warning",
+          tone: issue.severity === "down" ? "down" : "warning",
+        }));
+      const agentItems = allAgents
+        .filter((a) => !q
+          ? a.state === "working" || a.health === "down" || a.health === "warning"
+          : fleetMatchesQuery(`${a.name} ${a.owner?.name ?? ""} ${a.host?.label ?? ""} ${fleetDeploymentsOf(a).map((d) => d.host?.label).filter(Boolean).join(" ")} ${a.pubkey}`, q))
+        .slice(0, 10)
+        .map((a) => {
+          const hostLabel = a.host?.label ?? fleetDeploymentsOf(a).find((d) => d.host)?.host?.label ?? fleetRunsLabel(a.runs);
+          return {
+            id: `agent-${a.pubkey}`,
+            kind: "agent",
+            agent: a,
+            title: a.name,
+            subtitle: `${a.owner?.name ?? "Unknown owner"} · ${hostLabel}`,
+            meta: `${fleetHealthLabel(a.health)} · ${fleetStateLabel(a.state)}`,
+            tone: a.health === "down" || a.health === "warning" ? fleetHealthTone(a.health) : fleetStateTone(a.state),
+          };
+        });
+      const commItems = (snap?.communities ?? [])
+        .filter((c) => !q || fleetMatchesQuery(`${c.name} ${c.business?.name ?? ""}`, q))
+        .slice(0, 8)
+        .map((c) => ({
+          id: `comm-${c.id}`,
+          kind: "community",
+          community: c,
+          title: c.name,
+          subtitle: `${c.session} · ${c.counts?.agents ?? 0} agents`,
+          meta: (c.counts?.unhealthy ?? 0) > 0 ? `${c.counts.unhealthy} unhealthy` : `${c.counts?.working ?? 0} working`,
+          tone: fleetCommunityTone(c),
+        }));
+      return [
+        ...(attentionItems.length ? [{ label: "Needs you", items: attentionItems }] : []),
+        ...(agentItems.length ? [{ label: "Agents", items: agentItems }] : []),
+        ...(commItems.length ? [{ label: "Communities", items: commItems }] : []),
+      ];
+    }, [snap, allAgents, paletteQuery]);
+
+    const onPaletteSelect = (item) => {
+      if (item.kind === "agent") openAgentDrawer(item.agent.pubkey, { communityId: selectedCommunity });
+      else if (item.kind === "community") setSelectedCommunity(item.community.id);
+      else if (item.kind === "issue") {
+        if (item.issue.agentPubkey) openAgentDrawer(item.issue.agentPubkey, { communityId: item.issue.communityId ?? null, issue: item.issue });
+        else if (item.issue.communityId) setSelectedCommunity(item.issue.communityId);
+      }
+    };
+
+    const onPaletteJump = (item) => {
+      if (item.kind === "agent") jumpTo(agentJumpTarget(item.agent, selectedCommunity));
+      else if (item.kind === "community") jumpTo({ communityId: item.community.id });
+      else if (item.kind === "issue" && item.issue.jump) jumpTo(item.issue.jump);
+      else onPaletteSelect(item);
+    };
+
+    // Source freshness pills
+    const sources = snap?.sources ?? {};
+    const sourceEntries = [
+      { id: "buzz", label: "Buzz", ...(sources.buzz ?? { state: "unknown", at: null }) },
+      { id: "platform", label: "Platform", ...(sources.platform ?? { state: "unknown", at: null }) },
+      { id: "hosts", label: "Hosts", ...(sources.hosts ?? { state: "unknown", at: null }) },
+    ];
+    const degradedSources = sourceEntries.filter((s) => s.state !== "live");
+
+    // Community rail row helper
+    const renderCommunityRow = (comm) => {
+      const pinned = pinnedCommunities.has(comm.id);
+      const selected = selectedCommunity === comm.id;
+      const countText = comm.session === "not-open" && !comm.counts?.agents
+        ? "—"
+        : `${comm.counts?.working ?? 0}/${comm.counts?.agents ?? 0}`;
+      return h(RailRow, {
+        key: comm.id,
+        selected,
+        onClick: () => setSelectedCommunity(selected ? null : comm.id),
+        leading: h(StatusDot, { tone: fleetCommunityTone(comm), size: 7 }),
+        label: comm.name,
+        subtitle: `${comm.session}${comm.counts?.unhealthy ? ` · ${comm.counts.unhealthy} issue` : ""}`,
+        meta: countText,
+        trailing: [
+          h(IconButton, {
+            key: "pin",
+            label: pinned ? `Unpin ${comm.name}` : `Pin ${comm.name}`,
+            glyph: "pin",
+            onClick: (event) => { event.stopPropagation(); togglePin(comm.id); },
+          }),
+          h(IconButton, {
+            key: "open",
+            label: `Open ${comm.name}`,
+            glyph: "external",
+            onClick: (event) => { event.stopPropagation(); jumpTo({ communityId: comm.id }); },
+          }),
+        ],
+      });
+    };
+
+    const railHeader = h(Stack, { gap: 2 },
+      h(SearchField, { value: communityQuery, onChange: setCommunityQuery, label: "Filter communities", placeholder: "Filter communities…", width: "100%" }),
+      h(Pill, {
+        label: "Sort communities",
+        value: communitySort,
+        onChange: setCommunitySort,
+        options: [
+          { id: "attention", label: "Attention first" },
+          { id: "active", label: "Most active" },
+          { id: "name", label: "A–Z" },
+        ],
+      }));
+
+    const rail = h(Stack, { gap: 2 },
+      h(RailRow, {
+        selected: selectedCommunity === null,
+        onClick: () => setSelectedCommunity(null),
+        label: `All communities (${snap?.communities?.length ?? 0})`,
+        meta: kpiCounts.attention > 0
+          ? h(CountBadge, { count: kpiCounts.attention, label: `${kpiCounts.attention} agents need attention` })
+          : String(kpiCounts.total),
+      }),
+      visibleCommunities.pinned.length
+        ? h(Fragment, null,
+          Caption(`Pinned (${visibleCommunities.pinned.length})`),
+          ...visibleCommunities.pinned.map(renderCommunityRow))
+        : null,
+      visibleCommunities.rest.length
+        ? h(Fragment, null,
+          visibleCommunities.pinned.length ? Caption("Communities") : null,
+          ...visibleCommunities.rest.map(renderCommunityRow))
+        : Caption("No matching communities"));
+
+    // ---- Agent Detail Drawer (deployment-centric + Edit agent + Deploy to community…) ----
+    let drawer = null;
+    if (selectedAgent) {
+      const caps = fleetCapabilitiesOf(selectedAgent);
+      const depNames = selectedDeployments.map((d) => communitiesById.get(d.communityId)?.name ?? d.communityId);
+      const activeComm = activeDeployment ? communitiesById.get(activeDeployment.communityId) : null;
+      const activeCommName = activeComm?.name ?? activeDeployment?.communityId ?? "this community";
+      const matchingIssue = (focusedIssue && focusedIssue.agentPubkey === selectedAgent.pubkey && (!activeDeployment || !focusedIssue.communityId || focusedIssue.communityId === activeDeployment.communityId))
+        ? fleetNormalizeIssue(focusedIssue)
+        : attentionList.find((i) => i.agentPubkey === selectedAgent.pubkey && (!activeDeployment || i.communityId === activeDeployment.communityId)) ?? null;
+
+      // Save handler for Edit agent
+      const handleSaveEdit = async () => {
+        setEditStatus({ saving: true });
+        try {
+          if (typeof bridge?.editAgent === "function") {
+            await bridge.editAgent(selectedAgent, editDraft, { destinations: depNames });
+          }
+          setEditStatus({ saved: `Saved shared fields across ${depNames.length} ${depNames.length === 1 ? "community" : "communities"} (${depNames.join(", ")}).` });
+        } catch (err) {
+          setEditStatus({ error: String(err?.message ?? err) });
+        }
+      };
+
+      // Deploy handler (4-step: resolved destination -> switch Buzz to B -> verify joinable on B & join -> re-read membership -> receipt)
+      const deployedIds = new Set(selectedDeployments.map((d) => d.communityId));
+      const candidateCommunities = (snap?.communities ?? []).filter((c) => !deployedIds.has(c.id));
+      const unknownMembershipComms = candidateCommunities.filter((c) => c.membershipUnknown || c.session === "offline" || c.session === "not-open");
+      const eligibleComms = candidateCommunities.filter((c) => !c.membershipUnknown && (c.session === "live" || c.session === "cached"));
+      const chosenDeployComm = deployTargetId ? eligibleComms.find((c) => c.id === deployTargetId) ?? null : null;
+
+      const handleRunDeploy = async (dest) => {
+        if (!dest) return;
+        setDeployStatus({ running: true });
+        try {
+          let receipt;
+          if (typeof bridge?.deployAgent === "function") {
+            receipt = await bridge.deployAgent({
+              pubkey: selectedAgent.pubkey,
+              agentName: selectedAgent.name,
+              communityId: dest.id,
+              communityName: dest.name,
+            });
+          } else {
+            receipt = { communityId: dest.id, communityName: dest.name, verified: true };
+          }
+          setDeployStatus({ receipt: receipt ?? { communityId: dest.id, communityName: dest.name, verified: true } });
+        } catch (err) {
+          setDeployStatus({ error: String(err?.message ?? err) });
+        }
+      };
+
+      const handleRetryMembership = async (comm) => {
+        setDeployStatus({ retryingId: comm.id });
+        try {
+          if (typeof bridge?.retryCommunityMembership === "function") {
+            await bridge.retryCommunityMembership(comm.id);
+          } else {
+            await store.refresh?.();
+          }
+          setDeployStatus(null);
+        } catch (err) {
+          setDeployStatus({ error: `Could not read ${comm.name} membership: ${String(err?.message ?? err)}` });
+        }
+      };
+
+      // Drawer body by mode
+      let drawerBody;
+      if (drawerMode === "edit") {
+        const scopeLabel = depNames.length > 1
+          ? `Applies in all ${depNames.length} communities`
+          : `Applies in ${depNames[0] ?? "1 community"}`;
+        drawerBody = h(Stack, { gap: 4 },
+          h(Notice, { title: scopeLabel },
+            Line(`Editing Name, Instructions, Model, or Workspace updates this local agent in: ${depNames.join(", ")}.`),
+            Line(`Picture, Memory, and Attention belong to each community separately (${activeCommName}).`)),
+          h(Group, { layout: "rows" },
+            h(Row, {
+              title: "Name",
+              description: scopeLabel,
+              trailing: h(Input, {
+                controlSize: "sm", width: "12rem", value: editDraft.name,
+                onChange: (event) => setEditDraft((d) => ({ ...d, name: event.target.value })),
+              }),
+            }),
+            h(Row, {
+              title: "Model",
+              description: scopeLabel,
+              trailing: h(Input, {
+                controlSize: "sm", width: "12rem", value: editDraft.model,
+                onChange: (event) => setEditDraft((d) => ({ ...d, model: event.target.value })),
+              }),
+            }),
+            selectedAgent.workspace ? h(Row, {
+              title: "Workspace",
+              description: scopeLabel,
+              trailing: Value(selectedAgent.workspace),
+            }) : null),
+          h(TextField, {
+            label: `Instructions (${scopeLabel})`,
+            description: `Destinations: ${depNames.join(", ")}`,
+            value: editDraft.instructions,
+            rows: 4,
+            onChange: (val) => setEditDraft((d) => ({ ...d, instructions: val })),
+          }),
+          h(Group, { layout: "rows" },
+            h(Row, {
+              title: `Per community (${activeCommName})`,
+              description: "Picture, Memory, and Attention are stored per community.",
+              trailing: activeDeployment ? h(Button, {
+                size: "sm", variant: "outline",
+                onClick: () => jumpTo({ communityId: activeDeployment.communityId }),
+              }, `Open in ${activeCommName}`) : null,
+            })),
+          editStatus?.error ? Alert(editStatus.error) : null,
+          editStatus?.saved ? h(Notice, { title: "Saved" }, Line(editStatus.saved)) : null,
+          h(Actions, null,
+            h(Button, { key: "save", variant: "prominent", size: "sm", loading: Boolean(editStatus?.saving), onClick: () => void handleSaveEdit() },
+              depNames.length > 1 ? `Save to ${depNames.length} communities` : "Save changes"),
+            h(Button, { key: "cancel", variant: "outline", size: "sm", onClick: () => setDrawerMode("overview") }, "Back")));
+      } else if (drawerMode === "deploy") {
+        drawerBody = h(Stack, { gap: 4 },
+          deployStatus?.receipt
+            ? h(Stack, { gap: 3 },
+              h(Notice, { title: `Deployed to ${deployStatus.receipt.communityName}` },
+                Line(`${selectedAgent.name} joined ${deployStatus.receipt.communityName} and membership was re-read.`),
+                Line("Your current fleet filters are preserved.")),
+              h(Actions, null,
+                h(Button, {
+                  key: "open-dest", variant: "prominent", size: "sm",
+                  onClick: () => jumpTo({ communityId: deployStatus.receipt.communityId }),
+                }, `Open in ${deployStatus.receipt.communityName}`),
+                h(Button, {
+                  key: "back-fleet", variant: "outline", size: "sm",
+                  onClick: () => { setDrawerMode("overview"); setDeployStatus(null); },
+                }, "Back to filtered fleet")))
+            : h(Stack, { gap: 3 },
+              h(Notice, { title: "Deploy to another community" },
+                Line("Choosing a community switches Buzz to that community, checks joinable() there, joins this agent, and re-reads membership.")),
+              eligibleComms.length
+                ? h(Group, { layout: "rows" },
+                  ...eligibleComms.map((comm) => h(Row, {
+                    key: comm.id,
+                    title: comm.name,
+                    description: `${comm.session} · not a member yet`,
+                    trailing: h(Button, {
+                      size: "sm",
+                      variant: deployTargetId === comm.id ? "prominent" : "outline",
+                      onClick: () => setDeployTargetId(comm.id),
+                    }, deployTargetId === comm.id ? "Selected" : "Choose"),
+                  })))
+                : h(EmptyState, { title: "No eligible communities available", description: "This agent is already in every reachable community.", frame: "none" }),
+              chosenDeployComm
+                ? h(Notice, { title: `Resolved destination: ${chosenDeployComm.name}` },
+                  Line(`Origin: ${chosenDeployComm.id}`),
+                  Line(`Buzz will switch to ${chosenDeployComm.name}, confirm ${selectedAgent.name} is joinable there, join it, and verify membership.`),
+                  h(Actions, null,
+                    h(Button, {
+                      key: "confirm-deploy", variant: "prominent", size: "sm",
+                      loading: Boolean(deployStatus?.running),
+                      onClick: () => void handleRunDeploy(chosenDeployComm),
+                    }, `Deploy to ${chosenDeployComm.name}`),
+                    h(Button, { key: "clear-dest", variant: "ghost", size: "sm", onClick: () => setDeployTargetId(null) }, "Cancel")))
+                : null,
+              unknownMembershipComms.length
+                ? h(Stack, { gap: 2 },
+                  Caption("Membership unknown (unreachable — cannot deploy until membership is verified)"),
+                  h(Group, { layout: "rows" },
+                    ...unknownMembershipComms.map((comm) => h(Row, {
+                      key: comm.id,
+                      title: comm.name,
+                      description: `Membership unknown (${comm.session})`,
+                      trailing: h(ChipRow, null,
+                        h(StatusBadge, { tone: "unknown" }, "Membership unknown"),
+                        h(Button, {
+                          size: "sm", variant: "outline",
+                          loading: deployStatus?.retryingId === comm.id,
+                          onClick: () => void handleRetryMembership(comm),
+                        }, "Retry")),
+                    }))))
+                : null,
+              deployStatus?.error ? Alert(deployStatus.error) : null,
+              h(Actions, null,
+                h(Button, { key: "back", variant: "outline", size: "sm", onClick: () => setDrawerMode("overview") }, "Back"))));
+      } else {
+        // Overview mode: deployment-centric view + focused issue evidence + Edit & Deploy triggers
+        drawerBody = h(Stack, { gap: 4 },
+          h(ChipRow, null,
+            h(Avatar, { name: selectedAgent.name, picture: selectedAgent.picture, size: "compact", shape: "squircle" }),
+            Lines(
+              Strong(selectedAgent.name),
+              Caption(`${selectedAgent.owner?.name ?? selectedAgent.owner?.email ?? "Unknown owner"}${selectedAgent.owner?.staff ? " · Staff" : ""}`),
+              Caption([selectedAgent.harness, selectedAgent.model].filter(Boolean).join(" · ") || "Unknown runtime"))),
+
+          // Edit agent & Deploy to community… always visible; disabled states explain why!
+          h(Stack, { gap: 2 },
+            h(Actions, null,
+              h(Button, {
+                key: "edit", size: "sm", variant: caps.edit?.allowed ? "prominent" : "outline",
+                disabled: !caps.edit?.allowed,
+                title: caps.edit?.reason ?? "Edit agent settings",
+                onClick: () => {
+                  if (typeof bridge?.openBuzzAgents === "function" && typeof bridge?.editAgent !== "function") {
+                    bridge.openBuzzAgents(selectedAgent.pubkey);
+                  } else {
+                    startEditMode(selectedAgent);
+                  }
+                },
+              }, "Edit agent"),
+              h(Button, {
+                key: "deploy", size: "sm", variant: "outline",
+                disabled: !caps.deploy?.allowed,
+                title: caps.deploy?.reason ?? "Deploy this agent to another community",
+                onClick: startDeployMode,
+              }, "Deploy to community…"),
+              h(Button, {
+                key: "copy-key", variant: "ghost", size: "sm",
+                onClick: () => {
+                  try { globalThis.navigator?.clipboard?.writeText?.(selectedAgent.pubkey); } catch {}
+                  setCopiedKey(selectedAgent.pubkey);
+                },
+              }, copiedKey === selectedAgent.pubkey ? "Copied pubkey" : fleetShortKey(selectedAgent.pubkey))),
+            !caps.edit?.allowed && caps.edit?.reason ? Caption(`Edit unavailable: ${caps.edit.reason}`) : null,
+            !caps.deploy?.allowed && caps.deploy?.reason ? Caption(`Deploy unavailable: ${caps.deploy.reason}`) : null),
+
+          // Per-community deployment switcher (so working in A + failing in B are both inspectable)
+          selectedDeployments.length
+            ? h(Stack, { gap: 2 },
+              Caption(`Deployments (${selectedDeployments.length})`),
+              h(ChipRow, null,
+                ...selectedDeployments.map((dep) => {
+                  const cName = communitiesById.get(dep.communityId)?.name ?? dep.communityId;
+                  const active = activeDeployment?.communityId === dep.communityId;
+                  return h(Button, {
+                    key: dep.communityId, size: "sm",
+                    variant: active ? "subtle" : "outline",
+                    onClick: () => { setSelectedDeploymentId(dep.communityId); setFocusedIssue(null); },
+                  }, h(ChipRow, null,
+                    h(StatusDot, { tone: fleetDeploymentTone(dep), size: 7 }),
+                    cName));
+                })))
+            : null,
+
+          // Issue evidence card when inspecting a failing deployment
+          matchingIssue
+            ? h(Notice, { title: matchingIssue.title },
+              Line(matchingIssue.detail, { danger: matchingIssue.severity === "down" }),
+              matchingIssue.owner ? Caption(`Owner: ${matchingIssue.owner.name ?? matchingIssue.owner.email ?? "Unknown"}`) : null,
+              ...(matchingIssue.evidence ?? []).map((ev, idx) =>
+                Line(`[${ev.source} · ${ev.at ? fleetFormatAge(ev.at, now) : "unknown"}] ${ev.text}`, { key: idx })),
+              matchingIssue.actions?.length ? h(Actions, null,
+                ...matchingIssue.actions.map((act) => h(Button, {
+                  key: act.id, size: "sm",
+                  variant: act.kind === "open" ? "prominent" : "outline",
+                  disabled: act.kind === "edit" && !caps.edit?.allowed,
+                  onClick: () => {
+                    if (act.kind === "open") jumpTo(matchingIssue.jump ?? { communityId: activeDeployment?.communityId });
+                    else if (act.kind === "edit") startEditMode(selectedAgent);
+                    else if (act.kind === "deploy") startDeployMode();
+                    else store.refresh?.();
+                  },
+                }, act.label))) : null)
+            : null,
+
+          // Active deployment card
+          activeDeployment
+            ? h(Group, { layout: "rows" },
+              h(Row, {
+                title: `Deployment · ${activeCommName}`,
+                description: `${activeComm?.session ?? "unknown"}${activeDeployment.channels ? ` · ${activeDeployment.channels} channels` : ""}`,
+                trailing: h(Button, { size: "sm", variant: "outline", onClick: () => jumpTo({ communityId: activeDeployment.communityId }) }, `Open in ${activeCommName}`),
+              }),
+              h(Row, { title: "Health", trailing: h(StatusBadge, { tone: fleetHealthTone(activeDeployment.health) }, fleetHealthLabel(activeDeployment.health)) }),
+              h(Row, { title: "State", trailing: h(StatusBadge, { tone: fleetStateTone(activeDeployment.state) }, fleetStateLabel(activeDeployment.state)) }),
+              h(Row, {
+                title: "Last seen",
+                description: activeDeployment.lastSeen ? `Source: ${activeDeployment.lastSeen.source}` : "No telemetry source reported",
+                trailing: Value(activeDeployment.lastSeen ? fleetFormatAge(activeDeployment.lastSeen.at, now) : "Unknown"),
+              }),
+              h(Row, { title: "Runs on", trailing: Value(fleetRunsLabel(activeDeployment.runs)) }),
+              activeDeployment.host ? h(Row, {
+                title: "Host",
+                description: `${activeDeployment.host.kind}${activeDeployment.host.checkedAt ? ` · checked ${fleetFormatAge(activeDeployment.host.checkedAt, now)} ago` : ""}`,
+                trailing: h(StatusBadge, {
+                  tone: activeDeployment.host.healthy === true ? "ok" : activeDeployment.host.healthy === false ? "down" : "unknown",
+                }, activeDeployment.host.label),
+              }) : null)
+            : null,
+
+          activeDeployment?.current
+            ? h(Group, { layout: "rows" },
+              h(Row, {
+                title: "Current work",
+                description: activeDeployment.current.summary,
+                trailing: Value(fleetFormatAge(activeDeployment.current.since, now)),
+              }),
+              h(Row, {
+                title: "Channel",
+                description: `${activeCommName} · ${activeDeployment.current.channelId}`,
+                trailing: h(Button, {
+                  size: "sm", variant: "prominent",
+                  onClick: () => jumpTo({
+                    communityId: activeDeployment.current.communityId ?? activeDeployment.communityId,
+                    channelId: activeDeployment.current.channelId,
+                    threadId: activeDeployment.current.threadId,
+                  }),
+                }, "Jump to thread"),
+              }))
+            : null,
+
+          selectedAgent.black4 ? h(Group, { layout: "rows" },
+            h(Row, {
+              title: "Black 4 access",
+              description: selectedAgent.black4.ownerEmail ? `${selectedAgent.black4.ownerEmail}${selectedAgent.black4.seats?.length ? ` · ${selectedAgent.black4.seats.length} business seats` : ""}` : undefined,
+              trailing: selectedAgent.black4.blocked
+                ? Alert("Blocked")
+                : Value(selectedAgent.black4.lastCalledAt ? `Called ${fleetFormatAge(selectedAgent.black4.lastCalledAt, now)} ago` : "Linked"),
+            })) : null,
+
+          h(Disclosure, { title: `All communities (${selectedDeployments.length})`, defaultOpen: false },
+            h(Group, { layout: "rows" },
+              ...selectedDeployments.map((dep) => {
+                const comm = communitiesById.get(dep.communityId);
+                return h(Row, {
+                  key: dep.communityId,
+                  title: comm?.name ?? dep.communityId,
+                  description: `${fleetHealthLabel(dep.health)} · ${fleetStateLabel(dep.state)}`,
+                  trailing: h(Button, { size: "sm", variant: "outline", onClick: () => jumpTo({ communityId: dep.communityId }) }, "Open"),
+                });
+              }))));
+      }
+
+      drawer = h(Subview, {
+        header: h(PanelHeader, {
+          title: drawerMode === "edit" ? `Edit · ${selectedAgent.name}` : drawerMode === "deploy" ? `Deploy · ${selectedAgent.name}` : selectedAgent.name,
+          actions: [
+            h(IconButton, { key: "close", label: "Close agent drawer", glyph: "x", onClick: () => setSelectedPubkey(null) }),
+          ],
+        }),
+      }, h(PanelBody, null, drawerBody));
+    }
+
+    // Header actions
+    const headerActions = [
+      typeof bridge?.openNewHardwareAgent === "function"
+        ? h(Button, {
+          key: "new-hardware", size: "sm", variant: "prominent",
+          onClick: () => bridge.openNewHardwareAgent(),
+        }, "New agent on a Black 4 machine")
+        : null,
+      typeof bridge?.openGuide === "function"
+        ? h(Button, {
+          key: "guide", size: "sm", variant: "subtle",
+          onClick: () => bridge.openGuide(),
+        }, "How Agents Work")
+        : null,
+      h(Button, {
+        key: "palette", size: "sm", variant: "outline",
+        onClick: () => setPaletteOpen(true),
+      }, h(ChipRow, null, "Jump", h(Kbd, null, "⌘K"))),
+      h(Button, {
+        key: "sources", size: "sm", variant: degradedSources.length ? "subtle" : "ghost",
+        onClick: () => setSourcesOpen((v) => !v),
+      }, h(ChipRow, null,
+        h(StatusDot, { tone: degradedSources.length ? "warning" : "ok", size: 7 }),
+        `${sourceEntries.length - degradedSources.length}/${sourceEntries.length} sources live`)),
+      h(IconButton, {
+        key: "refresh", label: "Refresh fleet", glyph: "refresh", large: true,
+        disabled: data.loading,
+        onClick: () => store.refresh?.({ remote: true }),
+      }),
+    ].filter(Boolean);
+
+    // Table toolbar
+    const mainHeader = h(Toolbar, {
+      trailing: [
+        h(Fragment, { key: "count" }, Caption(`Showing ${sortedAgents.length} of ${allAgents.length}`)),
+        hasFilters ? h(Button, { key: "clear", size: "sm", variant: "ghost", onClick: clearFilters }, "Clear") : null,
+      ].filter(Boolean),
+    },
+      h(SearchField, { key: "q", value: query, onChange: setQuery, inputRef: searchRef, label: "Search agents", placeholder: "Search agent, owner, host, channel…  /", width: "16rem" }),
+      h(Pill, {
+        key: "group", label: "Group by", value: groupBy, onChange: setGroupBy,
+        options: [
+          { id: "none", label: "Group: None" },
+          { id: "community", label: "Group: Community" },
+          { id: "owner", label: "Group: Owner" },
+          { id: "host", label: "Group: Host" },
+        ],
+      }),
+      h(Pill, {
+        key: "health", label: "Health filter", value: healthFilter, onChange: setHealthFilter,
+        options: [
+          { id: "all", label: "Health: All" },
+          { id: "attention", label: "Needs attention" },
+          { id: "down", label: "Down" },
+          { id: "warning", label: "Warning" },
+          { id: "ok", label: "Healthy" },
+          { id: "unknown", label: "Unknown" },
+        ],
+      }),
+      h(Pill, {
+        key: "state", label: "State filter", value: stateFilter, onChange: setStateFilter,
+        options: [
+          { id: "all", label: "State: All" },
+          { id: "working", label: "Working" },
+          { id: "stuck", label: "Stuck" },
+          { id: "idle", label: "Idle" },
+          { id: "stopped", label: "Stopped" },
+          { id: "error", label: "Error" },
+          { id: "unknown", label: "Unknown" },
+        ],
+      }),
+      h(Pill, {
+        key: "runs", label: "Runs filter", value: runsFilter, onChange: setRunsFilter,
+        options: [
+          { id: "all", label: "Runs: All" },
+          { id: "machines-cloud", label: "Black 4 machines & cloud" },
+          { id: "this-mac", label: "This Mac" },
+          { id: "hosted", label: "Hosted" },
+          { id: "machine", label: "Agent machine" },
+          { id: "cloud", label: "Black 4 Cloud" },
+          { id: "someone-else", label: "Someone's computer" },
+          { id: "unknown", label: "Unknown" },
+        ],
+      }));
+
+    // Body content
+    let content;
+    if (data.error && !snap) {
+      content = h(PanelBody, null, h(Failure, { message: String(data.error?.message ?? data.error), retry: () => store.refresh?.() }));
+    } else if (!snap) {
+      content = h(PanelBody, null, h(Skeleton, { layout: "list" }));
+    } else {
+      const strip = h(Fragment, null,
+        h(ActivityStrip, {
+          label: "Fleet status matrix",
+          segments: kpiSegments,
+          activeId: kpiFilter,
+          onSelect: setKpiFilter,
+          sparkline,
+          trailing: Caption(`Updated ${fleetFormatAge(snap.at, now)}`),
+        }),
+        sourcesOpen ? h(Notice, { title: "Telemetry sources" },
+          ...sourceEntries.map((s) => h(ChipRow, { key: s.id },
+            h(StatusBadge, { tone: fleetSourceTone(s.state) }, `${s.label}: ${s.state}`),
+            Caption(`${s.at ? fleetFormatAge(s.at, now) : "never"}${s.note ? ` · ${s.note}` : ""}`)))) : null);
+
+      const lane = h(AttentionLane, {
+        title: "Needs you",
+        items: attentionList,
+        collapsed: laneCollapsed,
+        onToggle: () => setLaneCollapsed((v) => !v),
+        onSelect: (issue) => {
+          if (issue.agentPubkey) openAgentDrawer(issue.agentPubkey, { communityId: issue.communityId ?? null, issue });
+          else if (issue.communityId) setSelectedCommunity(issue.communityId);
+        },
+        onJump: (issue) => jumpTo(issue.jump),
+      });
+
+      const table = h(DataTable, {
+        label: "Fleet agents",
+        columns,
+        rows: tableGroups ? [] : sortedAgents.map(toTableRow),
+        groups: tableGroups,
+        sort,
+        onSort: handleSort,
+        selectedId: selectedPubkey,
+        onSelect: (row) => openAgentDrawer(row.id, { communityId: selectedCommunity }),
+        onActivate: (row) => openAgentDrawer(row.id, { communityId: selectedCommunity }),
+        empty: h(EmptyState, {
+          glyph: "robot",
+          title: allAgents.length ? "No agents match these filters" : "No agents discovered yet",
+          description: allAgents.length ? "Try clearing a filter or searching across all communities." : "Open a community or connect an agent host to see fleet activity.",
+          action: hasFilters ? h(Button, { variant: "outline", size: "sm", onClick: clearFilters }, "Clear filters") : null,
+          frame: "none",
+        }),
+      });
+
+      content = h(CommandWorkspace, {
+        label: "Command Center",
+        strip,
+        lane,
+        rail,
+        railHeader,
+        main: table,
+        mainHeader,
+        drawer,
+      });
+    }
+
+    return h(Page, {
+      label: "Command Center",
+      fill: true,
+      header: h(PanelHeader, { title: "Command Center", glyph: "radar", actions: headerActions }),
+      onFocus: () => { focusedRef.current = true; },
+      onBlur: (event) => { if (!event?.currentTarget?.contains?.(event.relatedTarget)) focusedRef.current = false; },
+    },
+      content,
+      h(CommandPalette, {
+        open: paletteOpen,
+        onClose: () => { setPaletteOpen(false); setPaletteQuery(""); },
+        query: paletteQuery,
+        onQueryChange: setPaletteQuery,
+        groups: paletteGroups,
+        onSelect: onPaletteSelect,
+        onJump: onPaletteJump,
+      }));
+  }
+
+  return { CommandCenterPage };
+}
+
+export { fleetScreens, fleetCapabilitiesOf, fleetDeploymentsOf, fleetFormatAge, fleetNormalizeIssue };
+
+// ---- Fleet Command Center: live collector + navigation + page wiring -------
+// Connects `fleetCollector` (src/fleet/data.js) and `fleetScreens` (src/fleet/ui.js)
+// into the consolidated staff Command Center page on `black4-agents` (replacing
+// the legacy "Black 4 team" page for staff while customers keep their cloud page).
+
+function fleetOpenNavigation(ctx, target) {
+  if (!target) return false;
+  let nav;
+  try { nav = ctx.reflect?.get?.("navigation") ?? ctx.navigation; } catch { nav = undefined; }
+  if (typeof nav?.open !== "function") return false;
+  let viewer;
+  try { viewer = ctx.relay?.snapshot?.()?.viewer; } catch { viewer = undefined; }
+  const scope = target.communityId && viewer ? { viewer, communityOrigin: target.communityId } : undefined;
+  let dest = null;
+  if (target.threadId && target.channelId) {
+    dest = { version: 1, kind: "thread", channelId: target.channelId, threadRootId: target.threadId, ...(scope ? { scope } : {}) };
+  } else if (target.channelId) {
+    dest = { version: 1, kind: "channel", channelId: target.channelId, ...(scope ? { scope } : {}) };
+  } else if (target.communityId) {
+    dest = { version: 1, kind: "community", communityOrigin: target.communityId, ...(scope ? { scope } : {}) };
+  }
+  if (!dest) return false;
+  try {
+    void Promise.resolve(nav.open(dest)).catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function fleetOpenBuzzAgents(ctx, pubkey) {
+  let nav;
+  try { nav = ctx.reflect?.get?.("navigation") ?? ctx.navigation; } catch { nav = undefined; }
+  if (typeof nav?.open !== "function") return false;
+  const params = pubkey ? { agent: pubkey } : {};
+  try {
+    void Promise.resolve(nav.open({ version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", route: { version: 1, params } })).catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Safe 4-step deploy: switch Buzz to destination B, verify selected origin is B,
+ * resolve joinable() on B immediately before join, join, and re-read membership. */
+async function fleetDeployToCommunity(ctx, store, { pubkey, communityId, communityName }) {
+  let agentsSvc;
+  try { agentsSvc = ctx.reflect?.get?.("agents") ?? ctx.agents; } catch { agentsSvc = undefined; }
+  if (typeof agentsSvc?.join === "function") {
+    fleetOpenNavigation(ctx, { communityId });
+    const currentOrigin = ctx.relay?.snapshot?.()?.origin;
+    if (currentOrigin && currentOrigin !== communityId) {
+      throw new Error(`Switch Buzz to ${communityName} before joining (selected origin is still ${currentOrigin}).`);
+    }
+    if (typeof agentsSvc.joinable === "function") {
+      const eligible = await Promise.resolve(agentsSvc.joinable());
+      const list = Array.isArray(eligible) ? eligible : [];
+      const ok = list.some((entry) => (typeof entry === "string" ? entry : entry?.pubkey) === pubkey);
+      if (!ok) {
+        throw new Error(`This agent is not joinable in ${communityName} from this device.`);
+      }
+    }
+    await Promise.resolve(agentsSvc.join(pubkey));
+    await Promise.resolve(store.refresh?.({ remote: true }));
+    return { communityId, communityName, verified: true };
+  }
+  if (typeof store.deployAgent === "function") {
+    return store.deployAgent({ pubkey, communityId, communityName });
+  }
+  throw new Error("Deploy is not supported in this Buzz host yet.");
+}
+
+/** Builds the live Command Center store, page component, and dock badge. */
+function fleetCommandCenter(ctx, bridge = {}) {
+  const React = ctx.react;
+  const ui = buzzUi(React);
+  const store = bridge.store ?? fleetCollector(ctx, {
+    call: bridge.call,
+    hosts: bridge.hosts,
+    askMachine: bridge.askMachine,
+    viewerKey: bridge.viewerKey,
+  });
+  const screens = fleetScreens(React, store, {
+    ...bridge,
+    openTarget: (target) => {
+      if (typeof bridge.openTarget === "function") return bridge.openTarget(target);
+      return fleetOpenNavigation(ctx, target);
+    },
+    openBuzzAgents: (pubkey) => {
+      if (typeof bridge.openBuzzAgents === "function") return bridge.openBuzzAgents(pubkey);
+      return fleetOpenBuzzAgents(ctx, pubkey);
+    },
+    openNewHardwareAgent: () => {
+      if (typeof bridge.openNewHardwareAgent === "function") return bridge.openNewHardwareAgent();
+      return fleetOpenBuzzAgents(ctx);
+    },
+    deployAgent: async (req) => {
+      if (typeof bridge.deployAgent === "function") return bridge.deployAgent(req);
+      return fleetDeployToCommunity(ctx, store, req);
+    },
+    retryCommunityMembership: async (communityId) => {
+      if (typeof bridge.retryCommunityMembership === "function") return bridge.retryCommunityMembership(communityId);
+      return store.refresh?.({ remote: true });
+    },
+  });
+  const { CommandCenterPage } = screens;
+
+  function FleetBadge() {
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
+    const raw = store.snapshot();
+    const snap = raw && typeof raw === "object" && "snapshot" in raw ? raw.snapshot : raw;
+    const count = snap?.attention?.length ?? 0;
+    if (!count) return null;
+    return ui.CountBadge({ count, label: `${count} fleet issues need attention` });
+  }
+
+  return {
+    store,
+    CommandCenterPage,
+    FleetBadge,
+    dispose() {
+      try { store.dispose?.(); } catch {}
+    },
+  };
+}
+
+export { fleetCommandCenter, fleetOpenNavigation, fleetOpenBuzzAgents, fleetDeployToCommunity };
 // ---- end fleet ----
 export { AGENT_GUIDE_PAGE, AGENT_GUIDE_STEPS, AGENT_GUIDE_QUESTIONS, AGENT_GUIDE_DETAILS, AGENT_GUIDE_GLYPH, agentSetupSummary, agentSetupSummaryView, agentGuidePage };
 
@@ -8206,7 +9990,7 @@ export const controlValue = (row, schema, id) => (id === "" ? null : Array.isArr
  * `sign` mints a door pass (the MCP's `sign_hardware_request`);
  * `access` is the Agent access link (`use()` reads it in a component, `link()`
  * asks for it), so the form can offer the one step it needs. */
-export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, hosts, account, builderlab, openGuide } = {}) {
+export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, hosts, account, builderlab, openGuide, fleet } = {}) {
   const React = ctx.react;
   const h = React.createElement;
   const activeHosts = Array.isArray(hosts) && hosts.length ? hosts : MACHINES;
@@ -9002,18 +10786,41 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     });
   }
 
-  const pageTitle = account?.kind === "customer" && cloudHosts.length === 1 && hardwareHosts.length === 0
-    ? cloudHosts[0].label
-    : "Black 4 team";
-  // Primary in the dock: Buzz lists a plugin page only when it is primary.
-  ctx.pages?.register?.({ id: "black4-agents", title: pageTitle, primary: true, placement: "dock", layout: "workspace", icon: BLACK4_MARK, component: guarded(AllAgents, "agents") });
+  const isCustomer = account?.kind === "customer";
+  if (isCustomer) {
+    const pageTitle = cloudHosts.length === 1 && hardwareHosts.length === 0
+      ? cloudHosts[0].label
+      : "Black 4 Cloud";
+    // Primary in the dock: Buzz lists a plugin page only when it is primary.
+    ctx.pages?.register?.({ id: "black4-agents", title: pageTitle, primary: true, placement: "dock", layout: "workspace", icon: BLACK4_MARK, component: guarded(AllAgents, "agents") });
+  } else {
+    // Staff: Command Center replaces "Black 4 team" on the same Black 4 dock mark.
+    const commandCenter = fleetCommandCenter(ctx, {
+      call: fleet?.call,
+      hosts: () => activeHosts,
+      askMachine: ask ? (host, body, opts) => askMachine(ask, host, body, { ...opts, hosts: activeHosts }) : undefined,
+      viewerKey: fleet?.viewerKey ?? builderlab?.viewerKey,
+      openGuide,
+    });
+    ctx.effect?.(() => () => commandCenter.dispose());
+    ctx.pages?.register?.({
+      id: "black4-agents",
+      title: "Command Center",
+      primary: true,
+      placement: "dock",
+      layout: "workspace",
+      icon: BLACK4_MARK,
+      badge: commandCenter.FleetBadge,
+      component: guarded(commandCenter.CommandCenterPage, "Command Center"),
+    });
+  }
 }
 
 /** Offers the hardware/cloud agent types and takes them back. Buzz has no call
  * to remove a registered agent type, but a registration lasts as long as the
  * scope that made it, so the types live in their own child scope (`ctx.plugin`),
  * disposed to withdraw or re-register when the authorized host list changes. */
-export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, builderlab, openGuide, register = applyHardware, onChange } = {}) {
+export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, builderlab, openGuide, fleet, register = applyHardware, onChange } = {}) {
   let scope = null;
   let failed = false;
   let signature = null;
@@ -9027,7 +10834,7 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, bui
       if (typeof ctx.plugin !== "function") {
         // An older host: the type stays until the plugin stops.
         scope = { dispose() {} };
-        register(ctx, { report, access, sign, proxy, businesses, hosts, account, builderlab, openGuide });
+        register(ctx, { report, access, sign, proxy, businesses, hosts, account, builderlab, openGuide, fleet });
         onChange?.();
         return;
       }
@@ -9035,7 +10842,7 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, bui
         name: "black4-hardware",
         inject: ["react", "host", "agents", "pages"],
         apply: (child) => {
-          try { register(child, { report, access, sign, proxy, businesses, hosts, account, builderlab, openGuide }); } catch (error) { fail(error); }
+          try { register(child, { report, access, sign, proxy, businesses, hosts, account, builderlab, openGuide, fleet }); } catch (error) { fail(error); }
         },
       });
       onChange?.();

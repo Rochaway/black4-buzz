@@ -94,7 +94,18 @@ export function collect() {
     for (const variant of ["glass-ghost", "glass", "subtle", "ghost"]) parts.push(h(ui.Menu, { label: "M", variant, items: [{ label: "A" }] }));
     parts.push(h(ui.AgentBrowse, { label: "L", art: "a", tabs: "t", action: "a", side: h(ui.AgentPanel, { name: "N", picture: pack, onClose() {} }, "x") }, h(ui.AgentGrid, { label: "G", busy: true }, "x")),
       h(ui.NameActions, null, "x"), h(ui.AvatarChoices, { value: pack, onChange() {} }), h(ui.HeaderTab, { label: "L", main: true }),
-      h(ui.Picture, { src: "data:image/png;base64,", size: 16 }), h(ui.Glyph, { name: "robot" }));
+      h(ui.Picture, { src: "data:image/png;base64,", size: 16 }), h(ui.Glyph, { name: "robot" }),
+      // Fleet / Command Center parts
+      h(ui.StatusDot, { tone: "ok", label: "Ok" }), h(ui.StatusDot, { tone: "unknown" }),
+      h(ui.StatusBadge, { tone: "down" }, "Down"), h(ui.StatusBadge, { tone: "unknown" }, "Unknown"),
+      h(ui.Kbd, null, "⌘K"),
+      h(ui.ActivityStrip, { segments: [{ id: "ok", label: "Healthy", count: 3, tone: "ok" }, { id: "u", label: "Unknown", count: 1, tone: "unknown" }], activeId: "ok", onSelect() {}, sparkline: [{ id: "c1", label: "Alpha", value: 3, tone: "working" }] }),
+      h(ui.AttentionLane, { items: [{ id: "i1", severity: "down", title: "Host down", detail: "Mini offline", jump: { communityId: "c1" } }], onSelect() {}, onJump() {}, onToggle() {} }),
+      h(ui.DataTable, { label: "Agents", columns: [{ key: "name", label: "Agent", sortable: true }], rows: [{ id: "a1", name: "Atlas" }], sort: { key: "name", dir: "asc" }, onSort() {}, selectedId: "a1", onSelect() {} }),
+      h(ui.DataTable, { label: "Grouped", columns: [{ key: "name", label: "Agent" }], groups: [{ id: "g1", label: "Alpha", count: 1, tone: "ok", rows: [{ id: "a1", name: "Atlas" }] }] }),
+      h(ui.CommandPalette, { open: true, query: "a", onQueryChange() {}, onClose() {}, groups: [{ label: "Agents", items: [{ id: "a1", title: "Atlas", subtitle: "Alpha", meta: "ok", tone: "ok" }] }] }),
+      h(ui.CommandWorkspace, { strip: "s", lane: "l", rail: "r", railHeader: "rh", main: "m", mainHeader: "mh", drawer: "d" }),
+      h(ui.RailRow, { label: "Alpha", subtitle: "live", leading: h(ui.StatusDot, { tone: "ok" }), meta: "2/4", trailing: "t", selected: true, onClick() {} }));
   }
   const classes = new Set(), utilities = new Set(), attributes = new Set();
   for (const part of parts) walk(part, (node) => {

@@ -294,6 +294,8 @@ function testReact() {
       return [slots.get(key), (next) => slots.set(key, typeof next === "function" ? next(slots.get(key)) : next)];
     },
     useRef(value) { return slots.get(slot(() => ({ current: value }))); },
+    useMemo(fn) { return fn(); },
+    useCallback(fn) { return fn; },
     useId() { return slots.get(slot(() => `id-${slots.size}`)); },
     useEffect,
     useLayoutEffect: useEffect,
@@ -358,7 +360,7 @@ const pillsIn = (tree) => rowsIn(tree).filter((row) => row.options);
 const buttonsIn = (tree) => all(tree, (node) => has(node, "buzz-button")).map((button) => ({ label: textIn(button).trim(), disabled: button.props.disabled, click: () => button.props.onClick?.({ preventDefault() {} }) }));
 
 /** The hardware type registered on a test host whose machine answers `reply`. */
-function hardwareOn(reply, { businesses, builderlab } = {}) {
+function hardwareOn(reply, { businesses, builderlab, hosts, account } = {}) {
   const { React, settle, unmount } = testReact();
   const asked = [];
   const pages = {};
@@ -369,7 +371,7 @@ function hardwareOn(reply, { businesses, builderlab } = {}) {
     agents: { register: (registered) => { type = registered; } },
     pages: { register: (page) => { pages[page.id] = page; } },
   };
-  applyHardware(ctx, { sign: async () => ({ pass: "test-pass" }), businesses, builderlab });
+  applyHardware(ctx, { sign: async () => ({ pass: "test-pass" }), businesses, builderlab, hosts, account });
   return { type, pages, React, settle, unmount, asked };
 }
 
@@ -1293,42 +1295,58 @@ test("door: a door that is overloaded or broken says so with its own words", asy
   await assert.rejects(askMachine(d.ask, "commerce", { op: "list" }), /^Error: Could not reach the Commerce Mac: its door answered HTTP 503 \(too many requests in flight\)\.$/);
 });
 
-test("Black 4 team: a dock page with Black 4's mark draws every agent as Buzz's Agents page does, with who made it, and opens its profile and settings", async (t) => {
+test("Command Center replaces Black 4 team on the staff dock mark, while customers keep their cloud agents page", async (t) => {
+  // 1. Staff: black4-agents dock page is Command Center with the same Black 4 mark.
+  const staff = hardwareOn((request) => {
+    if (request.op === "list") return { ok: true, agents: [
+      { pubkey: "a".repeat(64), name: "Chris Opus", harness: "claude", createdBy: "chris@example.com", running: true, activated: true, yours: false },
+      { pubkey: "b".repeat(64), name: "Queen Qwen", harness: "qwen", createdBy: "joey@example.com", running: false, activated: true, yours: true }] };
+    return fleet(request);
+  });
+  t.after(staff.unmount);
+  const staffPage = staff.pages["black4-agents"];
+  assert.deepEqual([staffPage.title, staffPage.primary, staffPage.placement, staffPage.icon], ["Command Center", true, "dock", BLACK4_MARK]);
+  assert.match(BLACK4_MARK, /^data:image\/svg\+xml;base64,/);
+  const staffTree = await staff.settle(staff.React.createElement(staffPage.component));
+  assert.match(textIn(staffTree), /Command Center/);
+  assert.match(textIn(staffTree), /New agent on a Black 4 machine/);
+  assert.match(textIn(staffTree), /Black 4 machines & cloud/);
+
+  // 2. Customer: black4-agents keeps the cloud agents page (AllAgents + TeamAgent profile/settings).
   const profiles = [];
-  const { pages, React, settle, unmount } = hardwareOn((request) => {
+  const customerHost = { id: "northwind-cloud", label: "Northwind Cloud", kind: "cloud", door: "https://northwind-cloud.invalid", transport: "direct_door", canManage: true };
+  const cust = hardwareOn((request) => {
     if (request.op === "list") return { ok: true, agents: [
       { pubkey: "a".repeat(64), name: "Chris Opus", harness: "claude", createdBy: "chris@example.com", running: true, activated: true, yours: false,
         picture: "https://dwwgwmfqqjotj.cloudfront.net/avatars/20260925T154625166Z/poster/gloopies/gloopies-3.png" },
       { pubkey: "b".repeat(64), name: "Queen Qwen", harness: "qwen", createdBy: "joey@example.com", running: false, activated: true, yours: true }] };
     if (request.op === "profile") { profiles.push(request); return { ok: true }; }
     return fleet(request);
-  });
-  t.after(unmount);
-  const page = pages["black4-agents"];
-  // Buzz lists a plugin page only when it is primary; the dock shows Black 4's own mark.
-  assert.deepEqual([page.title, page.primary, page.placement, page.icon], ["Black 4 team", true, "dock", BLACK4_MARK]);
-  assert.match(BLACK4_MARK, /^data:image\/svg\+xml;base64,/);
-  const tree = await settle(React.createElement(page.component));
+  }, { hosts: [customerHost], account: { kind: "customer", email: "owner@northwind.example" } });
+  t.after(cust.unmount);
+  const page = cust.pages["black4-agents"];
+  assert.deepEqual([page.title, page.primary, page.placement, page.icon], ["Northwind Cloud", true, "dock", BLACK4_MARK]);
+  const tree = await cust.settle(cust.React.createElement(page.component));
   const cards = all(tree, (node) => node.props?.role === "gridcell");
   assert.deepEqual(cards.map((card) => card.props["aria-label"]), ["Chris Opus", "Queen Qwen"]);
   assert.match(textIn(cards[0]), /Claude Code · Chris/);
-  assert.match(textIn(cards[0]), /Black 4/, "each card carries Black 4's mark");
+  assert.match(textIn(cards[0]), /Northwind Cloud/, "each card carries the cloud host mark");
   assert.ok(find(tree, (node) => node.type === "style" && /b4copy-card-agentCard/.test(textIn(node))), "Buzz's own card rules, copied");
   // Made by you: only the viewer's own.
   const yours = find(tree, (node) => node.props?.role === "tab" && textIn(node).trim() === "Made by you");
   yours.props.onClick();
-  const mine = await settle(React.createElement(page.component));
+  const mine = await cust.settle(cust.React.createElement(page.component));
   assert.deepEqual(all(mine, (node) => node.props?.role === "gridcell").map((card) => card.props["aria-label"]), ["Queen Qwen"]);
   find(mine, (node) => node.props?.role === "tab" && textIn(node).trim() === "All agents").props.onClick();
-  const again = await settle(React.createElement(page.component));
+  const again = await cust.settle(cust.React.createElement(page.component));
   all(again, (node) => node.props?.role === "gridcell")[0].props.onClick({ target: { closest: () => null } });
-  const opened = await settle(React.createElement(page.component));
+  const opened = await cust.settle(cust.React.createElement(page.component));
   const profile = find(opened, (node) => node.props?.["aria-label"] === "Agent profile");
   assert.ok(profile, "the profile opens beside the cards");
-  assert.match(textIn(profile), /Made by Chris · Commerce Mac · Running/);
+  assert.match(textIn(profile), /Made by Chris · Northwind Cloud · Running/);
   assert.match(textIn(profile), /Identity/);
   find(profile, (node) => node.props?.role === "tab" && textIn(node).trim() === "Settings").props.onClick();
-  const settings = await settle(React.createElement(page.component));
+  const settings = await cust.settle(cust.React.createElement(page.component));
   assert.ok(buttonsIn(find(settings, (node) => node.props?.["aria-label"] === "Agent profile")).some((button) => button.label === "Restart"), "its Settings, with Restart");
 });
 

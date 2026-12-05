@@ -1,0 +1,213 @@
+// Command Center UI, fixtures, navigation, deployments, edit & deploy tests.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  buildFleet,
+  fleetScreens,
+  fleetCommandCenter,
+  fleetOpenNavigation,
+  fleetOpenBuzzAgents,
+  fleetDeployToCommunity,
+  fleetCapabilitiesOf,
+} from "../plugins/black4/plugin.js";
+import { fleetFixture, fleetReviewInput } from "../src/fleet/fixtures.js";
+
+function stubReact(stateOverrides = new Map()) {
+  let stateIndex = 0;
+  return {
+    Fragment: "fragment",
+    createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children: children.flat(Infinity) } }),
+    useState: (init) => {
+      const idx = stateIndex++;
+      const initial = typeof init === "function" ? init() : init;
+      return [stateOverrides.has(idx) ? stateOverrides.get(idx) : initial, () => {}];
+    },
+    useMemo: (fn) => fn(),
+    useRef: (current) => ({ current }),
+    useId: () => "id",
+    useEffect: () => {},
+    useLayoutEffect: () => {},
+  };
+}
+
+function makeStaticStore(snapshot) {
+  return {
+    snapshot: () => snapshot,
+    subscribe: () => () => {},
+    refresh: () => Promise.resolve(),
+    dispose: () => {},
+  };
+}
+
+function walkText(node, out = []) {
+  if (node == null || typeof node === "boolean") return out;
+  if (typeof node === "string" || typeof node === "number") { out.push(String(node)); return out; }
+  if (Array.isArray(node)) { for (const c of node) walkText(c, out); return out; }
+  if (typeof node === "object") {
+    if (typeof node.type === "function") return walkText(node.type(node.props ?? {}), out);
+    for (const c of node.props?.children ?? []) walkText(c, out);
+  }
+  return out;
+}
+
+test("fleet: scale fixture renders in Command Center with machines-and-cloud filter and new-agent action", () => {
+  const snap = fleetFixture();
+  assert.equal(snap.communities.length, 40);
+  assert.ok(snap.agents.length >= 150);
+  assert.ok(snap.attention.length > 0);
+  const store = makeStaticStore(snap);
+  let openedNew = 0;
+  const { CommandCenterPage } = fleetScreens(stubReact(), store, {
+    openNewHardwareAgent: () => { openedNew += 1; },
+  });
+  const tree = CommandCenterPage();
+  const text = walkText(tree).join(" ");
+  assert.match(text, /Command Center/);
+  assert.match(text, /New agent on a Black 4 machine/);
+  assert.match(text, /Black 4 machines & cloud/);
+  assert.equal(openedNew, 0);
+});
+
+test("fleet: review fixture drawer lands on stuck Bravo Goods deployment, shows Edit scope, offline Deploy guard, and hosted refusals", () => {
+  const snap = buildFleet(fleetReviewInput());
+  const store = makeStaticStore(snap);
+  const scout = snap.agents.find((a) => a.name === "Scout");
+  const courier = snap.agents.find((a) => a.name === "Courier");
+  const bravo = snap.communities.find((c) => c.name === "Bravo Goods");
+  assert.ok(scout && courier && bravo);
+  assert.equal(fleetCapabilitiesOf(scout).edit.allowed, true);
+  assert.equal(fleetCapabilitiesOf(scout).deploy.allowed, true);
+  assert.equal(fleetCapabilitiesOf(courier).edit.allowed, false);
+  assert.equal(fleetCapabilitiesOf(courier).deploy.allowed, false);
+
+  const scoutIssue = snap.attention.find((i) => i.agentPubkey === scout.pubkey && i.communityId === bravo.id);
+  assert.ok(scoutIssue, "Scout's stuck Bravo Goods deployment is in attention[]");
+
+  // 1. Overview drawer landed on stuck deployment in Bravo Goods
+  const overviewState = new Map([
+    [12, scout.pubkey],
+    [13, bravo.id],
+    [14, scoutIssue],
+    [15, "overview"],
+  ]);
+  const overviewTree = fleetScreens(stubReact(overviewState), store, {}).CommandCenterPage();
+  const overviewText = walkText(overviewTree).join(" ");
+  assert.match(overviewText, /Edit agent/);
+  assert.match(overviewText, /Deploy to community…/);
+  assert.match(overviewText, /Bravo Goods/);
+  assert.match(overviewText, /50 minutes/);
+  assert.match(overviewText, /Owner: Joey/);
+
+  // 2. Edit mode shows "Applies in all 2 communities" naming both destinations + per-community note
+  const editState = new Map([
+    [12, scout.pubkey],
+    [13, bravo.id],
+    [15, "edit"],
+  ]);
+  const editTree = fleetScreens(stubReact(editState), store, {}).CommandCenterPage();
+  const editText = walkText(editTree).join(" ");
+  assert.match(editText, /Applies in all 2 communities/);
+  assert.match(editText, /Alpha Supply, Bravo Goods/);
+  assert.match(editText, /Picture, Memory, and Attention/);
+
+  // 3. Deploy mode marks offline Charlie Farms as Membership unknown + Retry
+  const deployState = new Map([
+    [12, scout.pubkey],
+    [13, bravo.id],
+    [15, "deploy"],
+  ]);
+  const deployTree = fleetScreens(stubReact(deployState), store, {}).CommandCenterPage();
+  const deployText = walkText(deployTree).join(" ");
+  assert.match(deployText, /Charlie Farms/);
+  assert.match(deployText, /Membership unknown/);
+  assert.match(deployText, /Retry/);
+
+  // 4. Hosted Courier the viewer can't edit shows explicit refusal reasons
+  const hostedState = new Map([
+    [12, courier.pubkey],
+    [15, "overview"],
+  ]);
+  const hostedTree = fleetScreens(stubReact(hostedState), store, {}).CommandCenterPage();
+  const hostedText = walkText(hostedTree).join(" ");
+  assert.match(hostedText, /Edit unavailable: Hosted agents are edited by their owner in Buzz\./);
+  assert.match(hostedText, /Deploy unavailable: Hosted agents join communities from their owner's Buzz\./);
+});
+
+test("fleet: fleetDeployToCommunity switches to destination B, checks joinable() on B, joins, and re-reads membership", async () => {
+  const events = [];
+  let selectedOrigin = "https://a.invalid";
+  const ctx = {
+    relay: { snapshot: () => ({ viewer: "viewer-1", origin: selectedOrigin }) },
+    reflect: {
+      get: (name) => {
+        if (name === "navigation") {
+          return {
+            open: (dest) => {
+              events.push(`open:${dest.communityOrigin}`);
+              selectedOrigin = dest.communityOrigin;
+            },
+          };
+        }
+        if (name === "agents") {
+          return {
+            joinable: () => {
+              events.push(`joinable@${selectedOrigin}`);
+              return selectedOrigin === "https://b.invalid" ? [{ pubkey: "agent-1" }] : [];
+            },
+            join: (key) => { events.push(`join:${key}@${selectedOrigin}`); },
+          };
+        }
+        return undefined;
+      },
+    },
+  };
+  const store = { refresh: () => { events.push("refresh"); } };
+  const receipt = await fleetDeployToCommunity(ctx, store, {
+    pubkey: "agent-1",
+    communityId: "https://b.invalid",
+    communityName: "Cedar & Co",
+  });
+  assert.deepEqual(events, [
+    "open:https://b.invalid",
+    "joinable@https://b.invalid",
+    "join:agent-1@https://b.invalid",
+    "refresh",
+  ]);
+  assert.equal(receipt.communityName, "Cedar & Co");
+  assert.equal(receipt.verified, true);
+});
+
+test("fleet: fleetCommandCenter wires collector, badge, and Buzz Agents navigation", () => {
+  const snap = buildFleet(fleetReviewInput());
+  const store = makeStaticStore(snap);
+  const opened = [];
+  const ctx = {
+    react: stubReact(),
+    reflect: { get: (name) => name === "navigation" ? { open: (dest) => opened.push(dest) } : undefined },
+  };
+  const cc = fleetCommandCenter(ctx, { store });
+  assert.ok(cc.CommandCenterPage);
+  assert.ok(cc.FleetBadge());
+  assert.equal(fleetOpenBuzzAgents(ctx, "a".repeat(64)), true);
+  assert.equal(fleetOpenBuzzAgents(ctx), true);
+  assert.deepEqual(opened, [
+    { version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", route: { version: 1, params: { agent: "a".repeat(64) } } },
+    { version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", route: { version: 1, params: {} } },
+  ]);
+  cc.dispose();
+});
+
+test("fleet: fleetOpenNavigation routes thread, channel, and community targets", () => {
+  const opened = [];
+  const ctx = {
+    relay: { snapshot: () => ({ viewer: "viewer-pubkey" }) },
+    reflect: { get: (name) => name === "navigation" ? { open: (dest) => opened.push(dest) } : undefined },
+  };
+  assert.equal(fleetOpenNavigation(ctx, { communityId: "https://a.invalid", channelId: "ch-1", threadId: "th-1" }), true);
+  assert.equal(fleetOpenNavigation(ctx, { communityId: "https://a.invalid", channelId: "ch-2" }), true);
+  assert.equal(fleetOpenNavigation(ctx, { communityId: "https://a.invalid" }), true);
+  assert.equal(opened.length, 3);
+  assert.equal(opened[0].kind, "thread");
+  assert.equal(opened[1].kind, "channel");
+  assert.equal(opened[2].kind, "community");
+});
