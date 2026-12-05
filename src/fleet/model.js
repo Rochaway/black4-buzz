@@ -45,7 +45,6 @@ const worstHealth = (list) => list.reduce((worst, next) => (FLEET_HEALTH.indexOf
  *             agents?: [{ pubkey, name?, running: bool, lastTurnAt?, error?, harness?, model?, relays?: string[], businessId? }] }],
  *   businessNames?: Map<businessId, name>,   // list_businesses, to name a customer's agents
  *   owners?: Map<agentKey, { staff: bool, businessId? }>,  // owners verified by signature, as Black 4 knows them
- *   viewerStaff?: bool,   // this Buzz is signed in to a Black 4 staff account (whoami)
  *   sources: { buzz, platform, hosts },
  * }
  */
@@ -176,7 +175,6 @@ function buildFleet(input) {
       businessId: agent.businessIds.size === 1 ? [...agent.businessIds][0] : null,
       owner: checked ?? (ownerStaff === undefined ? null : { staff: ownerStaff }),
       hostsComplete,
-      viewerStaff: input.viewerStaff === true,
       businessName,
       communityBusiness: held.length === 1 ? { id: held[0], name: businessName(held[0]) } : null,
     });

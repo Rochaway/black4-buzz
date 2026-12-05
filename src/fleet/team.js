@@ -14,7 +14,6 @@
  * @param {{
  *   host?: { kind: "cloud"|"hardware", businessId?: string } | null,  // the Black 4 host that runs it
  *   place?: "this-mac"|"hosted"|"someone-else"|null,                   // what this Buzz knows of where it runs
- *   viewerStaff?: boolean,                                             // this Buzz is signed in to a Black 4 staff account
  *   businessId?: string|null,                                          // the business it is assigned to (answers, seat)
  *   owner?: { staff?: boolean, businessId?: string } | null,           // the owner as Black 4 knows them
  *   hostsComplete?: boolean,                                           // false while a host that might run it didn't answer
@@ -38,9 +37,8 @@ function fleetTeam(evidence = {}) {
   if (host?.kind === "hardware") return staff("Runs on a Black 4 machine");
   if (evidence.businessId) return customer(evidence.businessId, "Assigned to a customer business");
   if (evidence.owner?.businessId) return customer(evidence.owner.businessId, "Its owner works for a customer");
-  // "This Mac" says where the viewer sits, not whose machine it is: it counts only for a viewer signed in as
-  // Black 4 staff, and only after an assigned business (a staff login on a customer laptop stays the customer's).
-  if (evidence.place === "this-mac" && evidence.viewerStaff === true) return staff("Runs on this computer, signed in to a Black 4 staff account");
+  // "This Mac" says where the viewer sits, not whose machine it is, so it never decides on its own (PMK, #119):
+  // a local agent is placed by the same assigned business or verified owner every other viewer sees.
   if (evidence.owner?.staff === true && evidence.hostsComplete !== false) return staff("Its owner is Black 4 staff");
   return { kind: "unconfirmed", business: null, why: evidence.owner?.staff === true
     ? "Its owner is Black 4 staff, but a customer cloud host didn't answer, so where it runs isn't confirmed"
