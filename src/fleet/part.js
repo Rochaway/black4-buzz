@@ -151,14 +151,164 @@ function fleetEdit(ctx, { viewerKey } = {}, agent, communityId) {
   return fleetOpen(ctx, target);
 }
 
+/** Per-community edit receipts from Black 4 hosts, kept across remounts so the drawer confirms every community. */
+function fleetReceipts() {
+  const byAgent = new Map(); // pubkey -> Map(communityKey -> receipt)
+  const listeners = new Set();
+  const emit = () => { for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const norm = (value) => {
+    const text = String(value ?? "").replace(/^relay:/, "").trim();
+    if (!text) return "";
+    try { return new URL(text.includes("://") ? text : `wss://${text}`).host.toLowerCase(); } catch { return text.toLowerCase(); }
+  };
+  return {
+    get: (pubkey) => {
+      const map = byAgent.get(String(pubkey ?? "").toLowerCase());
+      return map ? [...map.values()] : [];
+    },
+    forCommunity: (pubkey, communityId) => {
+      const map = byAgent.get(String(pubkey ?? "").toLowerCase());
+      if (!map) return null;
+      return map.get(norm(communityId)) ?? null;
+    },
+    record: (pubkey, entries) => {
+      const key = String(pubkey ?? "").toLowerCase();
+      const map = new Map();
+      for (const entry of entries ?? []) {
+        const ck = norm(entry.communityId ?? entry.community);
+        if (!ck) continue;
+        map.set(ck, entry);
+      }
+      byAgent.set(key, map);
+      emit();
+    },
+    subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+  };
+}
+
+function fleetResolveHost(hosts, hostId) {
+  const list = typeof hosts === "function" ? hosts() : hosts;
+  return Array.isArray(list) ? list.find((h) => h && h.id === hostId) ?? null : null;
+}
+
+/** Adds a machine or cloud agent to another community through its Black 4 host (`agentctl community.add`). */
+async function fleetDeployHost(ctx, { hosts, askMachine, viewerKey, joins } = {}, agent, communityId) {
+  if (typeof askMachine !== "function") throw new Error("This Buzz can't reach Black 4 hosts from the plugin");
+  const hostId = agent.can?.deploy?.hostId ?? agent.host?.id;
+  const host = fleetResolveHost(hosts, hostId);
+  if (!host) throw new Error(`Can't find host ${hostId ?? "for this agent"} right now`);
+  const viewer = fleetViewer(ctx, viewerKey);
+  const prior = joins?.get(viewer, agent.pubkey, communityId);
+  if (prior === "adding") throw new Error(`${agent.name} is already being added there`);
+  joins?.set(viewer, agent.pubkey, communityId, "adding");
+  try {
+    const dest = (agent.can?.deploy?.destinations ?? []).find((d) => d.communityId === communityId);
+    const req = { op: "community.add", pubkey: agent.pubkey, community: communityId,
+      ...(dest?.businessId ? { respondTo: "business", businessId: dest.businessId } : {}) };
+    const res = await askMachine(host, req);
+    if (res?.ok === false) throw new Error(res.error || `${host.label ?? host.id} refused to add ${agent.name} there`);
+    const confirmed = res?.started !== false;
+    joins?.set(viewer, agent.pubkey, communityId, confirmed ? "confirmed" : "pending");
+    return { agent: agent.pubkey, communityId, confirmed };
+  } catch (error) {
+    joins?.set(viewer, agent.pubkey, communityId, null);
+    throw error;
+  }
+}
+
+/** Reads a machine or cloud agent's current instructions from its Black 4 host. */
+async function fleetReadHostInstructions({ hosts, askMachine } = {}, agent) {
+  if (typeof askMachine !== "function") throw new Error("This Buzz can't reach Black 4 hosts from the plugin");
+  const hostId = agent.can?.edit?.hostId ?? agent.host?.id;
+  const host = fleetResolveHost(hosts, hostId);
+  if (!host) throw new Error(`Can't find host ${hostId ?? "for this agent"} right now`);
+  const res = await askMachine(host, { op: "instructions.get", pubkey: agent.pubkey });
+  if (res?.ok === false) throw new Error(res.error || "Couldn't read this agent's instructions");
+  return String(res?.instructions ?? "");
+}
+
+function fleetNormalizeReceipt(raw, target, host) {
+  const communityId = raw.community ?? target.deployments?.[0]?.communityId ?? "";
+  if (raw.error) {
+    return { communityId, hostLabel: host.label ?? host.id, state: "error", error: String(raw.error), text: `Failed: ${raw.error}` };
+  }
+  if (raw.applied === "after-turn") {
+    return { communityId, hostLabel: host.label ?? host.id, state: "after-turn", applied: "after-turn", restarted: !!raw.restarted, text: "Applies after its current turn" };
+  }
+  return { communityId, hostLabel: host.label ?? host.id, state: "confirmed", applied: "now", restarted: raw.restarted !== false, text: "Updated" };
+}
+
+/** Edits a machine or cloud agent's name, instructions and/or model through its Black 4 host.
+ * When `agent.templateId` is set, fans out the same edit to every host running an agent with that templateId
+ * and returns one receipt per community across all affected hosts. */
+async function fleetSaveHostEdit({ hosts, askMachine, receipts, snapshot } = {}, agent, changes = {}) {
+  if (typeof askMachine !== "function") throw new Error("This Buzz can't reach Black 4 hosts from the plugin");
+  const snap = typeof snapshot === "function" ? snapshot() : snapshot;
+  const peers = agent.templateId && Array.isArray(snap?.agents)
+    ? snap.agents.filter((a) => a.templateId === agent.templateId && (a.can?.edit?.hostId ?? a.host?.id))
+    : [];
+  const targets = peers.length ? peers : [agent];
+  const allReceipts = [];
+
+  for (const target of targets) {
+    const hostId = target.can?.edit?.hostId ?? target.host?.id;
+    const host = fleetResolveHost(hosts, hostId);
+    if (!host) {
+      for (const d of target.deployments ?? []) {
+        allReceipts.push({ communityId: d.communityId, hostLabel: hostId ?? "host", state: "error", error: "Host unavailable", text: "Failed: host unavailable" });
+      }
+      continue;
+    }
+    const perCommunity = new Map();
+    const mergeReply = (reply) => {
+      const list = Array.isArray(reply?.receipts) && reply.receipts.length
+        ? reply.receipts
+        : (target.deployments ?? []).map((d) => ({
+          community: d.communityId,
+          applied: reply?.applies === "after this turn" ? "after-turn" : "now",
+          restarted: reply?.restarted !== false,
+          ...(reply?.ok === false ? { error: reply.error || "Update failed" } : {}),
+        }));
+      for (const item of list) {
+        const norm = fleetNormalizeReceipt(item, target, host);
+        const prev = perCommunity.get(norm.communityId);
+        // Keep the worst state across ops for the same community: error > after-turn > confirmed.
+        if (!prev || norm.state === "error" || (norm.state === "after-turn" && prev.state === "confirmed")) perCommunity.set(norm.communityId, norm);
+      }
+    };
+    const ops = [];
+    const nextName = typeof changes.name === "string" ? changes.name.trim() : "";
+    if (nextName && nextName !== target.name) ops.push({ op: "profile", pubkey: target.pubkey, name: nextName });
+    if (typeof changes.instructions === "string") ops.push({ op: "instructions.set", pubkey: target.pubkey, instructions: changes.instructions });
+    const nextModel = typeof changes.model === "string" ? changes.model.trim() : undefined;
+    if (nextModel !== undefined && nextModel !== (target.model ?? "")) ops.push({ op: "settings.set", pubkey: target.pubkey, model: nextModel });
+    if (!ops.length) continue;
+    for (const req of ops) {
+      try {
+        const res = await askMachine(host, req);
+        mergeReply(res);
+      } catch (error) {
+        const msg = String(error?.message ?? error ?? "Host request failed");
+        mergeReply({ ok: false, error: msg });
+      }
+    }
+    const list = [...perCommunity.values()];
+    receipts?.record(target.pubkey, list);
+    allReceipts.push(...list);
+  }
+  if (targets.length > 1) receipts?.record(agent.pubkey, allReceipts);
+  return { receipts: allReceipts, targetCount: targets.length };
+}
+
 /** The collector as the screens read it: the last real fleet, never a sample. */
-function fleetStore(collector, joins) {
+function fleetStore(collector, joins, receipts) {
   return {
     snapshot: () => ({ snapshot: collector.snapshot(), loading: !collector.snapshot(), error: null }),
     subscribe: (fn) => {
       const off = collector.subscribe(() => fn());
       const offJoins = joins?.subscribe?.(fn);
-      return () => { off(); offJoins?.(); };
+      const offReceipts = receipts?.subscribe?.(fn);
+      return () => { off(); offJoins?.(); offReceipts?.(); };
     },
     refresh: (options) => collector.refresh(options),
     approve: () => collector.approve?.() ?? Promise.resolve(false),
@@ -187,7 +337,8 @@ function fleetPart(child, bridge = {}) {
   const ui = buzzUi(React);
   const collector = fleetCollector(ctx, { call: bridge.call, hosts: bridge.hosts ?? [], askMachine: bridge.askMachine, viewerKey: bridge.viewerKey });
   const joins = bridge.joins ?? fleetJoins();
-  const store = fleetStore(collector, joins);
+  const receipts = bridge.receipts ?? fleetReceipts();
+  const store = fleetStore(collector, joins, receipts);
   const viewer = () => fleetViewer(ctx, bridge.viewerKey);
   // What the page had open, so leaving for Buzz and coming back lands on the same agent.
   const memory = bridge.memory ?? { selectedPubkey: null, focusCommunity: null };
@@ -196,7 +347,13 @@ function fleetPart(child, bridge = {}) {
     pins: bridge.pins ?? fleetPins(viewer),
     openTarget: (target) => fleetOpen(ctx, fleetOpenTarget(target, viewer())),
     editAgent: (agent, communityId) => fleetEdit(ctx, bridge, agent, communityId),
-    deployAgent: (agent, communityId) => fleetDeploy(ctx, { ...bridge, joins }, agent, communityId),
+    readHostInstructions: (agent) => fleetReadHostInstructions(bridge, agent),
+    saveHostEdit: (agent, changes) => fleetSaveHostEdit({ ...bridge, receipts, snapshot: () => collector.snapshot() }, agent, changes),
+    syncReceipts: (pubkey) => receipts.get(pubkey),
+    receiptFor: (pubkey, communityId) => receipts.forCommunity(pubkey, communityId),
+    deployAgent: (agent, communityId) => agent.can?.deploy?.via === "host"
+      ? fleetDeployHost(ctx, { ...bridge, joins }, agent, communityId)
+      : fleetDeploy(ctx, { ...bridge, joins }, agent, communityId),
     joinState: (pubkey, communityId) => joins.get(viewer(), pubkey, communityId),
     checkJoin: (pubkey, communityId) => {
       const member = fleetMember(ctx, pubkey, communityId);
@@ -244,9 +401,10 @@ function fleetSlot(ctx, bridge = {}) {
   let offered = false;
   // Outlive the page and the scope: a join asked for stays pending until Buzz lists it, whatever remounts between.
   const joins = fleetJoins();
+  const receipts = fleetReceipts();
   const memory = { selectedPubkey: null, focusCommunity: null };
   const start = (child) => {
-    try { part = fleetPart(child, { ...bridge, ctx, joins, memory }); } catch (error) { bridge.report?.(error); }
+    try { part = fleetPart(child, { ...bridge, ctx, joins, receipts, memory }); } catch (error) { bridge.report?.(error); }
   };
   const withdraw = () => {
     if (!offered && !scope && !part) return;
@@ -530,4 +688,4 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
   };
 }
 
-export { fleetOpenTarget, fleetOpen, fleetJoins, fleetPins, fleetDeploy, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, fleetMatchesAskTarget, fleetCreateAskHandoff, FLEET_PAGE, FLEET_TITLE };
+export { fleetOpenTarget, fleetOpen, fleetJoins, fleetReceipts, fleetPins, fleetDeploy, fleetDeployHost, fleetReadHostInstructions, fleetSaveHostEdit, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, fleetMatchesAskTarget, fleetCreateAskHandoff, FLEET_PAGE, FLEET_TITLE };

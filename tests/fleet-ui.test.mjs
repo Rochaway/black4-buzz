@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { buildFleet, fleetView, fleetScreens, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetOpenTarget, fleetDeploy, fleetJoins, fleetMember, fleetPart, fleetCreateAskHandoff, fleetMatchesAskTarget, fleetPins, FLEET_PAGE, FLEET_TITLE } from "../plugins/black4/plugin.js";
+import { buildFleet, fleetView, fleetScreens, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetOpenTarget, fleetDeploy, fleetDeployHost, fleetSaveHostEdit, fleetJoins, fleetReceipts, fleetMember, fleetPart, fleetCreateAskHandoff, fleetMatchesAskTarget, fleetPins, FLEET_PAGE, FLEET_TITLE } from "../plugins/black4/plugin.js";
 import { fleetReviewInput } from "../src/fleet/fixtures.js";
 
 const VIEWER = "1".repeat(64);
@@ -686,4 +686,69 @@ test("agent drawer shows per-community edit confirmation and flags stale communi
   assert.match(text, /Open Charlie Farms to confirm/);
   assert.match(text, /Profile confirmed/);
   assert.match(text, /Shows "Scout" instead of "Scout v2"/);
+});
+
+test("host deploy sends community.add and template edit fans out across separate VMs with per-community receipts", async () => {
+  const alphaKey = "d".repeat(64);
+  const bravoKey = "e".repeat(64);
+  const C = "wss://charlie.communities.example.org";
+  const hosts = [
+    { id: "vm-alpha", label: "Alpha Cloud VM", kind: "cloud" },
+    { id: "vm-bravo", label: "Bravo Cloud VM", kind: "cloud" },
+  ];
+  const input = commandCenterInput();
+  input.hosts.push(
+    {
+      id: "vm-alpha", label: "Alpha Cloud VM", kind: "cloud", healthy: true, checkedAt: new Date(input.now - 10_000).toISOString(),
+      agents: [{ pubkey: alphaKey, name: "Specialist", harness: "claude", model: "claude-opus-5-5", running: true, templateId: "tpl-spec",
+        communities: [{ community: A, running: true, respondTo: "business", businessId: "biz-alpha", lastTurnAt: new Date(input.now - 30_000).toISOString() }] }],
+    },
+    {
+      id: "vm-bravo", label: "Bravo Cloud VM", kind: "cloud", healthy: true, checkedAt: new Date(input.now - 10_000).toISOString(),
+      agents: [{ pubkey: bravoKey, name: "Specialist", harness: "claude", model: "claude-opus-5-5", running: true, templateId: "tpl-spec",
+        communities: [{ community: B, running: true, respondTo: "business", businessId: "biz-bravo", lastTurnAt: new Date(input.now - 30_000).toISOString() }] }],
+    },
+  );
+  const fleet = buildFleet(input);
+  const alphaAgent = fleet.agents.find((a) => a.pubkey === alphaKey);
+  const calls = [];
+  const askMachine = async (host, req) => {
+    calls.push({ host: host.id, req });
+    if (req.op === "community.add") return { ok: true, community: req.community, started: true };
+    if (req.op === "instructions.set") {
+      return host.id === "vm-alpha"
+        ? { ok: true, receipts: [{ community: A, applied: "now", restarted: true }] }
+        : { ok: true, receipts: [{ community: B, applied: "after-turn", restarted: false }] };
+    }
+    return { ok: true };
+  };
+
+  // 1. Deploy alphaAgent to Charlie via its host
+  const joins = fleetJoins();
+  const deployed = await fleetDeployHost({}, { hosts, askMachine, viewerKey: () => VIEWER, joins }, alphaAgent, C);
+  assert.equal(deployed.confirmed, true);
+  assert.equal(joins.get(VIEWER, alphaKey, C), "confirmed");
+  assert.equal(calls[0].host, "vm-alpha");
+  assert.equal(calls[0].req.op, "community.add");
+  assert.equal(calls[0].req.community, C);
+
+  // 2. Edit instructions once on alphaAgent -> fans out to BOTH separate VMs via templateId
+  const receipts = fleetReceipts();
+  const saved = await fleetSaveHostEdit({ hosts, askMachine, receipts, snapshot: fleet }, alphaAgent, { instructions: "Always verify inventory first." });
+  assert.equal(saved.targetCount, 2, "separate VMs sharing templateId both receive the edit");
+  assert.equal(calls.filter((c) => c.req.op === "instructions.set").length, 2);
+  assert.equal(receipts.forCommunity(alphaKey, A).state, "confirmed");
+  assert.equal(receipts.forCommunity(alphaKey, B).state, "after-turn");
+
+  // 3. Drawer renders per-community receipts from both hosts
+  const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh() {} };
+  const render = statefulPage(store, {
+    memory: { selectedPubkey: alphaKey },
+    saveHostEdit: async () => saved,
+    syncReceipts: (pk) => receipts.get(pk),
+    receiptFor: (pk, cid) => receipts.forCommunity(pk, cid),
+  });
+  const text = walkText(render()).join(" ");
+  assert.match(text, /Updated in Alpha Supply/);
+  assert.match(text, /After its turn in Bravo Goods/);
 });

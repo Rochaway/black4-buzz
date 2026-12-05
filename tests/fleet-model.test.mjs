@@ -192,3 +192,39 @@ test("this-mac edits report per-community profile confirmation, drift, pending a
   assert.match(byShort.get("bravo").sync.text, /Scout.*Scout v2/);
   assert.equal(byShort.get("charlie").sync.state, "unverified");
 });
+
+test("machine and cloud agents expose per-community state, host edit/deploy, and templatePeers across separate VMs", () => {
+  const input = fleetReviewInput();
+  const alphaKey = "d".repeat(64);
+  const bravoKey = "e".repeat(64);
+  input.hosts.push(
+    {
+      id: "vm-alpha", label: "Alpha Cloud VM", kind: "cloud", healthy: true, checkedAt: new Date(input.now - 10_000).toISOString(),
+      agents: [{
+        pubkey: alphaKey, name: "Specialist", harness: "claude", model: "claude-opus-5-5", running: true, templateId: "tpl-specialist",
+        communities: [
+          { community: "wss://alpha.communities.example.org", running: true, respondTo: "business", businessId: "biz-alpha", lastTurnAt: new Date(input.now - 60_000).toISOString() },
+          { community: "wss://bravo.communities.example.org", running: false, respondTo: "business", businessId: "biz-bravo", error: "Turn timed out" },
+        ],
+      }],
+    },
+    {
+      id: "vm-bravo", label: "Bravo Cloud VM", kind: "cloud", healthy: true, checkedAt: new Date(input.now - 10_000).toISOString(),
+      agents: [{
+        pubkey: bravoKey, name: "Specialist", harness: "claude", model: "claude-opus-5-5", running: true, templateId: "tpl-specialist",
+        communities: [
+          { community: "wss://charlie.communities.example.org", running: true, respondTo: "business", businessId: "biz-charlie", lastTurnAt: new Date(input.now - 60_000).toISOString() },
+        ],
+      }],
+    },
+  );
+  const fleet = buildFleet(input);
+  const alphaAgent = fleet.agents.find((a) => a.pubkey === alphaKey);
+  assert.equal(alphaAgent.can.edit.via, "host");
+  assert.equal(alphaAgent.can.edit.hostId, "vm-alpha");
+  assert.equal(alphaAgent.can.deploy.via, "host");
+  assert.ok(alphaAgent.can.deploy.destinations.some((d) => short(d.communityId) === "charlie" && d.membership === "absent"));
+  assert.equal(alphaAgent.deployments.find((d) => short(d.communityId) === "alpha").health, "ok");
+  assert.equal(alphaAgent.deployments.find((d) => short(d.communityId) === "bravo").health, "down");
+  assert.equal(alphaAgent.templatePeers.length, 2, "separate-VM peers sharing templateId are linked");
+});

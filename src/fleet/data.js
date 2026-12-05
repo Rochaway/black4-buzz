@@ -250,13 +250,32 @@ function fleetHostAgent(row) {
   const signin = row.signin && typeof row.signin === "object" ? row.signin : null;
   const error = row.keepsStopping ? "Keeps stopping" : signin?.required && !signin.renews ? "Needs its sign-in renewed" : typeof row.modelProblem === "string" && row.modelProblem ? row.modelProblem : undefined;
   const lastTurnAt = fleetMs(row.lastTurnAt ?? row.lastActiveAt ?? row.heartbeatAt ?? (typeof row.heartbeat === "string" ? row.heartbeat : null));
-  const relays = Array.isArray(row.relays) ? row.relays.filter((r) => typeof r === "string") : typeof row.community === "string" ? [row.community] : [];
+  const communities = Array.isArray(row.communities)
+    ? row.communities
+      .filter((c) => c && typeof c.community === "string" && c.community.trim())
+      .map((c) => {
+        const turn = fleetMs(c.lastTurnAt);
+        return {
+          community: c.community.trim(),
+          running: c.running === true,
+          ...(typeof c.respondTo === "string" && c.respondTo ? { respondTo: c.respondTo } : {}),
+          ...(typeof c.businessId === "string" && c.businessId ? { businessId: c.businessId } : {}),
+          ...(turn ? { lastTurnAt: fleetIsoAt(turn) } : {}),
+          ...(typeof c.error === "string" && c.error ? { error: c.error } : {}),
+        };
+      })
+    : [];
+  const rawRelays = Array.isArray(row.relays) ? row.relays.filter((r) => typeof r === "string") : typeof row.community === "string" ? [row.community] : [];
+  const relays = [...new Set([...communities.map((c) => c.community), ...rawRelays])];
+  const templateId = typeof row.templateId === "string" && row.templateId.trim() ? row.templateId.trim() : undefined;
   return {
     pubkey: row.pubkey.toLowerCase(), name: typeof row.name === "string" ? row.name : undefined, running: row.running === true,
     harness: typeof row.harness === "string" ? row.harness : undefined, model: typeof row.model === "string" && row.model ? row.model : undefined,
     ...(lastTurnAt ? { lastTurnAt: fleetIsoAt(lastTurnAt) } : {}),
     ...(error ? { error } : {}),
     ...(relays.length ? { relays } : {}),
+    ...(communities.length ? { communities } : {}),
+    ...(templateId ? { templateId } : {}),
   };
 }
 const fleetHostRow = (host) => ({ id: host.id, label: host.label ?? host.id, kind: host.kind === "hardware" ? "hardware" : "cloud",

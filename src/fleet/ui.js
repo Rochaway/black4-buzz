@@ -216,7 +216,7 @@ function fleetScreens(React, store, bridge) {
   const ui = buzzUi(React);
   const {
     Page, PanelHeader, PanelBody, Subview, Toolbar, SearchField, Pill, Button, IconButton, Badge,
-    Group, Row, Stack, Actions, CountBadge, ChipRow, Avatar, Notice, Failure,
+    Group, Row, Stack, Actions, CountBadge, ChipRow, Avatar, Notice, Failure, Input, TextField,
     EmptyState, Skeleton, Lines, Line, Strong, Caption, Value, Alert,
     StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow,
     AvatarStack, CommunityTile, TileGrid, Tabs,
@@ -268,9 +268,11 @@ function fleetScreens(React, store, bridge) {
     const setView = (value) => { memory.view = value; setViewState(value); };
     const [selectedPubkey, setSelectedPubkeyState] = React.useState(memory.selectedPubkey ?? null);
     const [addingFor, setAddingFor] = React.useState(memory.addingFor ?? null);
+    const [editDraft, setEditDraft] = React.useState(null); // { pubkey, name, instructions, model, loading, error }
     const showDestinations = (value) => { memory.addingFor = value; setAddingFor(value); };
     const setSelectedPubkey = (value) => {
       showDestinations(null);
+      setEditDraft(null);
       memory.selectedPubkey = value;
       setSelectedPubkeyState(value);
     };
@@ -722,7 +724,33 @@ function fleetScreens(React, store, bridge) {
     const deploymentTarget = (agent, d) => d.current?.channelId
       ? { communityId: d.communityId, channelId: d.current.channelId, threadId: d.current.threadId }
       : { communityId: d.communityId, agentPubkey: agent.pubkey };
-    const editAgent = (agent, d) => runAction(`edit:${agent.pubkey}`, () => bridge.editAgent?.(agent, d?.communityId ?? null));
+    const openHostEditor = (agent) => {
+      say(null, null);
+      const initial = { pubkey: agent.pubkey, name: agent.name ?? "", instructions: "", model: agent.model ?? "", loading: typeof bridge.readHostInstructions === "function", error: null };
+      setEditDraft(initial);
+      if (typeof bridge.readHostInstructions === "function") {
+        Promise.resolve(bridge.readHostInstructions(agent))
+          .then((text) => setEditDraft((cur) => cur && cur.pubkey === agent.pubkey ? { ...cur, instructions: String(text ?? ""), loading: false } : cur))
+          .catch((error) => setEditDraft((cur) => cur && cur.pubkey === agent.pubkey ? { ...cur, loading: false, error: String(error?.message ?? error) } : cur));
+      }
+    };
+    const saveHostEditor = (agent) => {
+      if (!editDraft || editDraft.pubkey !== agent.pubkey) return;
+      const changes = { name: editDraft.name, instructions: editDraft.instructions, model: editDraft.model };
+      runAction(`save:${agent.pubkey}`, () => bridge.saveHostEdit(agent, changes), (result) => {
+        setEditDraft(null);
+        store.refresh?.({ remote: true });
+        const failed = (result?.receipts ?? []).filter((r) => r.state === "error").length;
+        return failed ? `${agent.name} updated with ${failed} failure${failed === 1 ? "" : "s"}.` : `Saved ${changes.name?.trim() || agent.name}.`;
+      });
+    };
+    const editAgent = (agent, d) => {
+      if (agent.can?.edit?.via === "host" && typeof bridge.saveHostEdit === "function") {
+        openHostEditor(agent);
+        return;
+      }
+      runAction(`edit:${agent.pubkey}`, () => bridge.editAgent?.(agent, d?.communityId ?? null));
+    };
     const deployAgent = (agent, communityId) => {
       const place = communitiesById.get(communityId)?.name ?? communityId;
       runAction(`deploy:${agent.pubkey}:${communityId}`, () => bridge.deployAgent(agent, communityId), (result) => {
@@ -753,10 +781,42 @@ function fleetScreens(React, store, bridge) {
       const focus = chosen ?? deployments.find((d) => d.health === "down" || d.health === "warning") ?? null;
       const ordered = chosen ? [chosen, ...deployments.filter((d) => d !== chosen)] : deployments;
       const focusBad = focus && (focus.health === "down" || focus.health === "warning");
-      const canEdit = !!agent.can?.edit?.scope && typeof bridge.editAgent === "function";
+      const canEdit = !!agent.can?.edit?.scope && (agent.can.edit.via === "host" ? typeof bridge.saveHostEdit === "function" : typeof bridge.editAgent === "function");
       // Only a place with a channel is a conversation: a stuck turn Buzz couldn't place ({channelId: null}) keeps "Open in".
       const where = focus ? (focus.evidence.find((e) => e.where?.channelId)?.where ?? (focus.current?.channelId ? { channelId: focus.current.channelId, threadId: focus.current.threadId } : null)) : null;
       const destinations = agent.can?.deploy?.destinations ?? null;
+      if (editDraft && editDraft.pubkey === agent.pubkey) {
+        const peerCount = agent.templatePeers?.length ?? 1;
+        const totalCommunities = peerCount > 1
+          ? new Set(agent.templatePeers.flatMap((p) => p.communities ?? [])).size
+          : deployments.length;
+        return h(Subview, { header: h(PanelHeader, {
+          title: `Edit ${agent.name}`,
+          navigation: h(IconButton, { glyph: "back", label: `Back to ${agent.name}`, onClick: () => setEditDraft(null) }),
+        }) }, h(PanelBody, null, h(Stack, { gap: 4 },
+          peerCount > 1 ? h(Notice, { title: `Shared template (${agent.templateId})` },
+            Caption(`Saving updates ${peerCount} hosts across ${totalCommunities} communities and reports a receipt from each.`))
+            : Caption(`Saving updates ${agent.name} across ${deployments.length === 1 ? "its community" : `all ${deployments.length} communities`} on ${agent.host?.label ?? "its host"}.`),
+          editDraft.error ? Alert(editDraft.error) : null,
+          h(Group, { layout: "rows" },
+            h(Row, { title: "Name", trailing: h(Input, { "aria-label": "Agent name", value: editDraft.name, disabled: busy === `save:${agent.pubkey}`,
+              onChange: (event) => setEditDraft((cur) => cur ? { ...cur, name: event.target.value } : cur) }) }),
+            h(Row, { title: "Model", description: "Leave unchanged to keep the current model.", trailing: h(Input, { "aria-label": "Agent model", value: editDraft.model, disabled: busy === `save:${agent.pubkey}`,
+              placeholder: "Default model", onChange: (event) => setEditDraft((cur) => cur ? { ...cur, model: event.target.value } : cur) }) })),
+          h(TextField, {
+            label: "Instructions",
+            description: editDraft.loading ? "Loading current instructions from the host…" : "Shared across every community this agent serves.",
+            value: editDraft.instructions,
+            disabled: editDraft.loading || busy === `save:${agent.pubkey}`,
+            rows: 6,
+            onChange: (value) => setEditDraft((cur) => cur ? { ...cur, instructions: value } : cur),
+          }),
+          h(Actions, null,
+            h(Button, { variant: "prominent", size: "sm", loading: busy === `save:${agent.pubkey}`, disabled: editDraft.loading || !editDraft.name.trim(),
+              onClick: () => saveHostEditor(agent) }, "Save"),
+            h(Button, { variant: "outline", size: "sm", disabled: busy === `save:${agent.pubkey}`, onClick: () => setEditDraft(null) }, "Cancel")),
+          notice ? (notice.tone === "danger" ? Alert(notice.text) : Caption(notice.text)) : null)));
+      }
       if (addingFor === agent.pubkey && destinations) {
         // Membership can update while Buzz is showing the destination. Keep the result visible on return.
         const newlyListed = deployments.filter((d) => bridge.joinState?.(agent.pubkey, d.communityId));
@@ -788,7 +848,9 @@ function fleetScreens(React, store, bridge) {
           title: `Add ${agent.name} to a community`,
           navigation: h(IconButton, { glyph: "back", label: `Back to ${agent.name}`, onClick: () => showDestinations(null) }),
         }) }, h(PanelBody, null, h(Stack, { gap: 4 },
-          Caption("Add opens the community in Buzz. The agent keeps its settings and starts there with fresh memory and Attention."),
+          Caption(agent.can?.deploy?.via === "host"
+            ? "Add connects this agent to the community on its host with its own process, memory and permissions."
+            : "Add opens the community in Buzz. The agent keeps its settings and starts there with fresh memory and Attention."),
           rows.length ? h(Group, { layout: "rows" }, ...rows) : Caption("Already in all your communities."),
           destinations.some((dest) => dest.membership === "unknown") ? h(Button, {
             size: "sm", variant: "ghost", onClick: () => store.refresh?.({ remote: true }),
@@ -834,32 +896,48 @@ function fleetScreens(React, store, bridge) {
             : !destinations.length ? Caption("Already in all your communities.") : null,
           !focusBad && !canEdit && agent.can?.edit?.reason ? Caption(agent.can.edit.reason) : null,
           (() => {
-            const synced = ordered.filter((d) => d.sync);
-            if (!synced.length) return null;
-            const summary = synced.map((d) => {
-              if (d.sync.state === "confirmed") return `Confirmed in ${d.name}`;
-              if (d.sync.state === "drift") return `Still shows "${d.sync.publishedName}" in ${d.name}`;
-              if (d.sync.state === "pending") return `Publishing in ${d.name}`;
-              return `Open ${d.name} to confirm`;
-            }).join(" · ");
-            return synced.some((d) => d.sync.state === "drift") ? Alert(summary) : Caption(summary);
+            const hostReceipts = bridge.syncReceipts?.(agent.pubkey) ?? [];
+            const receiptItems = hostReceipts.length
+              ? hostReceipts.map((r) => {
+                const place = communitiesById.get(r.communityId)?.name ?? r.communityId;
+                if (r.state === "error") return { state: "error", label: `Failed in ${place}: ${r.error}` };
+                if (r.state === "after-turn") return { state: "after-turn", label: `After its turn in ${place}` };
+                return { state: "confirmed", label: `Updated in ${place}` };
+              })
+              : ordered.filter((d) => d.sync).map((d) => {
+                if (d.sync.state === "confirmed") return { state: "confirmed", label: `Confirmed in ${d.name}` };
+                if (d.sync.state === "drift") return { state: "drift", label: `Still shows "${d.sync.publishedName}" in ${d.name}` };
+                if (d.sync.state === "pending") return { state: "pending", label: `Publishing in ${d.name}` };
+                return { state: "unverified", label: `Open ${d.name} to confirm` };
+              });
+            if (!receiptItems.length) return null;
+            const summary = receiptItems.map((i) => i.label).join(" · ");
+            return receiptItems.some((i) => i.state === "drift" || i.state === "error") ? Alert(summary) : Caption(summary);
           })(),
-          canEdit && deployments.length > 1 ? Caption("Instructions and model are shared on this Mac; profile name publishes per community. Picture, memory and Attention stay per community.") : null,
+          canEdit && agent.can?.edit?.via === "buzz" && deployments.length > 1 ? Caption("Instructions and model are shared on this Mac; profile name publishes per community. Picture, memory and Attention stay per community.") : null,
+          canEdit && agent.can?.edit?.via === "host" && (deployments.length > 1 || (agent.templatePeers?.length ?? 0) > 1)
+            ? Caption(agent.templatePeers?.length > 1
+              ? `Shared template (${agent.templateId}) across ${agent.templatePeers.length} hosts. Edits apply everywhere with per-community receipts.`
+              : `Name, instructions and model are shared across all ${deployments.length} communities on ${agent.host?.label ?? "this host"}; memory and permissions stay per community.`)
+            : null,
 
           h(Group, { layout: "rows" },
-            ...(ordered.length ? ordered.map((d) => h(Row, {
-              key: d.communityId,
-              title: d.name,
-              description: [
-                d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text : d.current?.summary ?? null,
-                d.sync?.text ?? null,
-                d.host ? `${d.host.label}${d.host.healthy === false ? " (not answering)" : ""}` : fleetRunsLabel(d.runs),
-                d.lastSeen ? `seen ${fleetAgo(d.lastSeen.at, now)}` : d.health === "unknown" ? (d.evidence.find((e) => e.health === "unknown")?.text ?? "No observation from this community yet") : null,
-              ].filter(Boolean).join(" · "),
-              trailing: h(ChipRow, null,
-                h(StatusBadge, { tone: d.health === "ok" ? fleetStateTone(d.state) : fleetHealthTone(d.health) }, d.health === "ok" ? fleetStateLabel(d.state) : fleetHealthLabel(d.health)),
-                h(IconButton, { label: `Open ${agent.name} in ${d.name}`, glyph: "external", onClick: () => jumpTo(deploymentTarget(agent, d)) })),
-            })) : [h(Row, { key: "none", title: "Not in any community this computer can see", description: agent.black4?.lastCalledAt ? `Called Black 4 ${fleetAgo(agent.black4.lastCalledAt, now)}` : undefined })])),
+            ...(ordered.length ? ordered.map((d) => {
+              const receipt = bridge.receiptFor?.(agent.pubkey, d.communityId) ?? null;
+              return h(Row, {
+                key: d.communityId,
+                title: d.name,
+                description: [
+                  d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text : d.current?.summary ?? null,
+                  receipt?.text ?? d.sync?.text ?? null,
+                  d.host ? `${d.host.label}${d.host.healthy === false ? " (not answering)" : ""}` : fleetRunsLabel(d.runs),
+                  d.lastSeen ? `seen ${fleetAgo(d.lastSeen.at, now)}` : d.health === "unknown" ? (d.evidence.find((e) => e.health === "unknown")?.text ?? "No observation from this community yet") : null,
+                ].filter(Boolean).join(" · "),
+                trailing: h(ChipRow, null,
+                  h(StatusBadge, { tone: d.health === "ok" ? fleetStateTone(d.state) : fleetHealthTone(d.health) }, d.health === "ok" ? fleetStateLabel(d.state) : fleetHealthLabel(d.health)),
+                  h(IconButton, { label: `Open ${agent.name} in ${d.name}`, glyph: "external", onClick: () => jumpTo(deploymentTarget(agent, d)) })),
+              });
+            }) : [h(Row, { key: "none", title: "Not in any community this computer can see", description: agent.black4?.lastCalledAt ? `Called Black 4 ${fleetAgo(agent.black4.lastCalledAt, now)}` : undefined })])),
 
           agent.black4 ? h(Group, { layout: "rows" }, h(Row, {
             title: "Black 4",
