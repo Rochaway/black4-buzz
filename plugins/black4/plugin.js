@@ -9372,7 +9372,7 @@ function fleetScreens(React, store, bridge) {
             !focusBad && chosen ? h(Button, { key: "jump", variant: "prominent", size: "sm", onClick: () => jumpTo(deploymentTarget(agent, chosen)) }, `Open in ${chosen.name}`)
               : !focusBad && agent.current ? h(Button, { key: "jump", variant: "prominent", size: "sm", onClick: () => jumpTo(agentJumpTarget(agent)) },
                 `Open in ${communitiesById.get(agent.current.communityId)?.name ?? "Buzz"}`) : null,
-            !focusBad && canEdit ? h(Button, { key: "edit", variant: agent.current || chosen ? "outline" : "prominent", size: "sm", loading: busy === `edit:${agent.pubkey}`, onClick: () => editAgent(agent, null) }, "Edit") : null,
+            !focusBad && canEdit ? h(Button, { key: "edit", variant: agent.current || chosen ? "outline" : "prominent", size: "sm", loading: busy === `edit:${agent.pubkey}`, onClick: () => editAgent(agent, chosen) }, "Edit") : null,
             h(Button, {
               key: "copy-key", variant: "ghost", size: "sm",
               onClick: () => { try { globalThis.navigator?.clipboard?.writeText?.(agent.pubkey); } catch {} setCopiedKey(agent.pubkey); },

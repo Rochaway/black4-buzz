@@ -244,3 +244,24 @@ test("opening an agent from a community leads with its work there, not an incide
   const fromIssue = walkText(fleetScreens(stubReact(), store, { memory: { selectedPubkey: SCOUT, focusCommunity: B, view: "agents" } }).CommandCenterPage({})).join(" ");
   assert.match(fromIssue, /Needs a look in Bravo Goods/);
 });
+
+function findButton(node, label) {
+  if (node == null || typeof node !== "object") return null;
+  if (Array.isArray(node)) { for (const c of node) { const f = findButton(c, label); if (f) return f; } return null; }
+  if (typeof node.type === "function") {
+    if (node.props?.onClick && walkText(node.props.children ?? []).join("") === label) return node;
+    return findButton(node.type(node.props ?? {}), label);
+  }
+  return findButton(node.props?.children ?? [], label);
+}
+
+test("Edit from a community opens the editor in that community, not the agent's first deployment", async () => {
+  const fleet = buildFleet(fleetReviewInput());
+  const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh: () => {} };
+  const edits = [];
+  const page = fleetScreens(stubReact(), store, { memory: { selectedPubkey: SCOUT, focusCommunity: A, view: "agents" }, editAgent: async (agent, communityId) => { edits.push(communityId); } }).CommandCenterPage({});
+  const edit = findButton(page, "Edit");
+  assert.ok(edit, "Scout is editable from this computer");
+  await edit.props.onClick();
+  assert.deepEqual(edits, [A]);
+});
