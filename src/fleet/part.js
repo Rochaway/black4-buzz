@@ -4,11 +4,20 @@
 
 const FLEET_INJECT = Object.freeze(["react", "pages"]);
 const FLEET_PAGE = "black4-command-center";
-const FLEET_TITLE = "Black 4 Agents";
+const FLEET_TITLE = "Command Center";
 const FLEET_SWITCH_MS = 8000;
 
 /** A Command Center target as a Buzz open target. Throws when it can't be expressed. */
 function fleetOpenTarget(target, viewer) {
+  if (target?.reviews) {
+    return {
+      version: 1,
+      kind: "page",
+      pluginId: "ai.black4",
+      pageId: "reviews",
+      ...(target.businessId ? { route: { version: 1, params: { businessId: target.businessId } } } : {}),
+    };
+  }
   if (!target?.communityId) throw new Error("No community to open");
   if (!viewer) throw new Error("Buzz hasn't said who is signed in yet");
   const scope = { viewer, communityOrigin: target.communityId };

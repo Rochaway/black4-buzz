@@ -98,9 +98,9 @@ function fleetSeverityRank(agent) {
   if (agent.health === "warning") return 50;
   if (agent.state === "error") return 45;
   if (agent.state === "working") return 40;
-  if (agent.health === "unknown") return 30;
-  if (agent.state === "idle") return 20;
-  if (agent.state === "stopped") return 10;
+  if (agent.state === "idle" || agent.health === "ok") return 30;
+  if (agent.state === "stopped") return 20;
+  if (agent.health === "unknown") return 10;
   return 0;
 }
 
@@ -143,16 +143,24 @@ function fleetTileStatus(c, rows) {
   if (working) return { tone: "working", text: `${working} working` };
   return { tone: "ok", text: "All quiet" };
 }
-/** A tile's headline: who needs a look and why, worst first; else who is working on what. */
-function fleetTileHeadline(rows) {
+/** A tile's headline: who needs a look and why, worst first; else who is working on what; else pending reviews. */
+function fleetTileHeadline(rows, c = null) {
   const worst = rows.filter((r) => r.d.health === "down" || r.d.health === "warning");
-  if (!worst.length) {
-    const busy = rows.find((r) => r.d.health === "ok" && r.d.state === "working");
-    return busy ? `${busy.agent.name}: ${busy.d.current?.summary ?? "Working"}` : null;
+  if (worst.length) {
+    const [first] = worst;
+    const why = first.d.evidence?.find((e) => e.health === first.d.health)?.text ?? (first.d.health === "down" ? "Down" : "Needs a look");
+    return `${first.agent.name}: ${why}${worst.length > 1 ? ` (+${worst.length - 1} more)` : ""}`;
   }
-  const [first] = worst;
-  const why = first.d.evidence?.find((e) => e.health === first.d.health)?.text ?? (first.d.health === "down" ? "Down" : "Needs a look");
-  return `${first.agent.name}: ${why}${worst.length > 1 ? ` (+${worst.length - 1} more)` : ""}`;
+  const busy = rows.find((r) => r.d.health === "ok" && r.d.state === "working");
+  if (busy) {
+    const ch = busy.d.current?.channelName ? ` in #${busy.d.current.channelName}` : "";
+    return `${busy.agent.name}${ch}: ${busy.d.current?.summary ?? "Working"}`;
+  }
+  if (c?.pendingReviews?.count) {
+    const n = c.pendingReviews.count;
+    return `${n} review${n === 1 ? "" : "s"} waiting${c.pendingReviews.topTitle ? ` · ${c.pendingReviews.topTitle}` : ""}`;
+  }
+  return null;
 }
 
 /** The model's fleet (ISO times, health per deployment) as the screens read it: times in ms, each agent with its
@@ -179,7 +187,7 @@ function fleetView(fleet) {
       ...a,
       deployments,
       communities: deployments.map((d) => ({ id: d.communityId, health: d.health, state: d.state })),
-      current: busy ? { communityId: busy.communityId, channelId: busy.current.channelId, threadId: busy.current.threadId, summary: busy.current.summary, since: busy.current.since, working: busy.state === "working" } : null,
+      current: busy ? { communityId: busy.communityId, channelId: busy.current.channelId, ...(busy.current.channelName ? { channelName: busy.current.channelName } : {}), threadId: busy.current.threadId, summary: busy.current.summary, since: busy.current.since, working: busy.state === "working" } : null,
       reasons,
       host: deployments.find((d) => d.host)?.host ?? null,
       lastSeen: a.lastSeen ? { ...a.lastSeen, at: ms(a.lastSeen.at) } : null,
@@ -191,13 +199,18 @@ function fleetView(fleet) {
     const agent = issue.agentPubkey ? byKey.get(issue.agentPubkey) : null;
     const place = issue.communityName ?? names.get(issue.communityId) ?? null;
     const first = issue.evidence?.find((e) => e.health === issue.severity) ?? issue.evidence?.[0];
+    const jump = issue.kind === "review"
+      ? { reviews: true, businessId: issue.businessId, ...(issue.communityId ? { communityId: issue.communityId } : {}) }
+      : issue.communityId
+        ? { communityId: issue.communityId, ...(issue.where?.channelId ? issue.where : {}) }
+        : null;
     return {
       ...issue,
-      id: `${issue.hostId ?? ""}:${issue.agentPubkey ?? ""}:${issue.communityId ?? ""}:${i}`,
+      id: `${issue.kind ?? ""}:${issue.hostId ?? ""}:${issue.agentPubkey ?? ""}:${issue.businessId ?? ""}:${issue.communityId ?? ""}:${i}`,
       // The card's first line names who and where; the second says what.
       title: agent ? `${agent.name}${place ? ` in ${place}` : ""}` : issue.title,
       detail: agent ? first?.text ?? issue.title : first?.text ?? null,
-      jump: issue.communityId ? { communityId: issue.communityId, ...(issue.where?.channelId ? issue.where : {}) } : null,
+      jump,
     };
   });
   const sources = Object.fromEntries(Object.entries(fleet.sources ?? {}).map(([k, v]) => [k, { ...v, at: ms(v?.at) }]));
@@ -211,7 +224,7 @@ function fleetScreens(React, store, bridge) {
   const ui = buzzUi(React);
   const {
     Page, PanelHeader, PanelBody, Subview, Toolbar, SearchField, Pill, Button, IconButton,
-    Group, Row, Stack, Actions, CountBadge, ChipRow, Avatar, Notice, Failure,
+    SectionTitle, Group, Row, Stack, Actions, Badge, CountBadge, ChipRow, Avatar, Notice, Failure,
     EmptyState, Skeleton, Lines, Line, Strong, Caption, Value, Alert,
     StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow,
     AvatarStack, CommunityTile, TileGrid, Tabs,
@@ -363,7 +376,7 @@ function fleetScreens(React, store, bridge) {
     // The same issues, kept in the community they happened in: an agent stuck in Bravo doesn't put Alpha on the list.
     const needsYouAt = React.useMemo(() => fleetIssuePlaces(snap?.attention), [snap]);
     const kpiCounts = React.useMemo(() => {
-      let attention = needsYou.size, working = 0, ok = 0, stopped = 0, unknown = 0, down = 0;
+      let attention = (snap?.attention ?? []).length, working = 0, ok = 0, stopped = 0, unknown = 0, down = 0;
       for (const a of allAgents) {
         if (a.health === "down") down += 1;
         if (a.state === "working") working += 1;
@@ -372,7 +385,34 @@ function fleetScreens(React, store, bridge) {
         else if (a.health === "ok") ok += 1;
       }
       return { total: allAgents.length, attention, down, working, ok, stopped, unknown };
-    }, [allAgents]);
+    }, [allAgents, snap]);
+
+    const handleKpiSelect = (next) => {
+      setKpiFilter(next);
+      setHealthFilter("all");
+      setStateFilter("all");
+      if (!next) return;
+      if (next === "attention" && needsYou.size === 0 && (snap?.attention ?? []).length > 0) {
+        // Non-agent attention items (waiting reviews or disconnected communities): surface the lane, don't trap in an empty table.
+        setLaneCollapsed(false);
+        setSelectedCommunity(null);
+        if (view === "agents") setView("communities");
+        return;
+      }
+      if (selectedCommunity) {
+        const matchesInComm = allAgents.some((a) => {
+          if (!(a.communities ?? []).some((c) => c.id === selectedCommunity)) return false;
+          if (next === "attention") return needsYou.has(a.pubkey);
+          if (next === "working") return a.state === "working";
+          if (next === "ok") return a.health === "ok" && a.state !== "stopped";
+          if (next === "stopped") return a.state === "stopped";
+          if (next === "unknown") return a.health === "unknown";
+          return false;
+        });
+        if (!matchesInComm) setSelectedCommunity(null);
+      }
+      if (view === "live") setView("agents");
+    };
 
     const kpiSegments = [
       { id: "attention", label: "Needs you", count: kpiCounts.attention, tone: kpiCounts.down > 0 ? "down" : "warning", hint: "Broken or stuck: the agents in Needs you" },
@@ -520,10 +560,18 @@ function fleetScreens(React, store, bridge) {
           agent.current?.summary ? Caption(agent.current.summary) : null),
       },
       {
-        key: "runs", label: "Runs on", sortable: true, width: "12%",
-        render: ({ agent }) => Lines(
-          Strong(agent.host?.label ?? fleetRunsLabel(agent.runs)),
-          Caption(agent.host ? `${fleetRunsLabel(agent.runs)}${agent.host.healthy === false ? " · Unreachable" : ""}` : fleetRunsLabel(agent.runs))),
+        key: "runs", label: "Runs on", sortable: true, width: "13%",
+        render: ({ agent }) => {
+          const runsLabel = fleetRunsLabel(agent.runs);
+          const hostLabel = agent.host?.label ?? null;
+          const badge = agent.host
+            ? h(StatusBadge, { tone: agent.host.healthy === false ? "down" : agent.host.healthy === true ? "ok" : "unknown" }, hostLabel)
+            : h(Badge, { tone: agent.runs === "this-mac" ? "success" : "neutral" }, runsLabel);
+          const sub = hostLabel && hostLabel !== runsLabel
+            ? `${runsLabel}${agent.host.healthy === false ? " · Unreachable" : ""}`
+            : null;
+          return sub ? Lines(badge, Caption(sub)) : badge;
+        },
       },
       {
         key: "communities", label: "Communities", sortable: true, width: "21%",
@@ -851,14 +899,42 @@ function fleetScreens(React, store, bridge) {
         || (x.d.state === "working" ? -1 : 0) - (y.d.state === "working" ? -1 : 0) || x.agent.name.localeCompare(y.agent.name));
       return map;
     }, [allAgents]);
+    const workingNow = React.useMemo(() => {
+      const list = [];
+      for (const agent of allAgents) {
+        for (const d of agent.deployments ?? []) {
+          if (d.state === "working") list.push({ agent, d });
+        }
+      }
+      return list.sort((a, b) => (b.d.current?.since ?? 0) - (a.d.current?.since ?? 0) || a.agent.name.localeCompare(b.agent.name));
+    }, [allAgents]);
+    const pendingReviews = snap?.reviews ?? [];
+    const totalPendingReviews = pendingReviews.reduce((sum, r) => sum + (r.count ?? 0), 0);
+    const recentlyActive = React.useMemo(() => {
+      return allAgents
+        .filter((a) => a.health !== "unknown" && a.lastSeen?.at)
+        .sort((a, b) => (b.lastSeen?.at ?? 0) - (a.lastSeen?.at ?? 0))
+        .slice(0, 15);
+    }, [allAgents]);
+    const liveBadgeCount = workingNow.length + totalPendingReviews;
     const viewTabs = h(Tabs, { key: "view", label: "View", value: view, onChange: setView,
-      items: [{ value: "communities", label: `Communities (${snap?.communities?.length ?? 0})` }, { value: "agents", label: `Agents (${allAgents.length})` }] });
+      items: [
+        { value: "communities", label: `Communities (${snap?.communities?.length ?? 0})` },
+        { value: "live", label: liveBadgeCount ? `Live (${liveBadgeCount})` : "Live" },
+        { value: "agents", label: `Agents (${allAgents.length})` },
+      ] });
     const tileFor = (c) => {
       const rows = byCommunity.get(c.id) ?? [];
       const status = fleetTileStatus(c, rows);
       // Newest reading by time, whatever order the rows are in (severity first) and whether times arrive as ms or ISO.
       const latest = rows.map((r) => { const t = r.d.lastSeen?.at; return typeof t === "number" ? t : Date.parse(t ?? ""); })
         .filter(Number.isFinite).reduce((a, b) => Math.max(a, b), -Infinity);
+      const reviewCount = c.pendingReviews?.count ?? 0;
+      const statsParts = [
+        rows.length ? `${rows.length} agent${rows.length === 1 ? "" : "s"}` : null,
+        reviewCount ? `${reviewCount} review${reviewCount === 1 ? "" : "s"} waiting` : null,
+        rows.length ? (Number.isFinite(latest) ? `last seen ${fleetAgo(latest, now)}` : "not seen yet") : null,
+      ].filter(Boolean);
       return h(CommunityTile, {
         key: c.id,
         title: c.name,
@@ -870,10 +946,14 @@ function fleetScreens(React, store, bridge) {
           tone: d.health === "ok" ? fleetStateTone(d.state) : fleetHealthTone(d.health),
           label: `${agent.name}: ${d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text ?? "needs a look" : d.current?.summary ?? fleetStateLabel(d.state)}`,
         })) }) : null,
-        headline: fleetTileHeadline(rows),
-        stats: rows.length ? [`${rows.length} agent${rows.length === 1 ? "" : "s"}`, Number.isFinite(latest) ? `last seen ${fleetAgo(latest, now)}` : "not seen yet"].join(" · ") : null,
+        headline: fleetTileHeadline(rows, c),
+        stats: statsParts.length ? statsParts.join(" · ") : null,
         selected: selectedCommunity === c.id,
-        onSelect: () => { setSelectedCommunity(c.id); setView("agents"); },
+        onSelect: () => {
+          if (c.session === "offline" && !rows.length) { jumpTo({ communityId: c.id }); return; }
+          setSelectedCommunity(c.id);
+          setView("agents");
+        },
         actions: [
           h(IconButton, { key: "open", label: `Open ${c.name} in Buzz`, glyph: "external", onClick: () => jumpTo({ communityId: c.id }) }),
           h(IconButton, { key: "pin", label: pinnedCommunities.has(c.id) ? `Unpin ${c.name}` : `Pin ${c.name}`, glyph: "pin", onClick: () => togglePin(c.id) }),
@@ -884,7 +964,7 @@ function fleetScreens(React, store, bridge) {
       const q = query.trim().toLowerCase();
       return [...visibleCommunities.pinned, ...visibleCommunities.rest].filter((c) => {
         const rows = byCommunity.get(c.id) ?? [];
-        if (kpiFilter === "attention" && !rows.some((r) => needsYouAt.has(`${r.agent.pubkey}@${c.id}`))) return false;
+        if (kpiFilter === "attention" && !rows.some((r) => needsYouAt.has(`${r.agent.pubkey}@${c.id}`)) && !c.pendingReviews?.count && c.session !== "offline") return false;
         if (kpiFilter === "working" && !c.counts?.working) return false;
         if (kpiFilter === "unknown" && !c.counts?.unknown && c.session !== "not-open") return false;
         if (kpiFilter === "stopped" && !rows.some((r) => r.d.state === "stopped")) return false;
@@ -894,6 +974,68 @@ function fleetScreens(React, store, bridge) {
       });
     })();
 
+    const liveHeader = h(Toolbar, {
+      trailing: [
+        h(Fragment, { key: "count" }, Caption(`${workingNow.length} working · ${totalPendingReviews} review${totalPendingReviews === 1 ? "" : "s"} waiting`)),
+        totalPendingReviews ? h(Button, { key: "reviews", size: "sm", variant: "outline", onClick: () => jumpTo({ reviews: true }) }, "Open Reviews") : null,
+      ].filter(Boolean),
+    }, viewTabs);
+
+    const liveView = h(PanelBody, null, h(Stack, { gap: 4 },
+      h(Stack, { gap: 2 },
+        h(SectionTitle, { title: `Happening now (${workingNow.length})` }),
+        workingNow.length ? h(Group, { layout: "rows" }, ...workingNow.map(({ agent, d }) => {
+          const ch = d.current?.channelName ? `#${d.current.channelName}` : null;
+          const desc = [ch, d.current?.summary ?? "Working", d.current?.since ? `started ${fleetAgo(d.current.since, now)}` : null].filter(Boolean).join(" · ");
+          return h(Row, {
+            key: `${agent.pubkey}:${d.communityId}`,
+            title: agent.name,
+            description: desc,
+            trailing: h(ChipRow, null,
+              h(StatusBadge, { tone: "working" }, d.name),
+              h(Button, { size: "sm", variant: "outline", onClick: () => jumpTo(deploymentTarget(agent, d)) }, d.current?.channelId ? "Open thread" : "Open")),
+          });
+        })) : h(Group, { layout: "rows" }, h(Row, {
+          title: "No agents are running a turn right now",
+          description: "Live typing and active turns across every connected community appear here automatically.",
+        }))),
+
+      pendingReviews.length ? h(Stack, { gap: 2 },
+        h(SectionTitle, { title: `Waiting for your decision (${totalPendingReviews})` }),
+        h(Group, { layout: "rows" }, ...pendingReviews.map((r) => {
+          const place = r.communityName ?? r.businessName ?? r.businessId;
+          return h(Row, {
+            key: r.businessId,
+            title: place,
+            description: r.topTitle ? `${r.count} waiting · ${r.topTitle}` : `${r.count} review${r.count === 1 ? "" : "s"} waiting`,
+            trailing: h(Button, { size: "sm", variant: "prominent", onClick: () => jumpTo({ reviews: true, businessId: r.businessId, ...(r.communityId ? { communityId: r.communityId } : {}) }) }, "Review"),
+          });
+        }))) : null,
+
+      h(Stack, { gap: 2 },
+        h(SectionTitle, { title: `Recently active across communities (${recentlyActive.length})` }),
+        recentlyActive.length ? h(Group, { layout: "rows" }, ...recentlyActive.map((agent) => {
+          const primary = agent.deployments?.[0];
+          const desc = [
+            agent.owner?.name ?? agent.owner?.email ?? "Unknown owner",
+            agent.host?.label ?? fleetRunsLabel(agent.runs),
+            agent.lastSeen?.at ? `seen ${fleetAgo(agent.lastSeen.at, now)}` : null,
+          ].filter(Boolean).join(" · ");
+          const target = agentJumpTarget(agent);
+          return h(Row, {
+            key: agent.pubkey,
+            title: agent.name,
+            description: desc,
+            trailing: h(ChipRow, null,
+              primary ? h(StatusBadge, { tone: primary.health === "ok" ? fleetStateTone(primary.state) : fleetHealthTone(primary.health) }, primary.name) : null,
+              h(Button, { size: "sm", variant: "ghost", onClick: () => { setSelectedPubkey(agent.pubkey); setFocusCommunity(primary?.communityId ?? null); } }, "Inspect"),
+              target ? h(IconButton, { label: `Open ${agent.name} in Buzz`, glyph: "external", onClick: () => jumpTo(target) }) : null),
+          });
+        })) : h(Group, { layout: "rows" }, h(Row, {
+          title: "No recent agent activity seen yet",
+          description: "Open a community in Buzz or connect an agent host to see live signals.",
+        })))));
+
     // Table toolbar
     const communitiesHeader = h(Toolbar, {
       trailing: [h(Fragment, { key: "count" }, Caption(`${tileCommunities.length} of ${snap?.communities?.length ?? 0} communities`)),
@@ -901,7 +1043,7 @@ function fleetScreens(React, store, bridge) {
     },
       viewTabs,
       h(SearchField, { key: "q", value: query, onChange: setQuery, inputRef: searchRef, label: "Search communities and agents", placeholder: "Search a community or agent…  /", width: "18rem" }));
-    const mainHeader = view === "communities" ? communitiesHeader : h(Toolbar, {
+    const mainHeader = view === "live" ? liveHeader : view === "communities" ? communitiesHeader : h(Toolbar, {
       trailing: [
         h(Fragment, { key: "count" }, Caption(`Showing ${sortedAgents.length} of ${allAgents.length}`)),
         hasFilters ? h(Button, { key: "clear", size: "sm", variant: "ghost", onClick: clearFilters }, "Clear") : null,
@@ -965,7 +1107,7 @@ function fleetScreens(React, store, bridge) {
           label: "Fleet status matrix",
           segments: kpiSegments,
           activeId: kpiFilter,
-          onSelect: setKpiFilter,
+          onSelect: handleKpiSelect,
           sparkline,
           trailing: Caption(`Updated ${fleetFormatAge(snap.at, now)}`),
         }),
@@ -982,8 +1124,13 @@ function fleetScreens(React, store, bridge) {
         collapsed: laneCollapsed,
         onToggle: () => setLaneCollapsed((v) => !v),
         onSelect: (issue) => {
+          if (issue.kind === "review" || issue.kind === "offline") {
+            if (issue.jump) jumpTo(issue.jump);
+            else if (issue.communityId) { setSelectedCommunity(issue.communityId); setView("communities"); }
+            return;
+          }
           if (issue.agentPubkey) { setSelectedPubkey(issue.agentPubkey); setFocusCommunity(issue.communityId ?? null); }
-          else if (issue.communityId) setSelectedCommunity(issue.communityId);
+          else if (issue.communityId) { setSelectedCommunity(issue.communityId); setView("communities"); }
         },
         onJump: (issue) => jumpTo(issue.jump),
       });
@@ -1013,20 +1160,22 @@ function fleetScreens(React, store, bridge) {
         lane,
         rail: view === "agents" ? rail : null,
         railHeader: view === "agents" ? railHeader : null,
-        main: view === "communities"
-          ? (tileCommunities.length ? h(TileGrid, { label: "Communities" }, ...tileCommunities.map(tileFor))
-            : h(EmptyState, { glyph: "robot", title: "No communities match", description: "Clear the filter or search to see every community.", frame: "none",
-              action: hasFilters ? h(Button, { variant: "outline", size: "sm", onClick: clearFilters }, "Clear filters") : null }))
-          : table,
+        main: view === "live"
+          ? liveView
+          : view === "communities"
+            ? (tileCommunities.length ? h(TileGrid, { label: "Communities" }, ...tileCommunities.map(tileFor))
+              : h(EmptyState, { glyph: "robot", title: "No communities match", description: "Clear the filter or search to see every community.", frame: "none",
+                action: hasFilters ? h(Button, { variant: "outline", size: "sm", onClick: clearFilters }, "Clear filters") : null }))
+            : table,
         mainHeader,
         drawer,
       });
     }
 
     return h(Page, {
-      label: "Black 4 Agents",
+      label: "Command Center",
       fill: true,
-      header: h(PanelHeader, { title: `Black 4 Agents · ${allAgents.length} in ${snap?.communities?.length ?? 0} communities`, actions: headerActions }),
+      header: h(PanelHeader, { title: `Command Center · ${allAgents.length} agents in ${snap?.communities?.length ?? 0} communities`, actions: headerActions }),
       onFocus: () => { focusedRef.current = true; },
       onBlur: (event) => { if (!event?.currentTarget?.contains?.(event.relatedTarget)) focusedRef.current = false; },
     },

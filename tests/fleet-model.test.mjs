@@ -41,7 +41,7 @@ test("a disconnected community is unknown, never healthy, and a hosted agent say
   assert.equal(courier.health, "unknown");
   assert.match(courier.can.edit.reason, /owner/);
   assert.ok(courier.can.deploy.reason);
-  assert.ok(fleet.attention.some((i) => short(i.communityId) === "charlie" && /isn't connected/.test(i.title)));
+  assert.ok(fleet.attention.some((i) => short(i.communityId) === "charlie" && i.kind === "offline" && /Not connected/.test(i.title)));
 });
 
 test("an agent this computer runs can be edited across every community it is in, and deployed only where it isn't yet", () => {
@@ -171,4 +171,17 @@ test("about, status, and answerChannels forward cleanly through buildFleet for c
     { id: "ch-sales", name: "sales" },
     { id: "ch-general", name: "general" },
   ]);
+});
+
+test("pending reviews attach to their community and surface as actionable Needs you items", () => {
+  const input = fleetReviewInput();
+  input.communities[0].business = { id: "biz-alpha", name: "Alpha Supply" };
+  input.reviews = [{ businessId: "biz-alpha", businessName: "Alpha Supply", count: 3, topTitle: "Q4 budget update" }];
+  const fleet = buildFleet(input);
+  const alpha = fleet.communities.find((c) => c.id === input.communities[0].id);
+  assert.deepEqual(alpha.pendingReviews, { count: 3, topTitle: "Q4 budget update", businessId: "biz-alpha" });
+  const item = fleet.attention.find((i) => i.kind === "review" && i.businessId === "biz-alpha");
+  assert.ok(item, "review item appears in attention");
+  assert.equal(item.title, "3 reviews waiting in Alpha Supply");
+  assert.deepEqual(item.actions, ["open-reviews"]);
 });

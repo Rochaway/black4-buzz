@@ -3,7 +3,7 @@
 // Black 4 and two hosts, one of which never answers. Fictional names only.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fleetCollector, fleetHostAgent, fleetSessionState, FLEET_FAST_MS, FLEET_SLOW_MS } from "../plugins/black4/plugin.js";
+import { fleetCollector, fleetHostAgent, fleetSessionState, fleetFriendlyCommunityName, fleetPendingReviews, FLEET_FAST_MS, FLEET_SLOW_MS } from "../plugins/black4/plugin.js";
 
 const key = (c) => c.repeat(64);
 const VIEWER = key("1"), OTHER = key("2"), SCOUT = key("a"), COURIER = key("b"), CLERK = key("c"), HUMAN = key("d");
@@ -178,7 +178,7 @@ test("Black 4 and the hosts arrive on their own clock; a host that fails is one 
   const off = fleet.subscribe(() => {});
   await time.advance(0);
   const snapshot = fleet.snapshot();
-  assert.deepEqual(f.calls.map((c) => c.name).sort(), ["list_agent_owner_keys", "list_businesses"], "one of each per refresh, not one per community");
+  assert.deepEqual(f.calls.map((c) => c.name).sort(), ["list_agent_owner_keys", "list_businesses", "review_queue"], "one of each per refresh, not one per community");
   assert.deepEqual(f.calls.find((c) => c.name === "list_agent_owner_keys").args, { everyone: true });
   assert.equal(snapshot.sources.platform.state, "live");
   assert.equal(snapshot.communities[0].business?.id, "business-alpha");
@@ -217,7 +217,7 @@ test("Buzz is read at most every five seconds while mounted, hosts and Black 4 e
   assert.equal(builds, after + 1, "then reads once");
   const remoteCalls = f.calls.length;
   await time.advance(FLEET_SLOW_MS);
-  assert.equal(f.calls.length, remoteCalls + 2, "Black 4 is asked again after thirty seconds");
+  assert.equal(f.calls.length, remoteCalls + 3, "Black 4 is asked again after thirty seconds");
   assert.ok(f.asked.length >= 4);
   off();
   const quiet = { builds, calls: f.calls.length, asked: f.asked.length };
@@ -270,4 +270,21 @@ test("session states and host rows map the way Buzz and agentctl spell them", ()
   assert.deepEqual(row, { pubkey: CLERK, name: "Clerk", running: true, harness: "codex", model: undefined, error: "Keeps stopping" });
   assert.equal(fleetHostAgent({ pubkey: CLERK, lastTurnAt: "2026-12-05T08:00:00Z", heartbeat: 15 }).lastTurnAt, "2026-12-05T08:00:00.000Z");
   assert.deepEqual(fleetHostAgent({ pubkey: CLERK, community: "https://alpha.communities.example.org" }).relays, ["https://alpha.communities.example.org"]);
+});
+
+test("friendly community names prefer business or human names over raw relay hostnames, and pending reviews aggregate by business", () => {
+  assert.equal(fleetFriendlyCommunityName({ name: "alpha-supply.communities.buzz.xyz" }, { id: "b1", name: "Alpha Supply" }, "wss://alpha-supply.communities.buzz.xyz"), "Alpha Supply");
+  assert.equal(fleetFriendlyCommunityName({ localName: "My Alpha", name: "alpha-supply.communities.buzz.xyz" }, { id: "b1", name: "Alpha Supply" }, "wss://alpha-supply.communities.buzz.xyz"), "My Alpha");
+  assert.equal(fleetFriendlyCommunityName({ name: "bravo-goods.communities.buzz.xyz" }, null, "wss://bravo-goods.communities.buzz.xyz"), "Bravo Goods");
+  assert.deepEqual(fleetPendingReviews({
+    kind: "black4_review_queue",
+    reviews: [
+      { businessId: "b1", businessName: "Alpha Supply", assetId: "a1", title: "Pricing refresh", pendingCount: 2 },
+      { businessId: "b1", businessName: "Alpha Supply", assetId: "a2", title: "Campaign budget", pendingCount: 1 },
+      { businessId: "b2", businessName: "Bravo Goods", assetId: "a3", title: "Homepage copy" },
+    ],
+  }), [
+    { businessId: "b1", businessName: "Alpha Supply", count: 3, topTitle: "Pricing refresh", assetId: "a1" },
+    { businessId: "b2", businessName: "Bravo Goods", count: 1, topTitle: "Homepage copy", assetId: "a3" },
+  ]);
 });

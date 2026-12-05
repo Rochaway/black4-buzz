@@ -65,7 +65,7 @@ test("the page renders the live fleet: Needs you lists the incident with its com
   const text = walkText(CommandCenterPage({})).join(" ");
   assert.match(text, /Needs you/);
   assert.match(text, /Scout in Bravo Goods/);
-  assert.match(text, /Black 4 Agents · 2 in 3 communities/);
+  assert.match(text, /Command Center · 2 agents in 3 communities/);
 });
 
 function deployCtx({ switches = true, joinable = true, listed = true, visit = { status: "opened" } } = {}) {
@@ -112,13 +112,13 @@ test("a join Buzz accepted but doesn't list yet comes back unconfirmed, so the s
   assert.equal(joined.length, 1);
 });
 
-test("the dock entry is Black 4 Agents, and the shipped plugin carries no sample fleet", () => {
+test("the dock entry is Command Center, and the shipped plugin carries no sample fleet", () => {
   const pages = [];
   const child = { react: stubReact(), pages: { register: (page) => { pages.push(page); return () => {}; } } };
   const part = fleetPart(child, { ctx: { reflect: { get: () => undefined } } });
   assert.equal(pages.length, 1);
   assert.deepEqual([pages[0].id, pages[0].title, pages[0].primary, pages[0].placement], [FLEET_PAGE, FLEET_TITLE, true, "dock"]);
-  assert.equal(FLEET_TITLE, "Black 4 Agents");
+  assert.equal(FLEET_TITLE, "Command Center");
   assert.equal(part.store.snapshot().snapshot, null, "no data yet means loading, never samples");
   part.dispose();
   const shipped = readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8");
@@ -513,4 +513,21 @@ test("Add to community names the destination before joining and explains unavail
   memory.selectedPubkey = "b".repeat(64);
   assert.equal(button("Add to community"), null);
   assert.match(walkText(CommandCenterPage({})).join(" "), /owner manages community access/);
+});
+
+test("Live pulse tab shows active turns, waiting Reviews with direct Reviews navigation, and recently active agents", () => {
+  const input = fleetReviewInput();
+  input.communities[0].business = { id: "biz-alpha", name: "Alpha Supply" };
+  input.members[0].activity.channelName = "ops";
+  input.reviews = [{ businessId: "biz-alpha", businessName: "Alpha Supply", count: 2, topTitle: "Spring launch copy" }];
+  const fleet = buildFleet(input);
+  assert.deepEqual(fleetOpenTarget({ reviews: true, businessId: "biz-alpha" }, VIEWER),
+    { version: 1, kind: "page", pluginId: "ai.black4", pageId: "reviews", route: { version: 1, params: { businessId: "biz-alpha" } } });
+  const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh: () => {} };
+  const text = walkText(fleetScreens(stubReact(), store, { memory: { view: "live" } }).CommandCenterPage({})).join(" ");
+  assert.match(text, /Happening now \(1\)/);
+  assert.match(text, /#ops/);
+  assert.match(text, /Waiting for your decision \(2\)/);
+  assert.match(text, /Spring launch copy/);
+  assert.match(text, /Recently active across communities/);
 });

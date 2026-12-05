@@ -84,14 +84,14 @@ function buildFleet(input) {
     if (typeof m.status === "string" && m.status.trim()) d.status = m.status.trim();
     if (Array.isArray(m.answerChannels) && m.answerChannels.length) d.answerChannels = m.answerChannels.map((c) => ({ id: c.id, name: c.name || c.id }));
     if (m.presence === "online") d.flags.online = true;
-    if (m.typing) d.signals.push({ ms: fleetTime(m.typing.at), source: "buzz", working: true, where: { channelId: m.typing.channelId, threadId: m.typing.threadId } });
+    if (m.typing) d.signals.push({ ms: fleetTime(m.typing.at), source: "buzz", working: true, where: { channelId: m.typing.channelId, ...(m.typing.channelName ? { channelName: m.typing.channelName } : {}), threadId: m.typing.threadId } });
     if (m.activity) {
       const ms = fleetTime(m.activity.at);
-      d.signals.push({ ms, source: "buzz", working: !!m.activity.running, where: { channelId: m.activity.channelId, threadId: m.activity.threadId, summary: m.activity.summary } });
+      d.signals.push({ ms, source: "buzz", working: !!m.activity.running, where: { channelId: m.activity.channelId, ...(m.activity.channelName ? { channelName: m.activity.channelName } : {}), threadId: m.activity.threadId, summary: m.activity.summary } });
       if (m.activity.running && ms && now - ms > FLEET_STUCK_MS) {
         d.flags.stuck = true;
         d.evidence.push({ health: "warning", source: "buzz", at: fleetIso(ms), text: `A turn has run for ${Math.round((now - ms) / 60000)} minutes`,
-          where: { channelId: m.activity.channelId ?? null, threadId: m.activity.threadId ?? null } });
+          where: { channelId: m.activity.channelId ?? null, ...(m.activity.channelName ? { channelName: m.activity.channelName } : {}), threadId: m.activity.threadId ?? null } });
       }
     }
   }
@@ -158,6 +158,19 @@ function buildFleet(input) {
       if (d.health === "unknown") community.counts.unknown += 1;
     }
   }
+  const reviews = (input.reviews ?? []).filter((r) => r && r.businessId && r.count > 0).map((r) => ({ ...r }));
+  const communityByBiz = new Map();
+  for (const community of communities.values()) {
+    if (community.business?.id) communityByBiz.set(community.business.id, community);
+  }
+  for (const r of reviews) {
+    const community = communityByBiz.get(r.businessId);
+    if (community) {
+      community.pendingReviews = { count: r.count, ...(r.topTitle ? { topTitle: r.topTitle } : {}), businessId: r.businessId };
+      r.communityId = community.id;
+      r.communityName = community.name;
+    }
+  }
   out.sort((a, b) => FLEET_HEALTH.indexOf(a.health) - FLEET_HEALTH.indexOf(b.health)
     || (b.lastSeen?.at ?? "").localeCompare(a.lastSeen?.at ?? "") || a.name.localeCompare(b.name));
   return {
@@ -165,7 +178,8 @@ function buildFleet(input) {
     sources: input.sources ?? {},
     communities: [...communities.values()],
     agents: out,
-    attention: fleetAttention(out, input.hosts ?? [], [...communities.values()]),
+    reviews,
+    attention: fleetAttention(out, input.hosts ?? [], [...communities.values()], reviews),
   };
 }
 
@@ -191,6 +205,7 @@ function finishAgent(agent, now, communities) {
     const placed = d.signals.filter((s) => s.where).sort((a, b) => (b.ms ?? 0) - (a.ms ?? 0));
     const where = placed[0];
     const summary = placed.find((s) => s.where.summary)?.where.summary ?? null;
+    const channelName = where?.where?.channelName ?? placed.find((s) => s.where.channelId === where?.where?.channelId && s.where.channelName)?.where.channelName ?? null;
     return {
       communityId: d.communityId,
       runs: d.host ? (d.host.kind === "cloud" ? "cloud" : "machine") : agent.runtime ?? "unknown",
@@ -202,7 +217,7 @@ function finishAgent(agent, now, communities) {
       state, health,
       evidence: evidence.map(({ health: h, source, at, text, where }) => ({ health: h, source, at, text, ...(where ? { where } : {}) })),
       lastSeen: last ? { at: fleetIso(last.ms), source: last.source } : null,
-      current: where ? { channelId: where.where.channelId ?? null, threadId: where.where.threadId ?? null, summary, since: fleetIso(where.ms), working } : null,
+      current: where ? { channelId: where.where.channelId ?? null, ...(channelName ? { channelName } : {}), threadId: where.where.threadId ?? null, summary, since: fleetIso(where.ms), working } : null,
     };
   });
   // An agent seen only through Black 4 has no community yet: one placeholder deployment keeps it visible.
@@ -258,7 +273,7 @@ function deployRefusal(agent) {
  * An unreachable host is one issue for all its agents; an agent that can't start is one issue, not one per community;
  * a turn stuck in one community lands on that deployment with its conversation. Quiet agents aren't here: they show
  * as warnings in the fleet, not as calls on a person's time. */
-function fleetAttention(agents, hosts, communities) {
+function fleetAttention(agents, hosts, communities, reviews = []) {
   const issues = [];
   const communityNames = new Map(communities.map((c) => [c.id, c.name]));
   for (const h of hosts) if (h.healthy === false) {
@@ -288,11 +303,26 @@ function fleetAttention(agents, hosts, communities) {
         evidence: d.evidence, owner: a.owner, actions });
     }
   }
+  for (const r of reviews) {
+    if (!r?.businessId || !r.count) continue;
+    const place = r.communityName ?? r.businessName ?? r.businessId;
+    issues.push({
+      kind: "review",
+      severity: "warning",
+      businessId: r.businessId,
+      communityId: r.communityId ?? null,
+      communityName: place,
+      title: `${r.count} review${r.count === 1 ? "" : "s"} waiting in ${place}`,
+      evidence: [{ health: "warning", source: "platform", at: null, text: r.topTitle ? `${r.topTitle} · Open Reviews to decide.` : "Open Reviews to decide." }],
+      owner: null,
+      actions: ["open-reviews"],
+    });
+  }
   const offline = communities.filter((c) => c.session === "offline");
-  if (offline.length) issues.push({ severity: "warning", communityId: offline.length === 1 ? offline[0].id : null, communityIds: offline.map((c) => c.id),
+  if (offline.length) issues.push({ kind: "offline", severity: "warning", communityId: offline.length === 1 ? offline[0].id : null, communityIds: offline.map((c) => c.id),
     communityName: offline.length === 1 ? offline[0].name : `${offline.length} communities`,
-    title: offline.length === 1 ? `${offline[0].name} isn't connected` : `${offline.length} communities aren't connected`,
-    evidence: [{ health: "unknown", source: "buzz", at: null, text: `${offline.map((c) => c.name).join(", ")}: their agents can't be seen until Buzz reconnects.` }], owner: null, actions: ["open-community"] });
+    title: offline.length === 1 ? `${offline[0].name} · Not connected` : `${offline.length} communities not connected`,
+    evidence: [{ health: "unknown", source: "buzz", at: null, text: offline.length === 1 ? "Open in Buzz to reconnect and load its agents." : `${offline.map((c) => c.name).join(", ")}: open in Buzz to reconnect.` }], owner: null, actions: ["open-community"] });
   return issues.sort((a, b) => (a.severity === b.severity ? 0 : a.severity === "down" ? -1 : 1));
 }
 
