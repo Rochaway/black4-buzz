@@ -8284,12 +8284,22 @@ function fleetActivity(session, now) {
   return found;
 }
 
-/** Whether a channel is verified shared with the viewer and writable for "Ask in #channel". */
-function fleetSharedWritableChannel(channel, pubkey, viewer) {
+/** Whether a channel is a named, verified shared channel with confirmed write access for "Ask in #channel". */
+function fleetSharedWritableChannel(channel, pubkey, viewer, session) {
   if (!channel?.id || !Array.isArray(channel.members) || !channel.members.includes(pubkey)) return false;
+  const name = typeof channel.name === "string" ? channel.name.trim() : "";
+  if (!name) return false;
   if (viewer && !channel.members.includes(viewer) && channel.isMember !== true) return false;
   if (channel.archived || channel.readOnly || channel.writable === false || channel.canPost === false || channel.canSend === false) return false;
-  if (channel.type === "system" || channel.role === "guest" || channel.viewerRole === "guest") return false;
+  if (channel.type === "system" || channel.role === "guest" || channel.viewerRole === "guest" || channel.myRole === "guest" || channel.membership?.role === "guest") return false;
+  if (typeof channel.canWrite === "function") {
+    try { if (channel.canWrite() === false) return false; } catch { return false; }
+  } else if (channel.canWrite === false) {
+    return false;
+  }
+  if (typeof session?.channels?.canWrite === "function") {
+    try { if (session.channels.canWrite(channel.id) === false) return false; } catch { return false; }
+  }
   return true;
 }
 
@@ -8318,8 +8328,8 @@ function fleetCommunityMembers(communityId, session, { now, follow, viewer, moun
     if (!typed) follow.typingStopped(communityId, pubkey);
     const about = typeof profile.about === "string" && profile.about.trim() ? profile.about.trim() : undefined;
     const answerChannels = channels
-      .filter((channel) => fleetSharedWritableChannel(channel, pubkey, viewer))
-      .map((channel) => ({ id: channel.id, name: channel.name || channel.id }));
+      .filter((channel) => fleetSharedWritableChannel(channel, pubkey, viewer, session))
+      .map((channel) => ({ id: channel.id, name: channel.name.trim() }));
     members.push({
       communityId, pubkey, bot: true,
       name: profile.nameIsFallback ? undefined : profile.name, picture: profile.picture,
@@ -9998,14 +10008,21 @@ function fleetInsertAccepted(result) {
  * 2. Arms only after opening succeeds; failed/cancelled opens clear the pending slot.
  * 3. Matches an existing recipient by pubkey (skipping duplicate insertMention).
  * 4. Checks what `insertMention({ pubkey, name })` returns before focusing, and never sends. */
-function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), viewerKey, react } = {}) {
+function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), viewerKey, react, onNotice } = {}) {
   const React = react ?? ctx?.react;
   let pending = null;
   let seq = 0;
   const listeners = new Set();
+  const noticeListeners = new Set();
+  if (typeof onNotice === "function") noticeListeners.add(onNotice);
   const notify = () => {
     for (const fn of [...listeners]) {
       try { fn(); } catch {}
+    }
+  };
+  const emitNotice = (notice) => {
+    for (const fn of [...noticeListeners]) {
+      try { fn(notice); } catch {}
     }
   };
 
@@ -10020,25 +10037,39 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
     try { relaySnap = ctx?.relay?.snapshot?.() ?? null; } catch { relaySnap = null; }
     if (!fleetMatchesAskTarget(pending, composerProps, relaySnap, ts)) return false;
 
-    const recipient = pending.recipient;
+    const current = pending;
+    const recipient = current.recipient;
     const wantKey = String(recipient.pubkey).toLowerCase();
     const recipients = Array.isArray(composerProps.recipients) ? composerProps.recipients : [];
     const alreadyMentioned = recipients.some((r) => String(r?.pubkey ?? "").toLowerCase() === wantKey);
     if (alreadyMentioned) {
-      pending.consumed = true;
+      current.consumed = true;
       pending = null;
       try { composerProps.focus?.(); } catch {}
       return true;
     }
-    if (typeof composerProps.insertMention !== "function") return false;
+    const failManual = () => {
+      current.consumed = true;
+      pending = null;
+      const where = current.channelName ? `#${current.channelName}` : "the channel";
+      emitNotice({
+        status: "manual-mention",
+        channelId: current.channelId,
+        channelName: current.channelName,
+        agentName: recipient.name,
+        message: `Opened ${where}, but couldn't add @${recipient.name} automatically — mention ${recipient.name} yourself.`,
+      });
+      return false;
+    };
+    if (typeof composerProps.insertMention !== "function") return failManual();
     let inserted;
     try {
       inserted = composerProps.insertMention({ pubkey: recipient.pubkey, name: recipient.name });
     } catch {
-      return false;
+      return failManual();
     }
-    if (!fleetInsertAccepted(inserted)) return false;
-    pending.consumed = true;
+    if (!fleetInsertAccepted(inserted)) return failManual();
+    current.consumed = true;
     pending = null;
     try { composerProps.focus?.(); } catch {}
     return true;
@@ -10084,11 +10115,13 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
     const profile = relaySnap?.session?.profiles?.snapshot?.()?.get?.(agent.pubkey);
     const name = String(agent.name || profile?.displayName || profile?.name || profile?.username || agent.pubkey.slice(0, 8)).trim();
     const requestId = ++seq;
+    const channelName = target.channelName ? String(target.channelName).replace(/^#/, "").trim() : undefined;
     const entry = {
       id: requestId,
       viewer,
       communityOrigin,
       channelId: target.channelId,
+      channelName,
       threadRootId: target.threadRootId ?? target.threadId ?? null,
       recipient: { pubkey: agent.pubkey, name },
       opened: false,
@@ -10126,11 +10159,17 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
     hasComposerTool,
     ask,
     tryConsume,
+    subscribeNotice: (fn) => {
+      if (typeof fn !== "function") return () => {};
+      noticeListeners.add(fn);
+      return () => { noticeListeners.delete(fn); };
+    },
     peek: () => (pending ? { ...pending, recipient: { ...pending.recipient } } : null),
     clear: () => { pending = null; },
     dispose: () => {
       pending = null;
       listeners.clear();
+      noticeListeners.clear();
       try { unregister?.(); } catch {}
       unregister = null;
     },
@@ -10969,7 +11008,11 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     const [revision, setRevision] = React.useState(0);
     const [rosterTick, setRosterTick] = React.useState(0);
     const [askError, setAskError] = React.useState(null);
+    const [askNotice, setAskNotice] = React.useState(null);
     const refresh = () => setRevision((value) => value + 1);
+    React.useEffect(() => handoff.subscribeNotice?.((notice) => {
+      if (notice?.message) setAskNotice(notice.message);
+    }), []);
     React.useEffect(() => {
       if (!activeHosts.length) {
         setRows({ loading: false, machines: [] });
@@ -11017,6 +11060,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         ...agent,
         machine,
         isCloud: true,
+        inCommunity: Boolean(member),
         about: member?.about ?? agent.about ?? undefined,
         status: member?.status ?? undefined,
         answerChannels: member?.answerChannels ?? [],
@@ -11037,12 +11081,15 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           answerChannels: member.answerChannels ?? [],
           activated: true,
           isCloud: false,
+          inCommunity: true,
           yours: member.owner?.name === "You",
         }))
       : [];
 
     const all = [...cloudList, ...communityOnly];
     const shown = show === "yours" ? all.filter((agent) => agent.yours) : all;
+    const communityShown = isCustomer ? shown.filter((agent) => agent.inCommunity) : shown;
+    const cloudDirectoryShown = isCustomer ? shown.filter((agent) => agent.isCloud && !agent.inCommunity) : [];
     const open = all.find((agent) => agent.pubkey === selected);
     const failures = rows.machines.filter((row) => row.error);
     const customerCloudOnly = isCustomer && cloudHosts.length > 0 && hardwareHosts.length === 0;
@@ -11055,13 +11102,21 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
 
     const runAsk = async (agent, channel) => {
       setAskError(null);
+      setAskNotice(null);
       try {
+        // Recheck live shared + writable access on click before opening or arming mention handoff.
+        const fresh = readCommunityRoster();
+        const freshMember = fresh.members.find((m) => String(m.pubkey).toLowerCase() === String(agent.pubkey).toLowerCase());
+        const verified = fresh.origin && freshMember?.answerChannels?.find((c) => c.id === channel.id);
+        if (!verified) {
+          throw new Error("No shared channel found");
+        }
         return await handoff.ask({
           agent,
           target: {
-            communityId: community.origin,
-            channelId: channel.id,
-            channelName: channel.name,
+            communityId: fresh.origin,
+            channelId: verified.id,
+            channelName: verified.name,
           },
         });
       } catch (error) {
@@ -11085,42 +11140,54 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       if (agent.isCloud) return `${harnessLabel(agent.harness) ?? agent.harness} · ${personOf(agent.createdBy)}`;
       return agent.about || agent.status || (agent.owner?.name ? `By ${agent.owner.name}` : "Community agent");
     };
+    const renderCard = (agent) => {
+      const firstChannel = community.origin && agent.answerChannels?.[0]?.id ? agent.answerChannels[0] : null;
+      const menuItems = [
+        ...(firstChannel ? [{ label: `Ask in #${String(firstChannel.name || firstChannel.id).replace(/^#/, "")}`, onSelect: () => void runAsk(agent, firstChannel).catch(() => {}) }] : []),
+        ...(agent.isCloud ? [{ label: "Open settings", onSelect: () => setSelected(agent.pubkey) }] : []),
+        { label: "Copy public key", onSelect: () => void globalThis.navigator?.clipboard?.writeText?.(agent.pubkey) },
+      ];
+      return h(AgentCard, {
+        key: agent.pubkey,
+        name: agent.name || agent.pubkey.slice(0, 8),
+        picture: agent.picture,
+        selected: agent.pubkey === selected,
+        unavailable: agent.isCloud ? !agent.activated : false,
+        detail: detailOf(agent),
+        art: robot(),
+        badge: agent.isCloud
+          ? h(CardMark, { art: Mark(16), label: agent.machine.kind === "cloud" ? agent.machine.label : "Black 4", color: BLACK4_BLUE })
+          : undefined,
+        menu: h(Menu, { label: `Actions for ${agent.name || "agent"}`, items: menuItems }),
+        onSelect: () => setSelected((value) => (value === agent.pubkey ? null : agent.pubkey)),
+        onOpen: () => setSelected(agent.pubkey),
+      });
+    };
+    const cloudDirectoryTitle = primaryCloud ? `${primaryCloud.label} directory` : "Shared cloud directory";
     const body = signedOut && SignInPrompt ? h(SignInPrompt, null)
       : (rows.loading || (isCustomer && community.status === "loading")) && !all.length ? Status("Loading agents…")
       : isCustomer && community.status === "unavailable" && !all.length && !failures.length
         ? h(EmptyState, { title: "Community agents unavailable", description: "Open or reconnect this community to see the agents here." })
       : h(Stack, null,
-        isCustomer && community.status === "unavailable" && all.length
-          ? h(Notice, { title: "Community roster unavailable" }, Line("This community isn't connected yet. Showing your cloud agents."))
+        isCustomer && community.status === "loading" && all.length
+          ? Status("Loading community agents…")
           : null,
+        isCustomer && community.status === "unavailable" && all.length
+          ? h(Notice, { title: "Community roster unavailable" }, Line("This community isn't connected yet. Showing your cloud directory."))
+          : null,
+        askNotice ? h(Notice, { title: "Channel opened" }, Line(askNotice)) : null,
         askError ? h(Failure, { message: askError }) : null,
         ...failures.map((row) => h(Failure, { key: row.machine.id, message: `${row.machine.label}: ${row.error}`, retry: refresh })),
-        shown.length
-          ? h(AgentGrid, { label: "Agents", busy: rows.loading }, ...shown.map((agent) => {
-              const firstChannel = community.origin && agent.answerChannels?.[0]?.id ? agent.answerChannels[0] : null;
-              const menuItems = [
-                ...(firstChannel ? [{ label: `Ask in #${String(firstChannel.name || firstChannel.id).replace(/^#/, "")}`, onSelect: () => void runAsk(agent, firstChannel).catch(() => {}) }] : []),
-                ...(agent.isCloud ? [{ label: "Open settings", onSelect: () => setSelected(agent.pubkey) }] : []),
-                { label: "Copy public key", onSelect: () => void globalThis.navigator?.clipboard?.writeText?.(agent.pubkey) },
-              ];
-              return h(AgentCard, {
-                key: agent.pubkey,
-                name: agent.name || agent.pubkey.slice(0, 8),
-                picture: agent.picture,
-                selected: agent.pubkey === selected,
-                unavailable: agent.isCloud ? !agent.activated : false,
-                detail: detailOf(agent),
-                art: robot(),
-                badge: agent.isCloud
-                  ? h(CardMark, { art: Mark(16), label: agent.machine.kind === "cloud" ? agent.machine.label : "Black 4", color: BLACK4_BLUE })
-                  : undefined,
-                menu: h(Menu, { label: `Actions for ${agent.name || "agent"}`, items: menuItems }),
-                onSelect: () => setSelected((value) => (value === agent.pubkey ? null : agent.pubkey)),
-                onOpen: () => setSelected(agent.pubkey),
-              });
-            }))
-          : !failures.length && h(EmptyState, { title: show === "yours" ? "You have not made a cloud agent yet" : `No ${label} yet`,
-              description: createHint }));
+        communityShown.length
+          ? h(AgentGrid, { label: "Agents", busy: rows.loading }, ...communityShown.map(renderCard))
+          : !cloudDirectoryShown.length && !failures.length && h(EmptyState, { title: show === "yours" ? "You have not made a cloud agent yet" : `No ${label} yet`,
+              description: createHint }),
+        cloudDirectoryShown.length
+          ? h(Stack, { gap: 2 },
+              h(SectionTitle, { title: cloudDirectoryTitle }),
+              Caption("Not in this community yet — open settings or add them from Buzz."),
+              h(AgentGrid, { label: cloudDirectoryTitle, busy: rows.loading }, ...cloudDirectoryShown.map(renderCard)))
+          : null);
     const side = !open
       ? null
       : open.isCloud

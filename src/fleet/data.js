@@ -82,12 +82,22 @@ function fleetActivity(session, now) {
   return found;
 }
 
-/** Whether a channel is verified shared with the viewer and writable for "Ask in #channel". */
-function fleetSharedWritableChannel(channel, pubkey, viewer) {
+/** Whether a channel is a named, verified shared channel with confirmed write access for "Ask in #channel". */
+function fleetSharedWritableChannel(channel, pubkey, viewer, session) {
   if (!channel?.id || !Array.isArray(channel.members) || !channel.members.includes(pubkey)) return false;
+  const name = typeof channel.name === "string" ? channel.name.trim() : "";
+  if (!name) return false;
   if (viewer && !channel.members.includes(viewer) && channel.isMember !== true) return false;
   if (channel.archived || channel.readOnly || channel.writable === false || channel.canPost === false || channel.canSend === false) return false;
-  if (channel.type === "system" || channel.role === "guest" || channel.viewerRole === "guest") return false;
+  if (channel.type === "system" || channel.role === "guest" || channel.viewerRole === "guest" || channel.myRole === "guest" || channel.membership?.role === "guest") return false;
+  if (typeof channel.canWrite === "function") {
+    try { if (channel.canWrite() === false) return false; } catch { return false; }
+  } else if (channel.canWrite === false) {
+    return false;
+  }
+  if (typeof session?.channels?.canWrite === "function") {
+    try { if (session.channels.canWrite(channel.id) === false) return false; } catch { return false; }
+  }
   return true;
 }
 
@@ -116,8 +126,8 @@ function fleetCommunityMembers(communityId, session, { now, follow, viewer, moun
     if (!typed) follow.typingStopped(communityId, pubkey);
     const about = typeof profile.about === "string" && profile.about.trim() ? profile.about.trim() : undefined;
     const answerChannels = channels
-      .filter((channel) => fleetSharedWritableChannel(channel, pubkey, viewer))
-      .map((channel) => ({ id: channel.id, name: channel.name || channel.id }));
+      .filter((channel) => fleetSharedWritableChannel(channel, pubkey, viewer, session))
+      .map((channel) => ({ id: channel.id, name: channel.name.trim() }));
     members.push({
       communityId, pubkey, bot: true,
       name: profile.nameIsFallback ? undefined : profile.name, picture: profile.picture,

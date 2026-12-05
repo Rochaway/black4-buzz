@@ -1796,17 +1796,18 @@ test("customer Agents in [community]: shows each agent's job, carries 4-logo sha
 
   const tree = await settle(React.createElement(page.component));
   assert.match(textIn(tree), /Agents in Northwind/);
+  assert.match(textIn(tree), /Northwind Cloud directory/);
   const cards = all(tree, (node) => node.props?.role === "gridcell");
-  assert.deepEqual(cards.map((card) => card.props["aria-label"]), ["Northwind Ops", "Standby Cloud", "Field Helper", "Backroom Bot"]);
+  assert.deepEqual(cards.map((card) => card.props["aria-label"]), ["Northwind Ops", "Field Helper", "Backroom Bot", "Standby Cloud"]);
   assert.match(textIn(cards[0]), /Daily inventory and order triage/);
   assert.match(textIn(cards[0]), /Northwind Cloud/);
-  assert.match(textIn(cards[1]), /Northwind Cloud/);
-  assert.match(textIn(cards[2]), /Answers store-floor questions/);
-  assert.doesNotMatch(textIn(cards[2]), /Northwind Cloud/);
+  assert.match(textIn(cards[1]), /Answers store-floor questions/);
+  assert.doesNotMatch(textIn(cards[1]), /Northwind Cloud/);
+  assert.match(textIn(cards[3]), /Northwind Cloud/);
 
   // 1. Clicking Field Helper opens read-only panel with Ask in #sales, triggers scoped conversation open,
   // and runs the draft-preserving mention handoff via the registered composer tool.
-  cards[2].props.onClick({ target: { closest: () => null } });
+  cards[1].props.onClick({ target: { closest: () => null } });
   const peerOpen = await settle(React.createElement(page.component));
   const peerPanel = find(peerOpen, (node) => node.props?.["aria-label"] === "Agent profile");
   assert.ok(peerPanel);
@@ -1838,7 +1839,7 @@ test("customer Agents in [community]: shows each agent's job, carries 4-logo sha
   assert.equal(focused, 1);
 
   // 2. Clicking Backroom Bot (only private/read-only/archived channels) says "No shared channel found" with no Ask button.
-  all(peerOpen, (node) => node.props?.role === "gridcell")[3].props.onClick({ target: { closest: () => null } });
+  all(peerOpen, (node) => node.props?.role === "gridcell")[2].props.onClick({ target: { closest: () => null } });
   const isolatedOpen = await settle(React.createElement(page.component));
   const isolatedPanel = find(isolatedOpen, (node) => node.props?.["aria-label"] === "Agent profile");
   assert.ok(isolatedPanel);
@@ -1846,7 +1847,7 @@ test("customer Agents in [community]: shows each agent's job, carries 4-logo sha
   assert.equal(buttonsIn(isolatedPanel).find((b) => /^Ask in #/.test(b.label)), undefined);
 
   // 3. Clicking Standby Cloud (authorized cloud agent with NO community deployment) opens TeamAgent with reachable Settings + No shared channel found.
-  all(isolatedOpen, (node) => node.props?.role === "gridcell")[1].props.onClick({ target: { closest: () => null } });
+  all(isolatedOpen, (node) => node.props?.role === "gridcell")[3].props.onClick({ target: { closest: () => null } });
   const standbyOpen = await settle(React.createElement(page.component));
   const standbyPanel = find(standbyOpen, (node) => node.props?.["aria-label"] === "Agent profile");
   assert.ok(standbyPanel);
@@ -1896,4 +1897,76 @@ test("customer Agents in [community]: missing selected origin stays bound to sel
   assert.doesNotMatch(text, /Alpha Supply/, "never falls back to another community");
   assert.doesNotMatch(text, /Alpha Scout/, "never renders another community's agents");
   assert.match(text, /Community agents unavailable/);
+});
+
+test("customer Agents in [community]: enforces canWrite(), rechecks write access on click, and separates undeployed cloud directory", async (t) => {
+  const viewerKey = "9".repeat(64);
+  const scoutKey = "a".repeat(64);
+  const undeployedKey = "d".repeat(64);
+  const origin = "wss://harbor.communities.example.org";
+  let writable = true;
+  const profiles = new Map([
+    [scoutKey, { isAgent: true, name: "Scout", about: "Bakery order status", ownerPubkey: "8".repeat(64) }],
+  ]);
+  const channels = [
+    { id: "ch-unnamed", name: "", members: [scoutKey, viewerKey], canWrite: () => true },
+    { id: "ch-guest", name: "announcements", members: [scoutKey, viewerKey], role: "guest", canWrite: () => false },
+    { id: "ch-sales", name: "sales", members: [scoutKey, viewerKey], canWrite: () => writable },
+  ];
+  const session = {
+    profiles: { snapshot: () => profiles, subscribe: () => () => {} },
+    channels: { list: () => ({ channels }), subscribe: () => () => {} },
+    typing: { snapshot: () => [] },
+    statuses: { snapshot: () => new Map() },
+  };
+  const opened = [];
+  const hostCtx = {
+    reflect: {
+      get: (name) => name === "communityReader"
+        ? {
+            snapshot: () => ({ status: "ready", viewer: viewerKey, selected: origin, memberships: [{ id: origin, localName: "Harbor Bakery" }] }),
+            retained: ({ communityOrigin }) => (communityOrigin === origin ? { status: "ready", session } : null),
+            subscribe: () => () => {},
+          }
+        : undefined,
+    },
+    navigation: { open: async (target) => { opened.push(target); return { status: "opened" }; } },
+    conversation: { registerTool: () => () => {} },
+  };
+  const cloudHosts = [{ id: "harbor", label: "Harbor Cloud", kind: "cloud", businessId: "biz-harbor", canManage: true }];
+  const reply = (req) => req.op === "list"
+    ? { ok: true, agents: [{ pubkey: undeployedKey, name: "Standby Bot", harness: "claude", createdBy: "owner@harbor.example", running: true, activated: true, yours: true }] }
+    : fleet(req);
+  const { pages, React, settle, unmount } = hardwareOn(reply, {
+    hosts: cloudHosts,
+    account: { kind: "customer", email: "owner@harbor.example" },
+    hostCtx,
+    proxy: async (_machine, req) => reply(req),
+  });
+  t.after(unmount);
+
+  const tree = await settle(React.createElement(pages["black4-agents"].component));
+  const text = textIn(tree);
+  // Selected community name resolves from memberships[].id -> localName.
+  assert.match(text, /Agents in Harbor Bakery/);
+  // Undeployed cloud agent lives in a separate, clearly labeled cloud directory outside the community roster.
+  assert.match(text, /Harbor Cloud directory/);
+  const grids = all(tree, (node) => node.props?.role === "grid");
+  assert.equal(grids.length, 2, "separate grids for community roster and undeployed cloud directory");
+  assert.deepEqual(all(grids[0], (n) => n.props?.role === "gridcell").map((c) => c.props["aria-label"]), ["Scout"]);
+  assert.deepEqual(all(grids[1], (n) => n.props?.role === "gridcell").map((c) => c.props["aria-label"]), ["Standby Bot"]);
+
+  // Open Scout: only #sales is offered (unnamed and guest/canWrite()===false are excluded).
+  all(grids[0], (n) => n.props?.role === "gridcell")[0].props.onClick({ target: { closest: () => null } });
+  const scoutOpen = await settle(React.createElement(pages["black4-agents"].component));
+  const scoutPanel = find(scoutOpen, (node) => node.props?.["aria-label"] === "Agent profile");
+  const askBtns = buttonsIn(scoutPanel).filter((b) => /^Ask in #/.test(b.label));
+  assert.deepEqual(askBtns.map((b) => b.label), ["Ask in #sales"]);
+
+  // Write access revoked before click: recheck on click refuses without opening!
+  writable = false;
+  askBtns[0].click();
+  const revoked = await settle(React.createElement(pages["black4-agents"].component));
+  assert.equal(opened.length, 0, "does not open when write access was revoked before click");
+  assert.match(textIn(revoked), /No shared channel found/);
 });

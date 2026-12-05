@@ -316,14 +316,21 @@ function fleetInsertAccepted(result) {
  * 2. Arms only after opening succeeds; failed/cancelled opens clear the pending slot.
  * 3. Matches an existing recipient by pubkey (skipping duplicate insertMention).
  * 4. Checks what `insertMention({ pubkey, name })` returns before focusing, and never sends. */
-function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), viewerKey, react } = {}) {
+function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), viewerKey, react, onNotice } = {}) {
   const React = react ?? ctx?.react;
   let pending = null;
   let seq = 0;
   const listeners = new Set();
+  const noticeListeners = new Set();
+  if (typeof onNotice === "function") noticeListeners.add(onNotice);
   const notify = () => {
     for (const fn of [...listeners]) {
       try { fn(); } catch {}
+    }
+  };
+  const emitNotice = (notice) => {
+    for (const fn of [...noticeListeners]) {
+      try { fn(notice); } catch {}
     }
   };
 
@@ -338,25 +345,39 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
     try { relaySnap = ctx?.relay?.snapshot?.() ?? null; } catch { relaySnap = null; }
     if (!fleetMatchesAskTarget(pending, composerProps, relaySnap, ts)) return false;
 
-    const recipient = pending.recipient;
+    const current = pending;
+    const recipient = current.recipient;
     const wantKey = String(recipient.pubkey).toLowerCase();
     const recipients = Array.isArray(composerProps.recipients) ? composerProps.recipients : [];
     const alreadyMentioned = recipients.some((r) => String(r?.pubkey ?? "").toLowerCase() === wantKey);
     if (alreadyMentioned) {
-      pending.consumed = true;
+      current.consumed = true;
       pending = null;
       try { composerProps.focus?.(); } catch {}
       return true;
     }
-    if (typeof composerProps.insertMention !== "function") return false;
+    const failManual = () => {
+      current.consumed = true;
+      pending = null;
+      const where = current.channelName ? `#${current.channelName}` : "the channel";
+      emitNotice({
+        status: "manual-mention",
+        channelId: current.channelId,
+        channelName: current.channelName,
+        agentName: recipient.name,
+        message: `Opened ${where}, but couldn't add @${recipient.name} automatically — mention ${recipient.name} yourself.`,
+      });
+      return false;
+    };
+    if (typeof composerProps.insertMention !== "function") return failManual();
     let inserted;
     try {
       inserted = composerProps.insertMention({ pubkey: recipient.pubkey, name: recipient.name });
     } catch {
-      return false;
+      return failManual();
     }
-    if (!fleetInsertAccepted(inserted)) return false;
-    pending.consumed = true;
+    if (!fleetInsertAccepted(inserted)) return failManual();
+    current.consumed = true;
     pending = null;
     try { composerProps.focus?.(); } catch {}
     return true;
@@ -402,11 +423,13 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
     const profile = relaySnap?.session?.profiles?.snapshot?.()?.get?.(agent.pubkey);
     const name = String(agent.name || profile?.displayName || profile?.name || profile?.username || agent.pubkey.slice(0, 8)).trim();
     const requestId = ++seq;
+    const channelName = target.channelName ? String(target.channelName).replace(/^#/, "").trim() : undefined;
     const entry = {
       id: requestId,
       viewer,
       communityOrigin,
       channelId: target.channelId,
+      channelName,
       threadRootId: target.threadRootId ?? target.threadId ?? null,
       recipient: { pubkey: agent.pubkey, name },
       opened: false,
@@ -444,11 +467,17 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
     hasComposerTool,
     ask,
     tryConsume,
+    subscribeNotice: (fn) => {
+      if (typeof fn !== "function") return () => {};
+      noticeListeners.add(fn);
+      return () => { noticeListeners.delete(fn); };
+    },
     peek: () => (pending ? { ...pending, recipient: { ...pending.recipient } } : null),
     clear: () => { pending = null; },
     dispose: () => {
       pending = null;
       listeners.clear();
+      noticeListeners.clear();
       try { unregister?.(); } catch {}
       unregister = null;
     },
