@@ -4600,7 +4600,9 @@ def definition_view(d, s):
     if not isinstance(saved, dict): return None
     ran = ((read_json(d / "launch.json") if running(d) else None) or {}).get("definition") or {}
     applied = ran.get("revision") if ran.get("id") == saved.get("id") else None
-    return {"id": saved.get("id"), "revision": saved.get("revision"), "appliedRevision": applied}
+    # profilePending: its name and picture have not reached its community yet
+    # (the supervisor sends them again), so what people see may lag the revision.
+    return {"id": saved.get("id"), "revision": saved.get("revision"), "appliedRevision": applied, "profilePending": profile_pending(d)}
 
 
 def publish_profile(d):

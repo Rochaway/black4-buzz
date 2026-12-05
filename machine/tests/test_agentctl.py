@@ -554,7 +554,7 @@ class Definitions(Base):
         alpha, bravo = self.deploy("wss://alpha.example.com"), self.deploy("wss://bravo.example.com")
         rows = self.rows()
         self.assertEqual((rows[alpha.name]["community"], rows[bravo.name]["community"]), ("https://alpha.example.com", "https://bravo.example.com"))
-        self.assertEqual(rows[alpha.name]["definition"], {"id": "sp-orders", "revision": 1, "appliedRevision": None}, "saved, not running yet")
+        self.assertEqual(rows[alpha.name]["definition"], {"id": "sp-orders", "revision": 1, "appliedRevision": None, "profilePending": False}, "saved, not running yet")
         self.assertTrue(self.req(op="start", pubkey=alpha.name)["ok"])
         self.assertEqual(self.rows()[alpha.name]["definition"]["appliedRevision"], 1, "running what it was started with")
         # Joey saves once; Bravo is not running (its host was offline).
@@ -580,6 +580,10 @@ class Definitions(Base):
         self.assertEqual(older["applied"], "already", "an older save never wins over a newer one")
         self.assertEqual(self.a.running(bravo), pid, "no restart for a revision it has")
         self.assertEqual(self.a.read_settings(bravo)["instructions"], "Answer in Spanish.")
+        # A profile that did not reach the relay is shown as pending, revision or not.
+        write_exe(self.a.BIN / "buzz", "#!/bin/sh\necho relay did not answer >&2\nexit 1\n")
+        r = self.req(op="definition.apply", pubkey=bravo.name, definition={"id": "sp-orders", "revision": 3}, name="Orders")
+        self.assertEqual((r["applied"], r["profilePublished"], r["definition"]["appliedRevision"], r["definition"]["profilePending"]), ("now", False, 3, True))
 
     def test_a_save_mid_turn_waits_and_an_unactivated_agent_keeps_it_for_its_start(self):
         self.sign_in()
@@ -597,7 +601,7 @@ class Definitions(Base):
         pending = self.req(op="provision", name="Specialist", community="wss://bravo.example.com",
                            config={"definition": {"id": "sp-orders", "revision": 1}})["pubkey"]
         r = self.req(op="definition.apply", pubkey=pending, definition={"id": "sp-orders", "revision": 2}, name="Order Specialist")
-        self.assertEqual((r["applied"], r["definition"]), ("saved", {"id": "sp-orders", "revision": 2, "appliedRevision": None}))
+        self.assertEqual((r["applied"], r["definition"]), ("saved", {"id": "sp-orders", "revision": 2, "appliedRevision": None, "profilePending": False}))
         self.assertNotIn("profilePublished", r, "no profile before it is activated")
 
     def test_bad_definitions_are_refused(self):
