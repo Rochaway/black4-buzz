@@ -747,7 +747,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   // ---- Agents: Buzz's Agents page (src/bundled/agents), drawn with Buzz's own
   // rules copied under the kit's names (see kit/copy.mjs) ----
   // ---- copied from Buzz by kit/copy.mjs; the canary checks it; never edit it here ----
-  const COPIED_FROM = "v1.0.5";
+  const COPIED_FROM = "desktop-v1.0.12";
   const COPIED = [
    {
     "file": "src/bundled/agents/AgentCard.module.css",
@@ -789,7 +789,6 @@ function buzzUi(React, { nativeSelect = false } = {}) {
      ".browse[data-side] {\n  grid-template-columns: minmax(0, 1fr) minmax(\n      20rem,\n      var(--secondary-panel-width, 28rem)\n    );\n}",
      ".main {\n  container-type: inline-size;\n  min-width: 0;\n  min-height: 0;\n}",
      ".inventory {\n  height: 100%;\n  min-height: 0;\n  overflow: auto;\n}",
-     ".side {\n  position: relative;\n  border-inline-start: 1px solid var(--border-standard);\n  min-height: 0;\n  min-width: 0;\n}",
      ".build {\n  position: relative;\n  display: flex;\n  flex-direction: column;\n  height: 100%;\n  min-height: 0;\n  min-width: 0;\n}",
      ".detailsScroll {\n  --profile-content-inset: var(--space-5);\n  --agent-footer-height: 0px;\n  flex: 1;\n  min-height: 0;\n  overflow: auto;\n  display: flex;\n  flex-direction: column;\n  gap: var(--space-4);\n  padding: var(--space-5) var(--profile-content-inset);\n  padding-block-end: calc(var(--space-5) + var(--agent-footer-height));\n  scroll-padding-block-end: calc(var(--space-5) + var(--agent-footer-height));\n}",
      "@media (max-width: 30rem) {\n.detailsScroll {\n    --profile-content-inset: var(--space-2);\n  }\n}",
@@ -797,8 +796,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
      ".identityCard > :is([aria-hidden=\"true\"], .identityPortrait) {\n  filter: grayscale(var(--agent-artwork-grayscale, 0));\n}",
      ".identityCard > .identityPortrait {\n  filter: grayscale(var(--agent-artwork-grayscale, 0))\n    blur(var(--agent-artwork-blur, 0px));\n  \n  scale: var(--agent-artwork-scale, 1);\n  opacity: var(--agent-artwork-opacity, 1);\n}",
      ".work {\n  min-width: 0;\n}",
-     "@media (max-width: 52rem) {\n.browse[data-side] {\n    grid-template-columns: minmax(0, 1fr);\n  }\n.side {\n    border-inline-start: 0;\n  }\n}",
-     "@media (prefers-reduced-motion: reduce) {\n.side {\n    animation: none;\n  }\n}",
+     "@media (max-width: 52rem) {\n.browse[data-side] {\n    grid-template-columns: minmax(0, 1fr);\n  }\n}",
      ".content {\n  display: flex;\n  flex-direction: column;\n  gap: var(--space-6);\n  width: 100%;\n  max-width: 48rem;\n  margin-inline: auto;\n  padding: clamp(var(--space-4), 6vh, calc(var(--space-16) + var(--space-4)))\n    var(--space-6) var(--space-8);\n}",
      ".nameActions {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: var(--space-2);\n  width: 12rem;\n  max-width: 100%;\n}",
      ".identityName {\n  position: relative;\n  width: 100%;\n}",
@@ -919,7 +917,13 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     : rule.replace(/^[^{]+/, (selectors) => renameSelectors(prefix, selectors)));
   const COPIED_CSS = COPIED.map((file) => file.rules.map((rule) => renameRule(file.prefix, rule)).join("\n")).join("\n");
   /** The copied rules, once per page that draws agent parts. */
-  const CopiedStyles = () => h("style", null, COPIED_CSS);
+  // AgentBrowse owns its split pane. Preserve the divider on Buzz releases
+  // whose native profile panel now draws the border in a different component.
+  const agentPaneCss = `
+.b4copy-page-side { position: relative; min-height: 0; min-width: 0; border-inline-start: 1px solid var(--border-standard); }
+@media (max-width: 52rem) { .b4copy-page-side { border-inline-start: 0; } }
+`;
+  const CopiedStyles = () => h("style", null, COPIED_CSS + agentPaneCss);
 
   const appleWebKit = () => typeof navigator !== "undefined" && /^(Mac|iPhone|iPad|iPod)/.test(navigator.platform ?? "")
     && /AppleWebKit/.test(navigator.userAgent ?? "") && !/Chrome|Chromium|Edg/.test(navigator.userAgent ?? "");

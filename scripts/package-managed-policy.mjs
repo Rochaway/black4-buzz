@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const [channel, commit, output, buzzodz] = process.argv.slice(2);
@@ -19,11 +19,12 @@ mkdirSync(artifactDirectory, { recursive: true });
 const artifactBase = `https://raw.githubusercontent.com/joeyblack4/black4-buzz/${policyBranches[channel]}/artifacts/${commit}/`;
 const plugins = [
   { directory: "black4", id: "ai.black4", install: "automatic" },
-  { directory: "claude-subscription", id: "black4.claude-subscription", install: "recommend" },
+  { directory: "subscriptions", id: "ai.black4.subscriptions", install: "recommend" },
+  // Keep updating existing managed installations without advertising the old plugins.
+  ...["claude", "codex", "gemini", "grok"].map((provider) => ({
+    directory: `${provider}-subscription`, id: `black4.${provider}-subscription`, install: "manual",
+  })),
 ];
-if (existsSync("plugins/codex-subscription/manifest.json")) {
-  plugins.push({ directory: "codex-subscription", id: "black4.codex-subscription", install: "recommend" });
-}
 
 const policy = {
   version: 2,

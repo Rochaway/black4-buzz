@@ -1,0 +1,91 @@
+// Staff pages use Core's live sign-in. The direct machine permission belongs
+// to this plugin. Core never reads a credential from Staff or exposes a token.
+export const inject = ["react", "host", "relay", "agents", "pages", "panels", "conversation", "navigation"];
+
+export const STAFF_HOSTS = Object.freeze([
+  Object.freeze({ id: "commerce", label: "Commerce Mac", kind: "hardware",
+    transport: "direct_door", door: "https://black4-commerce-01.tail50b7f0.ts.net", canManage: true }),
+]);
+
+export function apply(ctx) {
+  let core;
+  let bridge;
+  let unsubscribe;
+  let fleet;
+  let roadmap;
+  let closingRoadmap = Promise.resolve();
+  let pendingRoadmap = false;
+  let stopped = false;
+  let updates;
+  const lookup = (name) => { try { return ctx.reflect?.get?.(name); } catch { return undefined; } };
+  const disposeRoadmap = () => {
+    if (!roadmap) return;
+    const scope = roadmap;
+    roadmap = null;
+    closingRoadmap = Promise.resolve().then(() => scope.dispose()).catch(() => {});
+  };
+  const useRoadmap = () => !stopped && bridge?.active() && !lookup("pluginStatus")?.on?.("black4.roadmap");
+  const refresh = () => {
+    if (bridge?.active() && !stopped) {
+      fleet?.offer();
+      if (!updates) {
+        updates = createUpdateWatch({
+          pluginId: "ai.black4.staff", label: "Black 4 Staff", pauseTools: false,
+          updates: lookup("pluginInstaller")?.updates, notices: lookup("notices"),
+          storage: (() => { try { return globalThis.localStorage; } catch { return undefined; } })(),
+        });
+        updates.start();
+      }
+    } else {
+      fleet?.withdraw();
+      updates?.stop();
+      updates = null;
+    }
+    if (!useRoadmap()) disposeRoadmap();
+    else if (!roadmap && !pendingRoadmap) {
+      pendingRoadmap = true;
+      void closingRoadmap.then(() => {
+        pendingRoadmap = false;
+        if (useRoadmap() && !roadmap) roadmap = ctx.plugin({
+          name: "black4-staff-roadmap",
+          inject,
+          apply: applyStaffRoadmap,
+        });
+      }).catch((error) => console.warn("[black4-staff] Roadmap:", error));
+    }
+  };
+  const detach = () => {
+    unsubscribe?.();
+    unsubscribe = null;
+    updates?.stop();
+    updates = null;
+    fleet?.dispose();
+    fleet = null;
+    disposeRoadmap();
+    bridge?.dispose();
+    bridge = null;
+  };
+  const connect = () => {
+    if (stopped) return;
+    const next = lookup("black4Staff");
+    if (next === core) return;
+    core = next;
+    detach();
+    if (!core) return;
+    bridge = core.attach({ hosts: STAFF_HOSTS, request: (input) => ctx.host.request(input) });
+    fleet = fleetSlot(ctx, { ...bridge, report: (error) => console.warn("[black4-staff] Command Center:", error) });
+    unsubscribe = bridge.subscribe(refresh);
+    refresh();
+  };
+  ctx.effect(() => {
+    const off = ctx.on?.("internal/service", (name) => { if (name === "black4Staff") connect(); });
+    const offStatus = lookup("pluginStatus")?.subscribe?.(refresh);
+    connect();
+    return () => {
+      stopped = true;
+      off?.();
+      offStatus?.();
+      detach();
+    };
+  });
+}

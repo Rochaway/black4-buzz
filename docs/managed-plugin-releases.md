@@ -6,17 +6,19 @@ chooses the channel for that installation, across every profile and community
 it opens. Use a test computer or VM for the staging installer so it can own
 the `buzz://` protocol on that machine. Both channels use upstream Buzz.
 
-The managed policy installs and updates the core Black 4 plugin over HTTPS.
-The first install needs no Git or terminal. The Claude and Codex subscription
-plugins are recommended in **Settings → Plugins** over HTTPS (no Git required,
-including on Windows) and receive automatic updates once installed. Cloud users
-only get the core plugin automatically on first install. Once someone removes
-the plugin,
-Buzz remembers that choice. Updates apply automatically when the plugin
-publisher and host permissions are unchanged. Buzz asks for review when
-either changes. The policy refreshes at startup and every six hours while Buzz
-is running. A published policy records the target, and **Manage plugins** on
-the desktop shows what reached that device.
+The managed policy installs and updates **Black 4** (Core) over HTTPS. The first
+install needs no Git or terminal. **Local AI Subscriptions** is recommended in
+**Settings → Plugins** and receives automatic updates once installed. Existing
+managed provider plugins keep receiving updates without being recommended for
+new installs. **Black 4 Staff** is installed from Black 4 Settings by staff and
+uses Buzz’s Git-backed stable updates. It has its own machine-origin permission.
+
+Cloud users receive only Core on first install. Once someone removes a plugin,
+Buzz remembers that choice. Updates apply automatically when the publisher and
+host permissions are unchanged. Existing Core installs may get a one-time
+review because the Commerce Mac network permission moves to Staff. Core keeps
+its install ID and saved sign-in. The policy refreshes at startup and every six
+hours while Buzz is running. **Manage plugins** shows what reached the device.
 
 ## Provision the two desktop channels
 

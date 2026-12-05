@@ -1,3 +1,4 @@
+import { STAFF_HOSTS } from "../plugins/staff/plugin.js";
 // Black 4 hardware (the hosted agent type in plugins/black4) against a door
 // double, then the real door transport against fake MCP and door servers:
 // no machine, no network.
@@ -59,7 +60,7 @@ test("machines: a config or id names one, and anything else is the default", () 
   assert.equal(machineOf(undefined).id, "commerce");
   assert.equal(machineOf("gone").id, "commerce");
   assert.equal(hardwareDefaults().machine, "commerce");
-  for (const entry of MACHINES) assert.match(entry.door, /^https:\/\/[a-z0-9.-]+$/);
+  for (const entry of STAFF_HOSTS) assert.match(entry.door, /^https:\/\/[a-z0-9.-]+$/);
 });
 
 test("a retried creation asks for the same agent, and activation carries the attestation", async () => {
@@ -1241,7 +1242,7 @@ async function door({ agentctl = () => ({ ok: true }), signedIn = true, offline 
     return answer;
   };
   const ask = doorTransport({ request: net.request, sign: sign ? sign(realSign) : realSign });
-  return { ask, mcp, box, net, minted };
+  return { ask: (machine, ...args) => ask({ ...machine, door: DOOR }, ...args), mcp, box, net, minted };
 }
 
 test("door: every request gets its own pass, bound to the hash of its exact body", async () => {
@@ -1479,7 +1480,7 @@ test("Black 4 Cloud: fetchAgentHosts + cloudTransport route through api.black4.a
   assert.equal(registeredPages[0].title, "Northwind Cloud");
 });
 
-test("Black 4 Cloud: apply(ctx) calls GET /v1/agent-hosts via bound ctx.host.request and registers both cloud and hardware hosts", async (t) => {
+test("Black 4 Cloud: apply(ctx) calls GET /v1/agent-hosts via bound ctx.host.request and registers cloud hosts without Staff", async (t) => {
   const prevStorage = globalThis.localStorage;
   const store = new Map();
   globalThis.localStorage = {
@@ -1583,13 +1584,13 @@ test("Black 4 Cloud: apply(ctx) calls GET /v1/agent-hosts via bound ctx.host.req
   plugin.apply(ctx);
   t.after(() => { for (const off of cleanups.reverse()) off(); });
 
-  await until(() => registeredTypes.has("cloud-northwind") && registeredTypes.has("hardware"), {
+  await until(() => registeredTypes.has("cloud-northwind"), {
     timeoutMs: 4000,
-    what: "cloud-northwind and hardware agent types",
+    what: "cloud-northwind agent type",
   });
   assert.equal(agentHostsCalls, 1);
   assert.equal(registeredTypes.get("cloud-northwind").title, "Northwind Cloud");
-  assert.equal(registeredTypes.get("hardware").title, "Black 4 hardware");
+  assert.equal(registeredTypes.has("hardware"), false);
 });
 
 test("hardwareSlot waits for async dispose before re-registering overlapping host keys", async () => {

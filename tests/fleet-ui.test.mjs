@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { buildFleet, fleetView, fleetScreens, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetOpenTarget, fleetDeploy, fleetDeployHost, fleetSaveHostEdit, fleetDesiredEdits, fleetRevisionReceipts, fleetEffectiveReceipts, fleetReconcilePendingEdits, fleetJoins, fleetReceipts, fleetMember, fleetPart, fleetCreateAskHandoff, fleetMatchesAskTarget, fleetPins, FLEET_PAGE, FLEET_TITLE } from "../plugins/black4/plugin.js";
+import { buildFleet, fleetView, fleetScreens, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetOpenTarget, fleetDeploy, fleetDeployHost, fleetSaveHostEdit, fleetDesiredEdits, fleetRevisionReceipts, fleetEffectiveReceipts, fleetReconcilePendingEdits, fleetJoins, fleetReceipts, fleetMember, fleetPart, fleetCreateAskHandoff, fleetMatchesAskTarget, fleetPins, FLEET_PAGE, FLEET_TITLE } from "../plugins/staff/plugin.js";
 import { fleetReviewInput } from "../src/fleet/fixtures.js";
 
 const VIEWER = "1".repeat(64);
@@ -121,7 +121,7 @@ test("the dock entry is Black 4 Agents, and the shipped plugin carries no sample
   assert.equal(FLEET_TITLE, "Black 4 Agents");
   assert.equal(part.store.snapshot().snapshot, null, "no data yet means loading, never samples");
   part.dispose();
-  const shipped = readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8");
+  const shipped = readFileSync(new URL("../plugins/staff/plugin.js", import.meta.url), "utf8");
   assert.ok(!/fleetFixture|fleetReviewInput|example\.org/.test(shipped.slice(shipped.indexOf("// ---- fleet:"), shipped.indexOf("// ---- end fleet ----"))));
 });
 

@@ -2,17 +2,16 @@
   "id": "ai.black4",
   "name": "Black 4",
   "apiVersion": 1,
-  "description": "Connects every Buzz agent to the Black 4 MCP (api.black4.ai/mcp): goals, context, metrics, skills and Reviews, signed in as you. Black 4 staff also create agents that run on Black 4 hardware.",
+  "description": "Connects every Buzz agent to the Black 4 MCP (api.black4.ai/mcp): goals, context, metrics, skills and Reviews, signed in as you. Find and work with your company’s agents.",
   "discovery": {
     "category": "productivity",
-    "tags": ["black4", "mcp", "reviews", "business", "agents", "hardware"]
+    "tags": ["black4", "mcp", "reviews", "business", "agents"]
   },
   "updates": { "defaultEnabled": true },
   "host": {
     "networkOrigins": [
       "https://overjoyed-tea-41.authkit.app",
       "https://api.black4.ai",
-      "https://black4-commerce-01.tail50b7f0.ts.net",
       "https://app.builderlab.xyz"
     ],
     "processes": [

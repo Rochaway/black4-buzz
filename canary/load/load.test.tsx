@@ -79,7 +79,9 @@ for (const plugin of plugins as { id: string; title: string; file: string }[]) {
       throw new Error(`${plugin.title} threw while starting: ${reason}`);
     }
     expect(fiber.state, `${plugin.title} did not become active in 10 s (a service it injects is missing?)`).toBe(ACTIVE);
-    expect(registered.some((entry) => entry.plugin === plugin.id), `${plugin.title} registered nothing`).toBe(true);
+    const contributed = registered.some((entry) => entry.plugin === plugin.id);
+    if (plugin.id === "ai.black4.staff") expect(contributed, "signed-out Staff stays hidden").toBe(false);
+    else expect(contributed, `${plugin.title} registered nothing`).toBe(true);
   });
 }
 

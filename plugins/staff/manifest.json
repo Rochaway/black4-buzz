@@ -1,0 +1,10 @@
+{
+  "id": "ai.black4.staff",
+  "name": "Black 4 Staff",
+  "apiVersion": 1,
+  "description": "Command Center, Waiting on you, Roadmap and Black 4 machines for Black 4 staff. Requires the Black 4 plugin and a staff sign-in.",
+  "updates": { "defaultEnabled": true },
+  "host": {
+    "networkOrigins": ["https://black4-commerce-01.tail50b7f0.ts.net"]
+  }
+}

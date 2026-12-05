@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { buildFleet, fleetTeam, fleetTeamLabel, fleetTeamHeading, fleetTeamCounts, fleetAgentOwner, fleetSchnorrVerify, fleetTeamSession, fleetTeamDirectory, fleetTeamMarks, fleetView, fleetScreens } from "../plugins/black4/plugin.js";
+import { buildFleet, fleetTeam, fleetTeamLabel, fleetTeamHeading, fleetTeamCounts, fleetView, fleetScreens } from "../plugins/staff/plugin.js";
+import { fleetAgentOwner, fleetSchnorrVerify, fleetTeamSession, fleetTeamDirectory, fleetTeamMarks } from "../plugins/black4/plugin.js";
 import { fleetReviewInput } from "../src/fleet/fixtures.js";
 
 const NOBLE = new URL("../bridge/black4-agent-mcp/node_modules/@noble/curves/secp256k1.js", import.meta.url);

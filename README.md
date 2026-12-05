@@ -10,12 +10,14 @@ a plugin in this repository, one folder each under `plugins/`:
 
 | Plugin | Folder | Who needs it |
 | --- | --- | --- |
-| **Black 4** (`ai.black4`) | `plugins/black4` | Everyone. Black 4 staff also get **Black 4 hardware** agents from it. |
-| **Roadmap** (`black4.roadmap`) | `plugins/roadmap` | Teams keeping a shared roadmap in Buzz. |
-| **Claude Sub Plugin** (`black4.claude-subscription`) | `plugins/claude-subscription` | A person who wants agents on their own Claude subscription. |
-| **Grok Sub Plugin** (`black4.grok-subscription`) | `plugins/grok-subscription` | A person who wants agents on their own Grok subscription. |
-| **Gemini Sub Plugin** (`black4.gemini-subscription`) | `plugins/gemini-subscription` | A person who wants agents on their own Google AI (Gemini) subscription, on Google's Antigravity. |
-| **Codex Sub Plugin** (`black4.codex-subscription`) | `plugins/codex-subscription` | A person who wants Codex agents on their own ChatGPT subscription, including on Windows, where Buzz's own Codex harness doesn't run. |
+| **Black 4** (`ai.black4`) | `plugins/black4` | Everyone. Sign-in, Reviews, Black 4 tools, and your company’s agents. |
+| **Local AI Subscriptions** (`ai.black4.subscriptions`) | `plugins/subscriptions` | Optional. Run agents on your computer with your Claude or ChatGPT subscription, including Windows, or Gemini or Grok on Mac and Linux. |
+| **Black 4 Staff** (`ai.black4.staff`) | `plugins/staff` | Black 4 staff. Command Center, Waiting on you, Roadmap, and Black 4 machines. |
+
+The older Roadmap and individual subscription folders remain available for existing installations.
+Buzz records the plugin ID on each agent. Keep its existing subscription plugin enabled while
+the agent uses that type. Installing Local AI Subscriptions adds choices for new agents without
+moving existing ones.
 
 ## Set up your Buzz
 
@@ -26,9 +28,10 @@ Settings → Black 4) lets anyone send roadmap requests or product feedback
 straight to Black 4 without installing Roadmap. When an agent posts a
 **Black 4 feedback draft**, replying **Send to Black 4** sends that draft as
 written, with your own sign-in, and shows the receipt under your reply.
-Black 4 staff also get
-**Black 4 hardware** in Buzz's New agent dialog, for agents that run on a
-Black 4 machine and keep working while your computer is off.
+Staff can add **Black 4 Staff** from **Settings → Black 4** after signing in.
+The Staff plugin adds **Black 4 hardware** to the New agent dialog and retains the
+existing machine agent type. Customer accounts stay scoped to their business and
+the community open in Buzz. Platform Control enforces business access on every host request.
 
 **What you need:** the Buzz desktop app with the Black 4 community open, and
 your Black 4 account (the one you use at app.black4.ai). You don't need
@@ -38,10 +41,8 @@ Terminal, Node, Tailscale or an SSH key.
    `buzz://plugin-install?repository=joeyblack4%2Fblack4-buzz&ref=stable&path=plugins%2Fblack4`,
    or go to **Settings → Plugins → Install from GitHub** and enter
    `joeyblack4/black4-buzz`, ref `stable`, path `plugins/black4`. Buzz's review
-   says the plugin may reach three addresses: the Black 4 sign-in
-   (`overjoyed-tea-41.authkit.app`), the Black 4 MCP (`api.black4.ai`) and the
-   Commerce Mac's door (`black4-commerce-01.tail50b7f0.ts.net`). Choose
-   **Install plugin**.
+   lists the Black 4 sign-in, the Black 4 API, and Builderlab sign-in.
+   Choose **Install plugin**.
 2. **Turn it on** in **Settings → Plugins**. Plugins start off.
 3. **Sign in.** The first time the plugin starts, Buzz opens **Settings →
    Black 4** by itself with **Sign in to Black 4** ready (press Return or click it). Your
@@ -51,7 +52,8 @@ Terminal, Node, Tailscale or an SSH key.
    on Reviews (a dot marks the Reviews entry), on review previews in messages
    and in the Black 4 hardware form. You should see **Connected**, your email *(staff)* if you are staff, and a
    number of agent tools. **Agent access** says **Linked**.
-4. **New agent** (staff). Go to **Agents → New agent → Black 4 hardware**.
+4. **New agent** (staff). Install **Black 4 Staff**, then go to
+   **Agents → New agent → Black 4 hardware**.
    Give it a name, choose what it runs (Claude Code if unsure) and its
    **Audience** (Staff, unless it is a customer's account manager), then **Create**. If the machine isn't signed in to that harness
    yet, the form offers **Sign in**.
@@ -245,7 +247,7 @@ sign-in.
   themselves (**Update and reload** in Settings).
 - **After updating from an older Black 4 plugin**, Buzz asks you to review the
   update. The old version started programs on your computer; this one only
-  reaches the three addresses above. Approve it, then sign in. You can delete
+  shows the network permissions above. Approve it, then sign in. You can delete
   the old `~/.black4/mcp-bridge` folder, `~/.local/bin/black4-mcp-bridge`, and
   `~/.mcp-auth` (if nothing else uses it).
 
@@ -386,7 +388,7 @@ is not limited.
 
 `plugins/black4/plugin.js` ends with a fenced Black 4 hardware part: the
 hosted agent type and its form, sign-in and Settings tab. It is offered only
-after `whoami` reports a staff account, and withdrawn when a connected account
+after Black 4 Staff is installed and `whoami` reports a staff account, and withdrawn when a connected account
 is not staff or the person signs out (a dropped connection changes nothing). It registers in its own
 child scope, because Buzz has no call to remove an agent type: disposing that
 scope withdraws it. While it is withdrawn, an existing hardware agent shows in

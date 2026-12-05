@@ -12,10 +12,12 @@ and the rebuilt plugin file.
 | Plugin | Installed folder | Edit here | Rebuild command |
 | --- | --- | --- | --- |
 | **Black 4** (`ai.black4`) | `plugins/black4/` | `src/`, `kit/`, `plugins/black4/plugin.js` | `npm run build` |
-| **Claude Sub Plugin** (`black4.claude-subscription`) | `plugins/claude-subscription/` | `subscriptions/src/claude.js`, `subscriptions/src/common.js`, `subscriptions/src/conversations.js` | `npm run build --prefix subscriptions` |
-| **Gemini Sub Plugin** (`black4.gemini-subscription`) | `plugins/gemini-subscription/` | `subscriptions/src/gemini.js`, `subscriptions/src/common.js`, `subscriptions/src/conversations.js` | `npm run build --prefix subscriptions` |
-| **Codex Sub Plugin** (`black4.codex-subscription`) | `plugins/codex-subscription/` | `subscriptions/src/codex.js`, `subscriptions/src/common.js`, `subscriptions/src/conversations.js` | `npm run build --prefix subscriptions` |
-| **Grok Sub Plugin** (`black4.grok-subscription`) | `plugins/grok-subscription/` | `subscriptions/src/grok.js`, `subscriptions/src/common.js`, `subscriptions/src/conversations.js` | `npm run build --prefix subscriptions` |
+| **Black 4 Staff** (`ai.black4.staff`) | `plugins/staff/` | `src/staff/`, `src/fleet/`, and the Roadmap source | `npm run build` |
+| **Local AI Subscriptions** (`ai.black4.subscriptions`) | `plugins/subscriptions/` | `subscriptions/src/` | `npm run build --prefix subscriptions` |
+
+The provider-specific subscription folders are compatibility builds from those
+same sources. Roadmap is built into Staff. Existing Roadmap installations keep
+their board and take precedence if both plugins are enabled.
 
 ## Local setup & verification
 

@@ -18,6 +18,8 @@ const whoami = (message) => message.method === "tools/list"
 
 /** The plugin on a test host. `module` reuses a plugin module (one Buzz run)
  * across harnesses; `opens` scripts what navigation.open answers. */
+import { STAFF_HOSTS } from "../plugins/staff/plugin.js";
+
 async function harness(t, { signedIn = false, polls = ["authorization_pending", "authorization_pending", "authorization_pending", "ok"], module, browser = true, opens = () => ({ status: "opened" }), owner, revision = "test", relay = true, navigation, authkit: sharedAuthkit, services = {} } = {}) {
   if (!globalThis.__b4device) deviceStorage(t);
   const plugin = module ?? await freshPlugin();
@@ -35,6 +37,12 @@ async function harness(t, { signedIn = false, polls = ["authorization_pending", 
   // Children sit in props as well, as React keeps them, for components that render their children.
   const h = (type, props, ...children) => { const kids = children.flat(); return { type, props: { ...(props ?? {}), children: kids }, children: kids }; };
   const ctx = {
+    provide: (name, value) => {
+      if (name === "black4Staff") {
+        const staff = value.attach({ hosts: STAFF_HOSTS, request: net.request });
+        cleanups.push(() => staff.dispose());
+      }
+    },
     react: { createElement: h, useState: (v) => [typeof v === "function" ? v() : v, () => {}], useEffect: () => {}, useLayoutEffect: () => {}, useRef: (v) => ({ current: v }), useId: (() => { let n = 0; return () => `id-${++n}`; })(), Component: class { constructor(props) { this.props = props; } } },
     agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.set(tool.name, tool); return () => tools.delete(tool.name); }, register: (type) => { regs.hardware = type; } },
     settingsCards: { register: (value) => { regs.card = value; } },

@@ -6,6 +6,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { fakeAuthKit, fakeMcp, fakeDoor, https, freshPlugin, settle, until, AUTHKIT } from "./fakes.mjs";
 
+import { apply as applyStaff } from "../plugins/staff/plugin.js";
+
 const { readAnswer, linkLabel } = await freshPlugin();
 
 const VIEWER = "a".repeat(64);
@@ -74,7 +76,7 @@ function server({ listed = ["whoami", "find_tools", "call_tool"], links = [], re
  * agents.register (to make it throw). `types` holds the registered agent types.
  * By default the person signed in earlier in this Buzz run (no automatic
  * link); `signedIn: false` starts signed out, to click Sign in. */
-async function harness(t, black4, { viewer = VIEWER, plugin = true, register, signedIn = true, authkit = fakeAuthKit(), agentctl, agents: moreAgents = {}, origin } = {}) {
+async function harness(t, black4, { viewer = VIEWER, plugin = true, register, signedIn = true, authkit = fakeAuthKit(), agentctl, agents: moreAgents = {}, origin, staff = true, hostRequest } = {}) {
   const { apply, signInStore } = await freshPlugin();
   const mcp = fakeMcp(authkit, { answer: (message) => black4.answer(message) });
   mcp.renew = null; // the server below answers renew_signin
@@ -92,9 +94,13 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
   const relayListeners = new Set();
   const relay = { viewer, origin, session: {} };
   let teamMark;
+  const services = new Map();
   // Children sit in props as well, as React keeps them, for components that render their children.
   const h = (type, props, ...children) => { const kids = children.flat(); return { type, props: { ...(props ?? {}), children: kids }, children: kids }; };
   const ctx = {
+    pluginOwner: { id: "ai.black4" },
+    provide: (name, service) => services.set(name, service),
+    reflect: { get: (name) => services.get(name) },
     react: { createElement: h, useState: (v) => [typeof v === "function" ? v() : v, () => {}], useEffect: () => {}, useLayoutEffect: () => {}, useRef: (v) => ({ current: v }), useId: (() => { let n = 0; return () => `id-${++n}`; })(), Component: class { constructor(props) { this.props = props; } } },
     agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.add(tool.name); toolMap.set(tool.name, tool); return () => { tools.delete(tool.name); toolMap.delete(tool.name); }; }, register: (type) => { addType(type); }, ...moreAgents },
     settingsCards: { register: (value) => { card = value; } },
@@ -107,11 +113,12 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
     },
     effect: (fn) => { const off = fn(); if (off) cleanups.push(off); },
     // Buzz's host service: request is a method that reads its own fields, so a caller must not detach it.
-    host: { net, request(input) { return this.net.request(input); } },
+    host: { net, request(input) { return hostRequest?.(input) ?? this.net.request(input); } },
   };
   if (plugin) {
     // A child scope, as cordis gives one: its registrations end with it.
     ctx.plugin = ({ name, apply: start, inject }) => {
+      if (name === "black4-staff-roadmap") return { dispose() {} };
       // Reviews runs in its own scope too; it injects only what it draws with.
       if (name === "black4-reviews") {
         assert.deepEqual(inject, ["react", "pages", "panels", "conversation"]);
@@ -132,6 +139,12 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
     };
   }
   apply(ctx);
+  let stopStaff;
+  if (staff) applyStaff(Object.assign(Object.create(ctx), {
+    effect: (start) => { stopStaff = start(); cleanups.push(() => stopStaff?.()); },
+    pluginOwner: { id: "ai.black4.staff" },
+    plugin: ctx.plugin ?? (({ apply }) => { apply(ctx); return { dispose() {} }; }),
+  }));
   t.after(() => { for (const off of cleanups.reverse()) off(); });
   const view = () => section(expand(card.component()));
   const whole = () => expand(card.component());
@@ -726,4 +739,48 @@ test("a cloud host Platform Control lists shows up as its own agent type (host.r
   await until(() => /Status Connected/.test(ui.wholeText()), { what: "the sign-in" });
   await until(() => [...ui.types].some((type) => type.id === "cloud-northwind"), { what: "the Northwind Cloud type" });
   assert.equal([...ui.types].find((type) => type.id === "cloud-northwind").title, "Northwind Cloud");
+});
+
+test("Core offers only the current customer's cloud. Staff sees all known hosts while signed in as staff", async (t) => {
+  const alpha = "alpha.example.test";
+  const bravo = "bravo.example.test";
+  const cloud = (name, host) => ({
+    hostId: name, label: `${name} Cloud`, kind: "cloud", transport: "vpc_proxy",
+    businessId: `business-${name}`, communityHost: host, canManage: true,
+  });
+  const rows = [cloud("alpha", alpha), cloud("bravo", bravo),
+    { hostId: "unbound", label: "Unbound", kind: "cloud", transport: "vpc_proxy" },
+    { hostId: "staff-host", label: "Private host", kind: "hardware", transport: "vpc_proxy" }];
+  const black4 = server({ kind: "customer" });
+  const seen = [];
+  const json = (body) => ({ status: 200, body: JSON.stringify(body), headers: {} });
+  const ui = await harness(t, black4, {
+    origin: `wss://${alpha}/`,
+    hostRequest(input) {
+      if (input.url === "https://api.black4.ai/v1/agent-hosts") return json({ hosts: rows });
+      if (/^https:\/\/api\.black4\.ai\/v1\/agent-hosts\//.test(input.url)) {
+        seen.push(input.url);
+        return json({ ok: true, agents: [] });
+      }
+    },
+  });
+  const list = () => [...ui.types].map((type) => type.id).sort();
+  await until(() => list().includes("cloud-alpha"), { what: "Alpha's cloud type" });
+  assert.deepEqual(list(), ["cloud-alpha"]);
+  const old = [...ui.types][0].remote;
+  await ui.switchCommunity(`wss://${bravo}/`);
+  assert.deepEqual(list(), ["cloud-bravo"]);
+  const before = seen.length;
+  await assert.rejects(old.provision({ name: "Agent", community: `wss://${alpha}/`, config: { machine: "alpha" } }),
+    /unavailable in the current Black 4 account and community/);
+  assert.equal(seen.slice(before).some((url) => url.endsWith("/alpha/agentctl")), false);
+  await ui.switchCommunity("wss://elsewhere.example.test/");
+  assert.deepEqual(list(), []);
+  black4.kind = "staff";
+  await ui.clickAnywhere("Reconnect");
+  await until(() => list().includes("hardware"), { what: "the staff machine type" });
+  assert.deepEqual(list(), ["cloud-alpha", "cloud-bravo", "cloud-unbound", "hardware"]);
+  black4.kind = "customer";
+  await ui.clickAnywhere("Reconnect");
+  assert.deepEqual(list(), []);
 });

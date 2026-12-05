@@ -29,7 +29,8 @@ export const UPDATE_REQUIRED_TEXT =
  * either may be missing on an older Buzz, and then the watch does nothing.
  * `storage` is the device's localStorage.
  */
-export function createUpdateWatch({ pluginId, updates, notices, storage, now = () => Date.now(), timers = globalThis, onChange = () => {} }) {
+export function createUpdateWatch({ pluginId, updates, notices, storage, label = "Black 4", pauseTools = true, now = () => Date.now(), timers = globalThis, onChange = () => {} }) {
+  const seenKey = pluginId === "ai.black4" ? UPDATE_SEEN_KEY : `${pluginId}.update-seen`;
   let pending = null; // { token, installed, candidate, since }
   let showing = null; // AbortController of the notice on screen
   let closedAt = null;
@@ -40,11 +41,11 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, now = (
 
   const readSeen = () => {
     try {
-      const value = JSON.parse(storage?.getItem(UPDATE_SEEN_KEY) ?? "null");
+      const value = JSON.parse(storage?.getItem(seenKey) ?? "null");
       return value && typeof value.installed === "string" && Number.isFinite(value.since) ? value : null;
     } catch { return null; }
   };
-  const writeSeen = (value) => { try { storage?.setItem(UPDATE_SEEN_KEY, JSON.stringify(value)); } catch {} };
+  const writeSeen = (value) => { try { storage?.setItem(seenKey, JSON.stringify(value)); } catch {} };
 
   const overdue = () => Boolean(pending) && now() - pending.since >= UPDATE_GRACE_MS;
 
@@ -110,10 +111,10 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, now = (
     let shown;
     try {
       shown = notices.show({
-        title: late ? "Update Black 4 now" : "Update Black 4",
-        description: late
-          ? "This Buzz is on an old version of Black 4, so Black 4's tools are paused here until you update. It takes a few seconds."
-          : "A new version of Black 4 is ready. Update now so you and your team work on the same version. Black 4's tools pause on old versions after a day.",
+        title: `Update ${label}${late ? " now" : ""}`,
+        description: pauseTools && late
+          ? `This Buzz is on an old version of ${label}, so Black 4's tools are paused here until you update. It takes a few seconds.`
+          : `A new version of ${label} is ready. Update now so you and your team work on the same version.${pauseTools ? " Black 4's tools pause on old versions after a day." : ""}`,
         actions: [{ id: "update", label: "Update now", prominent: true }, { id: "later", label: "Later" }],
       }, { signal: controller.signal });
     } catch { showing = null; return; }
@@ -163,7 +164,7 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, now = (
     /** null when current (or unknown); else the update and whether it is overdue. */
     status: () => (pending ? { since: pending.since, overdue: overdue() } : null),
     /** The refusal agent tools answer with once the update is overdue. */
-    refusal: () => (overdue() ? UPDATE_REQUIRED_TEXT : null),
+    refusal: () => (pauseTools && overdue() ? UPDATE_REQUIRED_TEXT : null),
     install,
   };
 }

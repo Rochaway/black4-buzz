@@ -5,6 +5,8 @@
 ## Affected plugin(s)
 
 - [ ] `plugins/black4`
+- [ ] `plugins/staff`
+- [ ] `plugins/subscriptions`
 - [ ] `plugins/claude-subscription`
 - [ ] `plugins/codex-subscription`
 - [ ] `plugins/gemini-subscription`

@@ -3,7 +3,7 @@
 // Black 4 and two hosts, one of which never answers. Fictional names only.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fleetCollector, fleetCommunityName, fleetHostAgent, fleetSessionState, FLEET_FAST_MS, FLEET_SLOW_MS } from "../plugins/black4/plugin.js";
+import { fleetCollector, fleetCommunityName, fleetHostAgent, fleetSessionState, FLEET_FAST_MS, FLEET_SLOW_MS } from "../plugins/staff/plugin.js";
 
 const key = (c) => c.repeat(64);
 const VIEWER = key("1"), OTHER = key("2"), SCOUT = key("a"), COURIER = key("b"), CLERK = key("c"), HUMAN = key("d");

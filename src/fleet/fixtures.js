@@ -3,7 +3,7 @@
 // buildFleet, so the UI and tests see exactly what live data produces. All names
 // are fictional. Deterministic: the same seed gives the same fleet. Not stamped
 // into the plugin: tests and design previews import it.
-import { buildFleet } from "../../plugins/black4/plugin.js";
+import { buildFleet } from "../../plugins/staff/plugin.js";
 
 function fleetFixtureInput({ communities: count = 40, agentsPer = 4, now = Date.parse("2026-12-05T09:00:00Z"), seed = 7 } = {}) {
   let state = seed;

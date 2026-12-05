@@ -8,7 +8,7 @@ import { freshPlugin, settle } from "./fakes.mjs";
 const HOUR = 60 * 60 * 1000;
 const { createUpdateWatch, UPDATE_SEEN_KEY, UPDATE_REQUIRED_TEXT } = await freshPlugin();
 
-function world({ candidate = { token: "t1", id: "ai.black4", installedRevision: "old", candidateRevision: "new" }, stored } = {}) {
+function world({ candidate = { token: "t1", id: "ai.black4", installedRevision: "old", candidateRevision: "new" }, stored, pluginId = "ai.black4", label, pauseTools } = {}) {
   let clock = 1_000_000;
   const timers = new Map();
   let nextTimer = 1;
@@ -27,7 +27,7 @@ function world({ candidate = { token: "t1", id: "ai.black4", installedRevision: 
   const notices = { show: (content) => { shown.push(content); return new Promise((resolve) => { close = resolve; }); } };
   const changes = []; // what Settings would draw after each onChange
   const watch = createUpdateWatch({
-    pluginId: "ai.black4", updates, notices,
+    pluginId, label, pauseTools, updates, notices,
     storage: { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) },
     now: () => clock,
     onChange: () => changes.push(watch.status()),
@@ -144,4 +144,20 @@ test("an older Buzz without the update or notice services: the watch does nothin
   assert.equal(watch.status(), null);
   assert.equal(watch.refusal(), null);
   watch.stop();
+});
+
+test("optional plugin reminders use their own clock and don't claim Core's tools are paused", () => {
+  const id = "ai.black4.subscriptions";
+  const w = world({
+    pluginId: id, label: "Local AI Subscriptions", pauseTools: false,
+    candidate: { id, token: "t1", installedRevision: "old", candidateRevision: "new" },
+    stored: { installed: "old", since: 1_000_000 - 25 * HOUR },
+  });
+  const coreStored = w.values.get(UPDATE_SEEN_KEY);
+  w.watch.start();
+  assert.equal(w.values.get(UPDATE_SEEN_KEY), coreStored);
+  assert.equal(w.shown[0].title, "Update Local AI Subscriptions");
+  w.later(25 * HOUR);
+  assert.equal(w.watch.refusal(), null);
+  assert.doesNotMatch(w.shown.at(-1).description, /pause/i);
 });

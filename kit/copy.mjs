@@ -22,7 +22,7 @@ export const TAKEN = {
     '.portrait > [class~="buzz-avatar-status"]', ".card[data-unavailable] .portrait", ".portrait > :is(img, video)", ".name", ".identity .name",
     '.agentCard .portrait:has(> [class~="buzz-avatar-status"])', '.agentCard .portrait > [class~="buzz-avatar-status"]', ".detail",
     ".agentCard .detail", ".detailText", ".actions", ".menu", ".bestie"] },
-  "src/bundled/agents/AgentsPage.module.css": { prefix: "page", rules: [".browse", ".browse[data-side]", ".main", ".inventory", ".side", ".build",
+  "src/bundled/agents/AgentsPage.module.css": { prefix: "page", rules: [".browse", ".browse[data-side]", ".main", ".inventory", ".build",
     ".detailsScroll", ".identityPortrait", '.identityCard > :is([aria-hidden="true"], .identityPortrait)', ".identityCard > .identityPortrait",
     ".work", ".content", ".nameActions", ".identityName", ".nameEditor"] },
   "src/features/profiles/ProfileHero.module.css": { prefix: "hero", rules: [".hero", ".actions", ".avatarBackdrop", ".avatarBackdropImage",

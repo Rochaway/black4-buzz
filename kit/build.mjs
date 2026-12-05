@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 export const BEGIN = "// ---- buzz-ui kit: stamped from kit/buzz-ui.js by `npm run kit`; edit it there ----";
 export const END = "// ---- end buzz-ui kit ----";
 /** Every file that holds the kit: built plugins and plugin sources. */
-export const STAMPED = ["plugins/black4/plugin.js", "plugins/roadmap/plugin.js", "subscriptions/src/common.js"];
+export const STAMPED = ["plugins/black4/plugin.js", "plugins/staff/plugin.js", "plugins/roadmap/plugin.js", "subscriptions/src/common.js"];
 
 const root = new URL("..", import.meta.url);
 const read = (path) => readFileSync(new URL(path, root), "utf8");

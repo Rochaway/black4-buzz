@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fleetCollector, fleetCommunityWaiting, fleetInboxKind, fleetWaitingTarget, fleetWaiting, buildFleet, fleetView, fleetScreens, fleetPart,
-  fleetKindLabel, fleetPreviewText, fleetWaitingNote, fleetWaitingCount, fleetWaitingRailCount, fleetSenderTeamLabel, fleetTeam, FLEET_FAST_MS } from "../plugins/black4/plugin.js";
+  fleetKindLabel, fleetPreviewText, fleetWaitingNote, fleetWaitingCount, fleetWaitingRailCount, fleetSenderTeamLabel, fleetTeam, FLEET_FAST_MS } from "../plugins/staff/plugin.js";
 
 const key = (c) => c.repeat(64);
 const VIEWER = key("1"), OTHER = key("2"), SCOUT = key("a"), PAT = key("d"), MESSAGE = (c) => c.repeat(64);

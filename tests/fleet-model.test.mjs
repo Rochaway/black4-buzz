@@ -2,7 +2,7 @@
 // unknown never shown as healthy, every issue landing on one deployment.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildFleet } from "../plugins/black4/plugin.js";
+import { buildFleet } from "../plugins/staff/plugin.js";
 import { fleetFixture, fleetReviewInput } from "../src/fleet/fixtures.js";
 
 const review = () => buildFleet(fleetReviewInput());
