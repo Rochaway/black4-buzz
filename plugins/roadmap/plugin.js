@@ -1073,28 +1073,39 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           trailing ? h("span", { style: { flex: "none", display: "flex", alignItems: "flex-start", gap: "var(--space-1)", paddingBlock: "var(--space-2)", paddingInlineEnd: "var(--space-2)" } }, ...each(trailing)) : null)));
 
   /** The card grid (role grid). */
-  const AgentGrid = ({ label, busy = false, children }) =>
-    h("div", { className: copied("card", "grid") },
+  const AgentGrid = ({ label, busy = false, rows = false, children }) =>
+    h("div", { className: copied("card", "grid"), style: rows ? { gridTemplateColumns: "minmax(0, 1fr)" } : undefined },
       h("div", { role: "grid", "aria-label": label, "aria-busy": busy || undefined, className: "contents" }, ...each(children)));
 
   /** AgentCard.tsx: the portrait large, the name, one line about it
    * (`detail`, after `art`); `badge` top left (where Buzz marks a Bestie),
    * `menu` top right. */
-  const AgentCard = ({ name, picture, detail, art, badge, menu, selected = false, unavailable = false, onSelect, onOpen }) =>
+  const AgentCard = ({ name, picture, detail, summary, action, art, badge, menu, compact = false, selected = false, unavailable = false, onSelect, onOpen }) =>
     h("div", { role: "row", className: copied("card", "slot") },
       h("div", { role: "gridcell", "aria-label": name, "aria-selected": selected, "data-selected": String(selected), tabIndex: 0,
           "data-unavailable": unavailable ? "" : undefined, className: copied("card", "card", "agentCard"),
+          style: compact ? { minHeight: 0, flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-start",
+            gap: "var(--space-3)", padding: "var(--space-3) var(--space-4)", textAlign: "start" } : undefined,
           onClick: (event) => { if (!event.target.closest?.("[data-card-control], button, input")) onSelect?.(); },
-          onDoubleClick: () => onOpen?.(),
+          onDoubleClick: (event) => { if (!event.target.closest?.("[data-card-control], button, input")) onOpen?.(); },
           onKeyDown: (event) => { if (event.target !== event.currentTarget) return;
             if (event.key === "Enter" || event.key === " ") { event.preventDefault(); (onOpen ?? onSelect)?.(); } } },
-        h(Backdrop, { name, picture }),
-        badge ? h("span", { className: copied("card", "bestie") }, badge) : null,
-        menu ? h("div", { className: copied("card", "menu") }, menu) : null,
-        h("span", { className: copied("card", "portrait"), "aria-hidden": true }, h(AgentPortrait, { name, picture })),
-        h("span", { className: copied("card", "identity") },
-          h("span", { className: `${copied("card", "name")} text-label` }, name),
-          detail ? h("span", { className: copied("card", "detail") }, art ?? null, h("span", { className: copied("card", "detailText") }, detail)) : null)));
+        compact ? [
+          h(Avatar, { key: "avatar", name, picture, size: "small", shape: "squircle" }),
+          h("div", { key: "identity", className: "flex min-w-0 flex-col gap-1", style: { flex: "1 1 12rem", overflowWrap: "anywhere" } },
+            h("div", { className: "flex flex-wrap items-center gap-2" }, h("strong", { className: "text-label" }, name), badge),
+            summary ? h("span", { className: "text-body-sm text-standard" }, summary) : null,
+            detail ? h("span", { className: "text-caption text-secondary" }, detail) : null),
+          h("div", { key: "actions", className: "flex items-center gap-1", style: { marginInlineStart: "auto" } }, action, menu),
+        ] : [
+          h(Backdrop, { key: "backdrop", name, picture }),
+          badge ? h("span", { key: "badge", className: copied("card", "bestie") }, badge) : null,
+          menu ? h("div", { key: "menu", className: copied("card", "menu") }, menu) : null,
+          h("span", { key: "portrait", className: copied("card", "portrait"), "aria-hidden": true }, h(AgentPortrait, { name, picture })),
+          h("span", { key: "identity", className: copied("card", "identity") },
+            h("span", { className: `${copied("card", "name")} text-label` }, name),
+            detail ? h("span", { className: copied("card", "detail") }, art ?? null, h("span", { className: copied("card", "detailText") }, detail)) : null),
+        ]));
 
   /** A picture (a logo) at a glyph's size, for a tab icon or a card's mark. */
   const Picture = ({ src, size = 16 }) => h("img", { src, alt: "", width: size, height: size, style: { display: "block" } });
