@@ -1138,7 +1138,8 @@ function fleetScreens(React, store, bridge) {
                 onClick: () => {
                   if (typeof bridge?.openBuzzAgents === "function" && typeof bridge?.editAgent !== "function") {
                     setNavError(null);
-                    void Promise.resolve(bridge.openBuzzAgents(selectedAgent.pubkey, activeDeployment?.communityId)).catch((err) => {
+                    const targetComm = activeDeployment?.communityId ?? selectedCommunity ?? selectedDeployments[0]?.communityId;
+                    void Promise.resolve(bridge.openBuzzAgents(selectedAgent.pubkey, targetComm)).catch((err) => {
                       setNavError(String(err?.message ?? err ?? "Buzz could not open agent settings."));
                     });
                   } else {
@@ -1326,9 +1327,10 @@ function fleetScreens(React, store, bridge) {
           }, "All communities")),
         typeof bridge?.openNewHardwareAgent === "function"
           ? h(Button, {
-            key: "new-hardware", size: "sm", variant: "prominent",
+            key: "new-hardware", size: "sm", variant: "outline",
+            title: "Open Agents → New agent → Black 4 hardware to create one on a Black 4 machine",
             onClick: () => bridge.openNewHardwareAgent(),
-          }, "New agent on a Black 4 machine")
+          }, "Open Agents")
           : null,
         typeof bridge?.openGuide === "function"
           ? h(Button, {

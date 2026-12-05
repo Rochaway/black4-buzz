@@ -1312,7 +1312,7 @@ test("Black 4 Agents dock entry serves staff Command Center and customer Agents 
   assert.match(textIn(staffTree), /Command Center/);
   assert.match(textIn(staffTree), /This community/);
   assert.match(textIn(staffTree), /All communities/);
-  assert.match(textIn(staffTree), /New agent on a Black 4 machine/);
+  assert.match(textIn(staffTree), /Open Agents/);
   assert.match(textIn(staffTree), /Black 4 machines & cloud/);
 
   // 2. Customer: black4-agents uses the same "Black 4 Agents" dock label, lands on
@@ -1331,7 +1331,7 @@ test("Black 4 Agents dock entry serves staff Command Center and customer Agents 
   const tree = await cust.settle(cust.React.createElement(page.component));
   assert.match(textIn(tree), /Agents in Northwind/);
   assert.doesNotMatch(textIn(tree), /Command Center/);
-  assert.doesNotMatch(textIn(tree), /New agent on a Black 4 machine/);
+  assert.doesNotMatch(textIn(tree), /Open Agents/);
   assert.equal(cust.type?.id, "cloud-northwind-cloud", "shared cloud host keeps its native create/settings registration");
 });
 

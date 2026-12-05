@@ -12,7 +12,7 @@
 function fleetBuildOpenTarget(ctx, target) {
   if (!target || typeof target !== "object") return null;
   let viewer;
-  try { viewer = ctx?.relay?.snapshot?.()?.viewer; } catch { viewer = undefined; }
+  try { viewer = ctx?.relay?.snapshot?.()?.viewer ?? ctx?.reflect?.get?.("communityReader")?.snapshot?.()?.viewer; } catch { viewer = undefined; }
   const origin = target.communityId ?? target.communityOrigin;
   const scope = origin && viewer ? { viewer, communityOrigin: origin } : undefined;
   if (target.channelId) {
@@ -60,7 +60,7 @@ async function fleetOpenBuzzAgents(ctx, pubkey, communityId) {
   try { nav = ctx.reflect?.get?.("navigation") ?? ctx.navigation; } catch { nav = undefined; }
   if (typeof nav?.open !== "function") throw new Error("Navigation is unavailable in this Buzz host.");
   let viewer;
-  try { viewer = ctx.relay?.snapshot?.()?.viewer; } catch { viewer = undefined; }
+  try { viewer = ctx.relay?.snapshot?.()?.viewer ?? ctx.reflect?.get?.("communityReader")?.snapshot?.()?.viewer; } catch { viewer = undefined; }
   const scope = communityId && viewer ? { viewer, communityOrigin: communityId } : undefined;
   const params = pubkey ? { agent: pubkey } : {};
   const dest = {

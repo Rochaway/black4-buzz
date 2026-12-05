@@ -9690,7 +9690,8 @@ function fleetScreens(React, store, bridge) {
                 onClick: () => {
                   if (typeof bridge?.openBuzzAgents === "function" && typeof bridge?.editAgent !== "function") {
                     setNavError(null);
-                    void Promise.resolve(bridge.openBuzzAgents(selectedAgent.pubkey, activeDeployment?.communityId)).catch((err) => {
+                    const targetComm = activeDeployment?.communityId ?? selectedCommunity ?? selectedDeployments[0]?.communityId;
+                    void Promise.resolve(bridge.openBuzzAgents(selectedAgent.pubkey, targetComm)).catch((err) => {
                       setNavError(String(err?.message ?? err ?? "Buzz could not open agent settings."));
                     });
                   } else {
@@ -9878,9 +9879,10 @@ function fleetScreens(React, store, bridge) {
           }, "All communities")),
         typeof bridge?.openNewHardwareAgent === "function"
           ? h(Button, {
-            key: "new-hardware", size: "sm", variant: "prominent",
+            key: "new-hardware", size: "sm", variant: "outline",
+            title: "Open Agents → New agent → Black 4 hardware to create one on a Black 4 machine",
             onClick: () => bridge.openNewHardwareAgent(),
-          }, "New agent on a Black 4 machine")
+          }, "Open Agents")
           : null,
         typeof bridge?.openGuide === "function"
           ? h(Button, {
@@ -10084,7 +10086,7 @@ export { fleetScreens, fleetCapabilitiesOf, fleetDeploymentsOf, fleetFormatAge, 
 function fleetBuildOpenTarget(ctx, target) {
   if (!target || typeof target !== "object") return null;
   let viewer;
-  try { viewer = ctx?.relay?.snapshot?.()?.viewer; } catch { viewer = undefined; }
+  try { viewer = ctx?.relay?.snapshot?.()?.viewer ?? ctx?.reflect?.get?.("communityReader")?.snapshot?.()?.viewer; } catch { viewer = undefined; }
   const origin = target.communityId ?? target.communityOrigin;
   const scope = origin && viewer ? { viewer, communityOrigin: origin } : undefined;
   if (target.channelId) {
@@ -10132,7 +10134,7 @@ async function fleetOpenBuzzAgents(ctx, pubkey, communityId) {
   try { nav = ctx.reflect?.get?.("navigation") ?? ctx.navigation; } catch { nav = undefined; }
   if (typeof nav?.open !== "function") throw new Error("Navigation is unavailable in this Buzz host.");
   let viewer;
-  try { viewer = ctx.relay?.snapshot?.()?.viewer; } catch { viewer = undefined; }
+  try { viewer = ctx.relay?.snapshot?.()?.viewer ?? ctx.reflect?.get?.("communityReader")?.snapshot?.()?.viewer; } catch { viewer = undefined; }
   const scope = communityId && viewer ? { viewer, communityOrigin: communityId } : undefined;
   const params = pubkey ? { agent: pubkey } : {};
   const dest = {
@@ -10940,16 +10942,46 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     return local ? local.split(/[._-]+/).filter(Boolean).map((part) => part[0].toUpperCase() + part.slice(1)).join(" ") : "Black 4";
   };
 
+  /** Finds a verified shared named channel in the active community where both the
+   * signed-in viewer and `agentPubkey` are confirmed members. */
+  const sharedChannelFor = (agentPubkey) => {
+    try {
+      const snap = ctx.relay?.snapshot?.();
+      const viewer = snap?.viewer;
+      const origin = snap?.origin;
+      const channels = snap?.session?.channels?.list?.()?.channels;
+      if (!Array.isArray(channels) || !agentPubkey) return null;
+      const eligible = channels.filter((ch) =>
+        ch?.id && ch?.name && ch.type !== "dm" && Array.isArray(ch.members)
+        && ch.members.includes(agentPubkey) && (!viewer || ch.members.includes(viewer)));
+      if (!eligible.length) return null;
+      eligible.sort((a, b) => (fleetMs(b.lastActivityAt) ?? 0) - (fleetMs(a.lastActivityAt) ?? 0) || String(a.name).localeCompare(String(b.name)));
+      return { id: eligible[0].id, name: String(eligible[0].name).replace(/^#/, ""), origin };
+    } catch { return null; }
+  };
+
+  /** Opens a verified shared channel and prepares `@agent ` for the customer to send. */
+  const askAgentInChannel = async (agent, shared) => {
+    const profile = ctx.relay?.snapshot?.()?.session?.profiles?.snapshot?.()?.get?.(agent.pubkey);
+    const handle = profile?.username || agent.name || agent.pubkey.slice(0, 8);
+    const mention = `@${handle} `;
+    try { await globalThis.navigator?.clipboard?.writeText?.(mention); } catch {}
+    await fleetOpenNavigation(ctx, { communityId: shared.origin, channelId: shared.id });
+    return { channelName: shared.name, mention: mention.trim() };
+  };
+
   /** One open agent: Buzz's profile (picture, name, who made it, Change
-   * avatar and Change name), then its Identity and Settings, the same ones
-   * its maker sees in Buzz. */
+   * avatar and Change name), then Ask in #[channel] when a verified shared
+   * channel exists, followed by Identity and Settings as secondary actions. */
   const TeamAgent = ({ agent, onClose, onChanged }) => {
     const [tab, setTab] = React.useState("identity");
     const [naming, setNaming] = React.useState(null); // { draft, saving, error }
     const [picking, setPicking] = React.useState(null); // { picture, saving, error }
+    const [askStatus, setAskStatus] = React.useState(null); // { note?, error? }
     const businessRows = useBusinesses();
     const agentLink = access?.use?.();
     const seen = directory.peek(agent.pubkey);
+    const sharedChannel = sharedChannelFor(agent.pubkey);
     const setupSummary = agentSetupSummary({
       machine: agent.machine,
       respondTo: audienceValue(agent.respondTo, agent.audience?.businessId) || seen?.respondTo,
@@ -11001,6 +11033,20 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
             h(Button, { disabled: picking.saving, onClick: () => setPicking(null) }, "Cancel"),
             h(Button, { variant: "prominent", loading: picking.saving, disabled: picking.picture === (agent.picture ?? null), onClick: savePicture }, "Save changes"))),
         h(Stack, null,
+          sharedChannel ? h(Stack, { gap: 2 },
+            h(Actions, null,
+              h(Button, {
+                size: "sm", variant: "prominent",
+                onClick: () => {
+                  setAskStatus(null);
+                  void askAgentInChannel(agent, sharedChannel).then(
+                    ({ channelName, mention }) => setAskStatus({ note: `Opened #${channelName} — ${mention} is ready to paste and send.` }),
+                    (error) => setAskStatus({ error: String(error?.message ?? error) }),
+                  );
+                },
+              }, `Ask in #${sharedChannel.name}`)),
+            askStatus?.note ? Caption(askStatus.note) : null,
+            askStatus?.error ? ErrorLine(askStatus.error) : null) : null,
           agentSetupSummaryView(React, { summary: setupSummary, onOpenGuide: openGuide }),
           h(Tabs, { label: `${name} sections`, value: tab, onChange: setTab,
             items: [{ value: "identity", label: "Identity" }, { value: "settings", label: "Settings" }] }),
@@ -11050,15 +11096,19 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       : h(Stack, null,
         ...failures.map((row) => h(Failure, { key: row.machine.id, message: `${row.machine.label}: ${row.error}`, retry: refresh })),
         shown.length
-          ? h(AgentGrid, { label: "Agents", busy: rows.loading }, ...shown.map((agent) => h(AgentCard, { key: agent.pubkey,
-              name: agent.name || agent.pubkey.slice(0, 8), picture: agent.picture, selected: agent.pubkey === selected, unavailable: !agent.activated,
-              detail: `${harnessLabel(agent.harness) ?? agent.harness} · ${personOf(agent.createdBy)}`, art: robot(),
-              badge: h(CardMark, { art: Mark(16), label: agent.machine.kind === "cloud" ? agent.machine.label : "Black 4", color: BLACK4_BLUE }),
-              menu: h(Menu, { label: `Actions for ${agent.name || "agent"}`, items: [
-                { label: "Open settings", onSelect: () => setSelected(agent.pubkey) },
-                { label: "Copy public key", onSelect: () => void globalThis.navigator?.clipboard?.writeText?.(agent.pubkey) }] }),
-              onSelect: () => setSelected((value) => (value === agent.pubkey ? null : agent.pubkey)),
-              onOpen: () => setSelected(agent.pubkey) })))
+          ? h(AgentGrid, { label: "Agents", busy: rows.loading }, ...shown.map((agent) => {
+              const shared = sharedChannelFor(agent.pubkey);
+              return h(AgentCard, { key: agent.pubkey,
+                name: agent.name || agent.pubkey.slice(0, 8), picture: agent.picture, selected: agent.pubkey === selected, unavailable: !agent.activated,
+                detail: `${harnessLabel(agent.harness) ?? agent.harness} · ${personOf(agent.createdBy)}`, art: robot(),
+                badge: h(CardMark, { art: Mark(16), label: agent.machine.kind === "cloud" ? agent.machine.label : "Black 4", color: BLACK4_BLUE }),
+                menu: h(Menu, { label: `Actions for ${agent.name || "agent"}`, items: [
+                  ...(shared ? [{ label: `Ask in #${shared.name}`, onSelect: () => { void askAgentInChannel(agent, shared).catch(() => {}); } }] : []),
+                  { label: "Open settings", onSelect: () => setSelected(agent.pubkey) },
+                  { label: "Copy public key", onSelect: () => void globalThis.navigator?.clipboard?.writeText?.(agent.pubkey) }] }),
+                onSelect: () => setSelected((value) => (value === agent.pubkey ? null : agent.pubkey)),
+                onOpen: () => setSelected(agent.pubkey) });
+            }))
           : !failures.length && h(EmptyState, { title: show === "yours" ? "You have not made a cloud agent yet" : `No ${label} agents yet`,
               description: createHint }));
     return h(AgentBrowse, { label, art: Mark(16), tabs,

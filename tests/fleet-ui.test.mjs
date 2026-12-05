@@ -63,7 +63,7 @@ test("fleet: scale fixture renders in Command Center with machines-and-cloud fil
   const tree = CommandCenterPage();
   const text = walkText(tree).join(" ");
   assert.match(text, /Command Center/);
-  assert.match(text, /New agent on a Black 4 machine/);
+  assert.match(text, /Open Agents/);
   assert.match(text, /Black 4 machines & cloud/);
   assert.equal(openedNew, 0);
 });
