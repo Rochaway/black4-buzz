@@ -896,11 +896,12 @@ function fleetScreens(React, store, bridge) {
             : !destinations.length ? Caption("Already in all your communities.") : null,
           !focusBad && !canEdit && agent.can?.edit?.reason ? Caption(agent.can.edit.reason) : null,
           (() => {
-            const hostReceipts = bridge.syncReceipts?.(agent.pubkey) ?? [];
+            const hostReceipts = bridge.syncReceipts?.(agent.pubkey, agent) ?? [];
             const receiptItems = hostReceipts.length
               ? hostReceipts.map((r) => {
                 const place = communitiesById.get(r.communityId)?.name ?? r.communityId;
                 if (r.state === "error") return { state: "error", label: `Failed in ${place}: ${r.error}` };
+                if (r.state === "pending") return { state: "pending", label: `Pending in ${place}` };
                 if (r.state === "after-turn") return { state: "after-turn", label: `After its turn in ${place}` };
                 return { state: "confirmed", label: `Updated in ${place}` };
               })
@@ -923,7 +924,7 @@ function fleetScreens(React, store, bridge) {
 
           h(Group, { layout: "rows" },
             ...(ordered.length ? ordered.map((d) => {
-              const receipt = bridge.receiptFor?.(agent.pubkey, d.communityId) ?? null;
+              const receipt = bridge.receiptFor?.(agent.pubkey, d.communityId, agent) ?? null;
               return h(Row, {
                 key: d.communityId,
                 title: d.name,

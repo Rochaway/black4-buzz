@@ -64,11 +64,11 @@ function buildFleet(input) {
   const agentFor = (pubkey) => {
     const key = String(pubkey).toLowerCase();
     if (!agents.has(key)) agents.set(key, { pubkey: key, name: null, localName: null, picture: null, about: null, owner: null, harness: null, model: null, black4: null,
-      runtime: null, editable: false, joinable: false, templateId: null, primaryHost: null, deployments: new Map(), identityEvidence: [] });
+      runtime: null, editable: false, joinable: false, templateId: null, templateRevision: null, primaryHost: null, deployments: new Map(), identityEvidence: [] });
     return agents.get(key);
   };
   const deploymentFor = (agent, communityId) => {
-    if (!agent.deployments.has(communityId)) agent.deployments.set(communityId, { communityId, runs: null, host: null, channels: null, status: null, publishedName: null, respondTo: null, businessId: null, sync: null, answerChannels: [], evidence: [], signals: [], flags: {} });
+    if (!agent.deployments.has(communityId)) agent.deployments.set(communityId, { communityId, runs: null, host: null, channels: null, status: null, publishedName: null, respondTo: null, businessId: null, appliedRevision: null, sync: null, answerChannels: [], evidence: [], signals: [], flags: {} });
     return agent.deployments.get(communityId);
   };
   const named = (agent, name, picture) => { if (!agent.name && name) agent.name = name; if (!agent.picture && picture) agent.picture = picture; };
@@ -130,6 +130,7 @@ function buildFleet(input) {
       agent.harness ??= a.harness ?? null;
       agent.model ??= a.model ?? null;
       if (a.templateId && !agent.templateId) agent.templateId = a.templateId;
+      if (a.templateRevision && !agent.templateRevision) agent.templateRevision = a.templateRevision;
       const hostInfo = { id: h.id, label: h.label, kind: h.kind, healthy: h.healthy ?? null, checkedAt: h.checkedAt ?? null, ...(h.needsApproval ? { needsApproval: true } : {}) };
       if (!agent.primaryHost || (agent.primaryHost.healthy === false && hostInfo.healthy !== false)) agent.primaryHost = hostInfo;
       if (Array.isArray(a.communities) && a.communities.length) {
@@ -141,6 +142,7 @@ function buildFleet(input) {
           d.flags.hostRunning = c.running === true;
           if (c.respondTo) d.respondTo = c.respondTo;
           if (c.businessId) d.businessId = c.businessId;
+          if (c.templateRevision || a.templateRevision) d.appliedRevision = c.templateRevision ?? a.templateRevision;
           if (c.lastTurnAt) d.signals.push({ ms: fleetTime(c.lastTurnAt), source: "host", working: false });
           if (h.healthy === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `${h.label} isn't answering${h.error ? `: ${h.error}` : ""}` });
           else if (c.error) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: c.error });
@@ -154,6 +156,7 @@ function buildFleet(input) {
           const d = deploymentFor(agent, where);
           d.host = hostInfo;
           d.flags.hostRunning = a.running === true;
+          if (a.templateRevision) d.appliedRevision = a.templateRevision;
           if (a.lastTurnAt) d.signals.push({ ms: fleetTime(a.lastTurnAt), source: "host", working: false });
           if (h.healthy === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `${h.label} isn't answering${h.error ? `: ${h.error}` : ""}` });
           else if (a.error) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: a.error });
@@ -256,6 +259,7 @@ function finishAgent(agent, now, communities) {
       ...(d.status ? { status: d.status } : {}),
       ...(d.respondTo ? { respondTo: d.respondTo } : {}),
       ...(d.businessId ? { businessId: d.businessId } : {}),
+      ...(d.appliedRevision ? { appliedRevision: d.appliedRevision } : {}),
       ...(d.answerChannels?.length ? { answerChannels: d.answerChannels } : {}),
       ...(sync ? { sync } : {}),
       state, health,
@@ -286,6 +290,7 @@ function finishAgent(agent, now, communities) {
     harness: agent.harness,
     model: agent.model,
     ...(agent.templateId ? { templateId: agent.templateId } : {}),
+    ...(agent.templateRevision ? { templateRevision: agent.templateRevision } : {}),
     ...(agent.primaryHost ? { host: agent.primaryHost } : {}),
     runs: runs.length === 1 ? runs[0] : runs.length ? "mixed" : agent.runtime ?? "unknown",
     health,

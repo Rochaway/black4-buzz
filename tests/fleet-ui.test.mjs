@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { buildFleet, fleetView, fleetScreens, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetOpenTarget, fleetDeploy, fleetDeployHost, fleetSaveHostEdit, fleetJoins, fleetReceipts, fleetMember, fleetPart, fleetCreateAskHandoff, fleetMatchesAskTarget, fleetPins, FLEET_PAGE, FLEET_TITLE } from "../plugins/black4/plugin.js";
+import { buildFleet, fleetView, fleetScreens, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetOpenTarget, fleetDeploy, fleetDeployHost, fleetSaveHostEdit, fleetDesiredEdits, fleetRevisionReceipts, fleetReconcilePendingEdits, fleetJoins, fleetReceipts, fleetMember, fleetPart, fleetCreateAskHandoff, fleetMatchesAskTarget, fleetPins, FLEET_PAGE, FLEET_TITLE } from "../plugins/black4/plugin.js";
 import { fleetReviewInput } from "../src/fleet/fixtures.js";
 
 const VIEWER = "1".repeat(64);
@@ -751,4 +751,88 @@ test("host deploy sends community.add and template edit fans out across separate
   const text = walkText(render()).join(" ");
   assert.match(text, /Updated in Alpha Supply/);
   assert.match(text, /After its turn in Bravo Goods/);
+});
+
+test("offline VM stays pending across Buzz reopen and catches up automatically when it returns", async () => {
+  const alphaKey = "8".repeat(64);
+  const bravoKey = "9".repeat(64);
+  const hosts = [
+    { id: "vm-alpha", label: "Alpha Cloud VM", kind: "cloud" },
+    { id: "vm-bravo", label: "Bravo Cloud VM", kind: "cloud" },
+  ];
+  const backing = new Map();
+  const storage = () => ({
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => backing.set(k, String(v)),
+    removeItem: (k) => backing.delete(k),
+  });
+
+  const makeSnap = ({ bravoHealthy, alphaRev = null, bravoRev = null }) => {
+    const input = commandCenterInput();
+    input.hosts.push(
+      {
+        id: "vm-alpha", label: "Alpha Cloud VM", kind: "cloud", healthy: true, checkedAt: new Date(input.now - 10_000).toISOString(),
+        agents: [{ pubkey: alphaKey, name: "Specialist", harness: "claude", running: true, templateId: "tpl-spec", ...(alphaRev ? { templateRevision: alphaRev } : {}),
+          communities: [{ community: A, running: true, respondTo: "business", businessId: "biz-alpha", ...(alphaRev ? { templateRevision: alphaRev } : {}) }] }],
+      },
+      {
+        id: "vm-bravo", label: "Bravo Cloud VM", kind: "cloud", healthy: bravoHealthy, checkedAt: new Date(input.now - 10_000).toISOString(),
+        ...(bravoHealthy ? {} : { error: "Host offline" }),
+        agents: [{ pubkey: bravoKey, name: "Specialist", harness: "claude", running: bravoHealthy, templateId: "tpl-spec", ...(bravoRev ? { templateRevision: bravoRev } : {}),
+          communities: [{ community: B, running: bravoHealthy, respondTo: "business", businessId: "biz-bravo", ...(bravoRev ? { templateRevision: bravoRev } : {}) }] }],
+      },
+    );
+    return buildFleet(input);
+  };
+
+  // 1. Bravo is offline when Joey edits once
+  const snapOffline = makeSnap({ bravoHealthy: false });
+  const alphaAgent = snapOffline.agents.find((a) => a.pubkey === alphaKey);
+  const appliedByHost = new Map();
+  const askMachine = async (host, req) => {
+    if (req.op === "instructions.set") {
+      appliedByHost.set(host.id, { instructions: req.instructions, revision: req.templateRevision });
+      return { ok: true, receipts: [{ community: host.id === "vm-alpha" ? A : B, applied: "now", restarted: true }] };
+    }
+    return { ok: true };
+  };
+  const desiredBeforeReopen = fleetDesiredEdits(() => VIEWER, storage);
+  const saved = await fleetSaveHostEdit({ hosts, askMachine, receipts: fleetReceipts(), desiredEdits: desiredBeforeReopen, snapshot: snapOffline }, alphaAgent, { instructions: "Always check stock first." });
+  assert.equal(appliedByHost.get("vm-alpha")?.revision, saved.revision);
+  assert.equal(appliedByHost.has("vm-bravo"), false, "offline Bravo was not called yet");
+
+  // 2. Reopen Buzz: fresh desiredEdits + fresh empty receipts read back Alpha updated · Bravo pending
+  const desiredAfterReopen = fleetDesiredEdits(() => VIEWER, storage);
+  const snapReopen = makeSnap({ bravoHealthy: false, alphaRev: saved.revision, bravoRev: null });
+  const reopenedAlpha = snapReopen.agents.find((a) => a.pubkey === alphaKey);
+  const reopenedReceipts = fleetRevisionReceipts(desiredAfterReopen, snapReopen, reopenedAlpha);
+  assert.equal(reopenedReceipts.find((r) => r.communityId === A).state, "confirmed");
+  assert.equal(reopenedReceipts.find((r) => r.communityId === B).state, "pending");
+  const storeReopen = { snapshot: () => ({ snapshot: snapReopen, loading: false, error: null }), subscribe: () => () => {}, refresh() {} };
+  const textReopen = walkText(statefulPage(storeReopen, {
+    memory: { selectedPubkey: alphaKey },
+    syncReceipts: (pk, ag) => fleetRevisionReceipts(desiredAfterReopen, snapReopen, ag),
+    receiptFor: (pk, cid, ag) => fleetRevisionReceipts(desiredAfterReopen, snapReopen, ag).find((r) => r.communityId === cid) ?? null,
+  })()).join(" ");
+  assert.match(textReopen, /Updated in Alpha Supply/);
+  assert.match(textReopen, /Pending in Bravo Goods/);
+
+  // 3. Bring Bravo back online: reconciler catches Bravo up without re-entering the edit
+  const snapBravoBack = makeSnap({ bravoHealthy: true, alphaRev: saved.revision, bravoRev: null });
+  const caughtUp = await fleetReconcilePendingEdits({ hosts, askMachine, receipts: fleetReceipts(), desiredEdits: desiredAfterReopen, snapshot: snapBravoBack });
+  assert.equal(caughtUp.length, 1);
+  assert.equal(appliedByHost.get("vm-bravo")?.instructions, "Always check stock first.");
+  assert.equal(appliedByHost.get("vm-bravo")?.revision, saved.revision);
+
+  // 4. Next list read shows both hosts at saved.revision -> Updated in Alpha Supply · Updated in Bravo Goods
+  const snapCaughtUp = makeSnap({ bravoHealthy: true, alphaRev: saved.revision, bravoRev: saved.revision });
+  const storeDone = { snapshot: () => ({ snapshot: snapCaughtUp, loading: false, error: null }), subscribe: () => () => {}, refresh() {} };
+  const textDone = walkText(statefulPage(storeDone, {
+    memory: { selectedPubkey: alphaKey },
+    syncReceipts: (pk, ag) => fleetRevisionReceipts(desiredAfterReopen, snapCaughtUp, ag),
+    receiptFor: (pk, cid, ag) => fleetRevisionReceipts(desiredAfterReopen, snapCaughtUp, ag).find((r) => r.communityId === cid) ?? null,
+  })()).join(" ");
+  assert.match(textDone, /Updated in Alpha Supply/);
+  assert.match(textDone, /Updated in Bravo Goods/);
+  assert.doesNotMatch(textDone, /Pending in Bravo Goods/);
 });
