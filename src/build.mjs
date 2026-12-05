@@ -10,6 +10,7 @@ import { pathToFileURL } from "node:url";
 export const MODULES = [
   { name: "reviews", files: ["src/reviews/logos.js", "src/reviews/data.js", "src/reviews/ui.js", "src/reviews/part.js"] },
   { name: "updates", files: ["src/updates/watch.js"] },
+  { name: "activity", files: ["src/activity/part.js"] },
   { name: "guide", files: ["src/guide/agent-guide.js"] },
 ];
 export const TARGET = "plugins/black4/plugin.js";
