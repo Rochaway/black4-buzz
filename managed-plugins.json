@@ -4,23 +4,44 @@
   "plugins": [
     {
       "id": "ai.black4",
-      "url": "https://raw.githubusercontent.com/joeyblack4/black4-buzz/managed-staging/artifacts/c5c50f5d622bad45ee4303c4b30ce02b31e33475/black4.json",
-      "sha256": "21b9c07f125d5272728d4cd597117a5972471a348a614b7561cafea91dfe75b6",
+      "url": "https://raw.githubusercontent.com/joeyblack4/black4-buzz/managed-staging/artifacts/1ddae1f629962930cd77ef15a89104ab21eef4c7/black4.json",
+      "sha256": "b0784ef150b24de4329300d2c3396dc169a60277d31cbfadb959c4c5a63c9f99",
       "install": "automatic",
       "update": "automatic"
     },
     {
-      "id": "black4.claude-subscription",
-      "url": "https://raw.githubusercontent.com/joeyblack4/black4-buzz/managed-staging/artifacts/c5c50f5d622bad45ee4303c4b30ce02b31e33475/claude-subscription.json",
-      "sha256": "8a9c11dc55055f51687eeada0c5ce4b8ffa20a2302b5ec1c5a5b14db2b66eca3",
+      "id": "ai.black4.subscriptions",
+      "url": "https://raw.githubusercontent.com/joeyblack4/black4-buzz/managed-staging/artifacts/1ddae1f629962930cd77ef15a89104ab21eef4c7/subscriptions.json",
+      "sha256": "5096bab425d9d0b47ae8852009d65e5bff39afeaf308af493bb7266c4e7b84fd",
       "install": "recommend",
       "update": "automatic"
     },
     {
+      "id": "black4.claude-subscription",
+      "url": "https://raw.githubusercontent.com/joeyblack4/black4-buzz/managed-staging/artifacts/1ddae1f629962930cd77ef15a89104ab21eef4c7/claude-subscription.json",
+      "sha256": "c83ab3ed381b2f6911142f00145fd6a7c36ae065d940ea8f9bb9fa8afaeadb83",
+      "install": "manual",
+      "update": "automatic"
+    },
+    {
       "id": "black4.codex-subscription",
-      "url": "https://raw.githubusercontent.com/joeyblack4/black4-buzz/managed-staging/artifacts/c5c50f5d622bad45ee4303c4b30ce02b31e33475/codex-subscription.json",
-      "sha256": "f610c5b41df80b8e9d2a84c20433971cfce494f1117293906585be78b7aa0f84",
-      "install": "recommend",
+      "url": "https://raw.githubusercontent.com/joeyblack4/black4-buzz/managed-staging/artifacts/1ddae1f629962930cd77ef15a89104ab21eef4c7/codex-subscription.json",
+      "sha256": "2fb734386c53e2affd5837cb658a37098eba9fbd9d32b11cc54b2683303271ab",
+      "install": "manual",
+      "update": "automatic"
+    },
+    {
+      "id": "black4.gemini-subscription",
+      "url": "https://raw.githubusercontent.com/joeyblack4/black4-buzz/managed-staging/artifacts/1ddae1f629962930cd77ef15a89104ab21eef4c7/gemini-subscription.json",
+      "sha256": "6eb4d81583609b434bb4c0133cce3826cdaf1bb43b476f3bdc46f9a57aca25d8",
+      "install": "manual",
+      "update": "automatic"
+    },
+    {
+      "id": "black4.grok-subscription",
+      "url": "https://raw.githubusercontent.com/joeyblack4/black4-buzz/managed-staging/artifacts/1ddae1f629962930cd77ef15a89104ab21eef4c7/grok-subscription.json",
+      "sha256": "de1a44969950048abb7b2e41f88cab926b609d578623932c32bef070c1558a9c",
+      "install": "manual",
       "update": "automatic"
     }
   ]
