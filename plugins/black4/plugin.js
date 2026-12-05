@@ -7541,7 +7541,11 @@ function buildFleet(input) {
     if (m.activity) {
       const ms = fleetTime(m.activity.at);
       d.signals.push({ ms, source: "buzz", working: !!m.activity.running, where: { channelId: m.activity.channelId, threadId: m.activity.threadId, summary: m.activity.summary } });
-      if (m.activity.running && ms && now - ms > FLEET_STUCK_MS) d.evidence.push({ health: "warning", source: "buzz", at: fleetIso(ms), text: `A turn has run for ${Math.round((now - ms) / 60000)} minutes` });
+      if (m.activity.running && ms && now - ms > FLEET_STUCK_MS) {
+        d.flags.stuck = true;
+        d.evidence.push({ health: "warning", source: "buzz", at: fleetIso(ms), text: `A turn has run for ${Math.round((now - ms) / 60000)} minutes`,
+          where: { channelId: m.activity.channelId ?? null, threadId: m.activity.threadId ?? null } });
+      }
     }
   }
 
@@ -7632,7 +7636,8 @@ function finishAgent(agent, now, communities) {
     const seen = d.flags.hostRunning || d.flags.online || working || (lastAny && now - lastAny < FLEET_QUIET_MS);
     const health = evidence.some((e) => e.health === "down") ? "down" : evidence.some((e) => e.health === "warning") ? "warning"
       : session === "offline" || !seen ? "unknown" : "ok";
-    const state = evidence.some((e) => e.stopped) ? "stopped" : health === "down" ? "error" : working ? "working" : seen || last ? "idle" : "unknown";
+    // stuck: a turn that never ended. The row says "Needs attention in <community>" and links its conversation.
+    const state = evidence.some((e) => e.stopped) ? "stopped" : health === "down" ? "error" : working ? "working" : d.flags.stuck ? "stuck" : seen || last ? "idle" : "unknown";
     const where = d.signals.filter((s) => s.where).sort((a, b) => (b.ms ?? 0) - (a.ms ?? 0))[0];
     return {
       communityId: d.communityId,
@@ -7640,7 +7645,7 @@ function finishAgent(agent, now, communities) {
       host: d.host,
       member: !!d.flags.member,
       state, health,
-      evidence: evidence.map(({ health: h, source, at, text }) => ({ health: h, source, at, text })),
+      evidence: evidence.map(({ health: h, source, at, text, where }) => ({ health: h, source, at, text, ...(where ? { where } : {}) })),
       lastSeen: last ? { at: fleetIso(last.ms), source: last.source } : null,
       current: where ? { channelId: where.where.channelId ?? null, threadId: where.where.threadId ?? null, summary: where.where.summary ?? null, since: fleetIso(where.ms), working } : null,
     };

@@ -13,12 +13,13 @@ test("one agent working in one community while its deployment in another needs a
   const fleet = review();
   const scout = agent(fleet, "Scout");
   assert.equal(fleet.agents.filter((a) => a.name === "Scout").length, 1);
-  assert.deepEqual(scout.deployments.map((d) => [short(d.communityId), d.state, d.health]), [["alpha", "working", "ok"], ["bravo", "idle", "warning"]]);
+  assert.deepEqual(scout.deployments.map((d) => [short(d.communityId), d.state, d.health]), [["alpha", "working", "ok"], ["bravo", "stuck", "warning"]]);
   assert.equal(scout.health, "warning", "the agent reads as its worst deployment");
   assert.deepEqual(scout.working.map((w) => short(w.communityId)), ["alpha"]);
   const issue = fleet.attention.find((i) => i.agentPubkey === scout.pubkey);
   assert.equal(short(issue.communityId), "bravo", "the issue lands on the failing deployment");
   assert.match(issue.evidence[0].text, /turn has run for 50 minutes/);
+  assert.deepEqual(issue.evidence[0].where, { channelId: "ch-b1", threadId: "th-b1" }, "the evidence links the affected conversation");
   assert.equal(issue.owner.name, "Joey");
 });
 
