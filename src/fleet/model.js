@@ -65,12 +65,12 @@ function buildFleet(input) {
   const agents = new Map();
   const agentFor = (pubkey) => {
     const key = String(pubkey).toLowerCase();
-    if (!agents.has(key)) agents.set(key, { pubkey: key, name: null, picture: null, about: null, owner: null, harness: null, model: null, black4: null,
-      runtime: null, editable: false, joinable: false, deployments: new Map(), identityEvidence: [], businessIds: new Set(), teamHost: null });
+    if (!agents.has(key)) agents.set(key, { pubkey: key, name: null, localName: null, picture: null, about: null, owner: null, harness: null, model: null, black4: null,
+      runtime: null, editable: false, joinable: false, definition: null, primaryHost: null, deployments: new Map(), identityEvidence: [], businessIds: new Set(), teamHost: null });
     return agents.get(key);
   };
   const deploymentFor = (agent, communityId) => {
-    if (!agent.deployments.has(communityId)) agent.deployments.set(communityId, { communityId, runs: null, host: null, channels: null, status: null, answerChannels: [], evidence: [], signals: [], flags: {} });
+    if (!agent.deployments.has(communityId)) agent.deployments.set(communityId, { communityId, runs: null, host: null, channels: null, status: null, publishedName: null, respondTo: null, businessId: null, definition: null, sync: null, answerChannels: [], evidence: [], signals: [], flags: {} });
     return agent.deployments.get(communityId);
   };
   const named = (agent, name, picture) => { if (!agent.name && name) agent.name = name; if (!agent.picture && picture) agent.picture = picture; };
@@ -84,6 +84,7 @@ function buildFleet(input) {
     if (!agent.owner && m.owner) agent.owner = { ...m.owner };
     const d = deploymentFor(agent, m.communityId);
     d.flags.member = true;
+    if (typeof m.name === "string" && m.name.trim()) d.publishedName = m.name.trim();
     if (typeof m.channels === "number") d.channels = m.channels;
     if (typeof m.status === "string" && m.status.trim()) d.status = m.status.trim();
     if (Array.isArray(m.answerChannels) && m.answerChannels.length) d.answerChannels = m.answerChannels.map((c) => ({ id: c.id, name: c.name || c.id }));
@@ -103,7 +104,14 @@ function buildFleet(input) {
   // Agents this computer runs or knows are hosted: their runtime applies to every community they are in.
   for (const dev of input.device ?? []) {
     const agent = agentFor(dev.pubkey);
-    named(agent, dev.name, dev.picture);
+    const devName = typeof dev.name === "string" ? dev.name.trim() : "";
+    if (dev.place === "here" && devName) {
+      agent.localName = devName;
+      agent.name = devName;
+      if (dev.picture && !agent.picture) agent.picture = dev.picture;
+    } else {
+      named(agent, dev.name, dev.picture);
+    }
     if (!agent.owner && dev.owner) agent.owner = { ...dev.owner };
     agent.harness ??= dev.harness ?? null;
     agent.model ??= dev.model ?? null;
@@ -126,16 +134,38 @@ function buildFleet(input) {
       if (a.businessId) agent.businessIds.add(a.businessId);
       agent.harness ??= a.harness ?? null;
       agent.model ??= a.model ?? null;
-      const relays = [...(a.relays ?? []), ...(h.communityHost ? [h.communityHost] : [])];
-      const targets = [...new Set(relays.map(communityOf).filter(Boolean))];
-      for (const where of targets) {
-        const d = deploymentFor(agent, where);
-        d.host = { id: h.id, label: h.label, kind: h.kind, healthy: h.healthy ?? null, checkedAt: h.checkedAt ?? null, ...(h.needsApproval ? { needsApproval: true } : {}) };
-        d.flags.hostRunning = a.running === true;
-        if (a.lastTurnAt) d.signals.push({ ms: fleetTime(a.lastTurnAt), source: "host", working: false });
-        if (h.healthy === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `${h.label} isn't answering${h.error ? `: ${h.error}` : ""}` });
-        else if (a.error) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: a.error });
-        else if (a.running === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `Stopped on ${h.label}`, stopped: true });
+      if (a.definition?.id && !agent.definition) agent.definition = { ...a.definition };
+      const hostInfo = { id: h.id, label: h.label, kind: h.kind, healthy: h.healthy ?? null, checkedAt: h.checkedAt ?? null, ...(h.needsApproval ? { needsApproval: true } : {}) };
+      if (!agent.primaryHost || (agent.primaryHost.healthy === false && hostInfo.healthy !== false)) agent.primaryHost = hostInfo;
+      if (Array.isArray(a.communities) && a.communities.length) {
+        for (const c of a.communities) {
+          const where = communityOf(c.community);
+          if (!where) continue;
+          const d = deploymentFor(agent, where);
+          d.host = hostInfo;
+          d.flags.hostRunning = c.running === true;
+          if (c.respondTo) d.respondTo = c.respondTo;
+          if (c.businessId) d.businessId = c.businessId;
+          if (a.definition?.id) d.definition = { ...a.definition };
+          if (c.lastTurnAt) d.signals.push({ ms: fleetTime(c.lastTurnAt), source: "host", working: false });
+          if (h.healthy === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `${h.label} isn't answering${h.error ? `: ${h.error}` : ""}` });
+          else if (c.error) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: c.error });
+          else if (a.error) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: a.error });
+          else if (c.running === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `Stopped on ${h.label}`, stopped: true });
+        }
+      } else {
+        const relays = [...(a.relays ?? []), ...(h.communityHost ? [h.communityHost] : [])];
+        const targets = [...new Set(relays.map(communityOf).filter(Boolean))];
+        for (const where of targets) {
+          const d = deploymentFor(agent, where);
+          d.host = hostInfo;
+          d.flags.hostRunning = a.running === true;
+          if (a.definition?.id) d.definition = { ...a.definition };
+          if (a.lastTurnAt) d.signals.push({ ms: fleetTime(a.lastTurnAt), source: "host", working: false });
+          if (h.healthy === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `${h.label} isn't answering${h.error ? `: ${h.error}` : ""}` });
+          else if (a.error) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: a.error });
+          else if (a.running === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `Stopped on ${h.label}`, stopped: true });
+        }
       }
     }
   }
@@ -180,6 +210,27 @@ function buildFleet(input) {
     });
   }
   const out = [...agents.values()].map((agent) => finishAgent(agent, now, communities));
+  const byDefinition = new Map();
+  for (const agent of out) {
+    const defId = agent.definition?.id;
+    if (!defId) continue;
+    const list = byDefinition.get(defId) ?? [];
+    list.push({ pubkey: agent.pubkey, name: agent.name, hostId: agent.host?.id ?? null, hostLabel: agent.host?.label ?? null,
+      communities: agent.deployments.map((d) => d.communityId), definition: agent.definition });
+    byDefinition.set(defId, list);
+  }
+  for (const agent of out) {
+    const defId = agent.definition?.id;
+    if (!defId) continue;
+    const peers = byDefinition.get(defId) ?? [];
+    if (peers.length > 1) {
+      agent.definitionPeers = peers;
+      if (agent.can?.deploy?.via === "host" && Array.isArray(agent.can.deploy.destinations)) {
+        const covered = new Set(peers.flatMap((p) => p.communities));
+        agent.can.deploy.destinations = agent.can.deploy.destinations.filter((d) => !covered.has(d.communityId));
+      }
+    }
+  }
   for (const agent of out) {
     if (agent.retired) continue; // a retired agent doesn't make a community look busy, broken or unknown
     for (const d of agent.deployments) {
@@ -197,6 +248,7 @@ function buildFleet(input) {
     at: fleetIso(now),
     sources: input.sources ?? {},
     communities: [...communities.values()],
+    hosts: (input.hosts ?? []).map((h) => ({ id: h.id, label: h.label ?? h.id, kind: h.kind === "cloud" ? "cloud" : "hardware", healthy: h.healthy ?? null })),
     agents: out,
     attention: fleetAttention(out, input.hosts ?? [], [...communities.values()]),
   };
@@ -224,6 +276,18 @@ function finishAgent(agent, now, communities) {
     const placed = d.signals.filter((s) => s.where).sort((a, b) => (b.ms ?? 0) - (a.ms ?? 0));
     const where = placed[0];
     const summary = placed.find((s) => s.where.summary)?.where.summary ?? null;
+    let sync = d.sync;
+    if (!sync && agent.runtime === "this-mac" && agent.editable && agent.localName) {
+      if (session === "live") {
+        if (d.publishedName === agent.localName) sync = { state: "confirmed", text: "Profile confirmed" };
+        else if (d.publishedName) sync = { state: "drift", publishedName: d.publishedName, text: `Shows "${d.publishedName}" instead of "${agent.localName}"` };
+        else sync = { state: "pending", text: "Waiting for profile to publish" };
+      } else if (session === "offline") {
+        sync = { state: "unverified", text: "Offline — can't confirm profile" };
+      } else {
+        sync = { state: "unverified", text: "Open community to confirm profile" };
+      }
+    }
     return {
       communityId: d.communityId,
       runs: d.host ? (d.host.kind === "cloud" ? "cloud" : "machine") : agent.runtime ?? "unknown",
@@ -231,7 +295,11 @@ function finishAgent(agent, now, communities) {
       member: !!d.flags.member,
       ...(d.channels != null ? { channels: d.channels } : {}),
       ...(d.status ? { status: d.status } : {}),
+      ...(d.respondTo ? { respondTo: d.respondTo } : {}),
+      ...(d.businessId ? { businessId: d.businessId } : {}),
+      ...(d.definition ? { definition: d.definition } : {}),
       ...(d.answerChannels?.length ? { answerChannels: d.answerChannels } : {}),
+      ...(sync ? { sync } : {}),
       state, health,
       evidence: evidence.map(({ health: h, source, at, text, where }) => ({ health: h, source, at, text, ...(where ? { where } : {}) })),
       lastSeen: last ? { at: fleetIso(last.ms), source: last.source } : null,
@@ -260,6 +328,8 @@ function finishAgent(agent, now, communities) {
     team: agent.team,
     harness: agent.harness,
     model: agent.model,
+    ...(agent.definition ? { definition: agent.definition } : {}),
+    ...(agent.primaryHost ? { host: agent.primaryHost } : {}),
     runs: runs.length === 1 ? runs[0] : runs.length ? "mixed" : agent.runtime ?? "unknown",
     health,
     state: working.length ? "working" : deployments.some((d) => d.state === "idle") ? "idle" : deployments[0]?.state ?? (health === "ok" ? "idle" : "unknown"),
@@ -270,20 +340,32 @@ function finishAgent(agent, now, communities) {
     issues: agent.identityEvidence.map(({ health: h, source, at, text }) => ({ health: h, source, at, text })),
     black4: agent.black4,
     // What this computer can do for it. Edits to a Buzz agent's name, instructions, model and workspace apply in every
-    // community it is in; picture, memory and Attention are per community.
-    can: {
-      edit: agent.editable ? { scope: "all-communities", communities: deployments.map((d) => d.communityId) } : { reason: editRefusal(agent) },
-      // Where it could go. Eligibility is Buzz's to decide, in the destination, right before joining: this only lists
-      // communities it isn't known to be in. Only a live community whose roster was read shows absence; cached, offline,
-      // unopened or unread is "unknown", never eligible.
-      deploy: agent.runtime === "this-mac" && agent.editable ? { destinations: [...communities.values()].filter((c) => !agent.deployments.has(c.id))
-        .map((c) => ({ communityId: c.id, membership: c.session === "live" && c.roster === "read" ? "absent" : "unknown" })) }
-        : { reason: deployRefusal(agent) },
-    },
+    // community it is in; picture, memory and Attention are per community. Machine and cloud agents deploy as one
+    // key/folder per community from the same specialist definition, and edit via definition.apply across every peer.
+    can: (() => {
+      const hostManageable = (agent.runtime === "machine" || agent.runtime === "cloud") && !!agent.primaryHost && agent.primaryHost.healthy !== false;
+      const edit = agent.editable
+        ? { scope: "all-communities", via: "buzz", communities: deployments.map((d) => d.communityId) }
+        : hostManageable
+          ? { scope: "all-communities", via: "host", hostId: agent.primaryHost.id, communities: deployments.map((d) => d.communityId), ...(agent.definition?.id ? { definitionId: agent.definition.id } : {}) }
+          : { reason: editRefusal(agent) };
+      // Where it could go. For this Mac, eligibility is Buzz's to decide right before joining; only a live community
+      // whose roster was read shows absence. For a machine/cloud host, Add provisions a new per-community agent from
+      // the same definition via Buzz's agent creation flow.
+      const deploy = agent.runtime === "this-mac" && agent.editable
+        ? { via: "buzz", destinations: [...communities.values()].filter((c) => !agent.deployments.has(c.id))
+          .map((c) => ({ communityId: c.id, membership: c.session === "live" && c.roster === "read" ? "absent" : "unknown" })) }
+        : hostManageable
+          ? { via: "host", hostId: agent.primaryHost.id, destinations: [...communities.values()].filter((c) => !agent.deployments.has(c.id))
+            .map((c) => ({ communityId: c.id, membership: "absent", ...(c.business ? { businessId: c.business.id } : {}) })) }
+          : { reason: deployRefusal(agent) };
+      return { edit, deploy };
+    })(),
   };
 }
 
 function editRefusal(agent) {
+  if ((agent.runtime === "machine" || agent.runtime === "cloud") && agent.primaryHost?.healthy === false) return `${agent.primaryHost.label} isn't answering right now.`;
   if (agent.runtime === "machine") return "Runs on a Black 4 machine: edit it through that machine's agent settings.";
   if (agent.runtime === "cloud") return "Runs on a customer's cloud host: edit it through that host's agent settings.";
   if (agent.runtime === "hosted") return "Hosted agents are edited by their owner in Buzz.";
@@ -291,6 +373,7 @@ function editRefusal(agent) {
   return "This computer doesn't manage this agent.";
 }
 function deployRefusal(agent) {
+  if ((agent.runtime === "machine" || agent.runtime === "cloud") && agent.primaryHost?.healthy === false) return `${agent.primaryHost.label} isn't answering right now.`;
   if (agent.runtime === "machine") return "Community access for this agent is managed on its Black 4 machine.";
   if (agent.runtime === "cloud") return "Community access for this agent is managed on its customer cloud host.";
   if (agent.runtime === "hosted") return "The owner manages community access for this hosted agent in Buzz.";

@@ -270,6 +270,12 @@ test("session states and host rows map the way Buzz and agentctl spell them", ()
   assert.deepEqual(row, { pubkey: CLERK, name: "Clerk", running: true, harness: "codex", model: undefined, error: "Keeps stopping" });
   assert.equal(fleetHostAgent({ pubkey: CLERK, lastTurnAt: "2026-12-05T08:00:00Z", heartbeat: 15 }).lastTurnAt, "2026-12-05T08:00:00.000Z");
   assert.deepEqual(fleetHostAgent({ pubkey: CLERK, community: "https://alpha.communities.example.org" }).relays, ["https://alpha.communities.example.org"]);
+  const withDef = fleetHostAgent({
+    pubkey: CLERK, name: "Clerk", running: true, community: "wss://alpha.communities.example.org",
+    definition: { id: "def-analyst", revision: 3, appliedRevision: 2, profilePending: true },
+  });
+  assert.deepEqual(withDef.definition, { id: "def-analyst", revision: 3, appliedRevision: 2, profilePending: true });
+  assert.deepEqual(withDef.relays, ["wss://alpha.communities.example.org"]);
 });
 
 test("a community reads by its name, never its address: Buzz's name, then the one business, then the address's first word", () => {

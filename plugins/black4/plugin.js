@@ -8099,12 +8099,12 @@ function buildFleet(input) {
   const agents = new Map();
   const agentFor = (pubkey) => {
     const key = String(pubkey).toLowerCase();
-    if (!agents.has(key)) agents.set(key, { pubkey: key, name: null, picture: null, about: null, owner: null, harness: null, model: null, black4: null,
-      runtime: null, editable: false, joinable: false, deployments: new Map(), identityEvidence: [], businessIds: new Set(), teamHost: null });
+    if (!agents.has(key)) agents.set(key, { pubkey: key, name: null, localName: null, picture: null, about: null, owner: null, harness: null, model: null, black4: null,
+      runtime: null, editable: false, joinable: false, definition: null, primaryHost: null, deployments: new Map(), identityEvidence: [], businessIds: new Set(), teamHost: null });
     return agents.get(key);
   };
   const deploymentFor = (agent, communityId) => {
-    if (!agent.deployments.has(communityId)) agent.deployments.set(communityId, { communityId, runs: null, host: null, channels: null, status: null, answerChannels: [], evidence: [], signals: [], flags: {} });
+    if (!agent.deployments.has(communityId)) agent.deployments.set(communityId, { communityId, runs: null, host: null, channels: null, status: null, publishedName: null, respondTo: null, businessId: null, definition: null, sync: null, answerChannels: [], evidence: [], signals: [], flags: {} });
     return agent.deployments.get(communityId);
   };
   const named = (agent, name, picture) => { if (!agent.name && name) agent.name = name; if (!agent.picture && picture) agent.picture = picture; };
@@ -8118,6 +8118,7 @@ function buildFleet(input) {
     if (!agent.owner && m.owner) agent.owner = { ...m.owner };
     const d = deploymentFor(agent, m.communityId);
     d.flags.member = true;
+    if (typeof m.name === "string" && m.name.trim()) d.publishedName = m.name.trim();
     if (typeof m.channels === "number") d.channels = m.channels;
     if (typeof m.status === "string" && m.status.trim()) d.status = m.status.trim();
     if (Array.isArray(m.answerChannels) && m.answerChannels.length) d.answerChannels = m.answerChannels.map((c) => ({ id: c.id, name: c.name || c.id }));
@@ -8137,7 +8138,14 @@ function buildFleet(input) {
   // Agents this computer runs or knows are hosted: their runtime applies to every community they are in.
   for (const dev of input.device ?? []) {
     const agent = agentFor(dev.pubkey);
-    named(agent, dev.name, dev.picture);
+    const devName = typeof dev.name === "string" ? dev.name.trim() : "";
+    if (dev.place === "here" && devName) {
+      agent.localName = devName;
+      agent.name = devName;
+      if (dev.picture && !agent.picture) agent.picture = dev.picture;
+    } else {
+      named(agent, dev.name, dev.picture);
+    }
     if (!agent.owner && dev.owner) agent.owner = { ...dev.owner };
     agent.harness ??= dev.harness ?? null;
     agent.model ??= dev.model ?? null;
@@ -8160,16 +8168,38 @@ function buildFleet(input) {
       if (a.businessId) agent.businessIds.add(a.businessId);
       agent.harness ??= a.harness ?? null;
       agent.model ??= a.model ?? null;
-      const relays = [...(a.relays ?? []), ...(h.communityHost ? [h.communityHost] : [])];
-      const targets = [...new Set(relays.map(communityOf).filter(Boolean))];
-      for (const where of targets) {
-        const d = deploymentFor(agent, where);
-        d.host = { id: h.id, label: h.label, kind: h.kind, healthy: h.healthy ?? null, checkedAt: h.checkedAt ?? null, ...(h.needsApproval ? { needsApproval: true } : {}) };
-        d.flags.hostRunning = a.running === true;
-        if (a.lastTurnAt) d.signals.push({ ms: fleetTime(a.lastTurnAt), source: "host", working: false });
-        if (h.healthy === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `${h.label} isn't answering${h.error ? `: ${h.error}` : ""}` });
-        else if (a.error) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: a.error });
-        else if (a.running === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `Stopped on ${h.label}`, stopped: true });
+      if (a.definition?.id && !agent.definition) agent.definition = { ...a.definition };
+      const hostInfo = { id: h.id, label: h.label, kind: h.kind, healthy: h.healthy ?? null, checkedAt: h.checkedAt ?? null, ...(h.needsApproval ? { needsApproval: true } : {}) };
+      if (!agent.primaryHost || (agent.primaryHost.healthy === false && hostInfo.healthy !== false)) agent.primaryHost = hostInfo;
+      if (Array.isArray(a.communities) && a.communities.length) {
+        for (const c of a.communities) {
+          const where = communityOf(c.community);
+          if (!where) continue;
+          const d = deploymentFor(agent, where);
+          d.host = hostInfo;
+          d.flags.hostRunning = c.running === true;
+          if (c.respondTo) d.respondTo = c.respondTo;
+          if (c.businessId) d.businessId = c.businessId;
+          if (a.definition?.id) d.definition = { ...a.definition };
+          if (c.lastTurnAt) d.signals.push({ ms: fleetTime(c.lastTurnAt), source: "host", working: false });
+          if (h.healthy === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `${h.label} isn't answering${h.error ? `: ${h.error}` : ""}` });
+          else if (c.error) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: c.error });
+          else if (a.error) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: a.error });
+          else if (c.running === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `Stopped on ${h.label}`, stopped: true });
+        }
+      } else {
+        const relays = [...(a.relays ?? []), ...(h.communityHost ? [h.communityHost] : [])];
+        const targets = [...new Set(relays.map(communityOf).filter(Boolean))];
+        for (const where of targets) {
+          const d = deploymentFor(agent, where);
+          d.host = hostInfo;
+          d.flags.hostRunning = a.running === true;
+          if (a.definition?.id) d.definition = { ...a.definition };
+          if (a.lastTurnAt) d.signals.push({ ms: fleetTime(a.lastTurnAt), source: "host", working: false });
+          if (h.healthy === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `${h.label} isn't answering${h.error ? `: ${h.error}` : ""}` });
+          else if (a.error) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: a.error });
+          else if (a.running === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `Stopped on ${h.label}`, stopped: true });
+        }
       }
     }
   }
@@ -8214,6 +8244,27 @@ function buildFleet(input) {
     });
   }
   const out = [...agents.values()].map((agent) => finishAgent(agent, now, communities));
+  const byDefinition = new Map();
+  for (const agent of out) {
+    const defId = agent.definition?.id;
+    if (!defId) continue;
+    const list = byDefinition.get(defId) ?? [];
+    list.push({ pubkey: agent.pubkey, name: agent.name, hostId: agent.host?.id ?? null, hostLabel: agent.host?.label ?? null,
+      communities: agent.deployments.map((d) => d.communityId), definition: agent.definition });
+    byDefinition.set(defId, list);
+  }
+  for (const agent of out) {
+    const defId = agent.definition?.id;
+    if (!defId) continue;
+    const peers = byDefinition.get(defId) ?? [];
+    if (peers.length > 1) {
+      agent.definitionPeers = peers;
+      if (agent.can?.deploy?.via === "host" && Array.isArray(agent.can.deploy.destinations)) {
+        const covered = new Set(peers.flatMap((p) => p.communities));
+        agent.can.deploy.destinations = agent.can.deploy.destinations.filter((d) => !covered.has(d.communityId));
+      }
+    }
+  }
   for (const agent of out) {
     if (agent.retired) continue; // a retired agent doesn't make a community look busy, broken or unknown
     for (const d of agent.deployments) {
@@ -8231,6 +8282,7 @@ function buildFleet(input) {
     at: fleetIso(now),
     sources: input.sources ?? {},
     communities: [...communities.values()],
+    hosts: (input.hosts ?? []).map((h) => ({ id: h.id, label: h.label ?? h.id, kind: h.kind === "cloud" ? "cloud" : "hardware", healthy: h.healthy ?? null })),
     agents: out,
     attention: fleetAttention(out, input.hosts ?? [], [...communities.values()]),
   };
@@ -8258,6 +8310,18 @@ function finishAgent(agent, now, communities) {
     const placed = d.signals.filter((s) => s.where).sort((a, b) => (b.ms ?? 0) - (a.ms ?? 0));
     const where = placed[0];
     const summary = placed.find((s) => s.where.summary)?.where.summary ?? null;
+    let sync = d.sync;
+    if (!sync && agent.runtime === "this-mac" && agent.editable && agent.localName) {
+      if (session === "live") {
+        if (d.publishedName === agent.localName) sync = { state: "confirmed", text: "Profile confirmed" };
+        else if (d.publishedName) sync = { state: "drift", publishedName: d.publishedName, text: `Shows "${d.publishedName}" instead of "${agent.localName}"` };
+        else sync = { state: "pending", text: "Waiting for profile to publish" };
+      } else if (session === "offline") {
+        sync = { state: "unverified", text: "Offline — can't confirm profile" };
+      } else {
+        sync = { state: "unverified", text: "Open community to confirm profile" };
+      }
+    }
     return {
       communityId: d.communityId,
       runs: d.host ? (d.host.kind === "cloud" ? "cloud" : "machine") : agent.runtime ?? "unknown",
@@ -8265,7 +8329,11 @@ function finishAgent(agent, now, communities) {
       member: !!d.flags.member,
       ...(d.channels != null ? { channels: d.channels } : {}),
       ...(d.status ? { status: d.status } : {}),
+      ...(d.respondTo ? { respondTo: d.respondTo } : {}),
+      ...(d.businessId ? { businessId: d.businessId } : {}),
+      ...(d.definition ? { definition: d.definition } : {}),
       ...(d.answerChannels?.length ? { answerChannels: d.answerChannels } : {}),
+      ...(sync ? { sync } : {}),
       state, health,
       evidence: evidence.map(({ health: h, source, at, text, where }) => ({ health: h, source, at, text, ...(where ? { where } : {}) })),
       lastSeen: last ? { at: fleetIso(last.ms), source: last.source } : null,
@@ -8294,6 +8362,8 @@ function finishAgent(agent, now, communities) {
     team: agent.team,
     harness: agent.harness,
     model: agent.model,
+    ...(agent.definition ? { definition: agent.definition } : {}),
+    ...(agent.primaryHost ? { host: agent.primaryHost } : {}),
     runs: runs.length === 1 ? runs[0] : runs.length ? "mixed" : agent.runtime ?? "unknown",
     health,
     state: working.length ? "working" : deployments.some((d) => d.state === "idle") ? "idle" : deployments[0]?.state ?? (health === "ok" ? "idle" : "unknown"),
@@ -8304,20 +8374,32 @@ function finishAgent(agent, now, communities) {
     issues: agent.identityEvidence.map(({ health: h, source, at, text }) => ({ health: h, source, at, text })),
     black4: agent.black4,
     // What this computer can do for it. Edits to a Buzz agent's name, instructions, model and workspace apply in every
-    // community it is in; picture, memory and Attention are per community.
-    can: {
-      edit: agent.editable ? { scope: "all-communities", communities: deployments.map((d) => d.communityId) } : { reason: editRefusal(agent) },
-      // Where it could go. Eligibility is Buzz's to decide, in the destination, right before joining: this only lists
-      // communities it isn't known to be in. Only a live community whose roster was read shows absence; cached, offline,
-      // unopened or unread is "unknown", never eligible.
-      deploy: agent.runtime === "this-mac" && agent.editable ? { destinations: [...communities.values()].filter((c) => !agent.deployments.has(c.id))
-        .map((c) => ({ communityId: c.id, membership: c.session === "live" && c.roster === "read" ? "absent" : "unknown" })) }
-        : { reason: deployRefusal(agent) },
-    },
+    // community it is in; picture, memory and Attention are per community. Machine and cloud agents deploy as one
+    // key/folder per community from the same specialist definition, and edit via definition.apply across every peer.
+    can: (() => {
+      const hostManageable = (agent.runtime === "machine" || agent.runtime === "cloud") && !!agent.primaryHost && agent.primaryHost.healthy !== false;
+      const edit = agent.editable
+        ? { scope: "all-communities", via: "buzz", communities: deployments.map((d) => d.communityId) }
+        : hostManageable
+          ? { scope: "all-communities", via: "host", hostId: agent.primaryHost.id, communities: deployments.map((d) => d.communityId), ...(agent.definition?.id ? { definitionId: agent.definition.id } : {}) }
+          : { reason: editRefusal(agent) };
+      // Where it could go. For this Mac, eligibility is Buzz's to decide right before joining; only a live community
+      // whose roster was read shows absence. For a machine/cloud host, Add provisions a new per-community agent from
+      // the same definition via Buzz's agent creation flow.
+      const deploy = agent.runtime === "this-mac" && agent.editable
+        ? { via: "buzz", destinations: [...communities.values()].filter((c) => !agent.deployments.has(c.id))
+          .map((c) => ({ communityId: c.id, membership: c.session === "live" && c.roster === "read" ? "absent" : "unknown" })) }
+        : hostManageable
+          ? { via: "host", hostId: agent.primaryHost.id, destinations: [...communities.values()].filter((c) => !agent.deployments.has(c.id))
+            .map((c) => ({ communityId: c.id, membership: "absent", ...(c.business ? { businessId: c.business.id } : {}) })) }
+          : { reason: deployRefusal(agent) };
+      return { edit, deploy };
+    })(),
   };
 }
 
 function editRefusal(agent) {
+  if ((agent.runtime === "machine" || agent.runtime === "cloud") && agent.primaryHost?.healthy === false) return `${agent.primaryHost.label} isn't answering right now.`;
   if (agent.runtime === "machine") return "Runs on a Black 4 machine: edit it through that machine's agent settings.";
   if (agent.runtime === "cloud") return "Runs on a customer's cloud host: edit it through that host's agent settings.";
   if (agent.runtime === "hosted") return "Hosted agents are edited by their owner in Buzz.";
@@ -8325,6 +8407,7 @@ function editRefusal(agent) {
   return "This computer doesn't manage this agent.";
 }
 function deployRefusal(agent) {
+  if ((agent.runtime === "machine" || agent.runtime === "cloud") && agent.primaryHost?.healthy === false) return `${agent.primaryHost.label} isn't answering right now.`;
   if (agent.runtime === "machine") return "Community access for this agent is managed on its Black 4 machine.";
   if (agent.runtime === "cloud") return "Community access for this agent is managed on its customer cloud host.";
   if (agent.runtime === "hosted") return "The owner manages community access for this hosted agent in Buzz.";
@@ -8648,7 +8731,32 @@ function fleetHostAgent(row) {
   const signin = row.signin && typeof row.signin === "object" ? row.signin : null;
   const error = row.keepsStopping ? "Keeps stopping" : signin?.required && !signin.renews ? "Needs its sign-in renewed" : typeof row.modelProblem === "string" && row.modelProblem ? row.modelProblem : undefined;
   const lastTurnAt = fleetMs(row.lastTurnAt ?? row.lastActiveAt ?? row.heartbeatAt ?? (typeof row.heartbeat === "string" ? row.heartbeat : null));
-  const relays = Array.isArray(row.relays) ? row.relays.filter((r) => typeof r === "string") : typeof row.community === "string" ? [row.community] : [];
+  const communities = Array.isArray(row.communities)
+    ? row.communities
+      .filter((c) => c && typeof c.community === "string" && c.community.trim())
+      .map((c) => {
+        const turn = fleetMs(c.lastTurnAt);
+        return {
+          community: c.community.trim(),
+          running: c.running === true,
+          ...(typeof c.respondTo === "string" && c.respondTo ? { respondTo: c.respondTo } : {}),
+          ...(typeof c.businessId === "string" && c.businessId ? { businessId: c.businessId } : {}),
+          ...(turn ? { lastTurnAt: fleetIsoAt(turn) } : {}),
+          ...(typeof c.error === "string" && c.error ? { error: c.error } : {}),
+        };
+      })
+    : [];
+  const rawRelays = Array.isArray(row.relays) ? row.relays.filter((r) => typeof r === "string") : typeof row.community === "string" ? [row.community] : [];
+  const relays = [...new Set([...communities.map((c) => c.community), ...rawRelays])];
+  const rawDef = row.definition && typeof row.definition === "object" ? row.definition : null;
+  const definition = rawDef && typeof rawDef.id === "string" && rawDef.id.trim()
+    ? {
+      id: rawDef.id.trim(),
+      revision: Number.isInteger(rawDef.revision) ? rawDef.revision : null,
+      appliedRevision: Number.isInteger(rawDef.appliedRevision) ? rawDef.appliedRevision : null,
+      ...(rawDef.profilePending === true ? { profilePending: true } : {}),
+    }
+    : undefined;
   // The business it answers for: assigned to a customer, whichever machine runs it.
   const businessId = row.respondTo === "business" ? row.audience?.businessId ?? row.businessId : undefined;
   return {
@@ -8657,6 +8765,8 @@ function fleetHostAgent(row) {
     ...(lastTurnAt ? { lastTurnAt: fleetIsoAt(lastTurnAt) } : {}),
     ...(error ? { error } : {}),
     ...(relays.length ? { relays } : {}),
+    ...(communities.length ? { communities } : {}),
+    ...(definition ? { definition } : {}),
     ...(typeof businessId === "string" && businessId ? { businessId } : {}),
   };
 }
@@ -9442,7 +9552,7 @@ function fleetScreens(React, store, bridge) {
   const ui = buzzUi(React);
   const {
     Page, PanelHeader, PanelBody, Subview, Toolbar, SearchField, Pill, Button, IconButton, Badge,
-    Group, Row, Stack, Actions, CountBadge, ChipRow, Avatar, Notice, Failure,
+    Group, Row, Stack, Actions, CountBadge, ChipRow, Avatar, Notice, Failure, Input, TextField,
     EmptyState, Skeleton, Lines, Line, Strong, Caption, Value, Alert,
     StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow,
     AvatarStack, CommunityTile, TileGrid, Tabs, AvatarCell,
@@ -9501,9 +9611,12 @@ function fleetScreens(React, store, bridge) {
     const setView = (value) => { memory.view = value; setViewState(value); };
     const [selectedPubkey, setSelectedPubkeyState] = React.useState(memory.selectedPubkey ?? null);
     const [addingFor, setAddingFor] = React.useState(memory.addingFor ?? null);
-    const showDestinations = (value) => { memory.addingFor = value; setAddingFor(value); };
+    const [deployHostId, setDeployHostId] = React.useState(null);
+    const [editDraft, setEditDraft] = React.useState(null); // { pubkey, name, instructions, model, loading, error }
+    const showDestinations = (value) => { memory.addingFor = value; setAddingFor(value); setDeployHostId(null); };
     const setSelectedPubkey = (value) => {
       showDestinations(null);
+      setEditDraft(null);
       memory.selectedPubkey = value;
       setSelectedPubkeyState(value);
     };
@@ -9962,11 +10075,37 @@ function fleetScreens(React, store, bridge) {
     const deploymentTarget = (agent, d) => d.current?.channelId
       ? { communityId: d.communityId, channelId: d.current.channelId, threadId: d.current.threadId }
       : { communityId: d.communityId, agentPubkey: agent.pubkey };
-    const editAgent = (agent, d) => runAction(`edit:${agent.pubkey}`, () => bridge.editAgent?.(agent, d?.communityId ?? null));
-    const deployAgent = (agent, communityId) => {
+    const openHostEditor = (agent) => {
+      say(null, null);
+      const initial = { pubkey: agent.pubkey, name: agent.name ?? "", instructions: "", model: agent.model ?? "", loading: typeof bridge.readHostInstructions === "function", error: null };
+      setEditDraft(initial);
+      if (typeof bridge.readHostInstructions === "function") {
+        Promise.resolve(bridge.readHostInstructions(agent))
+          .then((text) => setEditDraft((cur) => cur && cur.pubkey === agent.pubkey ? { ...cur, instructions: String(text ?? ""), loading: false } : cur))
+          .catch((error) => setEditDraft((cur) => cur && cur.pubkey === agent.pubkey ? { ...cur, loading: false, error: String(error?.message ?? error) } : cur));
+      }
+    };
+    const saveHostEditor = (agent) => {
+      if (!editDraft || editDraft.pubkey !== agent.pubkey) return;
+      const changes = { name: editDraft.name, instructions: editDraft.instructions, model: editDraft.model };
+      runAction(`save:${agent.pubkey}`, () => bridge.saveHostEdit(agent, changes), (result) => {
+        setEditDraft(null);
+        store.refresh?.({ remote: true });
+        const failed = (result?.receipts ?? []).filter((r) => r.state === "error").length;
+        return failed ? `${agent.name} updated with ${failed} failure${failed === 1 ? "" : "s"}.` : `Saved ${changes.name?.trim() || agent.name}.`;
+      });
+    };
+    const editAgent = (agent, d) => {
+      if (agent.can?.edit?.via === "host" && typeof bridge.saveHostEdit === "function") {
+        openHostEditor(agent);
+        return;
+      }
+      runAction(`edit:${agent.pubkey}`, () => bridge.editAgent?.(agent, d?.communityId ?? null));
+    };
+    const deployAgent = (agent, communityId, targetHostId) => {
       const place = communitiesById.get(communityId)?.name ?? communityId;
-      runAction(`deploy:${agent.pubkey}:${communityId}`, () => bridge.deployAgent(agent, communityId), (result) => {
-        store.refresh?.();
+      runAction(`deploy:${agent.pubkey}:${communityId}`, () => bridge.deployAgent(agent, communityId, targetHostId), (result) => {
+        store.refresh?.({ remote: true });
         // Joined, but Buzz doesn't list it there yet: the row offers a check, never a second join.
         return result?.confirmed ? `${agent.name} joined ${place}.` : `Buzz accepted ${agent.name} into ${place}, but doesn't list it there yet.`;
       });
@@ -9993,11 +10132,47 @@ function fleetScreens(React, store, bridge) {
       const focus = chosen ?? deployments.find((d) => d.health === "down" || d.health === "warning") ?? null;
       const ordered = chosen ? [chosen, ...deployments.filter((d) => d !== chosen)] : deployments;
       const focusBad = focus && (focus.health === "down" || focus.health === "warning");
-      const canEdit = !!agent.can?.edit?.scope && typeof bridge.editAgent === "function";
+      const canEdit = !!agent.can?.edit?.scope && (agent.can.edit.via === "host" ? typeof bridge.saveHostEdit === "function" : typeof bridge.editAgent === "function");
       // Only a place with a channel is a conversation: a stuck turn Buzz couldn't place ({channelId: null}) keeps "Open in".
       const where = focus ? (focus.evidence.find((e) => e.where?.channelId)?.where ?? (focus.current?.channelId ? { channelId: focus.current.channelId, threadId: focus.current.threadId } : null)) : null;
       const destinations = agent.can?.deploy?.destinations ?? null;
+      if (editDraft && editDraft.pubkey === agent.pubkey) {
+        const peerCount = agent.definitionPeers?.length ?? 1;
+        const totalCommunities = peerCount > 1
+          ? new Set(agent.definitionPeers.flatMap((p) => p.communities ?? [])).size
+          : deployments.length;
+        return h(Subview, { header: h(PanelHeader, {
+          title: `Edit ${agent.name}`,
+          navigation: h(IconButton, { glyph: "back", label: `Back to ${agent.name}`, onClick: () => setEditDraft(null) }),
+        }) }, h(PanelBody, null, h(Stack, { gap: 4 },
+          peerCount > 1 ? h(Notice, { title: `Shared definition (${agent.definition?.id})` },
+            Caption(`Saving updates ${peerCount} deployed agents across ${totalCommunities} communities and confirms each revision.`))
+            : Caption(`Saving updates ${agent.name} across ${deployments.length === 1 ? "its community" : `all ${deployments.length} communities`} on ${agent.host?.label ?? "its host"}.`),
+          editDraft.error ? Alert(editDraft.error) : null,
+          h(Group, { layout: "rows" },
+            h(Row, { title: "Name", trailing: h(Input, { "aria-label": "Agent name", value: editDraft.name, disabled: busy === `save:${agent.pubkey}`,
+              onChange: (event) => setEditDraft((cur) => cur ? { ...cur, name: event.target.value } : cur) }) }),
+            h(Row, { title: "Model", description: "Leave unchanged to keep the current model.", trailing: h(Input, { "aria-label": "Agent model", value: editDraft.model, disabled: busy === `save:${agent.pubkey}`,
+              placeholder: "Default model", onChange: (event) => setEditDraft((cur) => cur ? { ...cur, model: event.target.value } : cur) }) })),
+          h(TextField, {
+            label: "Instructions",
+            description: editDraft.loading ? "Loading current instructions from the host…" : "Shared across every community this agent serves.",
+            value: editDraft.instructions,
+            disabled: editDraft.loading || busy === `save:${agent.pubkey}`,
+            rows: 6,
+            onChange: (value) => setEditDraft((cur) => cur ? { ...cur, instructions: value } : cur),
+          }),
+          h(Actions, null,
+            h(Button, { variant: "prominent", size: "sm", loading: busy === `save:${agent.pubkey}`, disabled: editDraft.loading || !editDraft.name.trim(),
+              onClick: () => saveHostEditor(agent) }, "Save"),
+            h(Button, { variant: "outline", size: "sm", disabled: busy === `save:${agent.pubkey}`, onClick: () => setEditDraft(null) }, "Cancel")),
+          notice ? (notice.tone === "danger" ? Alert(notice.text) : Caption(notice.text)) : null)));
+      }
       if (addingFor === agent.pubkey && destinations) {
+        const isHostDeploy = agent.can?.deploy?.via === "host";
+        const deployHosts = isHostDeploy ? (snap?.hosts ?? []).filter((host) => host.healthy !== false) : [];
+        const defaultHostId = agent.can?.deploy?.hostId ?? agent.host?.id ?? deployHosts[0]?.id ?? null;
+        const activeHostId = deployHostId && deployHosts.some((host) => host.id === deployHostId) ? deployHostId : defaultHostId;
         // Membership can update while Buzz is showing the destination. Keep the result visible on return.
         const newlyListed = deployments.filter((d) => bridge.joinState?.(agent.pubkey, d.communityId));
         const choices = [...newlyListed, ...destinations.filter((d) => d.membership !== "unknown"),
@@ -10020,7 +10195,7 @@ function fleetScreens(React, store, bridge) {
             action = h(Button, { size: "sm", disabled: !bridge.openTarget, onClick: () => jumpTo({ communityId: id }) }, "Open");
           } else {
             action = h(Button, { size: "sm", variant: "outline", "aria-label": `Add ${agent.name} to ${place}`,
-              disabled: !!busy || typeof bridge.deployAgent !== "function", onClick: () => deployAgent(agent, id) }, "Add");
+              disabled: !!busy || typeof bridge.deployAgent !== "function", onClick: () => deployAgent(agent, id, isHostDeploy ? activeHostId : undefined) }, "Add");
           }
           return h(Row, { key: id, title: place, description, trailing: action });
         });
@@ -10028,7 +10203,20 @@ function fleetScreens(React, store, bridge) {
           title: `Add ${agent.name} to a community`,
           navigation: h(IconButton, { glyph: "back", label: `Back to ${agent.name}`, onClick: () => showDestinations(null) }),
         }) }, h(PanelBody, null, h(Stack, { gap: 4 },
-          Caption("Add opens the community in Buzz. The agent keeps its settings and starts there with fresh memory and Attention."),
+          Caption(isHostDeploy
+            ? "Add creates a dedicated agent in that community from this specialist's definition, with its own key, memory and permissions."
+            : "Add opens the community in Buzz. The agent keeps its settings and starts there with fresh memory and Attention."),
+          isHostDeploy && deployHosts.length > 1 ? h(Group, { layout: "rows" },
+            h(Row, {
+              title: "Deploy on host",
+              description: "Choose the machine or customer VM that will run this community's agent.",
+              trailing: h(Pill, {
+                label: "Deploy on host",
+                value: activeHostId,
+                onChange: setDeployHostId,
+                options: deployHosts.map((host) => ({ id: host.id, label: host.label })),
+              }),
+            })) : null,
           rows.length ? h(Group, { layout: "rows" }, ...rows) : Caption("Already in all your communities."),
           destinations.some((dest) => dest.membership === "unknown") ? h(Button, {
             size: "sm", variant: "ghost", onClick: () => store.refresh?.({ remote: true }),
@@ -10074,21 +10262,50 @@ function fleetScreens(React, store, bridge) {
           destinations === null ? Caption(agent.can?.deploy?.reason ?? "Add this agent from the computer that runs it.")
             : !destinations.length ? Caption("Already in all your communities.") : null,
           !focusBad && !canEdit && agent.can?.edit?.reason ? Caption(agent.can.edit.reason) : null,
-          canEdit && deployments.length > 1 ? Caption(`Name, instructions and model changes apply in all ${deployments.length} communities it is in. Picture, memory and Attention are set per community.`) : null,
+          (() => {
+            const hostReceipts = bridge.syncReceipts?.(agent.pubkey, agent) ?? [];
+            const receiptItems = hostReceipts.length
+              ? hostReceipts.map((r) => {
+                const place = communitiesById.get(r.communityId)?.name ?? r.communityId;
+                if (r.state === "error") return { state: "error", label: `Failed in ${place}: ${r.error}` };
+                if (r.state === "pending") return { state: "pending", label: `Pending in ${place}` };
+                if (r.state === "after-turn") return { state: "after-turn", label: `After its turn in ${place}` };
+                return { state: "confirmed", label: `Updated in ${place}` };
+              })
+              : ordered.filter((d) => d.sync).map((d) => {
+                if (d.sync.state === "confirmed") return { state: "confirmed", label: `Confirmed in ${d.name}` };
+                if (d.sync.state === "drift") return { state: "drift", label: `Still shows "${d.sync.publishedName}" in ${d.name}` };
+                if (d.sync.state === "pending") return { state: "pending", label: `Publishing in ${d.name}` };
+                return { state: "unverified", label: `Open ${d.name} to confirm` };
+              });
+            if (!receiptItems.length) return null;
+            const summary = receiptItems.map((i) => i.label).join(" · ");
+            return receiptItems.some((i) => i.state === "drift" || i.state === "error") ? Alert(summary) : Caption(summary);
+          })(),
+          canEdit && agent.can?.edit?.via === "buzz" && deployments.length > 1 ? Caption("Instructions and model are shared on this Mac; profile name publishes per community. Picture, memory and Attention stay per community.") : null,
+          canEdit && agent.can?.edit?.via === "host" && (deployments.length > 1 || (agent.definitionPeers?.length ?? 0) > 1)
+            ? Caption(agent.definitionPeers?.length > 1
+              ? `Shared definition (${agent.definition?.id}) across ${agent.definitionPeers.length} deployed agents. Edits apply everywhere with per-community revision confirmation.`
+              : `Name, instructions and model are shared across all ${deployments.length} communities on ${agent.host?.label ?? "this host"}; memory and permissions stay per community.`)
+            : null,
 
           h(Group, { layout: "rows" },
-            ...(ordered.length ? ordered.map((d) => h(Row, {
-              key: d.communityId,
-              title: d.name,
-              description: [
-                d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text : d.current?.summary ?? null,
-                d.host ? `${d.host.label}${d.host.healthy === false ? " (not answering)" : ""}` : fleetRunsLabel(d.runs),
-                d.lastSeen ? `seen ${fleetAgo(d.lastSeen.at, now)}` : d.health === "unknown" ? (d.evidence.find((e) => e.health === "unknown")?.text ?? "No observation from this community yet") : null,
-              ].filter(Boolean).join(" · "),
-              trailing: h(ChipRow, null,
-                h(StatusBadge, { tone: d.health === "ok" ? fleetStateTone(d.state) : fleetHealthTone(d.health) }, d.health === "ok" ? fleetStateLabel(d.state) : fleetHealthLabel(d.health)),
-                h(IconButton, { label: `Open ${agent.name} in ${d.name}`, glyph: "external", onClick: () => jumpTo(deploymentTarget(agent, d)) })),
-            })) : [h(Row, { key: "none", title: "Not in any community this computer can see", description: agent.black4?.lastCalledAt ? `Called Black 4 ${fleetAgo(agent.black4.lastCalledAt, now)}` : undefined })])),
+            ...(ordered.length ? ordered.map((d) => {
+              const receipt = bridge.receiptFor?.(agent.pubkey, d.communityId, agent) ?? null;
+              return h(Row, {
+                key: d.communityId,
+                title: d.name,
+                description: [
+                  d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text : d.current?.summary ?? null,
+                  receipt?.text ?? d.sync?.text ?? null,
+                  d.host ? `${d.host.label}${d.host.healthy === false ? " (not answering)" : ""}` : fleetRunsLabel(d.runs),
+                  d.lastSeen ? `seen ${fleetAgo(d.lastSeen.at, now)}` : d.health === "unknown" ? (d.evidence.find((e) => e.health === "unknown")?.text ?? "No observation from this community yet") : null,
+                ].filter(Boolean).join(" · "),
+                trailing: h(ChipRow, null,
+                  h(StatusBadge, { tone: d.health === "ok" ? fleetStateTone(d.state) : fleetHealthTone(d.health) }, d.health === "ok" ? fleetStateLabel(d.state) : fleetHealthLabel(d.health)),
+                  h(IconButton, { label: `Open ${agent.name} in ${d.name}`, glyph: "external", onClick: () => jumpTo(deploymentTarget(agent, d)) })),
+              });
+            }) : [h(Row, { key: "none", title: "Not in any community this computer can see", description: agent.black4?.lastCalledAt ? `Called Black 4 ${fleetAgo(agent.black4.lastCalledAt, now)}` : undefined })])),
 
           agent.black4 ? h(Group, { layout: "rows" }, h(Row, {
             title: "Black 4",
@@ -10489,14 +10706,459 @@ function fleetEdit(ctx, { viewerKey } = {}, agent, communityId) {
   return fleetOpen(ctx, target);
 }
 
+/** Per-community edit receipts from Black 4 hosts, kept across remounts so the drawer confirms every community. */
+function fleetReceipts() {
+  const byAgent = new Map(); // pubkey -> Map(communityKey -> receipt)
+  const listeners = new Set();
+  const emit = () => { for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const norm = (value) => {
+    const text = String(value ?? "").replace(/^relay:/, "").trim();
+    if (!text) return "";
+    try { return new URL(text.includes("://") ? text : `wss://${text}`).host.toLowerCase(); } catch { return text.toLowerCase(); }
+  };
+  return {
+    get: (pubkey) => {
+      const map = byAgent.get(String(pubkey ?? "").toLowerCase());
+      return map ? [...map.values()] : [];
+    },
+    forCommunity: (pubkey, communityId) => {
+      const map = byAgent.get(String(pubkey ?? "").toLowerCase());
+      if (!map) return null;
+      return map.get(norm(communityId)) ?? null;
+    },
+    record: (pubkey, entries) => {
+      const key = String(pubkey ?? "").toLowerCase();
+      const map = new Map();
+      for (const entry of entries ?? []) {
+        const ck = norm(entry.communityId ?? entry.community);
+        if (!ck) continue;
+        map.set(ck, entry);
+      }
+      byAgent.set(key, map);
+      emit();
+    },
+    subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+  };
+}
+
+function fleetResolveHost(hosts, hostId) {
+  const list = typeof hosts === "function" ? hosts() : hosts;
+  return Array.isArray(list) ? list.find((h) => h && h.id === hostId) ?? null : null;
+}
+
+/** Stable definition id for a specialist, valid for agentctl (1..80 of [A-Za-z0-9_.:-]). */
+function fleetDefinitionId(agent) {
+  if (agent?.definition?.id) return agent.definition.id;
+  if (agent?.pubkey) return `def-${String(agent.pubkey).toLowerCase().slice(0, 12)}`;
+  return null;
+}
+
+/** Resolves Buzz's registered agent type key for a Black 4 hardware or cloud host. */
+function fleetHostTypeKey(ctx, host) {
+  let types = [];
+  try { types = ctx.agents?.types?.() ?? ctx.agents?.snapshot?.()?.types ?? []; } catch { types = []; }
+  const suffix = host?.kind === "cloud" ? `cloud-${host.id}` : "hardware";
+  const found = Array.isArray(types)
+    ? types.find((t) => {
+      const key = String(t?.key ?? t?.id ?? "");
+      return key === suffix || key.endsWith(`/${suffix}`);
+    })
+    : null;
+  return found?.key ?? `black4/${suffix}`;
+}
+
+/** Deploys a specialist to another community as its own per-community agent (own key, folder, memory and audience)
+ * under the same definition id and revision via Buzz's `agents.create` (which calls provision + NIP-OA activate).
+ * Supports deploying onto the source host or another healthy Black 4 host (`targetHostId`, e.g. a customer VM). */
+async function fleetDeployHost(ctx, { hosts, askMachine, viewerKey, joins, desiredEdits, wait, switchMs } = {}, agent, communityId, targetHostId) {
+  if (typeof askMachine !== "function") throw new Error("This Buzz can't reach Black 4 hosts from the plugin");
+  if (typeof ctx.agents?.create !== "function") throw new Error("This Buzz can't create host agents from a plugin");
+  const sourceHostId = agent.can?.deploy?.hostId ?? agent.host?.id;
+  const sourceHost = fleetResolveHost(hosts, sourceHostId);
+  if (!sourceHost) throw new Error(`Can't find host ${sourceHostId ?? "for this agent"} right now`);
+  const targetHost = targetHostId ? fleetResolveHost(hosts, targetHostId) : sourceHost;
+  if (!targetHost) throw new Error(`Can't find target host ${targetHostId} right now`);
+  const viewer = fleetViewer(ctx, viewerKey);
+  const prior = joins?.get(viewer, agent.pubkey, communityId);
+  if (prior === "adding") throw new Error(`${agent.name} is already being added there`);
+  joins?.set(viewer, agent.pubkey, communityId, "adding");
+  try {
+    const definitionId = fleetDefinitionId(agent);
+    const saved = desiredEdits?.get?.(agent);
+    const revision = Math.max(
+      1,
+      Number.isInteger(saved?.revision) ? saved.revision : 0,
+      Number.isInteger(agent.definition?.revision) ? agent.definition.revision : 0,
+      Number.isInteger(agent.definition?.appliedRevision) ? agent.definition.appliedRevision : 0,
+    );
+    let instructions = typeof saved?.changes?.instructions === "string" ? saved.changes.instructions : null;
+    if (instructions === null) {
+      try {
+        instructions = await fleetReadHostInstructions({ hosts, askMachine }, agent);
+      } catch (error) {
+        throw new Error(`Couldn't read ${agent.name}'s instructions from ${sourceHost.label ?? sourceHost.id} — deployment stays pending until they can be read (${error?.message ?? error})`);
+      }
+    }
+    // Stamp the source agent with the shared definition id if it wasn't linked to one yet.
+    if (!agent.definition?.id && definitionId) {
+      const stamp = await askMachine(sourceHost, {
+        op: "definition.apply",
+        pubkey: agent.pubkey,
+        definition: { id: definitionId, revision },
+        name: agent.name,
+        ...(instructions ? { instructions } : {}),
+      });
+      if (stamp?.ok === false) throw new Error(stamp.error || `${sourceHost.label ?? sourceHost.id} couldn't link ${agent.name} to a definition`);
+    }
+    if (fleetSelected(ctx) !== communityId) {
+      await fleetOpen(ctx, fleetOpenTarget({ communityId, agentPubkey: agent.pubkey }, viewer), { strict: true });
+      await fleetAwaitSelected(ctx, communityId, { wait, ...(switchMs ? { ms: switchMs } : {}) });
+    }
+    const dest = (agent.can?.deploy?.destinations ?? []).find((d) => d.communityId === communityId);
+    const created = await ctx.agents.create({
+      type: fleetHostTypeKey(ctx, targetHost),
+      name: agent.name,
+      ...(agent.picture ? { picture: agent.picture } : {}),
+      config: {
+        machine: targetHost.id,
+        harness: agent.harness || "claude",
+        ...(agent.model ? { model: agent.model } : {}),
+        ...(instructions ? { instructions } : {}),
+        ...(dest?.businessId ? { respondTo: "business", businessId: dest.businessId } : {}),
+        definition: { id: definitionId, revision },
+      },
+    });
+    const newPubkey = typeof created?.pubkey === "string" ? created.pubkey.toLowerCase() : null;
+    if (desiredEdits && definitionId) {
+      const scopeKey = `def:${definitionId}`;
+      const existingTargets = Array.isArray(saved?.targets) ? [...saved.targets] : [{
+        pubkey: agent.pubkey,
+        hostId: sourceHost.id,
+        hostLabel: sourceHost.label ?? sourceHost.id,
+        communityIds: (agent.deployments ?? []).map((d) => d.communityId),
+      }];
+      if (newPubkey && !existingTargets.some((t) => t.pubkey === newPubkey)) {
+        existingTargets.push({ pubkey: newPubkey, hostId: targetHost.id, hostLabel: targetHost.label ?? targetHost.id, communityIds: [communityId] });
+      }
+      desiredEdits.put({
+        scopeKey,
+        definitionId,
+        revision,
+        changes: {
+          name: agent.name,
+          instructions,
+          ...(agent.model ? { model: agent.model } : {}),
+        },
+        targets: existingTargets,
+        savedAt: Date.now(),
+      });
+    }
+    joins?.set(viewer, agent.pubkey, communityId, "confirmed");
+    return { agent: newPubkey ?? agent.pubkey, sourceAgent: agent.pubkey, hostId: targetHost.id, definitionId, revision, communityId, confirmed: true };
+  } catch (error) {
+    joins?.set(viewer, agent.pubkey, communityId, null);
+    throw error;
+  }
+}
+
+/** Reads a machine or cloud agent's current instructions from its Black 4 host. */
+async function fleetReadHostInstructions({ hosts, askMachine } = {}, agent) {
+  if (typeof askMachine !== "function") throw new Error("This Buzz can't reach Black 4 hosts from the plugin");
+  const hostId = agent.can?.edit?.hostId ?? agent.host?.id;
+  const host = fleetResolveHost(hosts, hostId);
+  if (!host) throw new Error(`Can't find host ${hostId ?? "for this agent"} right now`);
+  const res = await askMachine(host, { op: "instructions.get", pubkey: agent.pubkey });
+  if (res?.ok === false) throw new Error(res.error || "Couldn't read this agent's instructions");
+  return String(res?.instructions ?? "");
+}
+
+function fleetNormalizeDefinitionReply(reply, communityId, host, revision) {
+  const hostLabel = host?.label ?? host?.id ?? "host";
+  if (reply?.ok === false || reply?.error) {
+    const err = String(reply?.error ?? "Update failed");
+    return { communityId, hostLabel, state: "error", error: err, text: `Failed: ${err}` };
+  }
+  const applied = reply?.applied ?? "now";
+  const profilePending = reply?.profilePublished === false || reply?.definition?.profilePending === true;
+  if (applied === "after-turn") {
+    return { communityId, hostLabel, state: "after-turn", applied: "after-turn", text: `Applies after its current turn (r${revision})` };
+  }
+  if (applied === "saved") {
+    return { communityId, hostLabel, state: "pending", applied: "saved", text: reply?.applies ? `Saved — ${reply.applies} (r${revision})` : `Saved for next start (r${revision})` };
+  }
+  if (profilePending) {
+    return { communityId, hostLabel, state: "pending", applied, text: `Instructions updated · name pending (r${revision})` };
+  }
+  return { communityId, hostLabel, state: "confirmed", applied, text: `Updated (r${revision})` };
+}
+
+/** Durable desired edits per viewer, persisted in localStorage so offline hosts show as pending across Buzz reopens
+ * and automatically catch up via `definition.apply` when they come back online without re-entering the edit. */
+function fleetDesiredEdits(viewer, storage = () => globalThis.localStorage) {
+  const key = () => { const who = typeof viewer === "function" ? viewer() : viewer; return who ? `black4.fleet.definitions.v1:${who}` : null; };
+  const listeners = new Set();
+  const emit = () => { for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const readAll = () => {
+    const k = key(); if (!k) return {};
+    try { const raw = JSON.parse(storage()?.getItem(k) ?? "{}"); return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}; } catch { return {}; }
+  };
+  const writeAll = (map) => {
+    const k = key(); if (!k) return;
+    try {
+      if (Object.keys(map).length) storage()?.setItem(k, JSON.stringify(map));
+      else storage()?.removeItem(k);
+    } catch {}
+    emit();
+  };
+  const scopeOf = (agent) => {
+    const defId = fleetDefinitionId(agent);
+    return defId ? `def:${defId}` : null;
+  };
+  return {
+    scopeOf,
+    get: (agent) => {
+      const map = readAll();
+      const s = scopeOf(agent);
+      if (s && map[s]) return map[s];
+      const pk = agent?.pubkey ? String(agent.pubkey).toLowerCase() : null;
+      if (!pk) return null;
+      return Object.values(map).find((rec) => Array.isArray(rec?.targets) && rec.targets.some((t) => t.pubkey === pk)) ?? null;
+    },
+    all: () => Object.values(readAll()),
+    put: (record) => {
+      if (!record?.scopeKey) return;
+      const map = readAll();
+      map[record.scopeKey] = record;
+      writeAll(map);
+    },
+    clear: (scopeKey) => {
+      const map = readAll();
+      if (!(scopeKey in map)) return;
+      delete map[scopeKey];
+      writeAll(map);
+    },
+    subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+  };
+}
+
+/** Compares a persisted desired definition revision against each target's live `definition` from `list`,
+ * so reopening Buzz immediately proves which communities are current, which are publishing profiles,
+ * and which are still pending (e.g. offline host). */
+function fleetRevisionReceipts(desiredEdits, snapshot, agent) {
+  const desired = desiredEdits?.get?.(agent);
+  if (!desired?.definitionId || !Number.isInteger(desired.revision) || !Array.isArray(desired.targets)) return [];
+  const byPubkey = new Map((snapshot?.agents ?? []).map((a) => [a.pubkey, a]));
+  const targets = new Map(desired.targets.map((t) => [t.pubkey, t]));
+  // Include any live peers sharing this definition id that weren't in the stored list yet.
+  for (const live of snapshot?.agents ?? []) {
+    if (live.definition?.id === desired.definitionId && !targets.has(live.pubkey)) {
+      targets.set(live.pubkey, {
+        pubkey: live.pubkey,
+        hostId: live.host?.id ?? null,
+        hostLabel: live.host?.label ?? null,
+        communityIds: (live.deployments ?? []).map((d) => d.communityId),
+      });
+    }
+  }
+  const out = [];
+  for (const target of targets.values()) {
+    const live = byPubkey.get(target.pubkey);
+    const ids = target.communityIds?.length ? target.communityIds : (live?.deployments ?? []).map((d) => d.communityId);
+    for (const communityId of ids) {
+      const dep = (live?.deployments ?? []).find((d) => d.communityId === communityId);
+      const liveDef = dep?.definition ?? live?.definition ?? null;
+      const sameDef = liveDef?.id === desired.definitionId;
+      const applied = sameDef && Number.isInteger(liveDef?.appliedRevision) ? liveDef.appliedRevision : null;
+      const savedRev = sameDef && Number.isInteger(liveDef?.revision) ? liveDef.revision : null;
+      const profilePending = sameDef && liveDef?.profilePending === true;
+      const hostLabel = target.hostLabel ?? live?.host?.label ?? target.hostId ?? "host";
+      if (!live || live.host?.healthy === false) {
+        out.push({ communityId, hostLabel, state: "pending", text: applied != null ? `Pending — host offline (r${applied} of r${desired.revision})` : `Pending — host offline (r${desired.revision})` });
+      } else if (applied != null && applied >= desired.revision && !profilePending) {
+        out.push({ communityId, hostLabel, state: "confirmed", applied: "now", text: `Updated (r${applied})` });
+      } else if (applied != null && applied >= desired.revision && profilePending) {
+        out.push({ communityId, hostLabel, state: "pending", text: `Instructions updated · name pending (r${applied})` });
+      } else if (savedRev != null && savedRev >= desired.revision && applied !== desired.revision) {
+        out.push({ communityId, hostLabel, state: applied != null ? "after-turn" : "pending",
+          text: applied != null ? `Applies after its turn (r${applied} → r${desired.revision})` : `Saved for next start (r${desired.revision})` });
+      } else {
+        out.push({ communityId, hostLabel, state: "pending", text: applied != null ? `Pending (r${applied} of r${desired.revision})` : `Pending (r${desired.revision})` });
+      }
+    }
+  }
+  return out;
+}
+
+/** Edits a machine or cloud specialist via `agentctl definition.apply` across every peer sharing its definition id.
+ * Increments the integer revision and persists `{definitionId, revision, changes, targets}` in `desiredEdits` so
+ * offline hosts show as pending across Buzz reopens and automatically catch up when they reconnect. */
+async function fleetSaveHostEdit({ hosts, askMachine, receipts, desiredEdits, snapshot, revision: forcedRevision, onlyPubkeys } = {}, agent, changes = {}) {
+  if (typeof askMachine !== "function") throw new Error("This Buzz can't reach Black 4 hosts from the plugin");
+  const snap = typeof snapshot === "function" ? snapshot() : snapshot;
+  const prior = desiredEdits?.get?.(agent) ?? null;
+  const definitionId = prior?.definitionId ?? fleetDefinitionId(agent);
+  const byPubkey = new Map((snap?.agents ?? []).map((a) => [a.pubkey, a]));
+  const livePeers = definitionId && Array.isArray(snap?.agents)
+    ? snap.agents.filter((a) => a.definition?.id === definitionId && (a.can?.edit?.hostId ?? a.host?.id))
+    : [];
+  const merged = new Map();
+  for (const t of livePeers.length ? livePeers : [agent]) merged.set(t.pubkey, t);
+  for (const remembered of prior?.targets ?? []) {
+    if (!merged.has(remembered.pubkey)) {
+      const live = byPubkey.get(remembered.pubkey);
+      merged.set(remembered.pubkey, live ?? {
+        pubkey: remembered.pubkey,
+        name: agent.name,
+        host: { id: remembered.hostId, label: remembered.hostLabel ?? remembered.hostId, healthy: false },
+        deployments: (remembered.communityIds ?? []).map((communityId) => ({ communityId })),
+      });
+    }
+  }
+  const allTargets = [...merged.values()];
+  const maxKnown = Math.max(
+    0,
+    Number.isInteger(prior?.revision) ? prior.revision : 0,
+    ...allTargets.map((t) => Math.max(
+      Number.isInteger(t.definition?.revision) ? t.definition.revision : 0,
+      Number.isInteger(t.definition?.appliedRevision) ? t.definition.appliedRevision : 0,
+    )),
+  );
+  const revision = Number.isInteger(forcedRevision) ? forcedRevision : (maxKnown + 1);
+  const scopeKey = definitionId ? `def:${definitionId}` : null;
+  const nextName = typeof changes.name === "string" ? changes.name.trim() : "";
+  const nextModel = typeof changes.model === "string" ? changes.model.trim() : undefined;
+  if (desiredEdits && scopeKey && !onlyPubkeys) {
+    desiredEdits.put({
+      scopeKey,
+      definitionId,
+      revision,
+      changes: {
+        ...(nextName ? { name: nextName } : {}),
+        ...(typeof changes.instructions === "string" ? { instructions: changes.instructions } : {}),
+        ...(nextModel !== undefined ? { model: nextModel } : {}),
+      },
+      targets: allTargets.map((t) => ({
+        pubkey: t.pubkey,
+        hostId: t.can?.edit?.hostId ?? t.host?.id ?? null,
+        hostLabel: t.host?.label ?? null,
+        communityIds: (t.deployments ?? []).map((d) => d.communityId),
+      })),
+      savedAt: Date.now(),
+    });
+  }
+  const targets = onlyPubkeys ? allTargets.filter((t) => onlyPubkeys.has(t.pubkey)) : allTargets;
+  const allReceipts = [];
+
+  for (const target of targets) {
+    const hostId = target.can?.edit?.hostId ?? target.host?.id;
+    const host = fleetResolveHost(hosts, hostId);
+    const offline = !host || target.host?.healthy === false;
+    const targetCommunities = (target.deployments ?? []).map((d) => d.communityId);
+    if (offline) {
+      const applied = Number.isInteger(target.definition?.appliedRevision) ? target.definition.appliedRevision : null;
+      const pending = targetCommunities.map((communityId) => ({
+        communityId, hostLabel: target.host?.label ?? hostId ?? "host",
+        state: "pending", text: applied != null ? `Pending — host offline (r${applied} of r${revision})` : `Pending — host offline (r${revision})`,
+      }));
+      receipts?.record(target.pubkey, pending);
+      allReceipts.push(...pending);
+      continue;
+    }
+    const req = {
+      op: "definition.apply",
+      pubkey: target.pubkey,
+      definition: { id: definitionId, revision },
+      ...(nextName ? { name: nextName } : {}),
+      ...(typeof changes.instructions === "string" ? { instructions: changes.instructions } : {}),
+      ...(nextModel !== undefined ? { model: nextModel } : {}),
+    };
+    let list;
+    try {
+      const res = await askMachine(host, req);
+      list = targetCommunities.map((communityId) => fleetNormalizeDefinitionReply(res, communityId, host, revision));
+    } catch (error) {
+      const msg = String(error?.message ?? error ?? "Host request failed");
+      const unreachable = /unreachable|offline|timeout|econn|fetch|answer/i.test(msg);
+      list = targetCommunities.map((communityId) => unreachable
+        ? { communityId, hostLabel: host.label ?? host.id, state: "pending", text: `Pending — host offline (r${revision})` }
+        : { communityId, hostLabel: host.label ?? host.id, state: "error", error: msg, text: `Failed: ${msg}` });
+    }
+    receipts?.record(target.pubkey, list);
+    allReceipts.push(...list);
+  }
+  if (targets.length > 1 && !onlyPubkeys) receipts?.record(agent.pubkey, allReceipts);
+  return { definitionId, revision, receipts: allReceipts, targetCount: targets.length };
+}
+
+/** Automatically replays `definition.apply` onto any host that has come back healthy with a lagging revision.
+ * Safe to repeat because agentctl's `definition.apply` is idempotent (`already` when at or above `revision`). */
+async function fleetReconcilePendingEdits({ hosts, askMachine, receipts, desiredEdits, snapshot, inFlight = new Set(), onReconciled } = {}) {
+  if (!desiredEdits || typeof askMachine !== "function" || !snapshot?.agents?.length) return [];
+  const byPubkey = new Map(snapshot.agents.map((a) => [a.pubkey, a]));
+  const caughtUp = [];
+  for (const desired of desiredEdits.all()) {
+    if (!desired?.definitionId || !Number.isInteger(desired.revision) || !Array.isArray(desired.targets)) continue;
+    const lagging = new Set();
+    let sampleAgent = null;
+    for (const target of desired.targets) {
+      const live = byPubkey.get(target.pubkey);
+      if (!live) continue;
+      sampleAgent ??= live;
+      if (live.host?.healthy === false) continue;
+      const liveDef = live.definition ?? null;
+      const sameDef = liveDef?.id === desired.definitionId;
+      const savedRev = sameDef && Number.isInteger(liveDef?.revision) ? liveDef.revision : 0;
+      const appliedRev = sameDef && Number.isInteger(liveDef?.appliedRevision) ? liveDef.appliedRevision : 0;
+      // Already saved at desired.revision (e.g. waiting for turn or next start) or already running it: nothing to resend.
+      if (sameDef && (appliedRev >= desired.revision || savedRev >= desired.revision)) continue;
+      const key = `${desired.definitionId}@${desired.revision}|${target.pubkey}`;
+      if (inFlight.has(key)) continue;
+      inFlight.add(key);
+      lagging.add(target.pubkey);
+    }
+    if (!lagging.size || !sampleAgent) continue;
+    try {
+      const res = await fleetSaveHostEdit({ hosts, askMachine, receipts, desiredEdits, snapshot, revision: desired.revision, onlyPubkeys: lagging }, sampleAgent, desired.changes);
+      caughtUp.push({ scopeKey: desired.scopeKey, definitionId: desired.definitionId, revision: desired.revision, receipts: res.receipts });
+      onReconciled?.();
+    } finally {
+      for (const pk of lagging) inFlight.delete(`${desired.definitionId}@${desired.revision}|${pk}`);
+    }
+  }
+  return caughtUp;
+}
+
+/** Combines live revision-vs-applied status from `desiredEdits` + `snapshot` with in-memory `receipts`,
+ * so catching up while Buzz stays open immediately supersedes stale pending receipts while keeping
+ * immediate transient error details until the host catches up. */
+function fleetEffectiveReceipts(receipts, desiredEdits, snapshot, pubkey, agent) {
+  const fromRevisions = agent ? fleetRevisionReceipts(desiredEdits, snapshot, agent) : [];
+  const inMemory = receipts?.get?.(pubkey) ?? [];
+  if (!fromRevisions.length) return inMemory;
+  if (!inMemory.length) return fromRevisions;
+  const byCommunity = new Map(inMemory.map((r) => [r.communityId, r]));
+  return fromRevisions.map((rev) => {
+    const mem = byCommunity.get(rev.communityId);
+    if (!mem) return rev;
+    if (rev.state === "confirmed") return rev;
+    if (mem.state === "error") return mem;
+    return rev;
+  });
+}
+
 /** The collector as the screens read it: the last real fleet, never a sample. */
-function fleetStore(collector, joins) {
+function fleetStore(collector, joins, receipts, desiredEdits, onSnapshot) {
   return {
     snapshot: () => ({ snapshot: collector.snapshot(), loading: !collector.snapshot(), error: null }),
     subscribe: (fn) => {
-      const off = collector.subscribe(() => fn());
+      const off = collector.subscribe((nextSnap) => {
+        try { onSnapshot?.(nextSnap); } catch {}
+        fn();
+      });
       const offJoins = joins?.subscribe?.(fn);
-      return () => { off(); offJoins?.(); };
+      const offReceipts = receipts?.subscribe?.(fn);
+      const offDesired = desiredEdits?.subscribe?.(fn);
+      return () => { off(); offJoins?.(); offReceipts?.(); offDesired?.(); };
     },
     refresh: (options) => collector.refresh(options),
     approve: () => collector.approve?.() ?? Promise.resolve(false),
@@ -10525,8 +11187,16 @@ function fleetPart(child, bridge = {}) {
   const ui = buzzUi(React);
   const collector = fleetCollector(ctx, { call: bridge.call, hosts: bridge.hosts ?? [], askMachine: bridge.askMachine, viewerKey: bridge.viewerKey, teams: bridge.teams ?? null });
   const joins = bridge.joins ?? fleetJoins();
-  const store = fleetStore(collector, joins);
+  const receipts = bridge.receipts ?? fleetReceipts();
   const viewer = () => fleetViewer(ctx, bridge.viewerKey);
+  const desiredEdits = bridge.desiredEdits ?? fleetDesiredEdits(viewer);
+  const reconcileInFlight = new Set();
+  const store = fleetStore(collector, joins, receipts, desiredEdits, (nextSnap) => {
+    void fleetReconcilePendingEdits({
+      hosts: bridge.hosts, askMachine: bridge.askMachine, receipts, desiredEdits,
+      snapshot: nextSnap, inFlight: reconcileInFlight, onReconciled: () => collector.refresh({ remote: true }),
+    });
+  });
   // What the page had open, so leaving for Buzz and coming back lands on the same agent.
   const memory = bridge.memory ?? { selectedPubkey: null, focusCommunity: null };
   const screens = fleetScreens(React, store, {
@@ -10534,7 +11204,14 @@ function fleetPart(child, bridge = {}) {
     pins: bridge.pins ?? fleetPins(viewer),
     openTarget: (target) => fleetOpen(ctx, fleetOpenTarget(target, viewer())),
     editAgent: (agent, communityId) => fleetEdit(ctx, bridge, agent, communityId),
-    deployAgent: (agent, communityId) => fleetDeploy(ctx, { ...bridge, joins }, agent, communityId),
+    readHostInstructions: (agent) => fleetReadHostInstructions(bridge, agent),
+    saveHostEdit: (agent, changes) => fleetSaveHostEdit({ ...bridge, receipts, desiredEdits, snapshot: () => collector.snapshot() }, agent, changes),
+    syncReceipts: (pubkey, agent) => fleetEffectiveReceipts(receipts, desiredEdits, collector.snapshot(), pubkey, agent),
+    receiptFor: (pubkey, communityId, agent) => fleetEffectiveReceipts(receipts, desiredEdits, collector.snapshot(), pubkey, agent)
+      .find((r) => r.communityId === communityId) ?? null,
+    deployAgent: (agent, communityId, targetHostId) => agent.can?.deploy?.via === "host"
+      ? fleetDeployHost(ctx, { ...bridge, joins, desiredEdits }, agent, communityId, targetHostId)
+      : fleetDeploy(ctx, { ...bridge, joins }, agent, communityId),
     joinState: (pubkey, communityId) => joins.get(viewer(), pubkey, communityId),
     checkJoin: (pubkey, communityId) => {
       const member = fleetMember(ctx, pubkey, communityId);
@@ -10582,9 +11259,10 @@ function fleetSlot(ctx, bridge = {}) {
   let offered = false;
   // Outlive the page and the scope: a join asked for stays pending until Buzz lists it, whatever remounts between.
   const joins = fleetJoins();
+  const receipts = fleetReceipts();
   const memory = { selectedPubkey: null, focusCommunity: null };
   const start = (child) => {
-    try { part = fleetPart(child, { ...bridge, ctx, joins, memory }); } catch (error) { bridge.report?.(error); }
+    try { part = fleetPart(child, { ...bridge, ctx, joins, receipts, memory }); } catch (error) { bridge.report?.(error); }
   };
   const withdraw = () => {
     if (!offered && !scope && !part) return;
@@ -10868,7 +11546,7 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
   };
 }
 
-export { fleetOpenTarget, fleetOpen, fleetJoins, fleetPins, fleetDeploy, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, fleetMatchesAskTarget, fleetCreateAskHandoff, FLEET_PAGE, FLEET_TITLE };
+export { fleetOpenTarget, fleetOpen, fleetJoins, fleetReceipts, fleetDesiredEdits, fleetRevisionReceipts, fleetEffectiveReceipts, fleetReconcilePendingEdits, fleetPins, fleetDeploy, fleetDeployHost, fleetReadHostInstructions, fleetSaveHostEdit, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, fleetMatchesAskTarget, fleetCreateAskHandoff, FLEET_PAGE, FLEET_TITLE };
 // ---- end fleet ----
 export { AGENT_GUIDE_PAGE, AGENT_GUIDE_STEPS, AGENT_GUIDE_QUESTIONS, AGENT_GUIDE_DETAILS, AGENT_GUIDE_GLYPH, agentSetupSummary, agentSetupSummaryView, agentGuidePage };
 
