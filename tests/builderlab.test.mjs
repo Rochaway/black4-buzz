@@ -5,7 +5,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { BUILDERLAB, builderlabLogin, builderlabSessions, enrollAgent, signinRenewer, signinNeed, MACHINES } from "../plugins/black4/plugin.js";
+import { spawn as spawnChild, spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import { BUILDERLAB, LOOPBACK_READY, NEEDS_SIGNIN_TEXT, builderlabLogin, builderlabSessions, connectSignin, enrollAgent, hardwareProvider, loopbackFor, signinRenewer, signinNeed, MACHINES } from "../plugins/black4/plugin.js";
 
 const ENDS = "2027-01-02T00:00:00Z";
 const b64url = (buffer) => Buffer.from(buffer).toString("base64url");
@@ -133,10 +137,11 @@ test("renewal: the owner's due agents only, with the stored session, never askin
     ["later", { machine, owner: OWNER, signin: { required: true, expiresAt: t + 5 * 86400 } }],
     ["open", { machine, owner: OWNER, signin: { required: false, expiresAt: null } }],
     ["theirs", { machine, owner: "b".repeat(64), signin: { required: true, expiresAt: null } }],
+    ["boxed", { machine, owner: OWNER, signin: { required: true, expiresAt: t + 86400, renews: true } }],
   ];
-  assert.deepEqual(await renew(rows), ["due", "none"]);
-  assert.deepEqual(asked.map((entry) => [entry.request.pubkey, entry.request.op, entry.request.session, entry.approve]),
-    [["due", "signin.grant", "sess-1", false], ["none", "signin.grant", "sess-1", false]]);
+  assert.deepEqual(await renew(rows), ["due", "none"], "not one its machine renews itself");
+  assert.deepEqual(asked.map((entry) => [entry.request.pubkey, entry.request.op, entry.request.session, entry.request.sessionExpiresAt, entry.approve]),
+    [["due", "signin.grant", "sess-1", 9e12, false], ["none", "signin.grant", "sess-1", 9e12, false]]);
   asked.length = 0;
   clock += 30 * 60 * 1000;
   assert.deepEqual(await renew(rows), [], "not again within the hour");
@@ -156,4 +161,156 @@ test("enrollAgent keeps the session when the machine fails for another reason", 
   const ask = async () => ({ ok: false, error: "The agent's sign-in gate did not start" });
   await assert.rejects(enrollAgent(ask, { machine: MACHINES[0], pubkey: "p", session: { token: "s" }, sessions }), /gate did not start/);
   assert.equal(cleared, 0);
+});
+
+test("the loopback listener is nc on a Mac and PowerShell, which says when it listens, on Windows", () => {
+  assert.deepEqual(loopbackFor("MacIntel"), { id: "loopback", ready: null });
+  assert.deepEqual(loopbackFor("macOS"), { id: "loopback", ready: null });
+  assert.deepEqual(loopbackFor("Linux x86_64"), { id: "loopback", ready: null });
+  assert.deepEqual(loopbackFor("Win32"), { id: "loopback-windows", ready: LOOPBACK_READY });
+  assert.deepEqual(loopbackFor("Windows"), { id: "loopback-windows", ready: LOOPBACK_READY });
+  assert.deepEqual(loopbackFor(undefined), { id: "loopback", ready: null });
+  const manifest = JSON.parse(readFileSync(new URL("../plugins/black4/manifest.json", import.meta.url), "utf8"));
+  const ids = manifest.host.processes.map((process) => process.id);
+  assert.deepEqual(ids, ["loopback", "loopback-windows"]);
+  for (const process of manifest.host.processes) {
+    // Buzz's limits on a declared process (crates/plugin-manager valid_program).
+    assert.match(process.program, /^[A-Za-z0-9._-]{1,80}$/);
+    assert.ok(process.args.length <= 16);
+    for (const arg of process.args) assert.ok(Buffer.byteLength(arg) <= 1024 && !arg.includes("\0"));
+  }
+});
+
+test("a listener that says when it listens is waited for; one that exits first gives way to another port", async () => {
+  const spawns = [];
+  let live = null;
+  const spawn = async (args, { onStdout }) => {
+    let exit;
+    const proc = { args, onStdout, written: [], exited: new Promise((resolve) => { exit = resolve; }) };
+    proc.end = async (data) => { proc.written.push(data); exit(0); };
+    proc.kill = async () => { exit(null); };
+    spawns.push(proc);
+    // The first port is taken: it exits, slowly, having said nothing. The
+    // second says it listens after a while, past nc's settle time.
+    if (spawns.length === 1) setTimeout(() => exit(3), 30);
+    else { live = proc; setTimeout(() => onStdout(LOOPBACK_READY + "\n"), 30); }
+    return proc;
+  };
+  const open = (url) => {
+    const nonce = new URL(url).searchParams.get("return_to").split("/callback/")[1];
+    setTimeout(() => { live.onStdout("GET /callback/" + nonce + "?code=the-code HTTP/1.1\r\n"); live.onStdout("Host: 127.0.0.1\r\n\r\n"); }, 1);
+  };
+  const bl = builderlab();
+  const ports = [50011, 50012];
+  const session = await builderlabLogin({ ...quick, settleMs: 5, readyMs: 2000, ready: LOOPBACK_READY, spawn, request: bl.request, open, pickPort: () => ports.shift() });
+  assert.equal(session.token, "sess-1");
+  assert.deepEqual(spawns.map((proc) => proc.args), [["50011"], ["50012"]]);
+  assert.match(spawns[1].written[0], /Signed in to Builderlab/);
+  // One that never says it listens is given up on, port after port.
+  const silent = [];
+  const mute = async (args) => { const proc = { args, exited: new Promise(() => {}), kill: () => { proc.killed = true; } }; silent.push(proc); return proc; };
+  await assert.rejects(builderlabLogin({ ...quick, readyMs: 20, ready: LOOPBACK_READY, spawn: mute, request: bl.request, open: () => {} }), /Could not open a local address/);
+  assert.equal(silent.length, 3);
+  assert.ok(silent.every((proc) => proc.killed), "each silent one is stopped");
+  // Output that is not its "listening" line does not count as listening.
+  const noisy = async (args, { onStdout }) => { const proc = { args, exited: new Promise(() => {}), kill: () => {} }; setTimeout(() => onStdout("Windows PowerShell banner\n"), 1); return proc; };
+  await assert.rejects(builderlabLogin({ ...quick, readyMs: 30, ready: LOOPBACK_READY, spawn: noisy, request: bl.request, open: () => {} }), /Could not open a local address/);
+});
+
+// The manifest's own Windows listener, run for real where PowerShell is:
+// Windows (CI's check-windows), or pwsh elsewhere (BLACK4_PWSH, or on PATH).
+function powershell() {
+  if (process.platform === "win32") return "powershell";
+  const candidate = process.env.BLACK4_PWSH || "pwsh";
+  return spawnSync(candidate, ["-NoProfile", "-Command", "exit 0"]).status === 0 ? candidate : null;
+}
+
+test("the Windows listener takes one request, prints it, and answers it with what it is given", { skip: !powershell() && "no PowerShell here" }, async () => {
+  const manifest = JSON.parse(readFileSync(new URL("../plugins/black4/manifest.json", import.meta.url), "utf8"));
+  const declared = manifest.host.processes.find((process) => process.id === "loopback-windows");
+  const program = process.platform === "win32" ? declared.program : powershell();
+  // Buzz's ctx.host.spawn, as far as the plugin sees it: declared args, then the caller's.
+  const spawn = async (args, { onStdout }) => {
+    const child = spawnChild(program, [...declared.args, ...args], { stdio: ["pipe", "pipe", "pipe"] });
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => onStdout(chunk));
+    const exited = new Promise((resolve) => child.on("exit", (code) => resolve(code)));
+    return { exited, kill: () => child.kill(), end: (data) => new Promise((resolve) => child.stdin.end(data, resolve)) };
+  };
+  // A port someone else holds: the listener exits without saying it listens.
+  const holder = net.createServer().listen(0, "127.0.0.1");
+  await new Promise((resolve) => holder.once("listening", resolve));
+  const taken = holder.address().port;
+  const free = await new Promise((resolve) => { const probe = net.createServer().listen(0, "127.0.0.1", () => { const { port } = probe.address(); probe.close(() => resolve(port)); }); });
+  const ports = [taken, free];
+  let page = null;
+  const open = (url) => {
+    const back = new URL(new URL(url).searchParams.get("return_to"));
+    back.searchParams.set("code", "the-code");
+    http.get(back, (res) => { let body = ""; res.setEncoding("utf8"); res.on("data", (c) => { body += c; }); res.on("end", () => { page = { status: res.statusCode, body }; }); });
+  };
+  const bl = builderlab();
+  try {
+    const session = await builderlabLogin({ spawn, ready: LOOPBACK_READY, request: bl.request, open, pickPort: () => ports.shift(), waitMs: 60_000,
+      later: (fn, ms) => setTimeout(fn, ms).unref() });
+    assert.equal(session.token, "sess-1");
+    assert.deepEqual(ports, [], "the taken port was skipped");
+    assert.equal(JSON.parse(bl.calls[0].body).code, "the-code");
+    for (let i = 0; i < 100 && !page; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(page?.status, 200);
+    assert.match(page.body, /Signed in to Builderlab/);
+  } finally {
+    holder.close();
+  }
+});
+
+test("creating an agent in a sign-in community connects it instead of failing", async () => {
+  const PUB = "c".repeat(64);
+  const AUTH = ["auth", "a".repeat(64), "", "b".repeat(128)];
+  const asked = [];
+  let activateReply = { ok: true, pid: null, needsSignin: true, profilePublished: true };
+  const ask = async (machine, request) => { asked.push(request.op); return request.op === "activate" ? activateReply : { ok: true }; };
+  const connects = [];
+  let connect = async (input) => { connects.push(input); return { ok: true, expiresAt: 2e9, pid: 42 }; };
+  const make = () => hardwareProvider(ask, () => "r", undefined, MACHINES, { connect: (input) => connect(input) });
+  await make().activate({ pubkey: PUB, name: "Dekra Marketing", community: "wss://x.example.org", auth: AUTH, config: {} });
+  assert.deepEqual(connects.map((c) => [c.machine.id, c.pubkey]), [[MACHINES[0].id, PUB]], "connected on its machine, for that agent");
+
+  connect = async () => { throw new Error("Builderlab did not sign you in."); };
+  await assert.rejects(make().activate({ pubkey: PUB, name: "D", community: "wss://x.example.org", auth: AUTH, config: {} }),
+    (error) => error.message.includes("Builderlab did not sign you in.") && error.message.includes(NEEDS_SIGNIN_TEXT), "says how to finish");
+
+  connect = async () => ({ ok: true, expiresAt: 2e9, pid: null, startError: "Claude Code is not signed in for x on this machine." });
+  await assert.rejects(make().activate({ pubkey: PUB, name: "D", community: "wss://x.example.org", auth: AUTH, config: {} }), /Claude Code is not signed in/);
+
+  await assert.rejects(hardwareProvider(ask, () => "r", undefined, MACHINES).activate({ pubkey: PUB, name: "D", community: "wss://x.example.org", auth: AUTH, config: {} }),
+    (error) => error.message === NEEDS_SIGNIN_TEXT, "without a way to connect, it says what to do");
+
+  connects.length = 0;
+  connect = async (input) => { connects.push(input); return { ok: true }; };
+  activateReply = { ok: true, pid: 7, profilePublished: true };
+  await make().activate({ pubkey: PUB, name: "D", community: "wss://x.example.org", auth: AUTH, config: {} });
+  assert.equal(connects.length, 0, "an agent that started needs nothing more");
+});
+
+test("connectSignin uses the kept session, falls back to the browser when it is refused, and keeps the new one", async () => {
+  const ME = "a".repeat(64);
+  const sent = [];
+  let refuse = false;
+  const ask = async (machine, request) => {
+    sent.push(request.session);
+    if (refuse && request.session === "old") return { ok: false, error: "Builderlab refused (400) [session_expired]" };
+    return { ok: true, expiresAt: 2e9 };
+  };
+  let held = { token: "old", expiresAt: 9e12, owner: ME };
+  const sessions = { get: (owner) => (held && owner === held.owner ? held : null), set: (value) => { held = value; }, clear: () => { held = null; } };
+  const logins = [];
+  const login = async () => { logins.push(1); return { token: "new", expiresAt: 9e12 }; };
+  await connectSignin({ ask, machine: MACHINES[0], pubkey: "p", me: ME, sessions, login });
+  assert.deepEqual([sent, logins.length], [["old"], 0], "no browser while a kept session works");
+  refuse = true; sent.length = 0;
+  await connectSignin({ ask, machine: MACHINES[0], pubkey: "p", me: ME, sessions, login });
+  assert.deepEqual([sent, logins.length, held.token, held.owner], [["old", "new"], 1, "new", ME]);
+  held = null;
+  await assert.rejects(connectSignin({ ask, machine: MACHINES[0], pubkey: "p", me: ME, sessions }), /cannot open a Builderlab sign-in/);
 });

@@ -16,7 +16,12 @@
       "https://app.builderlab.xyz"
     ],
     "processes": [
-      { "id": "loopback", "program": "nc", "args": ["-l", "127.0.0.1"] }
+      { "id": "loopback", "program": "nc", "args": ["-l", "127.0.0.1"] },
+      { "id": "loopback-windows", "program": "powershell", "args": [
+        "-NoProfile", "-NonInteractive", "-Command",
+        "& {param($p) $ErrorActionPreference='Stop'; try { $l=New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback,[int]$p); $l.ExclusiveAddressUse=$true; $l.Start() } catch { exit 3 }; [Console]::Out.Write('black4-loopback-ready'+[char]10); [Console]::Out.Flush(); $c=$l.AcceptTcpClient(); $l.Stop(); $s=$c.GetStream(); $b=New-Object byte[] 16384; $n=0;",
+        "$e=[string][char]13+[char]10+[char]13+[char]10; while ($n -lt 16384) { $r=$s.Read($b,$n,16384-$n); if ($r -le 0) { break }; $n+=$r; if ([Text.Encoding]::ASCII.GetString($b,0,$n).Contains($e)) { break } }; [Console]::Out.Write([Text.Encoding]::ASCII.GetString($b,0,$n)); [Console]::Out.Flush(); [Console]::OpenStandardInput().CopyTo($s); $s.Flush(); $c.Close() }"
+      ] }
     ]
   }
 }

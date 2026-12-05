@@ -406,7 +406,10 @@ if [ -f "$SRC/machine/door.mjs" ] && [ "${RUNNER_PROFILE:-}" != platform ]; then
     # On Linux a systemd --user service holds the door up and brings it back
     # after a reboot (a VM may have no cron), as agentctl does for its
     # supervisor. It needs a user manager, which `loginctl enable-linger`
-    # starts at boot with nobody logged in.
+    # starts at boot with nobody logged in. KillMode=process, as for the
+    # supervisor: an agent the door starts (a rename, new instructions, a
+    # Connect from Buzz) runs in the door's cgroup, and a release restarts the
+    # door, which would otherwise kill every such agent mid-turn.
     UNIT_DIR="$HOME/.config/systemd/user"
     mkdir -p "$UNIT_DIR"
     cat > "$UNIT_DIR/$DOOR_UNIT.service.tmp" <<UNIT
@@ -419,6 +422,7 @@ StartLimitIntervalSec=0
 ExecStart=$BIN/node $BIN/door.mjs
 Restart=always
 RestartSec=5
+KillMode=process
 
 [Install]
 WantedBy=default.target

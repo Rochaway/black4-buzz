@@ -51,7 +51,7 @@ async function harness(t, options = {}) {
       register: () => {},
     },
     settingsCards: { register: (value) => { card = value; } },
-    pages: { register: value => { page = value; } },
+    pages: { register: (value) => { if (value.id === "reviews") page = value; } },
     panels: { register: (value) => { panel = value; } },
     conversation: { registerLink: (value) => { link = value; }, registerLinkPreview: (value) => { preview = value; } },
     browser: { available: options.browserAvailable ?? true, View: "browser-view" },

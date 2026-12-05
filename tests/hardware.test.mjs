@@ -627,13 +627,13 @@ test("render: Settings splits into Identity and Settings, each a titled card of 
   assert.equal(find(identity, (node) => has(node, "buzz-textarea")).props.id, find(identity, (node) => has(node, "buzz-field-label")).props.htmlFor, "Instructions is a Buzz field");
   assert.doesNotMatch(textIn(identity), /HOST/, "the host's own settings show on the Settings tab only");
   const runtime = await settle(React.createElement(tab.component, { agent: { pubkey: PUBKEY }, settingsHost: host, settingsSection: "runtime", settingsContent: "HOST" }));
-  assert.deepEqual(all(runtime, (node) => has(node, "buzz-content-header-title")).map((node) => textIn(node).trim()), ["Machine", "Heartbeat", "Conversations"]);
-  assert.deepEqual(rowsIn(runtime).map((row) => row.title), ["Runs on", "Runs", "Pays with", "API key", "Status", "Audience", "Heartbeat",
+  assert.deepEqual(all(runtime, (node) => has(node, "buzz-content-header-title")).map((node) => textIn(node).trim()), ["How this agent is set up", "Machine", "Heartbeat", "Conversations"]);
+  assert.deepEqual(rowsIn(runtime).map((row) => row.title), ["Where it runs", "Who can wake it", "Black 4 identity", "Runs on", "Runs", "Pays with", "API key", "Status", "Audience", "Heartbeat",
     "Parallel work", "Session per", "New message while working", "Fresh session after", "Max turn length", "Context for replies"]);
   assert.match(textIn(runtime), /HOST$/);
   assert.equal(rowsIn(runtime).find((row) => row.title === "Runs on").description, "");
   const both = await settle(React.createElement(tab.component, { agent: { pubkey: PUBKEY }, settingsHost: host }));
-  assert.equal(rowsIn(both).length, 3 + 13, "no section named: both halves");
+  assert.equal(rowsIn(both).length, 3 + 16, "no section named: both halves");
 });
 
 test("render: Settings shows how the agent pays and its levers, and a change goes to its machine as settings.set", async () => {
@@ -1692,7 +1692,8 @@ test("render: an agent in a community that requires Builderlab sign-in offers Co
   assert.match(row.description, /admits agents only with your Builderlab sign-in/);
   buttonsIn(tree).find((button) => button.label === "Connect").click();
   await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.deepEqual(asked.filter((entry) => entry.op === "signin.grant"), [{ op: "signin.grant", pubkey: PUBKEY, session: "sess-1" }]);
+  assert.deepEqual(asked.filter((entry) => entry.op === "signin.grant"), [{ op: "signin.grant", pubkey: PUBKEY, session: "sess-1", sessionExpiresAt: 9e12 }],
+    "with when the session ends, so the machine can keep it to renew");
   const after = await settle(React.createElement(type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" }));
   assert.match(rowsIn(after).find((entry) => entry.title === "Builderlab sign-in").description, /Connected until|admits agents signed in/);
 
@@ -1709,6 +1710,16 @@ test("render: an agent in a community that requires Builderlab sign-in offers Co
   const other = await theirs.settle(theirs.React.createElement(theirs.type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" }));
   assert.match(rowsIn(other).find((entry) => entry.title === "Builderlab sign-in").description, /Its owner connects it/);
   assert.equal(buttonsIn(other).find((button) => button.label === "Connect"), undefined);
+
+  // A machine that renews it itself says so, until the owner's sign-in ends.
+  signin = { required: true, expiresAt: Date.now() / 1000 + 6 * 86400, renews: true, sessionEndsAt: Date.UTC(2031, 0, 15, 12) / 1000 };
+  const boxed = hardwareOn(fleetWithSignin, { builderlab: { viewerKey: () => OWNER, sessions } });
+  const renewing = await boxed.settle(boxed.React.createElement(boxed.type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" }));
+  assert.match(rowsIn(renewing).find((entry) => entry.title === "Builderlab sign-in").description, /^Its machine renews it until .*15.*; then sign in again\.$/);
+  signin = { required: true, expiresAt: Date.now() / 1000 + 6 * 86400 };
+  const notBoxed = hardwareOn(fleetWithSignin, { builderlab: { viewerKey: () => OWNER, sessions } });
+  const plainRow = await notBoxed.settle(notBoxed.React.createElement(notBoxed.type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" }));
+  assert.equal(rowsIn(plainRow).find((entry) => entry.title === "Builderlab sign-in").description, "This community admits agents signed in with Builderlab.");
 
   // A community that does not require it shows no row.
   signin = { required: false, expiresAt: null };
