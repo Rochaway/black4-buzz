@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { buildFleet, fleetTeam, fleetTeamLabel, fleetTeamHeading, fleetTeamCounts, fleetAgentOwner, fleetSchnorrVerify, fleetTeamDirectory, fleetTeamMarks, fleetView, fleetScreens } from "../plugins/black4/plugin.js";
+import { buildFleet, fleetTeam, fleetTeamLabel, fleetTeamHeading, fleetTeamCounts, fleetAgentOwner, fleetSchnorrVerify, fleetTeamSession, fleetTeamDirectory, fleetTeamMarks, fleetView, fleetScreens } from "../plugins/black4/plugin.js";
 import { fleetReviewInput } from "../src/fleet/fixtures.js";
 
 const NOBLE = new URL("../bridge/black4-agent-mcp/node_modules/@noble/curves/secp256k1.js", import.meta.url);
@@ -197,6 +197,40 @@ test("customer side: a host that didn't answer leaves a staff-owned agent unconf
   out.teamOf(agent.pubkey);
   await settle();
   assert.equal(out.teamOf(agent.pubkey), null);
+});
+
+test("team marks follow the current sign-in even if a previous read finishes later", async () => {
+  const key = "ab".repeat(32);
+  const make = (label, list) => fleetTeamDirectory({
+    call: async (name) => name === "list_businesses" ? { businesses: [{ businessId: "example", name: label }] } : { keys: [] },
+    hosts: () => [{ kind: "cloud", businessId: "example" }],
+    askMachine: list,
+  });
+  const view = fleetTeamSession();
+  const first = make("Northwind", async () => ({ agents: [{ pubkey: key }] }));
+  view.use(first);
+  await first.refresh();
+  assert.equal(view.teamOf(key).business.name, "Northwind");
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  const second = make("Contoso", () => pending);
+  view.use(second);
+  assert.equal(view.teamOf(key), null);
+  const read = second.refresh();
+  view.use(null);
+  assert.equal(view.teamOf(key), null);
+  const third = make("Fabrikam", async () => ({ agents: [{ pubkey: key }] }));
+  view.use(third);
+  await third.refresh();
+  let notifications = 0;
+  view.subscribe(() => { notifications++; });
+  finish({ agents: [{ pubkey: key }] });
+  await read;
+  assert.equal(notifications, 0);
+  assert.equal(view.teamOf(key).business.name, "Fabrikam");
+  view.use(null);
+  assert.equal(notifications, 1);
+  assert.equal(view.teamOf(key), null);
 });
 
 test("Buzz's own screens: the mention picker's identity mark and the byline marker show the team, people get none", async () => {
