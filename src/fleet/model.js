@@ -245,28 +245,45 @@ function deployRefusal(agent) {
   return "Only agents this computer runs can be added to another community from here.";
 }
 
-/** What needs a person, worst first. Each issue lands on one deployment with its evidence, owner and actions. */
+/** What needs a person, worst first: things that are broken or stuck, each once, at the level it happened.
+ * An unreachable host is one issue for all its agents; an agent that can't start is one issue, not one per community;
+ * a turn stuck in one community lands on that deployment with its conversation. Quiet agents aren't here: they show
+ * as warnings in the fleet, not as calls on a person's time. */
 function fleetAttention(agents, hosts, communities) {
   const issues = [];
   const communityNames = new Map(communities.map((c) => [c.id, c.name]));
   for (const h of hosts) if (h.healthy === false) {
     const affected = agents.filter((a) => a.deployments.some((d) => d.host?.id === h.id)).map((a) => a.pubkey);
-    issues.push({ severity: "down", hostId: h.id, title: `${h.label} isn't answering`, evidence: [{ source: "host", at: h.checkedAt ?? null, text: h.error ?? "Its health check failed." }],
+    issues.push({ severity: "down", hostId: h.id, title: `${h.label} isn't answering`, evidence: [{ health: "down", source: "host", at: h.checkedAt ?? null, text: h.error ?? "Its health check failed." }],
       agents: affected, owner: null, actions: ["open-host"] });
   }
   for (const a of agents) {
-    for (const d of a.deployments) {
-      if (d.health !== "down" && d.health !== "warning") continue;
-      if (d.host && d.host.healthy === false) continue; // reported once, on its host
-      const place = communityNames.get(d.communityId) ?? d.communityId;
-      issues.push({ severity: d.health, agentPubkey: a.pubkey, communityId: d.communityId, communityName: place,
-        title: `${a.name} in ${place}: ${d.evidence.find((e) => e.health === d.health)?.text ?? "needs a look"}`,
-        where: d.evidence.find((e) => e.where)?.where ?? (d.current?.channelId ? { channelId: d.current.channelId, threadId: d.current.threadId } : null),
-        evidence: d.evidence, owner: a.owner, actions: [...(a.can.edit.scope ? ["edit"] : []), "open-conversation", "open-community"] });
+    const actions = [...(a.can.edit.scope ? ["edit"] : []), "open-conversation", "open-community"];
+    const identity = (a.issues ?? []).filter((e) => e.health === "down");
+    if (identity.length) {
+      // Its own problem (can't start, key blocked): one issue, wherever it is.
+      issues.push({ severity: "down", agentPubkey: a.pubkey, communityId: a.deployments[0]?.communityId ?? null,
+        communityName: a.deployments.length > 1 ? `${a.deployments.length} communities` : communityNames.get(a.deployments[0]?.communityId) ?? null,
+        communityIds: a.deployments.map((d) => d.communityId), title: `${a.name}: ${identity[0].text}`, where: null, evidence: identity, owner: a.owner, actions });
+      continue;
     }
-    if (!a.deployments.length && a.health === "down") issues.push({ severity: "down", agentPubkey: a.pubkey, communityId: null, title: `${a.name}: ${a.issues[0]?.text ?? "needs a look"}`, evidence: a.issues, owner: a.owner, actions: [] });
+    for (const d of a.deployments) {
+      if (d.host && d.host.healthy === false) continue; // reported once, on its host
+      const stuck = d.state === "stuck";
+      if (d.health !== "down" && !stuck) continue;
+      const place = communityNames.get(d.communityId) ?? d.communityId;
+      const lead = d.evidence.find((e) => e.health === d.health) ?? d.evidence[0];
+      issues.push({ severity: d.health === "down" ? "down" : "warning", agentPubkey: a.pubkey, communityId: d.communityId, communityName: place,
+        title: `${a.name} in ${place}: ${lead?.text ?? "needs a look"}`,
+        where: d.evidence.find((e) => e.where)?.where ?? (d.current?.channelId ? { channelId: d.current.channelId, threadId: d.current.threadId } : null),
+        evidence: d.evidence, owner: a.owner, actions });
+    }
   }
-  for (const c of communities) if (c.session === "offline") issues.push({ severity: "warning", communityId: c.id, communityName: c.name, title: `${c.name} isn't connected`, evidence: [{ source: "buzz", at: null, text: "Its agents can't be seen until Buzz reconnects." }], owner: null, actions: ["open-community"] });
+  const offline = communities.filter((c) => c.session === "offline");
+  if (offline.length) issues.push({ severity: "warning", communityId: offline.length === 1 ? offline[0].id : null, communityIds: offline.map((c) => c.id),
+    communityName: offline.length === 1 ? offline[0].name : `${offline.length} communities`,
+    title: offline.length === 1 ? `${offline[0].name} isn't connected` : `${offline.length} communities aren't connected`,
+    evidence: [{ health: "unknown", source: "buzz", at: null, text: `${offline.map((c) => c.name).join(", ")}: their agents can't be seen until Buzz reconnects.` }], owner: null, actions: ["open-community"] });
   return issues.sort((a, b) => (a.severity === b.severity ? 0 : a.severity === "down" ? -1 : 1));
 }
 

@@ -65,7 +65,7 @@ test("the page renders the live fleet: Needs you lists the incident with its com
   const text = walkText(CommandCenterPage({})).join(" ");
   assert.match(text, /Needs you/);
   assert.match(text, /Scout in Bravo Goods/);
-  assert.match(text, /Bravo Goods · Needs a look/);
+  assert.match(text, /Black 4 Agents · 2 in 3 communities/);
 });
 
 function deployCtx({ switches = true, joinable = true, listed = true } = {}) {

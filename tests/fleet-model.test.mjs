@@ -123,3 +123,18 @@ test("the fleet holds at scale and puts the worst first", () => {
   const order = ["down", "warning", "unknown", "ok"];
   assert.ok(fleet.agents.every((a, i, all) => i === 0 || order.indexOf(all[i - 1].health) <= order.indexOf(a.health)));
 });
+
+test("Needs you holds what's broken or stuck, each once: an agent that can't start is one issue, a quiet one is none", () => {
+  const input = fleetReviewInput();
+  input.device[0].configProblem = "Claude isn't signed in";
+  const quiet = "q".repeat(64);
+  input.members.push({ communityId: input.communities[0].id, pubkey: quiet, name: "Quiet", bot: true, activity: { at: new Date(input.now - 30 * 3600000).toISOString(), channelId: "c" } });
+  input.device.push({ pubkey: quiet, name: "Quiet", place: "here", relays: [input.communities[0].id], editable: true });
+  const fleet = buildFleet(input);
+  const scoutIssues = fleet.attention.filter((i) => i.agentPubkey === "a".repeat(64));
+  assert.equal(scoutIssues.length, 1, "not one per community");
+  assert.match(scoutIssues[0].title, /Can't start: Claude isn't signed in/);
+  assert.equal(scoutIssues[0].communityName, "2 communities");
+  assert.equal(agent(fleet, "Quiet").health, "warning", "quiet still shows on the agent");
+  assert.ok(!fleet.attention.some((i) => i.agentPubkey === quiet), "but doesn't call on a person");
+});
