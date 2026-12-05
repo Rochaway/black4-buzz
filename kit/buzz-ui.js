@@ -1258,7 +1258,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     }, children);
 
   /** Fleet top strip: clickable KPI status matrix + proportional distribution bar + optional sparkline. */
-  const ActivityStrip = ({ label = "Fleet summary", segments = [], activeId = null, onSelect, sparkline = null, trailing = null }) => {
+  const ActivityStrip = ({ label = "Fleet summary", lead = null, segments = [], activeId = null, onSelect, sparkline = null, trailing = null }) => {
     const total = segments.reduce((sum, seg) => sum + (Number(seg.count) || 0), 0);
     const maxSpark = sparkline?.length ? Math.max(1, ...sparkline.map((b) => Number(b.value) || 0)) : 1;
     return h("div", {
@@ -1268,6 +1268,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     },
       h("div", { className: "flex flex-wrap items-center justify-between gap-2" },
         h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } },
+          lead ? h("span", { className: "text-label-sm text-standard whitespace-nowrap", style: { marginRight: "var(--space-1)" } }, lead) : null,
           ...segments.map((seg) => {
             const active = activeId === seg.id;
             return h("button", {
@@ -1313,7 +1314,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   /** Compact "Needs you" attention lane above the fleet table. */
-  const AttentionLane = ({ title = "Needs you", items = [], onSelect, onJump, collapsed = false, onToggle, limit = 6 }) => {
+  const AttentionLane = ({ title = "Needs you", countLabel = null, items = [], onSelect, onAction, onJump, collapsed = false, onToggle, limit = 6 }) => {
     const [all, setAll] = React.useState(false);
     if (!items.length) return null;
     const shown = collapsed ? [] : all ? items : items.slice(0, limit);
@@ -1328,13 +1329,14 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("div", { className: "flex items-center gap-2" },
           h(StatusDot, { tone: items.some((i) => i.severity === "down") ? "down" : "warning", size: 8 }),
           h("span", { className: "text-label-sm text-standard" }, title),
-          h("span", { className: "text-caption text-subtle tabular-nums" }, String(items.length))),
+          h("span", { className: "text-caption text-subtle tabular-nums" }, countLabel ? countLabel(items.length) : String(items.length))),
         onToggle ? h(Button, { variant: "ghost", size: "sm", onClick: onToggle }, collapsed ? `Show (${items.length})` : "Hide") : null),
       !collapsed ? h("div", {
-        style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(16.5rem, 1fr))", gap: "var(--space-2)" },
+        style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(18rem, 1fr))", gap: "var(--space-2)" },
       }, ...shown.map((item, idx) => h("div", {
         key: item.id ?? `${item.title}-${idx}`,
-        style: { display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "var(--space-2)",
+        // What happened, what to do (it may wrap), then the action on its own line: the button never squeezes the words.
+        style: { display: "flex", flexDirection: "column", alignItems: "stretch", gap: "var(--space-2)",
           padding: "var(--space-2) var(--space-3)", borderRadius: "var(--radius-control)",
           background: "var(--surface-panel)", border: "1px solid var(--border-standard)", minWidth: 0 },
       },
@@ -1347,8 +1349,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
             h(StatusDot, { tone: item.severity === "down" ? "down" : "warning", size: 7 }),
             h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.title)),
           item.detail ? h("span", { className: "text-caption text-subtle",
-            style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.detail) : null),
-        item.jump && onJump ? h(IconButton, { label: `Open ${item.title}`, glyph: "external", onClick: () => onJump(item) }) : null))) : null,
+            style: { overflow: "hidden", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, item.detail) : null),
+        (item.action && onAction) || (item.jump && onJump) ? h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-1)" } },
+          item.action && onAction ? h(Button, { size: "sm", variant: "outline", onClick: () => onAction(item) }, item.action) : null,
+          item.jump && onJump ? h(IconButton, { label: `Open ${item.title}`, glyph: "external", onClick: () => onJump(item) }) : null) : null))) : null,
       !collapsed && (overflow > 0 || all) && items.length > limit
         ? h("span", null, h(Button, { variant: "ghost", size: "sm", onClick: () => setAll((v) => !v) }, all ? "Show fewer" : `Show ${overflow} more`))
         : null);
@@ -1377,7 +1381,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     const renderRow = (row) => {
       const selected = row.id === selectedId;
       return h("tr", {
-        key: row.id, "aria-selected": selected, tabIndex: selected ? 0 : -1,
+        key: row.key ?? row.id, "aria-selected": selected, tabIndex: selected ? 0 : -1,
         onClick: () => onSelect?.(row), onDoubleClick: () => onActivate?.(row),
         style: { height: "2.75rem", cursor: "pointer",
           background: selected ? "var(--interaction-selected)" : "transparent",

@@ -514,3 +514,121 @@ test("Add to community names the destination before joining and explains unavail
   assert.equal(button("Add to community"), null);
   assert.match(walkText(CommandCenterPage({})).join(" "), /owner manages community access/);
 });
+
+/** A React stub that keeps the page's own state across renders (hooks by call order), so clicks change what renders. */
+function statefulPage(store, bridge) {
+  const slots = [];
+  let index = 0;
+  let live = false;
+  const react = {
+    ...stubReact(),
+    useState: (init) => {
+      if (!live) return [typeof init === "function" ? init() : init, () => {}]; // kit parts: not under test
+      const i = index++;
+      if (!(i in slots)) slots[i] = typeof init === "function" ? init() : init;
+      return [slots[i], (next) => { slots[i] = typeof next === "function" ? next(slots[i]) : next; }];
+    },
+  };
+  const { CommandCenterPage } = fleetScreens(react, store, bridge);
+  return () => { index = 0; live = true; try { return CommandCenterPage({}); } finally { live = false; } };
+}
+function findNode(node, test) {
+  if (node == null || typeof node !== "object") return null;
+  if (Array.isArray(node)) { for (const c of node) { const f = findNode(c, test); if (f) return f; } return null; }
+  if (test(node)) return node;
+  if (typeof node.type === "function") return findNode(node.type(node.props ?? {}), test);
+  return findNode(node.props?.children ?? [], test);
+}
+function commandCenterInput() {
+  const input = fleetReviewInput();
+  const at = new Date(input.now - 10 * 60000).toISOString();
+  input.members.push({ communityId: A, pubkey: "e".repeat(64), name: "Ledger", bot: true, presence: "online", activity: { at, channelId: "ch-l", summary: "Filed the report", running: false } });
+  input.hosts = [{ id: "cloud-h", label: "Harbor Cloud", kind: "cloud", healthy: null, needsApproval: true, checkedAt: at,
+    agents: [{ pubkey: "f".repeat(64), name: "Porter", running: true, relays: [A] }] }];
+  return input;
+}
+
+test("every count in the strip is what clicking it shows, in the community you picked", () => {
+  const fleet = buildFleet(commandCenterInput());
+  const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh() {} };
+  const render = statefulPage(store, { memory: {} });
+  const strip = () => findNode(render(), (n) => Array.isArray(n.props?.segments));
+  const shown = () => {
+    const line = walkText(render()).find((t) => /^Showing \d+ of \d+/.test(t));
+    const m = line?.match(/^Showing (\d+) of (\d+)( in [^·]+)?/);
+    return m ? { rows: Number(m[1]), of: Number(m[2]), scope: m[3]?.trim() ?? null } : null;
+  };
+  const check = (where) => {
+    const { lead, segments, onSelect } = strip().props;
+    for (const seg of segments) {
+      onSelect(seg.id);
+      const after = shown();
+      assert.ok(after, `clicking ${seg.label} shows the agents`);
+      assert.equal(after.rows, seg.count, `${where}: ${seg.label} says ${seg.count} and shows ${after.rows}`);
+      assert.equal(lead, `${after.of} agent${after.of === 1 ? "" : "s"}${after.scope ? ` ${after.scope}` : ""}`, `${where}: the strip says what it counts`);
+      strip().props.onSelect(null);
+    }
+    return Object.fromEntries(segments.map((s) => [s.id, s.count]));
+  };
+  const everywhere = check("all communities");
+  assert.equal(everywhere.ok, 2);
+  // Picking a community (its row in the rail) scopes the counts with the list.
+  findNode(render(), (n) => n.props?.label === "Bravo Goods" && typeof n.props?.onClick === "function").props.onClick();
+  const bravo = check("Bravo Goods");
+  assert.equal(bravo.ok, 0, "the healthy agents are elsewhere, so Bravo's strip says 0, not 2");
+  assert.match(strip().props.lead, /in Bravo Goods$/);
+});
+
+test("Needs you counts alerts, and each alert leads somewhere: approve, see the agent, open the community", async () => {
+  const fleet = buildFleet(commandCenterInput());
+  let approvals = 0;
+  const opened = [];
+  const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh() {}, approve: async () => { approvals += 1; return true; } };
+  const memory = {};
+  const render = statefulPage(store, { memory, openTarget: (target) => { opened.push(target); } });
+  const lane = () => findNode(render(), (n) => n.props?.title === "Needs you" && Array.isArray(n.props?.items));
+  const { items, countLabel } = lane().props;
+  assert.equal(countLabel(items.length), "3 alerts");
+  const strip = findNode(render(), (n) => Array.isArray(n.props?.segments)).props;
+  assert.equal(strip.segments.find((s) => s.id === "attention").label, "in Needs you", "the strip's number is agents, named so");
+  const approval = items.find((i) => i.approval);
+  assert.equal(approval.title, "Harbor Cloud needs your approval");
+  assert.equal(approval.action, "Approve in browser");
+  assert.ok(!items.some((i) => /isn't answering/.test(i.title)), "a host waiting for approval is never called down");
+  lane().props.onAction(approval);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(approvals, 1);
+
+  const stuck = lane().props.items.find((i) => i.agentPubkey === SCOUT);
+  assert.equal(stuck.action, "See agent");
+  lane().props.onSelect(stuck);
+  assert.equal(memory.selectedPubkey, SCOUT, "the card opens the agent");
+
+  const offline = lane().props.items.find((i) => /isn't connected/.test(i.title));
+  assert.equal(offline.action, "Open in Buzz");
+  assert.match(offline.detail, /reconnect/);
+  lane().props.onSelect(offline);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(opened, [{ communityId: "wss://charlie.communities.example.org" }], "the card opens the community, not nothing");
+});
+
+test("Runs on is one label, and grouping by community lists an agent under every community it is in", () => {
+  const fleet = buildFleet(commandCenterInput());
+  const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh() {} };
+  const render = statefulPage(store, { memory: { view: "agents" } });
+  const table = () => findNode(render(), (n) => n.props?.label === "Fleet agents" && Array.isArray(n.props?.columns));
+  const runs = table().props.columns.find((c) => c.key === "runs");
+  const porter = fleetView(fleet).agents.find((a) => a.name === "Porter");
+  const cell = walkText(runs.render({ agent: porter }));
+  assert.deepEqual(cell.filter((t) => t.trim()), ["Harbor Cloud"], "one label, not the place twice");
+  const scout = fleetView(fleet).agents.find((a) => a.name === "Scout");
+  assert.deepEqual(walkText(runs.render({ agent: scout })).filter((t) => t.trim()), ["This Mac"], "This Mac once, not This Mac / This Mac");
+  const group = findNode(render(), (n) => n.props?.label === "Group by");
+  assert.ok(group.props.options.some((o) => o.id === "host" && o.label === "Group: Runs on"));
+  group.props.onChange("community");
+  const groups = table().props.groups;
+  const scoutIn = groups.filter((g) => g.rows.some((r) => r.id === SCOUT)).map((g) => g.label).sort();
+  assert.deepEqual(scoutIn, ["Alpha Supply", "Bravo Goods"]);
+  const keys = groups.flatMap((g) => g.rows.map((r) => r.key ?? r.id));
+  assert.equal(new Set(keys).size, keys.length, "row keys stay unique when an agent is in two groups");
+});

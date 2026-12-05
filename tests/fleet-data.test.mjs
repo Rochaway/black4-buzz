@@ -3,7 +3,7 @@
 // Black 4 and two hosts, one of which never answers. Fictional names only.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fleetCollector, fleetHostAgent, fleetSessionState, FLEET_FAST_MS, FLEET_SLOW_MS } from "../plugins/black4/plugin.js";
+import { fleetCollector, fleetCommunityName, fleetHostAgent, fleetSessionState, FLEET_FAST_MS, FLEET_SLOW_MS } from "../plugins/black4/plugin.js";
 
 const key = (c) => c.repeat(64);
 const VIEWER = key("1"), OTHER = key("2"), SCOUT = key("a"), COURIER = key("b"), CLERK = key("c"), HUMAN = key("d");
@@ -270,4 +270,40 @@ test("session states and host rows map the way Buzz and agentctl spell them", ()
   assert.deepEqual(row, { pubkey: CLERK, name: "Clerk", running: true, harness: "codex", model: undefined, error: "Keeps stopping" });
   assert.equal(fleetHostAgent({ pubkey: CLERK, lastTurnAt: "2026-12-05T08:00:00Z", heartbeat: 15 }).lastTurnAt, "2026-12-05T08:00:00.000Z");
   assert.deepEqual(fleetHostAgent({ pubkey: CLERK, community: "https://alpha.communities.example.org" }).relays, ["https://alpha.communities.example.org"]);
+});
+
+test("a community reads by its name, never its address: Buzz's name, then the one business, then the address's first word", () => {
+  const id = "wss://bravo-goods.communities.example.org";
+  assert.equal(fleetCommunityName({ id, name: "bravo-goods.communities.example.org" }), "Bravo Goods", "Buzz's default name is the address");
+  assert.equal(fleetCommunityName({ id, name: "bravo-goods.communities.example.org" }, { id: "b1", name: "Bravo & Co" }), "Bravo & Co");
+  assert.equal(fleetCommunityName({ id, name: "bravo-goods.communities.example.org", publishedName: "Bravo HQ" }, { id: "b1", name: "Bravo & Co" }), "Bravo HQ");
+  assert.equal(fleetCommunityName({ id, localName: "My Bravo", publishedName: "Bravo HQ" }), "My Bravo", "the person's own rename wins");
+  assert.equal(fleetCommunityName({ id, name: "Bravo Goods Team" }), "Bravo Goods Team", "a real name from Buzz is kept");
+});
+
+test("a host Black 4 won't ask until the person approves is waiting, not down, and Approve in browser asks once with approval", async () => {
+  const time = clock();
+  let approved = false;
+  const asks = [];
+  const f = fixture({ hostScript: async (host, request, options = {}) => {
+    asks.push({ host: host.id, approve: options.approve === true });
+    if (options.approve) approved = true;
+    if (!approved) throw Object.assign(new Error("Black 4 hardware needs your approval in your browser."), { code: "approval" });
+    return { ok: true, agents: [{ pubkey: CLERK, name: "Clerk", harness: "claude", running: true, owner: VIEWER }] };
+  } });
+  const fleet = fleetCollector(f.ctx, { ...f, viewerKey: () => VIEWER, ...time });
+  const off = fleet.subscribe(() => {});
+  await time.advance(0);
+  let snapshot = fleet.snapshot();
+  assert.ok(!snapshot.attention.some((i) => /isn't answering|didn't answer/.test(i.title)), "no host is called down before approval");
+  const wait = snapshot.attention.find((i) => i.approval);
+  assert.equal(wait.title, "2 hosts need your approval");
+  assert.match(wait.evidence[0].text, /Approve your Black 4 sign-in in your browser/);
+  assert.match(snapshot.sources.hosts.note, /wait for your approval/);
+  assert.equal(await fleet.approve(), true);
+  assert.equal(asks.filter((a) => a.approve).length, 1, "one approval covers every host");
+  snapshot = fleet.snapshot();
+  assert.ok(!snapshot.attention.some((i) => i.approval), "after approval nothing waits");
+  assert.equal(await fleet.approve(), false, "nothing left to approve");
+  off(); fleet.dispose();
 });
