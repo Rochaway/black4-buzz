@@ -117,6 +117,11 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
         start(Object.create(ctx));
         return { dispose() {} };
       }
+      if (name === "black4-command-center") {
+        assert.deepEqual(inject, ["react", "pages"]);
+        start(Object.create(ctx));
+        return { dispose() {} };
+      }
       assert.deepEqual(inject, ["react", "host", "agents", "pages"]);
       const ended = [];
       const child = Object.create(ctx);
