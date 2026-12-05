@@ -69,7 +69,7 @@ export function collect() {
       h(ui.Disclosure, { title: "T", defaultOpen: true }, "x"), h(ui.Disclosure, { title: "T" }, "x"),
       h(ui.CountBadge, { count: 3, label: "3" }), h(ui.Dot, { label: "L" }), h(ui.LinkChip, { label: "L" }),
       h(ui.CodeColumn, null, h(ui.OneTimeCode, { code: "AB12" })), h(ui.Failure, { message: "m", retry() {} }), h(ui.Notice, { title: "T" }, "x"),
-      h(ui.Surface, { label: "S" }, "x"), h(ui.Subview, { header: "h", footer: "f" }, "x"), h(ui.Glyph, { name: "decisions" }),
+      h(ui.Surface, { label: "S" }, "x"), h(ui.Subview, { header: "h", footer: "f" }, "x"), h(ui.Glyph, { name: "decisions" }), h(ui.InfoCard, { glyph: "bulb", eyebrow: "E", title: "T" }, "x"), h(ui.InfoCard, null),
       h(ui.ChipRow, null, h(ui.Chip, { label: "C", glyph: "money" }), h(ui.Chip, { label: "C" }), h(ui.Chip, { label: "C", picture: "p" })),
       h(ui.DiffText, { label: "L", runs: [{ kind: "same", text: "a " }, { kind: "removed", text: "b" }, { kind: "added", text: "c" }] }), h(ui.DiffText, { runs: [] }),
       h(ui.ChangeTable, { rows: [{ label: "L", before: "a", after: "b", changed: true }, { label: "", before: "a", after: "a", changed: false }] }),
@@ -94,7 +94,22 @@ export function collect() {
     for (const variant of ["glass-ghost", "glass", "subtle", "ghost"]) parts.push(h(ui.Menu, { label: "M", variant, items: [{ label: "A" }] }));
     parts.push(h(ui.AgentBrowse, { label: "L", art: "a", tabs: "t", action: "a", side: h(ui.AgentPanel, { name: "N", picture: pack, onClose() {} }, "x") }, h(ui.AgentGrid, { label: "G", busy: true }, "x")),
       h(ui.NameActions, null, "x"), h(ui.AvatarChoices, { value: pack, onChange() {} }), h(ui.HeaderTab, { label: "L", main: true }),
-      h(ui.Picture, { src: "data:image/png;base64,", size: 16 }), h(ui.Glyph, { name: "robot" }));
+      h(ui.Picture, { src: "data:image/png;base64,", size: 16 }), h(ui.Glyph, { name: "robot" }),
+      // Fleet / Command Center parts
+      h(ui.StatusDot, { tone: "ok", label: "Ok" }), h(ui.StatusDot, { tone: "unknown" }),
+      h(ui.StatusBadge, { tone: "down" }, "Down"), h(ui.StatusBadge, { tone: "unknown" }, "Unknown"),
+      h(ui.Kbd, null, "⌘K"),
+      h(ui.ActivityStrip, { segments: [{ id: "ok", label: "Healthy", count: 3, tone: "ok" }, { id: "u", label: "Unknown", count: 1, tone: "unknown" }], activeId: "ok", onSelect() {}, sparkline: [{ id: "c1", label: "Alpha", value: 3, tone: "working" }] }),
+      h(ui.AttentionLane, { items: [{ id: "i1", severity: "down", title: "Host down", detail: "Mini offline", jump: { communityId: "c1" } }], onSelect() {}, onJump() {}, onToggle() {} }),
+      h(ui.DataTable, { label: "Agents", columns: [{ key: "name", label: "Agent", sortable: true }], rows: [{ id: "a1", name: "Atlas" }], sort: { key: "name", dir: "asc" }, onSort() {}, selectedId: "a1", onSelect() {} }),
+      h(ui.DataTable, { label: "Grouped", columns: [{ key: "name", label: "Agent" }], groups: [{ id: "g1", label: "Alpha", count: 1, tone: "ok", rows: [{ id: "a1", name: "Atlas" }] }] }),
+      h(ui.CommandPalette, { open: true, query: "a", onQueryChange() {}, onClose() {}, groups: [{ label: "Agents", items: [{ id: "a1", title: "Atlas", subtitle: "Alpha", meta: "ok", tone: "ok" }] }] }),
+      h(ui.CommandWorkspace, { strip: "s", lane: "l", rail: "r", railHeader: "rh", main: "m", mainHeader: "mh", drawer: "d" }),
+      h(ui.RailRow, { label: "Alpha", subtitle: "live", leading: h(ui.StatusDot, { tone: "ok" }), meta: "2/4", trailing: "t", selected: true, onClick() {} }),
+      h(ui.TileGrid, { label: "Communities" }, h(ui.CommunityTile, { title: "Alpha", subtitle: "Connected", tone: "down", selected: true, onSelect() {},
+        status: h(ui.StatusBadge, { tone: "down" }, "1 needs a look"), stats: "4 agents · 1 working", actions: "a",
+        avatars: h(ui.AvatarStack, { max: 1, items: [{ name: "Scout", tone: "working" }, { name: "Courier", tone: "down" }] }) }),
+        h(ui.CommunityTile, { title: "Bravo", onSelect() {} })));
   }
   const classes = new Set(), utilities = new Set(), attributes = new Set();
   for (const part of parts) walk(part, (node) => {

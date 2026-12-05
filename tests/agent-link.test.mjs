@@ -90,7 +90,8 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
   const addType = register ?? ((type) => { types.add(type); return () => types.delete(type); });
   const cleanups = [];
   const relayListeners = new Set();
-  const relay = { viewer, origin };
+  const relay = { viewer, origin, session: {} };
+  let teamMark;
   // Children sit in props as well, as React keeps them, for components that render their children.
   const h = (type, props, ...children) => { const kids = children.flat(); return { type, props: { ...(props ?? {}), children: kids }, children: kids }; };
   const ctx = {
@@ -98,10 +99,10 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
     agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.add(tool.name); toolMap.set(tool.name, tool); return () => { tools.delete(tool.name); toolMap.delete(tool.name); }; }, register: (type) => { addType(type); }, ...moreAgents },
     settingsCards: { register: (value) => { card = value; } },
     pages: { register() {} }, panels: { register() {} },
-    conversation: { registerLink() {}, registerLinkPreview() {} },
+    conversation: { registerLink() {}, registerLinkPreview() {}, registerIdentityMark(mark) { if (mark.id === "black4-team") teamMark = mark; } },
     browser: { available: false },
     relay: {
-      snapshot: () => ({ status: "ready", viewer: relay.viewer, origin: relay.origin, session: {} }),
+      snapshot: () => ({ status: "ready", viewer: relay.viewer, origin: relay.origin, session: relay.session }),
       subscribe: (listener) => { relayListeners.add(listener); return () => relayListeners.delete(listener); },
     },
     effect: (fn) => { const off = fn(); if (off) cleanups.push(off); },
@@ -114,6 +115,11 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
       // Reviews runs in its own scope too; it injects only what it draws with.
       if (name === "black4-reviews") {
         assert.deepEqual(inject, ["react", "pages", "panels", "conversation"]);
+        start(Object.create(ctx));
+        return { dispose() {} };
+      }
+      if (name === "black4-command-center") {
+        assert.deepEqual(inject, ["react", "pages"]);
         start(Object.create(ctx));
         return { dispose() {} };
       }
@@ -131,6 +137,7 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
   const whole = () => expand(card.component());
   return {
     view,
+    teamMark,
     whole,
     types,
     tools,
@@ -434,6 +441,18 @@ test("a hardware component that throws while rendering shows one sentence and is
   warn.mock.restore();
 });
 
+test("signing out clears an already visible team mark in the installed plugin", async (t) => {
+  const pubkey = "cd".repeat(32);
+  const ui = await harness(t, server(), {
+    origin: "wss://fixture.example",
+    agentctl: () => ({ ok: true, agents: [{ pubkey, name: "Fixture agent" }] }),
+  });
+  const mark = () => ui.teamMark.component({ pubkey, profiles: { snapshot: () => new Map([[pubkey, { isAgent: true }]]) } });
+  await until(() => mark() !== null, { what: "the signed-in host agent's mark" });
+  await ui.clickAnywhere("Sign out");
+  assert.equal(mark(), null);
+});
+
 test("the hardware type reaches the Commerce Mac through its door, with a pass minted as the signed-in person", async (t) => {
   const AGENT = "e".repeat(64);
   const ui = await harness(t, server(), { agentctl: (request) => (request.op === "provision" ? { ok: true, pubkey: AGENT } : request.op === "list" ? { ok: true, agents: [] } : { ok: true }) });
@@ -469,6 +488,83 @@ test("a pass refused because this Buzz's key is not linked says so and brings ba
   const made = await remote.provision({ name: "Rock", community: "wss://example.test", config: {}, signal: new AbortController().signal }).catch((error) => error);
   assert.ok(ui.mcp.signed.some((entry) => entry.ownerKey === VIEWER && entry.op === "provision"), "after linking, the pass is minted");
   assert.ok(made);
+});
+
+// ---- a hardware step the person started that needs a recent approval: Approve runs in place ----
+
+const provisionArgs = () => ({ name: "Rock", community: "wss://example.test", config: { harness: "claude" }, signal: new AbortController().signal });
+const APPROVAL_WORDS = /^Error: Black 4 hardware needs your approval in your browser\.$/;
+
+test("Finish setup or Create refused for want of a recent approval: the browser approval starts by itself, and the step finishes once given", async (t) => {
+  const AGENT = "e".repeat(64);
+  const black4 = server({ links: [link(VIEWER)] });
+  const ui = await harness(t, black4, { agentctl: (request) => (request.op === "provision" ? { ok: true, pubkey: AGENT } : request.op === "list" ? { ok: true, agents: [] } : { ok: true }) });
+  await settle();
+  black4.approvalRequired = true;
+  black4.renew.polls = ["pending", "approved"];
+  const { remote } = hardwareType(ui);
+  const made = remote.provision(provisionArgs());
+  await until(() => black4.renew.calls.length > 0, { what: "the approval to start" });
+  assert.deepEqual(black4.renew.calls[0], {}, "renew_signin started with no click");
+  await until(() => /LINK-CODE/.test(ui.wholeText()), { what: "the code in Settings" });
+  assert.equal((await made).pubkey, AGENT, "the step finishes by itself once approved");
+  assert.equal(black4.approvalRequired, false);
+  assert.equal(ui.mcp.signed.filter((entry) => entry.op === "provision").length, 1, "the pass is minted after the approval");
+  assert.ok(ui.door.seen.some((request) => request.op === "provision" && request.name === "Rock"), "the provision reached the machine");
+  assert.equal(find(ui.whole(), "Approve in browser"), null, "nothing left to approve");
+  assert.doesNotMatch(ui.wholeText(), /LINK-CODE|Approving/);
+});
+
+test("a declined, expired or cancelled approval keeps today's words on the step the person started, and nothing is retried", async (t) => {
+  for (const step of ["denied", "expired"]) {
+    const black4 = server({ links: [link(VIEWER)] });
+    const ui = await harness(t, black4, { agentctl: () => ({ ok: true, agents: [] }) });
+    await settle();
+    black4.approvalRequired = true;
+    black4.renew.polls = [step];
+    const { remote } = hardwareType(ui);
+    await assert.rejects(remote.provision(provisionArgs()), APPROVAL_WORDS, step);
+    assert.ok(black4.renew.calls.length >= 2, `${step}: the approval was started and asked after`);
+    assert.equal(ui.mcp.signed.filter((entry) => entry.op === "provision").length, 0, `${step}: no pass minted, nothing retried`);
+    assert.equal(ui.door.seen.filter((request) => request.op === "provision").length, 0);
+    assert.ok(find(ui.whole(), "Approve in browser"), `${step}: Approve stays offered in Settings`);
+    assert.match(ui.wholeText(), step === "denied" ? /declined/ : /expired/, `${step}: and says why`);
+  }
+  // Cancel while the browser waits.
+  const black4 = server({ links: [link(VIEWER)] });
+  const ui = await harness(t, black4, { agentctl: () => ({ ok: true, agents: [] }) });
+  await settle();
+  black4.approvalRequired = true;
+  black4.renew.polls = ["pending"];
+  const { remote } = hardwareType(ui);
+  const made = remote.provision(provisionArgs());
+  await until(() => /LINK-CODE/.test(ui.wholeText()), { what: "the code" });
+  await ui.clickAnywhere("Cancel");
+  await assert.rejects(made, APPROVAL_WORDS, "cancelled");
+  assert.equal(ui.mcp.signed.filter((entry) => entry.op === "provision").length, 0, "cancelled: nothing retried");
+  assert.ok(find(ui.whole(), "Approve in browser"), "Approve stays offered");
+  // Approve again from Settings afterwards still works: one approval at a time, never two.
+  black4.renew.polls = ["approved"];
+  const started = black4.renew.calls.filter((call) => !call.approvalId).length;
+  await ui.clickAnywhere("Approve in browser");
+  await until(() => !find(ui.whole(), "Approve in browser"), { timeoutMs: 6000, what: "approved" });
+  assert.equal(black4.renew.calls.filter((call) => !call.approvalId).length, started, "the same approval resumed; no second one opened");
+});
+
+test("an agent's tool call refused for want of a recent approval never starts a browser approval", async (t) => {
+  const black4 = server({ listed: ["whoami", "call_tool", "invite_customer_admin"], links: [link(VIEWER)] });
+  const ui = await harness(t, black4);
+  await settle();
+  black4.approvalRequired = true;
+  const tool = ui.agentTool("black4_invite_customer_admin");
+  await assert.rejects(tool.call({}, {}, { email: "new@example.test" }), /Approve in browser in Buzz/);
+  await settle();
+  assert.equal(black4.renew.calls.length, 0, "no renew_signin: the agent is told, the person approves");
+  assert.doesNotMatch(ui.wholeText(), /LINK-CODE|Approving/, "no approval under way");
+  assert.ok(find(ui.whole(), "Approve in browser"), "Approve waits for the person's click");
+  // Nor when the agent asks for a hardware pass itself: refused outright.
+  await assert.rejects(ui.agentTool("black4_call_tool").call({ key: "agent" }, {}, { name: "sign_hardware_request", arguments: {} }), /Agents cannot mint Black 4 hardware passes/);
+  assert.equal(black4.renew.calls.length, 0);
 });
 
 // ---- a link that needs a recent approval (Platform Control's stored sign-in limits) ----

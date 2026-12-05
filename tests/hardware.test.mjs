@@ -358,7 +358,7 @@ const pillsIn = (tree) => rowsIn(tree).filter((row) => row.options);
 const buttonsIn = (tree) => all(tree, (node) => has(node, "buzz-button")).map((button) => ({ label: textIn(button).trim(), disabled: button.props.disabled, click: () => button.props.onClick?.({ preventDefault() {} }) }));
 
 /** The hardware type registered on a test host whose machine answers `reply`. */
-function hardwareOn(reply, { businesses } = {}) {
+function hardwareOn(reply, { businesses, builderlab, hosts, account, hostCtx, proxy } = {}) {
   const { React, settle, unmount } = testReact();
   const asked = [];
   const pages = {};
@@ -369,7 +369,7 @@ function hardwareOn(reply, { businesses } = {}) {
     agents: { register: (registered) => { type = registered; } },
     pages: { register: (page) => { pages[page.id] = page; } },
   };
-  applyHardware(ctx, { sign: async () => ({ pass: "test-pass" }), businesses });
+  applyHardware(ctx, { sign: async () => ({ pass: "test-pass" }), businesses, builderlab, hosts, account, hostCtx, proxy });
   return { type, pages, React, settle, unmount, asked };
 }
 
@@ -627,13 +627,13 @@ test("render: Settings splits into Identity and Settings, each a titled card of 
   assert.equal(find(identity, (node) => has(node, "buzz-textarea")).props.id, find(identity, (node) => has(node, "buzz-field-label")).props.htmlFor, "Instructions is a Buzz field");
   assert.doesNotMatch(textIn(identity), /HOST/, "the host's own settings show on the Settings tab only");
   const runtime = await settle(React.createElement(tab.component, { agent: { pubkey: PUBKEY }, settingsHost: host, settingsSection: "runtime", settingsContent: "HOST" }));
-  assert.deepEqual(all(runtime, (node) => has(node, "buzz-content-header-title")).map((node) => textIn(node).trim()), ["Machine", "Heartbeat", "Conversations"]);
-  assert.deepEqual(rowsIn(runtime).map((row) => row.title), ["Runs on", "Runs", "Pays with", "API key", "Status", "Audience", "Heartbeat",
+  assert.deepEqual(all(runtime, (node) => has(node, "buzz-content-header-title")).map((node) => textIn(node).trim()), ["How this agent is set up", "Machine", "Heartbeat", "Conversations"]);
+  assert.deepEqual(rowsIn(runtime).map((row) => row.title), ["Where it runs", "Who can wake it", "Black 4 identity", "Runs on", "Runs", "Pays with", "API key", "Status", "Audience", "Heartbeat",
     "Parallel work", "Session per", "New message while working", "Fresh session after", "Max turn length", "Context for replies"]);
   assert.match(textIn(runtime), /HOST$/);
   assert.equal(rowsIn(runtime).find((row) => row.title === "Runs on").description, "");
   const both = await settle(React.createElement(tab.component, { agent: { pubkey: PUBKEY }, settingsHost: host }));
-  assert.equal(rowsIn(both).length, 3 + 13, "no section named: both halves");
+  assert.equal(rowsIn(both).length, 3 + 16, "no section named: both halves");
 });
 
 test("render: Settings shows how the agent pays and its levers, and a change goes to its machine as settings.set", async () => {
@@ -1306,7 +1306,7 @@ test("Black 4 team: a dock page with Black 4's mark draws every agent as Buzz's 
   t.after(unmount);
   const page = pages["black4-agents"];
   // Buzz lists a plugin page only when it is primary; the dock shows Black 4's own mark.
-  assert.deepEqual([page.title, page.primary, page.placement, page.icon], ["Black 4 team", true, "dock", BLACK4_MARK]);
+  assert.deepEqual([page.title, page.primary, page.placement, page.icon], ["Black 4 Agents", true, "dock", BLACK4_MARK]);
   assert.match(BLACK4_MARK, /^data:image\/svg\+xml;base64,/);
   const tree = await settle(React.createElement(page.component));
   const cards = all(tree, (node) => node.props?.role === "gridcell");
@@ -1631,4 +1631,640 @@ test("hardwareSlot waits for async dispose before re-registering overlapping hos
   });
   assert.deepEqual(errors, []);
   assert.equal(slot.offered, true);
+});
+
+test("Black 4 Cloud: a step the person started that the proxy refuses for want of an approval approves in place and is asked once more; polls never approve", async () => {
+  const PUBKEY = "a".repeat(64);
+  let refusals = 0;
+  const calls = [];
+  const request = async (input) => {
+    calls.push(JSON.parse(input.body).op);
+    if (refusals > 0) {
+      refusals -= 1;
+      return { status: 403, headers: {}, body: JSON.stringify({ code: "signin_approval_required", message: "This needs a browser approval of this sign-in within the last 24 hours." }) };
+    }
+    return { status: 200, headers: {}, body: JSON.stringify({ ok: true, pubkey: "f".repeat(64) }) };
+  };
+  const session = { accessToken: async () => "workos-bearer-token" };
+  const host = { id: "northwind", label: "Northwind Cloud", kind: "cloud", transport: "vpc_proxy" };
+  const approvals = [];
+  const needs = [];
+  const ask = cloudTransport({ request, session, ownerKey: () => PUBKEY, onApproval: () => needs.push(1), approve: async () => { approvals.push(1); return true; } });
+  const words = /^Error: Black 4 hardware needs your approval in your browser\.$/;
+
+  // Finish setup / Create: refused, approved in place, then once more.
+  refusals = 1;
+  const reply = await askMachine(ask, host, { op: "provision", name: "Rock" }, { hosts: [host], approve: true });
+  assert.equal(reply.pubkey, "f".repeat(64));
+  assert.deepEqual([approvals.length, needs.length, calls.length], [1, 1, 2], "one approval, then the same request again");
+
+  // Not approved (Cancel, declined, expired): today's words, asked no more.
+  refusals = 1;
+  const kept = cloudTransport({ request, session, ownerKey: () => PUBKEY, approve: async () => false });
+  await assert.rejects(askMachine(kept, host, { op: "provision", name: "Rock" }, { hosts: [host], approve: true }), words);
+  assert.equal(calls.length, 3);
+
+  // A poll (no `approve`) sets the state but never opens a browser.
+  refusals = 1;
+  await assert.rejects(askMachine(ask, host, { op: "machine.status" }, { hosts: [host] }), words);
+  assert.deepEqual([approvals.length, needs.length, calls.length], [1, 2, 4]);
+
+  // Refused again right after an approval: once more only, never a loop.
+  refusals = 2;
+  await assert.rejects(askMachine(ask, host, { op: "provision", name: "Rock" }, { hosts: [host], approve: true }), words);
+  assert.deepEqual([approvals.length, calls.length], [2, 6]);
+});
+
+
+test("render: an agent in a community that requires Builderlab sign-in offers Connect to its owner, and connects with the kept session", async () => {
+  const OWNER = "c".repeat(64);
+  let signin = { required: true, expiresAt: null };
+  const fleetWithSignin = (request) => {
+    if (request.op === "status") return { ...fleet(request), owner: OWNER, signin };
+    if (request.op === "signin.grant") { signin = { required: true, expiresAt: 1_900_000_000 }; return { ok: true, expiresAt: 1_900_000_000, restarted: true }; }
+    return fleet(request);
+  };
+  const held = { token: "sess-1", expiresAt: 9e12, owner: OWNER };
+  const sessions = { get: (owner) => (owner === OWNER ? held : null), set() {}, clear() {} };
+  const { type, React, settle, asked } = hardwareOn(fleetWithSignin, { builderlab: { viewerKey: () => OWNER, sessions } });
+  const tree = await settle(React.createElement(type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" }));
+  const row = rowsIn(tree).find((entry) => entry.title === "Builderlab sign-in");
+  assert.match(row.description, /admits agents only with your Builderlab sign-in/);
+  buttonsIn(tree).find((button) => button.label === "Connect").click();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(asked.filter((entry) => entry.op === "signin.grant"), [{ op: "signin.grant", pubkey: PUBKEY, session: "sess-1", sessionExpiresAt: 9e12 }],
+    "with when the session ends, so the machine can keep it to renew");
+  const after = await settle(React.createElement(type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" }));
+  assert.match(rowsIn(after).find((entry) => entry.title === "Builderlab sign-in").description, /Connected until|admits agents signed in/);
+
+  // No session kept, and no way to open the browser sign-in here: said, and the button is off.
+  signin = { required: true, expiresAt: null };
+  const bare = hardwareOn(fleetWithSignin, { builderlab: { viewerKey: () => OWNER, sessions: { get: () => null, set() {}, clear() {} } } });
+  const cannot = await bare.settle(bare.React.createElement(bare.type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" }));
+  assert.match(rowsIn(cannot).find((entry) => entry.title === "Builderlab sign-in").description, /cannot open a Builderlab sign-in|from a Mac/);
+  assert.equal(buttonsIn(cannot).find((button) => button.label === "Connect").disabled, true);
+
+  // Someone else's agent: no button, its owner connects it.
+  const theirs = hardwareOn(fleetWithSignin, { builderlab: { viewerKey: () => "d".repeat(64), sessions } });
+  signin = { required: true, expiresAt: null };
+  const other = await theirs.settle(theirs.React.createElement(theirs.type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" }));
+  assert.match(rowsIn(other).find((entry) => entry.title === "Builderlab sign-in").description, /Its owner connects it/);
+  assert.equal(buttonsIn(other).find((button) => button.label === "Connect"), undefined);
+
+  // A machine that renews it itself says so, until the owner's sign-in ends.
+  signin = { required: true, expiresAt: Date.now() / 1000 + 6 * 86400, renews: true, sessionEndsAt: Date.UTC(2031, 0, 15, 12) / 1000 };
+  const boxed = hardwareOn(fleetWithSignin, { builderlab: { viewerKey: () => OWNER, sessions } });
+  const renewing = await boxed.settle(boxed.React.createElement(boxed.type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" }));
+  assert.match(rowsIn(renewing).find((entry) => entry.title === "Builderlab sign-in").description, /^Its machine renews it until .*15.*; then sign in again\.$/);
+  signin = { required: true, expiresAt: Date.now() / 1000 + 6 * 86400 };
+  const notBoxed = hardwareOn(fleetWithSignin, { builderlab: { viewerKey: () => OWNER, sessions } });
+  const plainRow = await notBoxed.settle(notBoxed.React.createElement(notBoxed.type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" }));
+  assert.equal(rowsIn(plainRow).find((entry) => entry.title === "Builderlab sign-in").description, "This community admits agents signed in with Builderlab.");
+
+  // A community that does not require it shows no row.
+  signin = { required: false, expiresAt: null };
+  const open = hardwareOn(fleetWithSignin, { builderlab: { viewerKey: () => OWNER, sessions } });
+  const plainTree = await open.settle(open.React.createElement(open.type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" }));
+  assert.equal(rowsIn(plainTree).find((entry) => entry.title === "Builderlab sign-in"), undefined);
+});
+
+test("summaryOf says when an agent still needs its Builderlab sign-in", () => {
+  const directory = { peek: () => ({ machine: MACHINES[0].id, harness: "claude", signin: { required: true, expiresAt: null } }) };
+  assert.match(summaryOf({ pubkey: PUBKEY }, directory), /Needs Builderlab sign-in$/);
+  const fine = { peek: () => ({ machine: MACHINES[0].id, harness: "claude", signin: { required: true, expiresAt: Date.now() / 1000 + 10 * 86400 } }) };
+  assert.doesNotMatch(summaryOf({ pubkey: PUBKEY }, fine), /Builderlab/);
+});
+
+test("customer Agents in [community]: shows each agent's job, carries 4-logo shared cloud agents forward (including undeployed), enforces verified shared writable channels, and runs draft-preserving mention handoff", async (t) => {
+  const cloudKey = "a".repeat(64);
+  const cloudOnlyKey = "c".repeat(64);
+  const peerKey = "b".repeat(64);
+  const isolatedPeerKey = "d".repeat(64);
+  const viewerKey = "9".repeat(64);
+  const origin = "wss://northwind.communities.example.org";
+  const profiles = new Map([
+    [cloudKey, { isAgent: true, name: "Northwind Ops", about: "Daily inventory and order triage", ownerPubkey: viewerKey }],
+    [peerKey, { isAgent: true, name: "Field Helper", about: "Answers store-floor questions", ownerPubkey: "8".repeat(64) }],
+    [isolatedPeerKey, { isAgent: true, name: "Backroom Bot", about: "Internal audit watcher", ownerPubkey: "8".repeat(64) }],
+    ["8".repeat(64), { isAgent: false, name: "Pat" }],
+  ]);
+  const channels = [
+    // Verified shared, writable channel (viewer + cloudKey + peerKey)
+    { id: "ch-sales", name: "sales", members: [viewerKey, cloudKey, peerKey], lastActivityAt: Date.now() },
+    // Non-shared channel (viewer is NOT a member) -> must never be offered
+    { id: "ch-private", name: "private-audit", members: [isolatedPeerKey], lastActivityAt: Date.now() },
+    // Read-only / archived channels -> must never be offered
+    { id: "ch-readonly", name: "announcements", members: [viewerKey, isolatedPeerKey], readOnly: true, lastActivityAt: Date.now() },
+    { id: "ch-archived", name: "old-audit", members: [viewerKey, isolatedPeerKey], archived: true, lastActivityAt: Date.now() },
+  ];
+  const session = {
+    community: { name: "Northwind" },
+    profiles: { snapshot: () => profiles, subscribe: () => () => {} },
+    channels: { list: () => ({ channels }), subscribe: () => () => {} },
+    typing: { snapshot: () => [] },
+    statuses: { snapshot: () => new Map([[peerKey, { text: "Ready in #sales" }]]) },
+  };
+  const opened = [];
+  const registeredTools = [];
+  const hostCtx = {
+    relay: { snapshot: () => ({ viewer: viewerKey, origin, session }), subscribe: () => () => {} },
+    navigation: { open: async (target) => { opened.push(target); return { status: "opened" }; } },
+    conversation: { registerTool: (tool) => { registeredTools.push(tool); return () => {}; } },
+  };
+  const cloudHosts = [{ id: "northwind", label: "Northwind Cloud", kind: "cloud", businessId: "biz-northwind", canManage: true }];
+  const reply = (request) => {
+    if (request.op === "list") {
+      return { ok: true, agents: [
+        { pubkey: cloudKey, name: "Northwind Ops", harness: "claude", createdBy: "alex@northwind.example", running: true, activated: true, yours: true },
+        // Authorized cloud agent with NO community deployment in Northwind
+        { pubkey: cloudOnlyKey, name: "Standby Cloud", harness: "claude", createdBy: "alex@northwind.example", running: false, activated: true, yours: true },
+      ] };
+    }
+    return fleet(request);
+  };
+  const { pages, React, settle, unmount } = hardwareOn(reply, {
+    hosts: cloudHosts,
+    account: { kind: "customer", email: "alex@northwind.example" },
+    hostCtx,
+    proxy: async (_machine, request) => reply(request),
+  });
+  t.after(unmount);
+
+  const page = pages["black4-agents"];
+  assert.equal(page.primary, true);
+  assert.equal(page.icon, BLACK4_MARK);
+
+  const tree = await settle(React.createElement(page.component));
+  assert.match(textIn(tree), /Agents in Northwind/);
+  assert.match(textIn(tree), /Northwind Cloud directory/);
+  const cards = all(tree, (node) => node.props?.role === "gridcell");
+  assert.deepEqual(cards.map((card) => card.props["aria-label"]), ["Northwind Ops", "Field Helper", "Backroom Bot", "Standby Cloud"]);
+  assert.match(textIn(cards[0]), /Daily inventory and order triage/);
+  assert.match(textIn(cards[0]), /Northwind Cloud/);
+  // Each team in its own section, the customer's own agents first; every card names its team.
+  const grids = all(tree, (node) => node.props?.role === "grid").map((node) => node.props["aria-label"]);
+  assert.deepEqual(grids.slice(0, 2), ["Customer agents", "Team unconfirmed"]);
+  assert.match(textIn(cards[0]), /Customer agent/, "on the customer's cloud host: theirs, named once Black 4 lists the business");
+  assert.match(textIn(cards[1]), /Team unconfirmed/, "nothing checked says whose computer runs it");
+  assert.match(textIn(cards[1]), /Answers store-floor questions/);
+  assert.doesNotMatch(textIn(cards[1]), /Northwind Cloud/);
+  assert.match(textIn(cards[3]), /Northwind Cloud/);
+
+  // 1. Clicking Field Helper opens read-only panel with Ask in #sales, triggers scoped conversation open,
+  // and runs the draft-preserving mention handoff via the registered composer tool.
+  cards[1].props.onClick({ target: { closest: () => null } });
+  const peerOpen = await settle(React.createElement(page.component));
+  const peerPanel = find(peerOpen, (node) => node.props?.["aria-label"] === "Agent profile");
+  assert.ok(peerPanel);
+  assert.match(textIn(peerPanel), /Answers store-floor questions/);
+  assert.doesNotMatch(textIn(peerPanel), /Settings|Change name|Change avatar/);
+  const askBtn = buttonsIn(peerPanel).find((b) => b.label === "Ask in #sales");
+  assert.ok(askBtn, "community agent panel exposes Ask in #sales");
+  askBtn.click();
+  await settle(React.createElement(page.component));
+  assert.deepEqual(opened, [{ version: 1, kind: "conversation", scope: { viewer: viewerKey, communityOrigin: origin }, channelId: "ch-sales" }]);
+
+  // Simulate composer mounting on #sales with an existing user draft: mention is inserted without clobbering draft, and focused.
+  assert.equal(registeredTools.length, 1);
+  let draft = "Can you check yesterday's numbers?";
+  const inserted = [];
+  let focused = 0;
+  const ToolComp = registeredTools[0].component;
+  await settle(React.createElement(ToolComp, {
+    channelId: "ch-sales",
+    threadRootId: null,
+    viewer: viewerKey,
+    communityOrigin: origin,
+    recipients: [],
+    insertMention: (m) => { inserted.push(m); draft = `@${m.name} ${draft}`; return true; },
+    focus: () => { focused += 1; },
+  }));
+  assert.deepEqual(inserted, [{ pubkey: peerKey, name: "Field Helper" }]);
+  assert.equal(draft, "@Field Helper Can you check yesterday's numbers?");
+  assert.equal(focused, 1);
+
+  // 2. Clicking Backroom Bot (only private/read-only/archived channels) says "No shared channel found" with no Ask button.
+  all(peerOpen, (node) => node.props?.role === "gridcell")[2].props.onClick({ target: { closest: () => null } });
+  const isolatedOpen = await settle(React.createElement(page.component));
+  const isolatedPanel = find(isolatedOpen, (node) => node.props?.["aria-label"] === "Agent profile");
+  assert.ok(isolatedPanel);
+  assert.match(textIn(isolatedPanel), /No shared channel found/);
+  assert.equal(buttonsIn(isolatedPanel).find((b) => /^Ask in #/.test(b.label)), undefined);
+
+  // 3. Clicking Standby Cloud (authorized cloud agent with NO community deployment) opens TeamAgent with reachable Settings + No shared channel found.
+  all(isolatedOpen, (node) => node.props?.role === "gridcell")[3].props.onClick({ target: { closest: () => null } });
+  const standbyOpen = await settle(React.createElement(page.component));
+  const standbyPanel = find(standbyOpen, (node) => node.props?.["aria-label"] === "Agent profile");
+  assert.ok(standbyPanel);
+  assert.match(textIn(standbyPanel), /No shared channel found/);
+  assert.match(textIn(standbyPanel), /Identity/);
+  assert.match(textIn(standbyPanel), /Settings/);
+  find(standbyPanel, (node) => node.props?.role === "tab" && textIn(node).trim() === "Settings").props.onClick();
+  const standbySettings = await settle(React.createElement(page.component));
+  assert.ok(buttonsIn(find(standbySettings, (node) => node.props?.["aria-label"] === "Agent profile")).some((b) => b.label === "Restart"), "undeployed cloud agent keeps reachable Settings controls");
+});
+
+test("customer Agents in [community]: missing selected origin stays bound to selected origin and never falls back to another community", async (t) => {
+  const viewerKey = "9".repeat(64);
+  const selectedOrigin = "wss://bravo.communities.example.org";
+  const alphaOrigin = "wss://alpha.communities.example.org";
+  const alphaAgent = "e".repeat(64);
+  const alphaSession = {
+    community: { name: "Alpha Supply" },
+    profiles: { snapshot: () => new Map([[alphaAgent, { isAgent: true, name: "Alpha Scout", about: "Alpha work" }]]), subscribe: () => () => {} },
+    channels: { list: () => ({ channels: [{ id: "ch-a", name: "general", members: [viewerKey, alphaAgent] }] }), subscribe: () => () => {} },
+    typing: { snapshot: () => [] },
+    statuses: { snapshot: () => new Map() },
+  };
+  const hostCtx = {
+    relay: { snapshot: () => ({ viewer: viewerKey, origin: selectedOrigin, session: null }), subscribe: () => () => {} },
+    reflect: {
+      get: (name) => name === "communityReader"
+        ? {
+            snapshot: () => ({ status: "ready", viewer: viewerKey, selected: selectedOrigin, memberships: [{ id: alphaOrigin, name: "Alpha Supply" }] }),
+            retained: ({ communityOrigin }) => (communityOrigin === alphaOrigin ? { status: "ready", session: alphaSession } : null),
+            subscribe: () => () => {},
+          }
+        : undefined,
+    },
+    navigation: { open: async () => ({ status: "opened" }) },
+    conversation: { registerTool: () => () => {} },
+  };
+  const { pages, React, settle, unmount } = hardwareOn(fleet, {
+    hosts: [],
+    account: { kind: "customer", email: "owner@bravo.example" },
+    hostCtx,
+  });
+  t.after(unmount);
+
+  const tree = await settle(React.createElement(pages["black4-agents"].component));
+  const text = textIn(tree);
+  assert.doesNotMatch(text, /Alpha Supply/, "never falls back to another community");
+  assert.doesNotMatch(text, /Alpha Scout/, "never renders another community's agents");
+  assert.match(text, /Community agents unavailable/);
+});
+
+test("customer Agents in [community]: uses Buzz ChannelSummary writable signals, rechecks write access on click, and separates undeployed cloud directory", async (t) => {
+  const viewerKey = "9".repeat(64);
+  const scoutKey = "a".repeat(64);
+  const undeployedKey = "d".repeat(64);
+  const origin = "wss://harbor.communities.example.org";
+  let salesRole = undefined; // ordinary member: viewerRole may be absent
+  const profiles = new Map([
+    [scoutKey, { isAgent: true, name: "Scout", about: "Bakery order status", ownerPubkey: "8".repeat(64) }],
+  ]);
+  const channels = [
+    { id: "ch-unnamed", name: "", members: [scoutKey, viewerKey] },
+    { id: "ch-guest", name: "announcements", members: [scoutKey, viewerKey], viewerRole: "guest" },
+    { id: "ch-cached", name: "cached-room", members: [scoutKey, viewerKey], cached: true },
+    { id: "ch-sales", name: "sales", members: [scoutKey, viewerKey], get viewerRole() { return salesRole; } },
+  ];
+  const session = {
+    profiles: { snapshot: () => profiles, subscribe: () => () => {} },
+    channels: { list: () => ({ channels }), subscribe: () => () => {} },
+    typing: { snapshot: () => [] },
+    statuses: { snapshot: () => new Map() },
+  };
+  const opened = [];
+  const hostCtx = {
+    reflect: {
+      get: (name) => name === "communityReader"
+        ? {
+            snapshot: () => ({ status: "ready", viewer: viewerKey, selected: origin, memberships: [{ id: origin, localName: "Harbor Bakery" }] }),
+            retained: ({ communityOrigin }) => (communityOrigin === origin ? { status: "ready", session } : null),
+            subscribe: () => () => {},
+          }
+        : undefined,
+    },
+    navigation: { open: async (target) => { opened.push(target); return { status: "opened" }; } },
+    conversation: { registerTool: () => () => {} },
+  };
+  const cloudHosts = [{ id: "harbor", label: "Harbor Cloud", kind: "cloud", businessId: "biz-harbor", canManage: true }];
+  const reply = (req) => req.op === "list"
+    ? { ok: true, agents: [{ pubkey: undeployedKey, name: "Standby Bot", harness: "claude", createdBy: "owner@harbor.example", running: true, activated: true, yours: true }] }
+    : fleet(req);
+  const { pages, React, settle, unmount } = hardwareOn(reply, {
+    hosts: cloudHosts,
+    account: { kind: "customer", email: "owner@harbor.example" },
+    hostCtx,
+    proxy: async (_machine, req) => reply(req),
+  });
+  t.after(unmount);
+
+  const tree = await settle(React.createElement(pages["black4-agents"].component));
+  const text = textIn(tree);
+  // Selected community name resolves from memberships[].id -> localName.
+  assert.match(text, /Agents in Harbor Bakery/);
+  // Undeployed cloud agent lives in a separate, clearly labeled cloud directory outside the community roster.
+  assert.match(text, /Harbor Cloud directory/);
+  const grids = all(tree, (node) => node.props?.role === "grid");
+  assert.equal(grids.length, 2, "separate grids for community roster and undeployed cloud directory");
+  assert.deepEqual(all(grids[0], (n) => n.props?.role === "gridcell").map((c) => c.props["aria-label"]), ["Scout"]);
+  assert.deepEqual(all(grids[1], (n) => n.props?.role === "gridcell").map((c) => c.props["aria-label"]), ["Standby Bot"]);
+
+  // Open Scout: only #sales is offered (unnamed and guest/canWrite()===false are excluded).
+  all(grids[0], (n) => n.props?.role === "gridcell")[0].props.onClick({ target: { closest: () => null } });
+  const scoutOpen = await settle(React.createElement(pages["black4-agents"].component));
+  const scoutPanel = find(scoutOpen, (node) => node.props?.["aria-label"] === "Agent profile");
+  const askBtns = buttonsIn(scoutPanel).filter((b) => /^Ask in #/.test(b.label));
+  assert.deepEqual(askBtns.map((b) => b.label), ["Ask in #sales"]);
+
+  // Write access revoked before click (viewer demoted to guest): recheck on click refuses without opening and explains why!
+  salesRole = "guest";
+  askBtns[0].click();
+  const revoked = await settle(React.createElement(pages["black4-agents"].component));
+  assert.equal(opened.length, 0, "does not open when write access was revoked before click");
+  assert.match(textIn(revoked), /You no longer have write access to #sales\./);
+});
+
+test("customer Agents in [community]: switching communities never renders stale relay community, and connecting/error with empty session never says empty", async (t) => {
+  const viewerKey = "9".repeat(64);
+  const alphaOrigin = "wss://alpha.communities.example.org";
+  const bravoOrigin = "wss://bravo.communities.example.org";
+  const alphaScout = "a".repeat(64);
+  const alphaSession = {
+    community: { name: "Alpha Goods" },
+    profiles: { snapshot: () => new Map([[alphaScout, { isAgent: true, name: "Alpha Scout", about: "Alpha work" }]]), subscribe: () => () => {} },
+    channels: { list: () => ({ channels: [{ id: "ch-a", name: "general", members: [viewerKey, alphaScout] }] }), subscribeList: () => () => {} },
+    typing: { snapshot: () => [] },
+    statuses: { snapshot: () => new Map() },
+  };
+  const emptyBravoSession = {
+    community: { name: "Bravo Goods" },
+    profiles: { snapshot: () => new Map(), subscribe: () => () => {} },
+    channels: { list: () => ({ channels: [] }), subscribeList: () => () => {} },
+    typing: { snapshot: () => [] },
+    statuses: { snapshot: () => new Map() },
+  };
+
+  let bravoStatus = "connecting";
+  let relayState = { viewer: viewerKey, origin: alphaOrigin, status: "ready", session: alphaSession };
+  const listeners = new Set();
+  const hostCtx = {
+    relay: { snapshot: () => relayState, subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); } },
+    reflect: {
+      get: (name) => name === "communityReader"
+        ? {
+            snapshot: () => ({
+              status: "ready",
+              viewer: viewerKey,
+              selected: bravoOrigin,
+              memberships: [
+                { id: alphaOrigin, localName: "Alpha Goods" },
+                { id: bravoOrigin, localName: "Bravo Goods" },
+              ],
+            }),
+            retained: ({ communityOrigin }) => communityOrigin === bravoOrigin
+              ? { status: bravoStatus, session: emptyBravoSession }
+              : { status: "ready", session: alphaSession },
+            subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+          }
+        : undefined,
+    },
+    navigation: { open: async () => ({ status: "opened" }) },
+    conversation: { registerTool: () => () => {} },
+  };
+  const { pages, React, settle, unmount } = hardwareOn(fleet, {
+    hosts: [],
+    account: { kind: "customer", email: "owner@bravo.example" },
+    hostCtx,
+  });
+  t.after(unmount);
+
+  // 1. Bravo selected + connecting with Buzz's empty session object, while relay still names Alpha:
+  // must NOT show Alpha Goods / Alpha Scout, and must NOT say "No Agents in Bravo Goods yet".
+  const connectingTree = await settle(React.createElement(pages["black4-agents"].component));
+  const connectingText = textIn(connectingTree);
+  assert.doesNotMatch(connectingText, /Alpha Goods|Alpha Scout/);
+  assert.match(connectingText, /Agents in Bravo Goods/);
+  assert.match(connectingText, /Loading agents…/);
+  assert.doesNotMatch(connectingText, /No Agents in Bravo Goods yet/);
+
+  // 2. Bravo in error with empty session object: shows unavailable, never empty.
+  bravoStatus = "error";
+  relayState = { viewer: viewerKey, origin: bravoOrigin, status: "error", session: emptyBravoSession };
+  for (const fn of listeners) fn();
+  const errorTree = await settle(React.createElement(pages["black4-agents"].component));
+  const errorText = textIn(errorTree);
+  assert.match(errorText, /Community agents unavailable/);
+  assert.doesNotMatch(errorText, /No Agents in Bravo Goods yet/);
+});
+
+test("customer Agents in [community]: subscribes via subscribeList so channel viewerRole changes update live", async (t) => {
+  const viewerKey = "9".repeat(64);
+  const scoutKey = "a".repeat(64);
+  const origin = "wss://harbor.communities.example.org";
+  let viewerRole = undefined;
+  let listListener = null;
+  const session = {
+    community: { name: "Harbor Bakery" },
+    profiles: { snapshot: () => new Map([[scoutKey, { isAgent: true, name: "Scout", about: "Daily reports" }]]), subscribe: () => () => {} },
+    channels: {
+      list: () => ({ channels: [{ id: "ch-sales", name: "sales", members: [viewerKey, scoutKey], viewerRole }] }),
+      subscribeList: (fn) => { listListener = fn; return () => { listListener = null; }; },
+    },
+    typing: { snapshot: () => [] },
+    statuses: { snapshot: () => new Map() },
+  };
+  const hostCtx = {
+    relay: { snapshot: () => ({ viewer: viewerKey, origin, status: "ready", session }), subscribe: () => () => {} },
+    navigation: { open: async () => ({ status: "opened" }) },
+    conversation: { registerTool: () => () => {} },
+  };
+  const { pages, React, settle, unmount } = hardwareOn(fleet, {
+    hosts: [],
+    account: { kind: "customer", email: "owner@harbor.example" },
+    hostCtx,
+  });
+  t.after(unmount);
+
+  const tree = await settle(React.createElement(pages["black4-agents"].component));
+  assert.equal(typeof listListener, "function", "subscribes to channels via subscribeList");
+  all(tree, (n) => n.props?.role === "gridcell")[0].props.onClick({ target: { closest: () => null } });
+  const openTree = await settle(React.createElement(pages["black4-agents"].component));
+  assert.ok(buttonsIn(find(openTree, (n) => n.props?.["aria-label"] === "Agent profile")).some((b) => b.label === "Ask in #sales"));
+
+  // Demote viewer to guest and fire subscribeList: panel updates immediately to No shared channel found.
+  viewerRole = "guest";
+  listListener();
+  const updatedTree = await settle(React.createElement(pages["black4-agents"].component));
+  const panel = find(updatedTree, (n) => n.props?.["aria-label"] === "Agent profile");
+  assert.match(textIn(panel), /No shared channel found/);
+  assert.equal(buttonsIn(panel).find((b) => /^Ask in #/.test(b.label)), undefined);
+});
+
+test("customer Agents in [community]: when communityReader.selected is null, never falls back to relay snapshot", async (t) => {
+  const viewerKey = "9".repeat(64);
+  const alphaOrigin = "wss://alpha.communities.example.org";
+  const alphaScout = "a".repeat(64);
+  const alphaSession = {
+    community: { name: "Alpha Goods" },
+    profiles: { snapshot: () => new Map([[alphaScout, { isAgent: true, name: "Alpha Scout", about: "Alpha work" }]]), subscribe: () => () => {} },
+    channels: { list: () => ({ channels: [{ id: "ch-a", name: "general", members: [viewerKey, alphaScout] }] }), subscribeList: () => () => {} },
+    typing: { snapshot: () => [] },
+    statuses: { snapshot: () => new Map() },
+  };
+  const hostCtx = {
+    relay: { snapshot: () => ({ viewer: viewerKey, origin: alphaOrigin, status: "ready", session: alphaSession }), subscribe: () => () => {} },
+    reflect: {
+      get: (name) => name === "communityReader"
+        ? {
+            snapshot: () => ({ status: "ready", viewer: viewerKey, selected: null, memberships: [{ id: alphaOrigin, localName: "Alpha Goods" }] }),
+            retained: () => ({ status: "ready", session: alphaSession }),
+            subscribe: () => () => {},
+          }
+        : undefined,
+    },
+    navigation: { open: async () => ({ status: "opened" }) },
+    conversation: { registerTool: () => () => {} },
+  };
+  const { pages, React, settle, unmount } = hardwareOn(fleet, {
+    hosts: [],
+    account: { kind: "customer", email: "owner@alpha.example" },
+    hostCtx,
+  });
+  t.after(unmount);
+
+  const tree = await settle(React.createElement(pages["black4-agents"].component));
+  const text = textIn(tree);
+  assert.doesNotMatch(text, /Alpha Goods|Alpha Scout/, "selected: null must never fall back to relay snapshot");
+  assert.match(text, /Community agents unavailable/);
+});
+
+test("customer Ask handoff: renders manual-mention guidance in the destination composer even after the roster unmounts, and never retries on a second render", async (t) => {
+  const viewerKey = "9".repeat(64);
+  const scoutKey = "a".repeat(64);
+  const origin = "wss://harbor.communities.example.org";
+  const session = {
+    community: { name: "Harbor Bakery" },
+    profiles: { snapshot: () => new Map([[scoutKey, { isAgent: true, name: "Scout", about: "Daily reports" }]]), subscribe: () => () => {} },
+    channels: {
+      list: () => ({ channels: [{ id: "ch-sales", name: "sales", members: [viewerKey, scoutKey] }] }),
+      subscribeList: () => () => {},
+    },
+    typing: { snapshot: () => [] },
+    statuses: { snapshot: () => new Map() },
+  };
+  const registeredTools = [];
+  const hostCtx = {
+    relay: { snapshot: () => ({ viewer: viewerKey, origin, status: "ready", session }), subscribe: () => () => {} },
+    navigation: { open: async () => ({ status: "opened" }) },
+    conversation: { registerTool: (tool) => { registeredTools.push(tool); return () => {}; } },
+  };
+  const { pages, React, settle, unmount } = hardwareOn(fleet, {
+    hosts: [],
+    account: { kind: "customer", email: "owner@harbor.example" },
+    hostCtx,
+  });
+
+  // Open Scout on the registered page and click Ask in #sales.
+  const tree = await settle(React.createElement(pages["black4-agents"].component));
+  all(tree, (n) => n.props?.role === "gridcell")[0].props.onClick({ target: { closest: () => null } });
+  const openTree = await settle(React.createElement(pages["black4-agents"].component));
+  buttonsIn(find(openTree, (n) => n.props?.["aria-label"] === "Agent profile")).find((b) => b.label === "Ask in #sales").click();
+  await settle(React.createElement(pages["black4-agents"].component));
+
+  // Unmount the roster page (simulating navigation away to #sales).
+  await settle(null);
+
+  // Mount the destination composer tool on #sales where insertMention declines (returns false).
+  assert.equal(registeredTools.length, 1);
+  t.after(unmount);
+  let insertCalls = 0;
+  const ToolComp = registeredTools[0].component;
+  const composerTree = await settle(React.createElement(ToolComp, {
+    channelId: "ch-sales",
+    threadRootId: null,
+    scope: `${origin}:${viewerKey}`,
+    recipients: [],
+    insertMention: () => { insertCalls += 1; return false; },
+    focus: () => {},
+  }));
+  assert.equal(insertCalls, 1);
+  assert.match(textIn(composerTree), /Channel opened\. Mention Scout to ask\./);
+
+  // Second render in #sales without another Ask click makes no second insertion and keeps guidance visible.
+  const secondTree = await settle(React.createElement(ToolComp, {
+    channelId: "ch-sales",
+    threadRootId: null,
+    scope: `${origin}:${viewerKey}`,
+    recipients: [],
+    insertMention: () => { insertCalls += 1; return true; },
+    focus: () => {},
+  }));
+  assert.equal(insertCalls, 1, "second render must not retry insertion");
+  assert.match(textIn(secondTree), /Channel opened\. Mention Scout to ask\./);
+});
+
+test("customer Agents in [community]: resolves saved community alias via reader.retained() through roster, Ask navigation, and exact composer scope", async (t) => {
+  const viewerKey = "9".repeat(64);
+  const scoutKey = "a".repeat(64);
+  const alias = "primary";
+  const resolvedOrigin = "https://harbor.example";
+  const session = {
+    community: { name: "Harbor Goods" },
+    profiles: { snapshot: () => new Map([[scoutKey, { isAgent: true, name: "Scout", about: "Tracks daily harbor orders" }]]), subscribe: () => () => {} },
+    channels: {
+      list: () => ({ channels: [{ id: "ch-sales", name: "sales", members: [viewerKey, scoutKey] }] }),
+      subscribeList: () => () => {},
+    },
+    typing: { snapshot: () => [] },
+    statuses: { snapshot: () => new Map() },
+  };
+  const opened = [];
+  const registeredTools = [];
+  const hostCtx = {
+    relay: { snapshot: () => ({ viewer: viewerKey, origin: resolvedOrigin, status: "ready", session }), subscribe: () => () => {} },
+    reflect: {
+      get: (name) => name === "communityReader"
+        ? {
+            snapshot: () => ({ status: "ready", viewer: viewerKey, selected: alias, memberships: [{ id: alias, localName: "Harbor Goods" }] }),
+            retained: ({ viewer, communityOrigin }) => (viewer === viewerKey && communityOrigin === alias)
+              ? { status: "ready", viewer: viewerKey, origin: resolvedOrigin, session }
+              : null,
+            subscribe: () => () => {},
+          }
+        : undefined,
+    },
+    navigation: { open: async (target) => { opened.push(target); return { status: "opened" }; } },
+    conversation: { registerTool: (tool) => { registeredTools.push(tool); return () => {}; } },
+  };
+  const { pages, React, settle, unmount } = hardwareOn(fleet, {
+    hosts: [],
+    account: { kind: "customer", email: "owner@harbor.example" },
+    hostCtx,
+  });
+  t.after(unmount);
+
+  const tree = await settle(React.createElement(pages["black4-agents"].component));
+  const text = textIn(tree);
+  assert.match(text, /Agents in Harbor Goods/);
+  assert.doesNotMatch(text, /Community agents unavailable/);
+  const cards = all(tree, (n) => n.props?.role === "gridcell");
+  assert.deepEqual(cards.map((c) => c.props["aria-label"]), ["Scout"]);
+
+  // Click Scout -> Ask in #sales -> opens with resolvedOrigin (not the raw alias) and matches exact composer scope.
+  cards[0].props.onClick({ target: { closest: () => null } });
+  const openTree = await settle(React.createElement(pages["black4-agents"].component));
+  buttonsIn(find(openTree, (n) => n.props?.["aria-label"] === "Agent profile")).find((b) => b.label === "Ask in #sales").click();
+  await settle(React.createElement(pages["black4-agents"].component));
+  assert.deepEqual(opened, [{
+    version: 1,
+    kind: "conversation",
+    scope: { viewer: viewerKey, communityOrigin: resolvedOrigin },
+    channelId: "ch-sales",
+  }]);
+
+  // Composer mounted with Buzz's exact `${resolvedOrigin}:${viewerKey}` scope inserts the mention once.
+  const inserted = [];
+  const ToolComp = registeredTools[0].component;
+  await settle(React.createElement(ToolComp, {
+    channelId: "ch-sales",
+    threadRootId: null,
+    scope: `${resolvedOrigin}:${viewerKey}`,
+    recipients: [],
+    insertMention: (m) => { inserted.push(m); return true; },
+    focus: () => {},
+  }));
+  assert.deepEqual(inserted, [{ pubkey: scoutKey, name: "Scout" }]);
 });

@@ -14,6 +14,7 @@ all for a key starting sk-offline.
 """
 import contextlib, io, re, importlib.machinery, importlib.util, json, os, shutil, signal, stat, subprocess, sys, tempfile, textwrap, time, unittest
 from pathlib import Path
+from unittest import mock
 
 AGENTCTL = Path(__file__).resolve().parent.parent / "agentctl"
 PY = sys.executable
@@ -27,6 +28,9 @@ def load():
     spec = importlib.util.spec_from_loader("agentctl", loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
+    # Never the network: a test community's "requires sign-in" is unknown
+    # unless the test says otherwise.
+    mod.fetch_requires_signin = lambda host: None
     return mod
 
 
@@ -142,7 +146,7 @@ if os.path.exists(os.path.join(home, "turn.txt")):
     while not os.path.exists(os.path.join(home, "finish.txt")): time.sleep(0.1)
     print('2026-11-17T00:00:00.000000Z DEBUG acp::wire: \u2190 {{"jsonrpc": "2.0", "id": 2, "result": {{"stopReason": "end_turn"}}}}', flush=True)
 with open("env.json", "w") as f:
-    json.dump({{k: v for k, v in os.environ.items() if k.startswith(("BUZZ_ACP", "BLACK4_", "RUST_LOG", "CLAUDE_CODE", "CLAUDE_CONFIG_DIR", "PATH", "CODEX", "GROK", "QWEN", "NO_BROWSER", "OPENAI", "XAI", "INITIAL_AGENT_MODE", "GOOSE", "ANTHROPIC", "AGY_", "GEMINI"))}}, f)
+    json.dump({{k: v for k, v in os.environ.items() if k.startswith(("BUZZ_ACP", "BUZZ_RELAY", "BLACK4_", "RUST_LOG", "CLAUDE_CODE", "CLAUDE_CONFIG_DIR", "PATH", "CODEX", "GROK", "QWEN", "NO_BROWSER", "OPENAI", "XAI", "INITIAL_AGENT_MODE", "GOOSE", "ANTHROPIC", "AGY_", "GEMINI"))}}, f)
 while True: time.sleep(1)
 """
 
@@ -398,6 +402,8 @@ class Base(unittest.TestCase):
         self.a.agent_path = lambda: f"{bin_}:/usr/bin:/bin"
         # Sign-in checks run in this process, not in a detached `agentctl check`.
         self.a.spawn_check = lambda harness: self.a.run_check(harness)
+        # A profile sent again runs in the test that asks for it, never detached.
+        self.a.spawn_profile = lambda d: None
         # Likewise the Claude and Qwen model listings: tests make them with refresh_models.
         self.a.spawn_models_refresh = lambda harness="claude": None
         self.crontab = ""  # never the test computer's own crontab
@@ -524,6 +530,88 @@ class Requests(Base):
         self.assertTrue(self.req(op="instructions.set", pubkey=d.name, instructions="Be brief.")["ok"])
         self.assertEqual(self.req(op="instructions.get", pubkey=d.name)["instructions"], "Be brief.")
 
+
+
+class Definitions(Base):
+    """One specialist built once and deployed to many communities: an agent per
+    community, each made from the same definition, each reporting which saved
+    revision it runs so the screen can say who is current."""
+    def deploy(self, community, revision=1, name="Specialist"):
+        r = self.req(op="provision", name=name, community=community,
+                     config={"instructions": "Answer in English.", "definition": {"id": "sp-orders", "revision": revision}})
+        self.assertTrue(r["ok"], r)
+        d = self.a.AGENTS / r["pubkey"]
+        s = self.a.read_settings(d)
+        s["auth"] = ["auth", "a" * 64, "", "b" * 128]
+        self.a.write_settings(d, s)
+        return d
+
+    def rows(self):
+        return {row["pubkey"]: row for row in self.req(op="list")["agents"]}
+
+    def test_one_definition_in_two_communities_reports_who_is_current(self):
+        self.sign_in()
+        alpha, bravo = self.deploy("wss://alpha.example.com"), self.deploy("wss://bravo.example.com")
+        rows = self.rows()
+        self.assertEqual((rows[alpha.name]["community"], rows[bravo.name]["community"]), ("https://alpha.example.com", "https://bravo.example.com"))
+        self.assertEqual(rows[alpha.name]["definition"], {"id": "sp-orders", "revision": 1, "appliedRevision": None, "profilePending": False}, "saved, not running yet")
+        self.assertTrue(self.req(op="start", pubkey=alpha.name)["ok"])
+        self.assertEqual(self.rows()[alpha.name]["definition"]["appliedRevision"], 1, "running what it was started with")
+        # Joey saves once; Bravo is not running (its host was offline).
+        before = self.a.running(alpha)
+        r = self.req(op="definition.apply", pubkey=alpha.name, definition={"id": "sp-orders", "revision": 2},
+                     name="Order Specialist", instructions="Answer in Spanish.")
+        self.assertEqual((r["ok"], r["applied"], r["definition"]["appliedRevision"], r["profilePublished"]), (True, "now", 2, True), r)
+        self.assertNotEqual(self.a.running(alpha), before, "restarted on it")
+        self.assertEqual((alpha / "instructions.md").read_text(), "Answer in Spanish.")
+        self.assertEqual(self.wait_env(alpha)["BUZZ_ACP_DISPLAY_NAME"], "Order Specialist")
+        rows = self.rows()
+        self.assertEqual((rows[alpha.name]["definition"]["appliedRevision"], rows[bravo.name]["definition"]["revision"]), (2, 1),
+                         "Alpha updated, Bravo pending")
+        # Bravo comes back and the screen sends the same save; sending it again changes nothing.
+        self.assertTrue(self.req(op="start", pubkey=bravo.name)["ok"])
+        r = self.req(op="definition.apply", pubkey=bravo.name, definition={"id": "sp-orders", "revision": 2},
+                     name="Order Specialist", instructions="Answer in Spanish.")
+        self.assertEqual((r["applied"], r["definition"]["appliedRevision"]), ("now", 2))
+        pid = self.a.running(bravo)
+        again = self.req(op="definition.apply", pubkey=bravo.name, definition={"id": "sp-orders", "revision": 2}, instructions="Answer in Spanish.")
+        self.assertEqual((again["applied"], again["definition"]["appliedRevision"]), ("already", 2))
+        older = self.req(op="definition.apply", pubkey=bravo.name, definition={"id": "sp-orders", "revision": 1}, instructions="Answer in English.")
+        self.assertEqual(older["applied"], "already", "an older save never wins over a newer one")
+        self.assertEqual(self.a.running(bravo), pid, "no restart for a revision it has")
+        self.assertEqual(self.a.read_settings(bravo)["instructions"], "Answer in Spanish.")
+        # A profile that did not reach the relay is shown as pending, revision or not.
+        write_exe(self.a.BIN / "buzz", "#!/bin/sh\necho relay did not answer >&2\nexit 1\n")
+        r = self.req(op="definition.apply", pubkey=bravo.name, definition={"id": "sp-orders", "revision": 3}, name="Orders")
+        self.assertEqual((r["applied"], r["profilePublished"], r["definition"]["appliedRevision"], r["definition"]["profilePending"]), ("now", False, 3, True))
+
+    def test_a_save_mid_turn_waits_and_an_unactivated_agent_keeps_it_for_its_start(self):
+        self.sign_in()
+        agent = self.deploy("wss://alpha.example.com")
+        (self.home / "turn.txt").write_text("x")
+        self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
+        pid = self.a.running(agent)
+        time.sleep(0.5)
+        spawned = []
+        self.a.spawn_apply = lambda d: spawned.append(d.name)
+        r = self.req(op="definition.apply", pubkey=agent.name, definition={"id": "sp-orders", "revision": 2}, instructions="Be brief.")
+        self.assertEqual((r["applied"], r["applies"], r["definition"]["appliedRevision"]), ("after-turn", "after the turn in flight", 1))
+        self.assertEqual((self.a.running(agent), spawned), (pid, [agent.name]), "the reply being written is never cut")
+        self.assertNotIn("profilePublished", r, "name and picture unchanged")
+        pending = self.req(op="provision", name="Specialist", community="wss://bravo.example.com",
+                           config={"definition": {"id": "sp-orders", "revision": 1}})["pubkey"]
+        r = self.req(op="definition.apply", pubkey=pending, definition={"id": "sp-orders", "revision": 2}, name="Order Specialist")
+        self.assertEqual((r["applied"], r["definition"]), ("saved", {"id": "sp-orders", "revision": 2, "appliedRevision": None, "profilePending": False}))
+        self.assertNotIn("profilePublished", r, "no profile before it is activated")
+
+    def test_bad_definitions_are_refused(self):
+        agent = self.deploy("wss://alpha.example.com")
+        for bad in (None, "sp", {"id": "", "revision": 1}, {"id": "sp orders", "revision": 1}, {"id": "sp", "revision": 0},
+                    {"id": "sp", "revision": True}, {"id": "sp", "revision": "2"}):
+            self.assertFalse(self.req(op="definition.apply", pubkey=agent.name, definition=bad)["ok"], bad)
+        self.assertFalse(self.req(op="definition.apply", pubkey=agent.name, definition={"id": "sp", "revision": 2}, name=" ")["ok"])
+        self.assertFalse(self.req(op="provision", name="X", community="wss://r.example.com", config={"definition": {"id": "sp"}})["ok"])
+        self.assertEqual(self.a.read_settings(agent)["definition"], {"id": "sp-orders", "revision": 1}, "nothing saved")
 
 class MachineStatus(Base):
     def test_reports_six_harnesses_and_claude_signed_out(self):
@@ -799,7 +887,7 @@ class Callers(Base):
         return json.loads(out.stdout)
 
     def test_forced_command_ignores_what_the_client_asked_and_never_supervises(self):
-        self.assertEqual(self.run_main("--caller", "sam"), {"ok": True, "agents": []})
+        self.assertEqual(self.run_main("--caller", "sam")["agents"], [])
         self.assertFalse(self.run_main("--caller", "Not Valid")["ok"])
         self.assertFalse(self.run_main("--caller")["ok"])
         # `--caller x supervise` is not a way in: anything after the label is refused.
@@ -1002,6 +1090,93 @@ class SelfChange(Base):
         r = self.req(op="heartbeat.set", pubkey=agent.name, minutes=35)
         self.assertTrue(r["ok"], "a teammate may change it")
         self.assertNotIn("applies", r, "and it restarts now, never deferred for a caller")
+
+    def test_a_persons_change_mid_turn_waits_for_the_turn_in_flight(self):
+        self.sign_in()
+        agent = self.make_agent("claude")
+        (self.home / "turn.txt").write_text("x")  # a mention being answered
+        self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
+        pid = self.a.running(agent)
+        time.sleep(0.5)
+        self.assertEqual(self.a.turns_in_flight(agent), 1)
+        spawned = []
+        self.a.spawn_apply = lambda d: spawned.append(d.name)
+        r = self.req(op="profile", pubkey=agent.name, name="Renamed Helper")
+        self.assertEqual(r.get("applies"), "after the turn in flight", "a rename never cuts the reply being written")
+        self.assertEqual(self.a.running(agent), pid)
+        self.assertEqual(self.req(op="instructions.set", pubkey=agent.name, instructions="Be brief.")["applies"], "after the turn in flight")
+        self.assertEqual(self.req(op="settings.set", pubkey=agent.name, compactAt=250000)["applies"], "after the turn in flight")
+        self.assertEqual(self.req(op="heartbeat.set", pubkey=agent.name, minutes=30)["applies"], "after the turn in flight")
+        self.assertEqual(self.a.running(agent), pid, "nothing signalled mid-turn")
+        self.assertEqual(spawned, [agent.name] * 4)
+        self.assertIsNone(json.loads((agent / self.a.APPLY_MARK).read_text())["logAt"], "it waits for nothing in flight, not for a turn of its own")
+        import threading
+        self.a.APPLY_WAIT, self.a.TURN_SETTLE = 20, 0.2
+        waiter = threading.Thread(target=self.a.apply_later, args=(agent,)); waiter.start()
+        time.sleep(1.0)
+        self.assertEqual(self.a.running(agent), pid)
+        (self.home / "finish.txt").write_text("x")
+        waiter.join(30)
+        new = self.a.running(agent)
+        self.assertTrue(new and new != pid, "restarted once the turn ended")
+        env = json.loads((agent / "work" / "env.json").read_text())
+        self.assertEqual(env["BUZZ_ACP_DISPLAY_NAME"], "Renamed Helper")
+        self.assertEqual(env["BUZZ_ACP_HEARTBEAT_INTERVAL"], str(30 * 60))
+        (self.home / "turn.txt").unlink()
+        self.a.spawn_apply = lambda d: self.fail("idle: nothing to wait for")
+        self.assertNotIn("applies", self.req(op="profile", pubkey=agent.name, name="Idle Helper"))
+        self.assertNotEqual(self.a.running(agent), new, "idle: at once")
+
+    def write_raw(self, agent, *lines):
+        (agent / "agent.raw.log").write_bytes(b"".join(lines))
+
+    def prompt_line(self, *events):
+        blocks = "".join(f"<buzz-event type=\\\"@mention\\\">\\nEvent ID: {e}\\nChannel: general (#{'0' * 8}-0000-0000-0000-{'0' * 12})\\nKind: 9\\n"
+                         f"From: Sam (npub: npub1x, hex: {'b' * 64})\\nTime: {when}\\nContent: hi\\n</buzz-event>" for e, when in events)
+        # Coloured as buzz-acp 0.5.30 writes it: the target split by escape codes.
+        return ('\x1b[2m2026-12-03T19:19:11Z\x1b[0m \x1b[34mDEBUG\x1b[0m \x1b[2macp::wire\x1b[0m\x1b[2m:\x1b[0m \u2192 {"id":2,"jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"<thread-context>\\nEvent ID: ' + "c" * 64 + ' is context, not a request</thread-context>' + blocks + '","type":"text"}]}}\n').encode()
+
+    def test_a_start_hears_again_what_the_last_run_cut_off(self):
+        agent = self.make_agent("claude", activate=False)
+        start = b"\x1b[2m2026-12-03T19:18:29Z\x1b[0m  \x1b[32mINFO\x1b[0m \x1b[2mbuzz_acp\x1b[0m\x1b[2m:\x1b[0m buzz-acp starting: relay=x\n"
+        first, second, earlier = "1" * 64, "2" * 64, "9" * 64
+        self.write_raw(agent,
+                       b"2026-12-03T18:00:00Z  INFO buzz_acp: buzz-acp starting: relay=x\n", self.prompt_line((earlier, "2026-12-03T18:00:01+00:00")),
+                       start,
+                       self.prompt_line((first, "2026-12-03T19:19:01+00:00")),
+                       self.prompt_line((second, "2026-12-03T19:20:40+00:00")),
+                       b"2026-12-03T19:21:18Z  INFO pool::prompt: turn delivered Buzz events for channel 782c55dd-0000: " + second.encode() + b"\n")
+        cut = self.a.cut_off_events(agent)
+        at = self.a.log_stamp("2026-12-03T19:19:01")
+        self.assertEqual(cut, [(first, at)], "only the last run's prompts, less what it delivered; context is not a request")
+        self.assertIsNone(self.a.replay_floor(agent, now=at + 60), "first start or a deliberate stop: nothing heard again")
+        (agent / "pid").write_text("999999")  # it died on its own
+        os.utime(agent / "agent.raw.log", (at + 30, at + 30))
+        self.assertEqual(self.a.replay_floor(agent, now=at + 60), {"floor": int(at) - 1, "cut": [(first, at)]}, "back to the unfinished mention")
+        self.write_raw(agent, start)
+        os.utime(agent / "agent.raw.log", (at + 30, at + 30))
+        self.assertEqual(self.a.replay_floor(agent, now=at + 60)["floor"], int(at + 30) - 1, "a crash: from its last word")
+        self.assertEqual(self.a.replay_floor(agent, now=at + 3600)["floor"], int(at + 3600 - self.a.REPLAY_MAX) - 1, "never past what buzz-acp replays")
+        # A two-event prompt (a steer), one delivered by a later turn.
+        self.write_raw(agent, start, self.prompt_line((first, "2026-12-03T19:19:01+00:00"), (second, "2026-12-03T19:19:05+00:00")),
+                       b"2026-12-03T19:19:30Z  INFO pool::prompt: turn delivered Buzz events for channel x: " + first.encode() + b"," + second.encode() + b"\n")
+        self.assertEqual(self.a.cut_off_events(agent), [])
+
+    def test_a_restart_tells_buzz_acp_where_the_last_run_stopped_hearing(self):
+        self.sign_in()
+        agent = self.make_agent("claude")
+        self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
+        env = json.loads((agent / "work" / "env.json").read_text())
+        self.assertNotIn("BUZZ_ACP_REPLAY_FLOOR", env, "a first start hears from now")
+        before = time.time()
+        self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
+        env = json.loads((agent / "work" / "env.json").read_text())
+        self.assertLessEqual(abs(int(env["BUZZ_ACP_REPLAY_FLOOR"]) - before), 3, "a restart hears again from the moment it stopped")
+        self.assertIn("hears again what came since", (self.a.RUN / "supervisor.log").read_text())
+        self.a.stop(agent)
+        self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
+        env = json.loads((agent / "work" / "env.json").read_text())
+        self.assertNotIn("BUZZ_ACP_REPLAY_FLOOR", env, "after a deliberate stop it does not")
 
     def test_every_harness_home_tells_the_agent_what_it_is_and_how_to_change_itself(self):
         self.a.ROOT.mkdir(parents=True, exist_ok=True)
@@ -2911,8 +3086,8 @@ class SetupPins(unittest.TestCase):
         self.assertIn('QWEN_DIR="$VENDOR/qwen-code"', self.text)
         self.assertIn('ln -sfn "$QWEN_DIR/node_modules/.bin/qwen" "$BIN/qwen"', self.text)
         self.assertIn('cp "$SRC/machine/qwen-account.mjs" "$BIN/qwen-account.mjs.tmp"', self.text)
-        deploy = (AGENTCTL.parent / "deploy.sh").read_text()
-        self.assertIn("machine/qwen-account.mjs", deploy, "deploy.sh ships it with agentctl")
+        shipped = (AGENTCTL.parent / "release-files.txt").read_text()
+        self.assertIn("machine/qwen-account.mjs", shipped, "deploy.sh and self-update ship it with agentctl")
         self.assertNotIn("qwen", self.text[self.text.index('"name": "workforce-acp"'):self.text.index("npm install --prefix \"$ACP_DIR\"")],
                          "never in the adapters' package.json: that reinstalls them under running agents")
 
@@ -3673,6 +3848,9 @@ if sys.argv[1:3] == ["messages", "get"]:
     print(open(path).read() if os.path.exists(path) else "[]")
 elif sys.argv[1:3] == ["messages", "send"]:
     print(json.dumps({{"event_id": "f" * 64, "accepted": True}}))
+elif sys.argv[1:3] == ["users", "set-profile"] and os.path.exists(os.path.join(home, "refuse-profile")):
+    print('{{"error":"network_error","retryable":true}}', file=sys.stderr)
+    sys.exit(1)
 """
 
 
@@ -3912,3 +4090,609 @@ class DroppedMentions(Base):
         self.a.defer_apply = lambda d, audience=False: None
         self.a.handle_dropped(self.d)
         self.assertEqual(self.sends(), [])
+
+
+# ---------------------------------------------------------------- enrolling an agent at a sign-in community
+
+SESSION = "bl_session_" + "z" * 40
+
+# Stands in for node running fi-gate.mjs: `enroll <dir>` takes the session on
+# stdin and saves a grant; `<dir>` alone is the gate, which writes its port.
+FAKE_GATE_NODE = f"""#!{PY}
+import json, os, sys, time
+home = os.environ["HOME"]
+args = sys.argv[1:]
+if args[1:2] == ["enroll"]:
+    d = args[2]
+    got = sys.stdin.read()
+    with open(os.path.join(home, "enroll-calls.json"), "a") as f:
+        f.write(json.dumps({{"argv": args, "env_has_session": any("{SESSION}" in v for v in os.environ.values()),
+                             "stdin_ok": got.strip() == "{SESSION}"}}) + "\\n")
+    refuse = os.path.join(home, "enroll-refuse.txt")
+    if os.path.exists(refuse):
+        code = open(refuse).read().strip() or "invalid_grant"
+        print(json.dumps({{"ok": False, "code": code, "error": f"Builderlab refused the agent grant (400 {{code}})"}})); sys.exit(1)
+    with open(os.path.join(d, "fi-grant.json"), "w") as f: f.write(json.dumps({{"grant": "g", "issuer": "https://issuer.example.org", "expiresAt": 1900000000}}))
+    print(json.dumps({{"ok": True, "expiresAt": 1900000000}})); sys.exit(0)
+d = args[1]
+with open(os.path.join(d, "fi-gate.json"), "w") as f: f.write(json.dumps({{"port": 40404, "pid": os.getpid()}}))
+for _ in range(600):
+    if not os.path.exists(os.path.join(d, "pid")) and _ > 50: break
+    time.sleep(0.1)
+"""
+
+
+class SignInEnrollment(Base):
+    def setUp(self):
+        super().setUp()
+        self.sign_in()
+        write_exe(self.a.BIN / "node", FAKE_GATE_NODE)
+        gate = self.a.VENDOR / "black4-agent-mcp" / "fi-gate.mjs"
+        gate.parent.mkdir(parents=True)
+        gate.write_text("// stand-in\n")
+
+    def calls(self):
+        f = self.home / "enroll-calls.json"
+        return [json.loads(line) for line in f.read_text().splitlines()] if f.exists() else []
+
+    def no_file_holds_the_session(self):
+        for path in self.home.rglob("*"):
+            if path.is_file() and path.name not in ("enroll-calls.json", "node"):
+                self.assertNotIn(SESSION, path.read_text(errors="replace"), path)
+
+    def test_enrolling_a_running_agent_without_a_gate_restarts_it_through_one(self):
+        d = self.make_agent()
+        self.a.start(d)
+        first = self.a.running(d)
+        self.assertTrue(first)
+        (d / "work" / "env.json").unlink()
+        r = self.req(op="signin.grant", pubkey=d.name, session=SESSION)
+        self.assertEqual(r, {"ok": True, "expiresAt": 1900000000, "restarted": True, "renews": False})
+        self.assertNotEqual(self.a.running(d), first, "the agent was started again")
+        self.assertEqual(self.wait_env(d)["BUZZ_RELAY_URL"], "ws://127.0.0.1:40404")
+        call = self.calls()[0]
+        self.assertTrue(call["stdin_ok"])
+        self.assertFalse(call["env_has_session"])
+        self.assertNotIn(SESSION, " ".join(call["argv"]))
+        self.no_file_holds_the_session()
+
+    def test_a_running_gate_picks_the_new_grant_up_without_a_restart(self):
+        d = self.make_agent()
+        self.a.start(d)
+        pid = self.a.running(d)
+        self.a.gate_port = lambda d: 40404
+        r = self.req(op="signin.grant", pubkey=d.name, session=SESSION)
+        self.assertEqual(r["restarted"], False)
+        self.assertEqual(self.a.running(d), pid)
+
+    def required_here(self):
+        self.a.fetch_requires_signin = lambda host: True
+
+    def test_a_new_agent_with_its_owners_kept_session_connects_itself_at_start(self):
+        self.required_here()
+        self.assertTrue(self.a.keep_session("a" * 64, SESSION, time.time() + 20 * 86400))
+        d = self.make_agent()
+        r = self.req(op="start", pubkey=d.name)
+        self.assertTrue(r["ok"] and r["pid"], r)
+        self.assertNotIn("needsSignin", r)
+        self.assertTrue((d / "fi-grant.json").exists())
+        self.assertEqual(self.wait_env(d)["BUZZ_RELAY_URL"], "ws://127.0.0.1:40404", "through the gate, never into a 401")
+        self.assertTrue(self.calls()[0]["stdin_ok"])
+
+    def test_without_a_session_it_waits_for_a_connect_and_starts_with_it(self):
+        self.required_here()
+        d = self.make_agent()
+        self.assertEqual(self.req(op="start", pubkey=d.name), {"ok": True, "pid": None, "needsSignin": True})
+        self.assertFalse(self.a.running(d), "not started into a refused connection")
+        self.assertEqual(self.calls(), [])
+        # The supervisor waits for the owner instead of counting restarts.
+        for i in range(3):
+            self.a.supervise_pass(now=time.time() + 400 * (i + 1))
+        self.assertFalse(self.a.running(d))
+        self.assertFalse(self.a.keeps_stopping(d))
+        self.assertEqual(self.a.restarts(d).get("count", 0), 0)
+        self.assertTrue(self.a.restarts(d)["signin"])
+        # The owner connects: the waiting agent starts at once.
+        r = self.req(op="signin.grant", pubkey=d.name, session=SESSION)
+        self.assertTrue(r["ok"] and r["pid"], r)
+        self.assertEqual(self.wait_env(d)["BUZZ_RELAY_URL"], "ws://127.0.0.1:40404")
+        self.assertNotIn("signin", self.a.restarts(d), "no longer waiting")
+
+    def test_a_waiting_agents_profile_is_published_when_its_owner_connects(self):
+        # Without a sign-in the community refuses the profile, so activate
+        # leaves it for the Connect; otherwise Buzz shows the agent as a key.
+        self.required_here()
+        write_exe(self.a.BIN / "buzz", FAKE_BUZZ_CLI)
+        d = self.make_agent(activate=False)
+        r = self.req(op="activate", pubkey=d.name, auth=["auth", "a" * 64, "", "b" * 128], community="wss://relay.example.com")
+        self.assertTrue(r["needsSignin"])
+        self.assertFalse(r["profilePublished"])
+        self.assertNotIn("profileError", r)
+        profiles = lambda: [c for c in self.buzz_calls() if c["argv"][:2] == ["users", "set-profile"]]
+        self.assertEqual(profiles(), [], "not sent into a refusal")
+        r = self.req(op="signin.grant", pubkey=d.name, session=SESSION)
+        self.assertTrue(r["pid"] and r["profilePublished"], r)
+        [call] = profiles()
+        self.assertIn(self.a.read_settings(d)["name"], call["argv"])
+        self.assertEqual(call["relay"], "http://127.0.0.1:40404", "through the gate, with the new grant")
+
+    def test_a_profile_that_did_not_go_out_is_sent_again_while_the_agent_runs(self):
+        # 2026-12-04: a new agent whose owner's session the machine kept was
+        # started, but its profile publish failed and nothing sent it again,
+        # so Buzz showed it as a bare key and mentions of it as one.
+        self.required_here()
+        self.assertTrue(self.a.keep_session("a" * 64, SESSION, time.time() + 20 * 86400))
+        write_exe(self.a.BIN / "buzz", FAKE_BUZZ_CLI)
+        (self.home / "refuse-profile").write_text("1")
+        d = self.make_agent(activate=False)
+        r = self.req(op="activate", pubkey=d.name, auth=["auth", "a" * 64, "", "b" * 128], community="wss://relay.example.com")
+        self.assertTrue(r["pid"], r)
+        self.assertFalse(r["profilePublished"])
+        self.assertTrue(self.a.profile_pending(d))
+        (self.home / "refuse-profile").unlink()
+        spawned = []
+        self.a.spawn_profile = lambda d: spawned.append(d.name)
+        self.a.spawn_audience = self.a.spawn_dropped = lambda d: None
+        self.a.spawn_renew = lambda d, now: None
+        now = time.time()
+        self.a.supervise_pass(now=now)
+        self.assertEqual(spawned, [d.name])
+        self.a.supervise_pass(now=now + 1)
+        self.assertEqual(spawned, [d.name], "not again before PROFILE_RETRY")
+        # What the spawned `agentctl profile <pubkey>` does.
+        self.a.main(["profile", d.name])
+        self.assertFalse(self.a.profile_pending(d))
+        last = [c for c in self.buzz_calls() if c["argv"][:2] == ["users", "set-profile"]][-1]
+        self.assertEqual(last["relay"], "http://127.0.0.1:40404", "through the gate")
+        self.a.supervise_pass(now=now + 1000)
+        self.assertEqual(spawned, [d.name], "a profile that went out is left alone")
+
+    def test_the_supervisor_leaves_alone_an_agent_an_op_is_starting(self):
+        # An op's start (activate, a saved change) holds the agent's lock and
+        # has not written its pid yet. The supervisor sees the agent down; a
+        # second start would cut the op's off, gate and all.
+        import threading
+        d = self.make_agent()
+        with self.a.agent_lock(d):
+            sup = threading.Thread(target=self.a.supervise_pass); sup.start()
+            time.sleep(0.5)  # the supervisor saw it down and waits for the lock
+            pid = self.a._start(d)
+        sup.join(20)
+        self.assertFalse(sup.is_alive())
+        self.assertEqual(self.a.running(d), pid, "still the op's start")
+        self.assertFalse(self.a.restarts(d), "no restart counted")
+
+    def buzz_calls(self):
+        f = self.home / "buzz-calls.txt"
+        return [json.loads(line) for line in f.read_text().splitlines()] if f.exists() else []
+
+    def test_the_supervisor_starts_a_waiting_agent_once_its_owners_session_is_kept(self):
+        self.required_here()
+        d = self.make_agent()
+        self.assertTrue(self.req(op="start", pubkey=d.name)["needsSignin"])
+        self.assertTrue(self.a.keep_session("a" * 64, SESSION, time.time() + 20 * 86400))
+        self.a.supervise_pass(now=time.time() + 400)
+        self.assertTrue(self.a.running(d))
+        self.assertEqual(self.wait_env(d)["BUZZ_RELAY_URL"], "ws://127.0.0.1:40404")
+        self.assertNotIn("signin", self.a.restarts(d), "no longer marked as waiting")
+
+    def test_activate_says_it_needs_a_signin_instead_of_failing(self):
+        self.required_here()
+        d = self.make_agent(activate=False)
+        r = self.req(op="activate", pubkey=d.name, auth=["auth", "a" * 64, "", "b" * 128], community="wss://relay.example.com")
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(r["needsSignin"])
+        self.assertIsNone(r["pid"])
+        self.assertTrue(self.a.read_settings(d).get("auth"), "activated all the same")
+
+    def test_an_ended_kept_session_is_dropped_and_the_agent_waits(self):
+        self.required_here()
+        self.assertTrue(self.a.keep_session("a" * 64, SESSION, time.time() + 20 * 86400))
+        (self.home / "enroll-refuse.txt").write_text("session_expired")
+        d = self.make_agent()
+        self.assertTrue(self.req(op="start", pubkey=d.name)["needsSignin"])
+        self.assertIsNone(self.a.kept_session("a" * 64))
+        self.assertFalse(self.a.running(d))
+
+    def test_an_unknown_answer_or_a_valid_grant_starts_as_before(self):
+        d = self.make_agent()  # the community's answer is unknown (None)
+        self.assertTrue(self.req(op="start", pubkey=d.name)["pid"])
+        self.a.stop(d)
+        self.required_here()
+        (d / "fi-grant.json").write_text(json.dumps({"grant": "g", "issuer": "https://issuer.example.org", "expiresAt": int(time.time()) + 86400}))
+        self.assertTrue(self.req(op="start", pubkey=d.name)["pid"])
+        self.assertEqual(self.calls(), [], "a valid grant needs no enrolling")
+
+    def test_a_stopped_agent_is_not_started(self):
+        d = self.make_agent()
+        r = self.req(op="signin.grant", pubkey=d.name, session=SESSION)
+        self.assertEqual((r["ok"], r["restarted"]), (True, False))
+        self.assertFalse(self.a.running(d))
+
+    def test_refusals_and_bad_sessions_change_nothing(self):
+        d = self.make_agent()
+        for bad in (None, "", "two words", "x" * 4097, 7):
+            r = self.req(op="signin.grant", pubkey=d.name, session=bad)
+            self.assertFalse(r["ok"], bad)
+        self.assertEqual(self.calls(), [], "a bad session never reaches the sign-in server")
+        (self.home / "enroll-refuse.txt").write_text("invalid_grant")
+        r = self.req(op="signin.grant", pubkey=d.name, session=SESSION)
+        self.assertFalse(r["ok"])
+        self.assertIn("invalid_grant", r["error"])
+        self.assertNotIn(SESSION, r["error"])
+        self.assertFalse((d / "fi-grant.json").exists())
+        bare = self.make_agent(activate=False)
+        self.assertFalse(self.req(op="signin.grant", pubkey=bare.name, session=SESSION)["ok"])
+        self.no_file_holds_the_session()
+
+    def test_list_says_whether_the_community_requires_sign_in_and_when_the_grant_ends(self):
+        d = self.make_agent()
+        asked = []
+        self.a.fetch_requires_signin = lambda host: asked.append(host) or True
+        row = self.req(op="list")["agents"][0]
+        self.assertEqual(row["signin"], {"required": True, "expiresAt": None, "renews": False, "sessionEndsAt": None})
+        self.req(op="signin.grant", pubkey=d.name, session=SESSION)
+        row = self.req(op="list")["agents"][0]
+        self.assertEqual(row["signin"], {"required": True, "expiresAt": 1900000000, "renews": False, "sessionEndsAt": None})
+        self.assertEqual(asked, ["relay.example.com"], "kept an hour, not asked on every list")
+        self.assertNotIn("grant", json.dumps(row["signin"]).replace("expiresAt", ""))
+
+    # ---- the box renews grants with the owner's kept session
+
+    def kept_file(self):
+        return self.a.ROOT / "signins" / "builderlab" / ("a" * 64 + ".json")
+
+    def grant_ending(self, d, at):
+        (d / "fi-grant.json").write_text(json.dumps({"grant": "g", "issuer": "https://issuer.example.org", "expiresAt": at}))
+
+    def test_a_connect_keeps_the_session_for_renewals_and_says_so_and_only_there(self):
+        d = self.make_agent()
+        self.a.fetch_requires_signin = lambda host: True
+        ends = int(time.time()) + 30 * 86400
+        r = self.req(op="signin.grant", pubkey=d.name, session=SESSION, sessionExpiresAt=ends)
+        self.assertEqual((r["ok"], r["renews"]), (True, True))
+        self.assertNotIn(SESSION, json.dumps(r))
+        f = self.kept_file()
+        self.assertEqual(json.loads(f.read_text()), {"session": SESSION, "expiresAt": ends})
+        self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(f.parent.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(f.parent.parent.stat().st_mode), 0o700)
+        row = self.req(op="list")["agents"][0]
+        self.assertEqual(row["signin"], {"required": True, "expiresAt": 1900000000, "renews": True, "sessionEndsAt": ends})
+        self.assertNotIn(SESSION, json.dumps(self.req(op="list")))
+        self.assertNotIn(SESSION, json.dumps(self.req(op="status", pubkey=d.name)))
+        for path in self.home.rglob("*"):
+            if path.is_file() and path != f and path.name not in ("enroll-calls.json", "node"):
+                self.assertNotIn(SESSION, path.read_text(errors="replace"), path)
+        self.assertEqual(self.req(op="signin.forget", pubkey=d.name), {"ok": True})
+        self.assertFalse(f.exists())
+        self.assertFalse(self.req(op="list")["agents"][0]["signin"]["renews"])
+
+    def test_a_kept_session_past_its_end_is_not_used(self):
+        d = self.make_agent()
+        now = time.time()
+        self.grant_ending(d, now + 3600)
+        self.a.keep_session("a" * 64, SESSION, now + 3600, now=now)
+        s = self.a.read_settings(d)
+        self.assertTrue(self.a.renew_due(d, s, now))
+        later = now + 3600 + 1
+        self.assertIsNone(self.a.kept_session("a" * 64, now=later))
+        self.assertFalse(self.a.renew_due(d, s, later), "an ended session renews nothing")
+
+    def test_an_implausible_session_end_keeps_nothing(self):
+        d = self.make_agent()
+        now = int(time.time())
+        for bad in (None, now - 10, now + 30, now + 91 * 86400, True, "soon"):
+            r = self.req(op="signin.grant", pubkey=d.name, session=SESSION, sessionExpiresAt=bad)
+            self.assertEqual((r["ok"], r["renews"]), (True, False), bad)
+            self.assertFalse(self.kept_file().exists(), bad)
+        self.assertIsNone(self.a.kept_session("a" * 64))
+
+    def test_renewal_is_due_two_days_before_the_end_with_a_kept_session_once_an_hour(self):
+        d = self.make_agent()
+        s = self.a.read_settings(d)
+        now = time.time()
+        self.assertFalse(self.a.renew_due(d, s, now), "no grant")
+        self.grant_ending(d, now + 3 * 86400)
+        self.a.keep_session("a" * 64, SESSION, now + 20 * 86400, now=now)
+        self.assertFalse(self.a.renew_due(d, s, now), "three days left")
+        self.grant_ending(d, now + 86400)
+        self.assertTrue(self.a.renew_due(d, s, now))
+        self.a.forget_session("a" * 64)
+        self.assertFalse(self.a.renew_due(d, s, now), "no kept session")
+        self.a.keep_session("a" * 64, SESSION, now + 20 * 86400, now=now)
+        with mock.patch.object(self.a.subprocess, "Popen") as popen:
+            self.a.spawn_renew(d, now)
+        self.assertEqual(popen.call_args[0][0][-2:], ["renew-signin", d.name])
+        self.assertNotIn(SESSION, json.dumps(popen.call_args[0][0]) + json.dumps(popen.call_args[1].get("env")))
+        self.assertFalse(self.a.renew_due(d, s, now + 3599), "tried within the hour")
+        self.assertTrue(self.a.renew_due(d, s, now + 3600 + 601))
+        (d / "fi-renew.json").write_text(json.dumps({"stopped": "invalid_grant"}))
+        self.assertFalse(self.a.renew_due(d, s, now + 9999), "stopped until its owner connects it again")
+
+    def test_the_supervisor_starts_a_due_renewal(self):
+        d = self.make_agent()
+        now = time.time()
+        self.grant_ending(d, now + 3600)
+        self.a.keep_session("a" * 64, SESSION, now + 20 * 86400, now=now)
+        spawned = []
+        self.a.spawn_renew = lambda d, now: spawned.append(d.name)
+        self.a.start = lambda d: 4242
+        self.a.supervise_pass(now=now)
+        self.assertEqual(spawned, [d.name])
+
+    def test_renewing_saves_the_new_grant_and_handles_each_refusal(self):
+        d = self.make_agent()
+        now = time.time()
+        self.grant_ending(d, now + 3600)
+        self.a.keep_session("a" * 64, SESSION, now + 20 * 86400, now=now)
+        self.a.renew_signin(d)
+        self.assertEqual(json.loads((d / "fi-grant.json").read_text())["expiresAt"], 1900000000)
+        self.assertTrue(self.calls()[-1]["stdin_ok"])
+        self.assertIn("renewed the sign-in", (self.a.RUN / "supervisor.log").read_text())
+        refuse = self.home / "enroll-refuse.txt"
+        refuse.write_text("http_503")
+        self.a.renew_signin(d)
+        self.assertTrue(self.kept_file().exists(), "a passing failure keeps the session")
+        self.assertFalse(self.a.renew_state(d).get("stopped"))
+        refuse.write_text("invalid_grant")
+        self.a.renew_signin(d)
+        self.assertEqual(self.a.renew_state(d).get("stopped"), "invalid_grant")
+        self.assertTrue(self.kept_file().exists(), "the owner's other agents still renew")
+        self.assertFalse(self.a.signin_view(d, self.a.read_settings(d))["renews"])
+        refuse.unlink()
+        self.req(op="signin.grant", pubkey=d.name, session=SESSION, sessionExpiresAt=int(now) + 20 * 86400)
+        self.assertEqual(self.a.renew_state(d), {}, "connecting again starts renewals over")
+        refuse.write_text("session_expired")
+        self.a.renew_signin(d)
+        self.assertFalse(self.kept_file().exists(), "an ended session is dropped")
+        self.assertNotIn(SESSION, (self.a.RUN / "supervisor.log").read_text())
+
+    def test_the_answer_is_asked_again_after_an_hour_and_an_unreadable_one_keeps_the_last(self):
+        answers = [True, None, False]
+        self.a.fetch_requires_signin = lambda host: answers.pop(0)
+        t = 1_000_000
+        self.assertTrue(self.a.requires_signin("https://relay.example.com", now=t))
+        self.assertTrue(self.a.requires_signin("https://relay.example.com", now=t + 3599))
+        self.assertTrue(self.a.requires_signin("https://relay.example.com", now=t + 3600), "unreadable: the last answer")
+        self.assertTrue(self.a.requires_signin("https://relay.example.com", now=t + 3700), "and not asked again at once")
+        self.assertFalse(self.a.requires_signin("https://relay.example.com", now=t + 3600 + 301))
+        self.assertEqual(answers, [])
+        self.assertIsNone(self.a.requires_signin("https://bad host"))
+
+
+REPO = Path(__file__).resolve().parent.parent.parent
+HEAD_A, HEAD_B = "a" * 40, "b" * 40
+
+
+def release_tarball(commit, setup="exit 0", files=None, listed=None):
+    """A GitHub-style release tarball (everything under <repo>-<commit>/)."""
+    import io as _io, tarfile
+    listed = listed if listed is not None else ["machine/release-files.txt", "machine/setup.sh", "machine/agentctl"]
+    files = {"machine/release-files.txt": "# list\n" + "\n".join(listed) + "\n",
+             "machine/setup.sh": "#!/bin/sh\n" + setup + "\n",
+             "machine/agentctl": "#!/usr/bin/python3\n# the release's agentctl\n",
+             "plugins/black4/plugin.js": "// not machine side\n",
+             "machine/teammates.sh": "# in the repository, not in the release list\n",
+             **(files or {})}
+    buf = _io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, text in files.items():
+            data = text.encode()
+            info = tarfile.TarInfo(f"black4-buzz-{commit}/{name}")
+            info.size, info.mode = len(data), 0o755 if name.endswith((".sh", "agentctl")) else 0o644
+            tar.addfile(info, _io.BytesIO(data))
+    return buf.getvalue()
+
+
+class SelfUpdate(Base):
+    def setUp(self):
+        super().setUp()
+        self.head = HEAD_A
+        self.etag_seen = []
+        self.fetched = []
+        self.blobs = {}
+        def head(channel, etag=None):
+            self.etag_seen.append((channel, etag))
+            if isinstance(self.head, Exception): raise self.head
+            return self.head, f'"{self.head}"'
+        def release(commit):
+            self.fetched.append(commit)
+            return self.blobs[commit]
+        self.a.fetch_channel_head = head
+        self.a.fetch_release = release
+        self.ran = self.a.ROOT / "setup-ran"
+        # The release's setup.sh records each run and the root it was given.
+        self.ok_setup = 'echo "$BLACK4_WORKFORCE_ROOT" >> "$BLACK4_WORKFORCE_ROOT/setup-ran"; ls "$(dirname "$0")" > "$BLACK4_WORKFORCE_ROOT/setup-saw"'
+        self.bad_setup = 'echo "$BLACK4_WORKFORCE_ROOT" >> "$BLACK4_WORKFORCE_ROOT/setup-ran"; echo "doctor: PROBLEM node missing"; exit 1'
+
+    def runs(self):
+        return len(self.ran.read_text().splitlines()) if self.ran.exists() else 0
+
+    def state(self):
+        return json.loads((self.a.ROOT / "release.json").read_text())
+
+    def test_installs_a_new_release_and_records_it_only_then(self):
+        self.blobs[HEAD_A] = release_tarball(HEAD_A, self.ok_setup)
+        r = self.a.self_update(now=1000)
+        self.assertEqual((r["ok"], r["changed"], r["installed"]), (True, True, HEAD_A), r)
+        self.assertEqual(self.runs(), 1)
+        self.assertEqual(self.ran.read_text().strip(), str(self.a.ROOT), "setup.sh runs on this root")
+        self.assertEqual((self.a.ROOT / "setup-saw").read_text().split(), ["agentctl", "release-files.txt", "setup.sh"],
+                         "only the listed machine files are unpacked")
+        self.assertFalse((self.a.ROOT / ".release-staging").exists(), "the unpacked release is removed")
+        st = self.state()
+        self.assertEqual((st["channel"], st["installed"], st["lastError"]), ("stable", HEAD_A, None))
+        self.assertEqual(self.a.release_view(), {"channel": "stable", "installed": HEAD_A, "lastCheck": 1000, "lastError": None})
+
+    def test_no_change_runs_nothing(self):
+        self.blobs[HEAD_A] = release_tarball(HEAD_A, self.ok_setup)
+        self.a.self_update(now=1000)
+        r = self.a.self_update(now=2000)
+        self.assertEqual((r["ok"], r["changed"]), (True, False), r)
+        self.assertEqual(self.runs(), 1)
+        self.assertEqual(self.fetched, [HEAD_A], "the release is downloaded once")
+        self.assertEqual(self.etag_seen[-1], ("stable", f'"{HEAD_A}"'), "it asks GitHub with the last ETag (a 304 is free)")
+
+    def test_an_unchanged_answer_304_uses_the_known_head(self):
+        self.blobs[HEAD_A] = release_tarball(HEAD_A, self.ok_setup)
+        self.a.self_update(now=1000)
+        self.a.fetch_channel_head = lambda channel, etag=None: (None, etag)
+        r = self.a.self_update(now=2000)
+        self.assertEqual((r["ok"], r["changed"], r["installed"]), (True, False, HEAD_A), r)
+
+    def test_checks_at_most_every_five_minutes(self):
+        self.blobs[HEAD_A] = release_tarball(HEAD_A, self.ok_setup)
+        self.a.self_update(now=1000)
+        self.assertEqual(self.a.self_update(now=1000 + 60)["skipped"], "checked recently")
+        self.assertEqual(len(self.etag_seen), 1)
+        self.assertEqual(self.a.self_update(now=1000 + 60, force=True)["changed"], False, "--now checks all the same")
+
+    def test_a_failed_setup_is_not_recorded_and_waits_before_trying_again(self):
+        self.blobs[HEAD_A] = release_tarball(HEAD_A, self.ok_setup)
+        self.a.self_update(now=1000)
+        agentctl_before = (self.a.BIN / "agentctl").read_bytes() if (self.a.BIN / "agentctl").exists() else None
+        self.head = HEAD_B
+        self.blobs[HEAD_B] = release_tarball(HEAD_B, self.bad_setup)
+        r = self.a.self_update(now=2000)
+        self.assertFalse(r["ok"])
+        self.assertIn("PROBLEM node missing", r["error"])
+        st = self.state()
+        self.assertEqual(st["installed"], HEAD_A, "the machine still says what it had")
+        self.assertEqual(st["failed"], {"commit": HEAD_B, "count": 1, "next": 2000 + 3600})
+        self.assertIn("node missing", st["lastError"])
+        self.assertEqual((self.a.BIN / "agentctl").read_bytes() if (self.a.BIN / "agentctl").exists() else None, agentctl_before)
+        self.assertEqual(self.runs(), 2)
+        self.assertTrue(self.a.self_update(now=2000 + 1800)["waiting"], "not again within the hour")
+        self.assertEqual(self.runs(), 2)
+        self.a.self_update(now=2000 + 3600)
+        self.assertEqual(self.runs(), 3, "after an hour, once more")
+        self.assertEqual(self.state()["failed"], {"commit": HEAD_B, "count": 2, "next": 5600 + 4 * 3600})
+        # A newer release is tried at once.
+        HEAD_C = "c" * 40
+        self.head, self.blobs[HEAD_C] = HEAD_C, release_tarball(HEAD_C, self.ok_setup)
+        r = self.a.self_update(now=5600 + 400)
+        self.assertEqual((r["ok"], r["installed"]), (True, HEAD_C), r)
+        self.assertNotIn("failed", self.state())
+
+    def test_github_out_of_reach_changes_nothing(self):
+        self.head = OSError("timed out")
+        r = self.a.self_update(now=1000)
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.runs(), 0)
+        self.assertEqual(self.fetched, [])
+        st = self.state()
+        self.assertIsNone(st.get("installed"))
+        self.assertIn("could not ask GitHub", st["lastError"])
+
+    def test_a_download_that_fails_is_tried_at_the_next_check(self):
+        def unreachable(commit): raise OSError("connection reset")
+        self.a.fetch_release = unreachable
+        self.assertFalse(self.a.self_update(now=1000)["ok"])
+        self.assertNotIn("failed", self.state(), "a network error is not a failed release")
+        self.assertIn("could not download", self.state()["lastError"])
+
+    def test_a_bad_download_is_not_installed(self):
+        self.blobs[HEAD_A] = b"not a tarball"
+        r = self.a.self_update(now=1000)
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.runs(), 0)
+        self.assertIsNone(self.state().get("installed"))
+        self.assertEqual(self.state()["failed"]["commit"], HEAD_A)
+
+    def test_a_second_run_never_overlaps(self):
+        import fcntl as _fcntl
+        self.a.RUN.mkdir(parents=True, exist_ok=True)
+        with open(self.a.RUN / "self-update.lock", "a") as held:
+            _fcntl.flock(held, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            r = self.a.self_update(now=1000)
+        self.assertEqual(r, {"ok": True, "skipped": "another update is running"})
+        self.assertEqual(self.etag_seen, [])
+
+    def test_a_hand_deploy_stays_until_the_next_release(self):
+        self.blobs[HEAD_B] = release_tarball(HEAD_B, self.ok_setup)
+        r = self.a.note_manual("1a2b3c4d5e6f-dirty")
+        self.assertEqual(r, {"ok": True, "installed": "manual 1a2b3c4d5e6f-dirty", "heldAt": HEAD_A})
+        self.assertEqual(self.a.self_update(now=1000)["held"], "a hand deploy stays until the next release")
+        self.assertEqual(self.runs(), 0)
+        self.head = HEAD_B
+        self.assertEqual(self.a.self_update(now=2000)["installed"], HEAD_B, "the next release wins")
+        self.assertEqual(self.runs(), 1)
+        self.assertNotIn("heldAt", self.state())
+        with self.assertRaises(self.a.Fail): self.a.note_manual("x; rm -rf /")
+
+    def test_channels(self):
+        self.assertEqual(self.a.release_state()["channel"], "stable", "~/workforce follows stable")
+        self.a.set_root(self.home, "workforce-dev")
+        self.assertEqual(self.a.release_state()["channel"], "staging", "a second runner follows staging")
+        self.a.save_release({"channel": "off"})
+        self.assertEqual(self.a.self_update(now=1000)["skipped"], "self-update is off")
+        self.assertEqual(self.etag_seen, [])
+
+    def test_the_customer_facing_runner_is_installed_by_its_main_runner(self):
+        self.a.ROOT.mkdir(parents=True, exist_ok=True)
+        self.a.RUNNER_FILE.write_text('{"profile": "platform"}')
+        self.assertIn("main runner", self.a.self_update(now=1000)["skipped"])
+        self.assertEqual(self.etag_seen, [])
+
+    def test_release_paths_are_plain_and_complete(self):
+        ok = "machine/release-files.txt\nmachine/setup.sh  # setup\n\n"
+        self.assertEqual(self.a.release_paths(ok), ["machine/release-files.txt", "machine/setup.sh"])
+        for bad in ("../etc/passwd", "/etc/passwd", "machine/../../x", "machine/a b"):
+            with self.assertRaises(ValueError, msg=bad): self.a.release_paths(ok + bad + "\n")
+        with self.assertRaises(ValueError): self.a.release_paths("machine/setup.sh\n")
+        self.blobs[HEAD_A] = release_tarball(HEAD_A, self.ok_setup, listed=["machine/release-files.txt", "machine/setup.sh", "machine/missing.mjs"])
+        self.assertFalse(self.a.self_update(now=1000)["ok"], "a listed file the release lacks stops the install")
+        self.assertEqual(self.runs(), 0)
+
+    def test_status_and_list_report_the_install(self):
+        self.blobs[HEAD_A] = release_tarball(HEAD_A, self.ok_setup)
+        self.a.self_update(now=1000)
+        self.assertEqual(self.req(op="list")["release"]["installed"], HEAD_A)
+        self.assertEqual(self.req(op="machine.status")["release"]["channel"], "stable")
+
+
+class ReleaseFiles(unittest.TestCase):
+    """deploy.sh and self-update copy the same machine files: the list in
+    machine/release-files.txt, which must hold every file setup.sh uses."""
+
+    def listed(self):
+        loader = importlib.machinery.SourceFileLoader("agentctl_list", str(AGENTCTL))
+        spec = importlib.util.spec_from_loader("agentctl_list", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod.release_paths((REPO / "machine" / "release-files.txt").read_text())
+
+    def test_setup_uses_only_listed_files_and_they_exist(self):
+        listed = self.listed()
+        setup = (REPO / "machine" / "setup.sh").read_text()
+        used = {m for m in re.findall(r'\$SRC/((?:machine|bridge)/[A-Za-z0-9._/-]+\.[A-Za-z]+)', setup)}
+        used |= {f"bridge/black4-agent-mcp/{m}" for m in re.findall(r'\$CONNECTOR/([A-Za-z0-9._-]+\.[A-Za-z]+)', setup)}
+        self.assertIn("bridge/black4-agent-mcp/fi-gate.mjs", used)
+        self.assertEqual(sorted(used - set(listed)), [], "setup.sh uses files the release does not ship")
+        for path in listed: self.assertTrue((REPO / path).is_file(), path)
+
+    def test_deploy_copies_the_list_and_nothing_else(self):
+        deploy = (REPO / "machine" / "deploy.sh").read_text()
+        self.assertIn("machine/release-files.txt", deploy)
+        tar_line = next(line for line in deploy.splitlines() if "tar -czf" in line)
+        self.assertEqual(tar_line.strip(), "COPYFILE_DISABLE=1 tar -czf - $FILES |")
+        self.assertIn("self-update --manual", deploy, "a hand deploy is recorded so self-update leaves it until the next release")
+
+
+class SelfUpdateDetach(Base):
+    def test_linux_runs_it_in_its_own_systemd_unit(self):
+        fake_bin = self.home / "fakebin"
+        fake_bin.mkdir()
+        calls = self.home / "systemd-run.txt"
+        write_exe(fake_bin / "systemd-run", f"#!/bin/sh\necho \"$@\" >> {calls}\n[ -f {self.home}/busy ] && {{ echo 'Unit black4-runner-workforce-dev-update.service already loaded' >&2; exit 1; }}\nexit 0\n")
+        os.environ["PATH"] = f"{fake_bin}:/usr/bin:/bin"
+        self.a.LINUX = True
+        self.a.set_root(self.home, "workforce-dev")
+        self.assertEqual(self.a.spawn_self_update(), {"ok": True, "started": True})
+        args = calls.read_text().split()
+        self.assertEqual(args[:4], ["--user", "--collect", "--quiet", "--unit=black4-runner-workforce-dev-update"])
+        self.assertIn(f"--setenv=BLACK4_WORKFORCE_ROOT={self.a.ROOT}", args)
+        self.assertEqual(args[-2:], [str(self.a.BIN / "agentctl"), "self-update"])
+        (self.home / "busy").write_text("")
+        self.assertEqual(self.a.spawn_self_update(), {"ok": True, "started": False}, "one already running is enough")
