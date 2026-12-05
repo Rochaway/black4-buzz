@@ -5064,28 +5064,39 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           trailing ? h("span", { style: { flex: "none", display: "flex", alignItems: "flex-start", gap: "var(--space-1)", paddingBlock: "var(--space-2)", paddingInlineEnd: "var(--space-2)" } }, ...each(trailing)) : null)));
 
   /** The card grid (role grid). */
-  const AgentGrid = ({ label, busy = false, children }) =>
-    h("div", { className: copied("card", "grid") },
+  const AgentGrid = ({ label, busy = false, rows = false, children }) =>
+    h("div", { className: copied("card", "grid"), style: rows ? { gridTemplateColumns: "minmax(0, 1fr)" } : undefined },
       h("div", { role: "grid", "aria-label": label, "aria-busy": busy || undefined, className: "contents" }, ...each(children)));
 
   /** AgentCard.tsx: the portrait large, the name, one line about it
    * (`detail`, after `art`); `badge` top left (where Buzz marks a Bestie),
    * `menu` top right. */
-  const AgentCard = ({ name, picture, detail, art, badge, menu, selected = false, unavailable = false, onSelect, onOpen }) =>
+  const AgentCard = ({ name, picture, detail, summary, action, art, badge, menu, compact = false, selected = false, unavailable = false, onSelect, onOpen }) =>
     h("div", { role: "row", className: copied("card", "slot") },
       h("div", { role: "gridcell", "aria-label": name, "aria-selected": selected, "data-selected": String(selected), tabIndex: 0,
           "data-unavailable": unavailable ? "" : undefined, className: copied("card", "card", "agentCard"),
+          style: compact ? { minHeight: 0, flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-start",
+            gap: "var(--space-3)", padding: "var(--space-3) var(--space-4)", textAlign: "start" } : undefined,
           onClick: (event) => { if (!event.target.closest?.("[data-card-control], button, input")) onSelect?.(); },
-          onDoubleClick: () => onOpen?.(),
+          onDoubleClick: (event) => { if (!event.target.closest?.("[data-card-control], button, input")) onOpen?.(); },
           onKeyDown: (event) => { if (event.target !== event.currentTarget) return;
             if (event.key === "Enter" || event.key === " ") { event.preventDefault(); (onOpen ?? onSelect)?.(); } } },
-        h(Backdrop, { name, picture }),
-        badge ? h("span", { className: copied("card", "bestie") }, badge) : null,
-        menu ? h("div", { className: copied("card", "menu") }, menu) : null,
-        h("span", { className: copied("card", "portrait"), "aria-hidden": true }, h(AgentPortrait, { name, picture })),
-        h("span", { className: copied("card", "identity") },
-          h("span", { className: `${copied("card", "name")} text-label` }, name),
-          detail ? h("span", { className: copied("card", "detail") }, art ?? null, h("span", { className: copied("card", "detailText") }, detail)) : null)));
+        compact ? [
+          h(Avatar, { key: "avatar", name, picture, size: "small", shape: "squircle" }),
+          h("div", { key: "identity", className: "flex min-w-0 flex-col gap-1", style: { flex: "1 1 12rem", overflowWrap: "anywhere" } },
+            h("div", { className: "flex flex-wrap items-center gap-2" }, h("strong", { className: "text-label" }, name), badge),
+            summary ? h("span", { className: "text-body-sm text-standard" }, summary) : null,
+            detail ? h("span", { className: "text-caption text-secondary" }, detail) : null),
+          h("div", { key: "actions", className: "flex items-center gap-1", style: { marginInlineStart: "auto" } }, action, menu),
+        ] : [
+          h(Backdrop, { key: "backdrop", name, picture }),
+          badge ? h("span", { key: "badge", className: copied("card", "bestie") }, badge) : null,
+          menu ? h("div", { key: "menu", className: copied("card", "menu") }, menu) : null,
+          h("span", { key: "portrait", className: copied("card", "portrait"), "aria-hidden": true }, h(AgentPortrait, { name, picture })),
+          h("span", { key: "identity", className: copied("card", "identity") },
+            h("span", { className: `${copied("card", "name")} text-label` }, name),
+            detail ? h("span", { className: copied("card", "detail") }, art ?? null, h("span", { className: copied("card", "detailText") }, detail)) : null),
+        ]));
 
   /** A picture (a logo) at a glyph's size, for a tab icon or a card's mark. */
   const Picture = ({ src, size = 16 }) => h("img", { src, alt: "", width: size, height: size, style: { display: "block" } });
@@ -10916,7 +10927,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
   // Buzz's Settings: a title, a rounded card of rows, each row a label and a
   // muted line on the left and its control on the right.
   const { SectionTitle, Group, Row, Button, Input, SwitchRow, Pill, TextField, Stack, Actions, ErrorLine, Spinner, Status, Value, Alert, Code,
-    Page, PanelHeader, IconButton, EmptyState, Failure, Tabs, AgentBrowse, AgentGrid, AgentCard, CardMark, AgentPanel, AgentProfile, NameInput, NameActions,
+    Page, PanelHeader, IconButton, SearchField, EmptyState, Notice, Failure, Tabs, AgentBrowse, AgentGrid, AgentCard, CardMark, AgentPanel, AgentProfile, NameInput, NameActions,
     Menu, AvatarChoices, Caption, Line, Picture, Glyph, StatusBadge } = buzzUi(React, { nativeSelect: NATIVE_SELECT });
   // An unsaved edit per agent, kept across Buzz mounting the Identity and
   // Settings tabs apart (each tab mounts the component anew).
@@ -11537,6 +11548,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
 
   const AskChannelActions = ({ agent, communityOrigin, onAsk }) => {
     const [asking, setAsking] = React.useState(null);
+    const [expanded, setExpanded] = React.useState(false);
     const [askError, setAskError] = React.useState(null);
     const channels = Array.isArray(agent.answerChannels) ? agent.answerChannels.filter((c) => c?.id) : [];
     if (!communityOrigin || !channels.length || typeof onAsk !== "function") {
@@ -11555,7 +11567,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     };
     return h(Stack, { gap: 2 },
       h(Actions, null,
-        ...channels.slice(0, 3).map((channel, index) => h(Button, {
+        ...(expanded ? channels : channels.slice(0, 3)).map((channel, index) => h(Button, {
           key: channel.id,
           size: "sm",
           variant: index === 0 ? "prominent" : "subtle",
@@ -11563,8 +11575,11 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           disabled: Boolean(asking && asking !== channel.id),
           onClick: () => void trigger(channel),
         }, `Ask in #${String(channel.name || channel.id).replace(/^#/, "")}`))),
+      channels.length > 3 && !expanded ? h(Button, { size: "sm", onClick: () => setExpanded(true) }, `Show ${channels.length - 3} more ${channels.length === 4 ? "channel" : "channels"}`) : null,
       askError ? ErrorLine(askError) : null);
   };
+
+  const teamBadge = (agent) => h(StatusBadge, { tone: fleetTeamTone(agent.team), title: agent.team.why }, fleetTeamLabel(agent.team));
 
   /** Read-only panel for a community agent the customer does not manage:
    * shows its name, avatar, job, status, and "Ask in #channel" with no Edit/Settings. */
@@ -11575,7 +11590,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       agent.status || null,
     ].filter(Boolean).join(" · ");
     return h(AgentPanel, { name, picture: agent.picture, onClose },
-      h(AgentProfile, { name, picture: agent.picture, under: meta ? Caption(meta) : undefined },
+      h(AgentProfile, { name, picture: agent.picture, under: h(Stack, { gap: 1 }, teamBadge(agent), meta ? Caption(meta) : null) },
         h(Stack, null,
           agent.about ? Line(agent.about) : null,
           h(AskChannelActions, { agent, communityOrigin, onAsk }))));
@@ -11624,7 +11639,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     const picture = picking ? picking.picture : agent.picture;
     return h(AgentPanel, { name, picture: agent.picture, onClose },
       h(AgentProfile, { name, picture,
-        under: Caption(`Made by ${personOf(agent.createdBy)} · ${agent.machine.label} · ${agent.running ? "Running" : agent.activated ? "Stopped" : "Not set up"}`),
+        under: h(Stack, { gap: 1 }, teamBadge(agent), Caption(`Made by ${personOf(agent.createdBy)} · ${agent.machine.label} · ${agent.running ? "Running" : agent.activated ? "Stopped" : "Not set up"}`)),
         editing: naming && h(NameInput, { value: naming.draft, invalid: !!naming.error, onChange: (draft) => setNaming({ ...naming, draft, error: undefined }), onSubmit: saveName, onCancel: () => setNaming(null) }),
         actions: naming
           ? [h(NameActions, { key: "name" }, h(Button, { size: "sm", shape: "control", disabled: naming.saving, onClick: () => setNaming(null) }, "Cancel"),
@@ -11658,6 +11673,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     const [rows, setRows] = React.useState({ loading: activeHosts.length > 0, machines: [] });
     const [selected, setSelected] = React.useState(null);
     const [show, setShow] = React.useState("team");
+    const [query, setQuery] = React.useState("");
     const [revision, setRevision] = React.useState(0);
     const [rosterTick, setRosterTick] = React.useState(0);
     const [askError, setAskError] = React.useState(null);
@@ -11756,10 +11772,16 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         businessId: agent.respondTo === "business" ? agent.audience?.businessId ?? agent.businessId : null, businessName: businessNameOf }) : null)
       ?? { kind: "unconfirmed", business: null, why: "Black 4 can't confirm whose computer runs it" };
     const all = [...cloudList, ...communityOnly].map((agent) => ({ ...agent, team: teamFor(agent) }));
-    const shown = show === "yours" ? all.filter((agent) => agent.yours) : all;
+    const tabAgents = show === "yours" ? all.filter((agent) => agent.yours) : all;
+    const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const shown = !isCustomer || !words.length ? tabAgents : tabAgents.filter((agent) => {
+      const fields = [agent.name, agent.about || agent.status, fleetTeamLabel(agent.team), ...agent.answerChannels.map((c) => `#${c.name}`)];
+      const searchable = fields.filter(Boolean).join(" ").toLowerCase();
+      return words.every((word) => searchable.includes(word));
+    });
     const communityShown = isCustomer ? shown.filter((agent) => agent.inCommunity) : shown;
     const cloudDirectoryShown = isCustomer ? shown.filter((agent) => agent.isCloud && !agent.inCommunity) : [];
-    const open = all.find((agent) => agent.pubkey === selected);
+    const open = shown.find((agent) => agent.pubkey === selected);
     const failures = rows.machines.filter((row) => row.error);
     const customerCloudOnly = isCustomer && cloudHosts.length > 0 && hardwareHosts.length === 0;
     const primaryCloud = cloudHosts.length === 1 ? cloudHosts[0] : null;
@@ -11779,6 +11801,9 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         if (fresh.status !== "ready" || !fresh.origin || !fresh.session) {
           setRosterTick((n) => n + 1);
           throw new Error("This community isn't ready right now.");
+        }
+        if (fresh.origin !== community.origin || fresh.viewer !== community.viewer) {
+          throw new Error("The community changed. Choose the agent again in the current community.");
         }
         const liveChannels = fresh.session.channels?.list?.()?.channels ?? [];
         const liveChannel = liveChannels.find((c) => c?.id === channel.id) ?? null;
@@ -11817,14 +11842,13 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         ? "Agents added to this community appear here with their job and channel."
         : "Make one in Agents → New agent → Black 4 hardware. Every staff member sees it here.";
     const detailOf = (agent) => {
-      if (isCustomer && agent.about) return agent.about;
       if (agent.isCloud) return `${harnessLabel(agent.harness) ?? agent.harness} · ${personOf(agent.createdBy)}`;
       return agent.about || agent.status || (agent.owner?.name ? `By ${agent.owner.name}` : "Community agent");
     };
     const renderCard = (agent) => {
       const firstChannel = community.origin && agent.answerChannels?.[0]?.id ? agent.answerChannels[0] : null;
       const menuItems = [
-        ...(firstChannel ? [{ label: `Ask in #${String(firstChannel.name || firstChannel.id).replace(/^#/, "")}`, onSelect: () => void runAsk(agent, firstChannel).catch(() => {}) }] : []),
+        ...(!isCustomer && firstChannel ? [{ label: `Ask in #${String(firstChannel.name || firstChannel.id).replace(/^#/, "")}`, onSelect: () => void runAsk(agent, firstChannel).catch(() => {}) }] : []),
         ...(agent.isCloud ? [{ label: "Open settings", onSelect: () => setSelected(agent.pubkey) }] : []),
         { label: "Copy public key", onSelect: () => void globalThis.navigator?.clipboard?.writeText?.(agent.pubkey) },
       ];
@@ -11834,10 +11858,17 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         picture: agent.picture,
         selected: agent.pubkey === selected,
         unavailable: agent.isCloud ? !agent.activated : false,
-        // The team first, then where it runs when that's a Black 4 host, then its job.
-        detail: [fleetTeamLabel(agent.team), agent.isCloud ? agent.machine.label : null, detailOf(agent)].filter(Boolean).join(" · "),
+        compact: isCustomer,
+        summary: isCustomer ? agent.about || agent.status : undefined,
+        detail: isCustomer ? agent.machine?.label || undefined
+          : [fleetTeamLabel(agent.team), agent.machine?.label, detailOf(agent)].filter(Boolean).join(" · "),
+        action: isCustomer && firstChannel ? h(Button, { size: "sm", variant: "outline",
+          onClick: agent.answerChannels.length === 1
+            ? () => void runAsk(agent, firstChannel).catch(() => {})
+            : () => setSelected(agent.pubkey) },
+          agent.answerChannels.length === 1 ? `Ask in #${firstChannel.name.replace(/^#/, "")}` : "Choose a channel") : undefined,
         art: robot(),
-        badge: h(CardMark, agent.team.kind === "staff" ? { art: Mark(16), label: "Black 4 staff", color: BLACK4_BLUE }
+        badge: isCustomer ? teamBadge(agent) : h(CardMark, agent.team.kind === "staff" ? { art: Mark(16), label: "Black 4 staff", color: BLACK4_BLUE }
           : { label: fleetTeamLabel(agent.team), color: agent.team.kind === "customer" ? "var(--affordance-success)" : "var(--text-secondary)" }),
         menu: h(Menu, { label: `Actions for ${agent.name || "agent"}`, items: menuItems }),
         onSelect: () => setSelected((value) => (value === agent.pubkey ? null : agent.pubkey)),
@@ -11859,6 +11890,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       : isCustomer && community.status === "unavailable" && !all.length && !failures.length
         ? h(EmptyState, { title: "Community agents unavailable", description: "Open or reconnect this community to see the agents here." })
       : h(Stack, null,
+        isCustomer && tabAgents.length > 0 ? h(SearchField, { label: "Find an agent", placeholder: "Search by job, name, team or channel", value: query, onChange: setQuery, width: "100%" }) : null,
         isCustomer && community.status === "loading" && all.length
           ? Status("Loading community agents…")
           : null,
@@ -11872,14 +11904,15 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           // Each team in its own section, the customer's own agents first (Joey, 2026-12-05).
           ? h(Stack, { gap: 4 }, ...teamSections(communityShown).map(({ key, heading, agents }) => h(Stack, { key, gap: 2 },
               h(SectionTitle, { title: heading }),
-              h(AgentGrid, { label: heading, busy: rows.loading }, ...agents.map(renderCard)))))
+              h(AgentGrid, { rows: isCustomer, label: heading, busy: rows.loading }, ...agents.map(renderCard)))))
+          : isCustomer && words.length && tabAgents.length ? (!cloudDirectoryShown.length && h(EmptyState, { title: "No matching agents", description: "Try another job, name, team or channel." }))
           : !cloudDirectoryShown.length && !failures.length && h(EmptyState, { title: show === "yours" ? "You have not made a cloud agent yet" : `No ${label} yet`,
               description: createHint }),
         cloudDirectoryShown.length
           ? h(Stack, { gap: 2 },
               h(SectionTitle, { title: cloudDirectoryTitle }),
-              Caption("Not in this community yet — open settings or add them from Buzz."),
-              h(AgentGrid, { label: cloudDirectoryTitle, busy: rows.loading }, ...cloudDirectoryShown.map(renderCard)))
+              Caption("These agents run on your cloud. Add them to this community to ask them here."),
+              h(AgentGrid, { rows: true, label: cloudDirectoryTitle, busy: rows.loading }, ...cloudDirectoryShown.map(renderCard)))
           : null);
     const side = !open
       ? null
