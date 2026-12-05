@@ -82,6 +82,15 @@ function fleetActivity(session, now) {
   return found;
 }
 
+/** Whether a channel is verified shared with the viewer and writable for "Ask in #channel". */
+function fleetSharedWritableChannel(channel, pubkey, viewer) {
+  if (!channel?.id || !Array.isArray(channel.members) || !channel.members.includes(pubkey)) return false;
+  if (viewer && !channel.members.includes(viewer) && channel.isMember !== true) return false;
+  if (channel.archived || channel.readOnly || channel.writable === false || channel.canPost === false || channel.canSend === false) return false;
+  if (channel.type === "system" || channel.role === "guest" || channel.viewerRole === "guest") return false;
+  return true;
+}
+
 /** Reads one retained community session: its agent members with owner, channel count, status line,
  * typing, presence and (for this computer's own agents) their turns. `follow` keeps the presence
  * subscriptions and typing clocks; `mounted` false reads without subscribing to anything. */
@@ -106,7 +115,9 @@ function fleetCommunityMembers(communityId, session, { now, follow, viewer, moun
     const turn = activity.get(pubkey);
     if (!typed) follow.typingStopped(communityId, pubkey);
     const about = typeof profile.about === "string" && profile.about.trim() ? profile.about.trim() : undefined;
-    const answerChannels = channels.filter((channel) => channel?.id).map((channel) => ({ id: channel.id, name: channel.name || channel.id }));
+    const answerChannels = channels
+      .filter((channel) => fleetSharedWritableChannel(channel, pubkey, viewer))
+      .map((channel) => ({ id: channel.id, name: channel.name || channel.id }));
     members.push({
       communityId, pubkey, bot: true,
       name: profile.nameIsFallback ? undefined : profile.name, picture: profile.picture,

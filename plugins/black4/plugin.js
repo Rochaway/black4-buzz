@@ -8284,6 +8284,15 @@ function fleetActivity(session, now) {
   return found;
 }
 
+/** Whether a channel is verified shared with the viewer and writable for "Ask in #channel". */
+function fleetSharedWritableChannel(channel, pubkey, viewer) {
+  if (!channel?.id || !Array.isArray(channel.members) || !channel.members.includes(pubkey)) return false;
+  if (viewer && !channel.members.includes(viewer) && channel.isMember !== true) return false;
+  if (channel.archived || channel.readOnly || channel.writable === false || channel.canPost === false || channel.canSend === false) return false;
+  if (channel.type === "system" || channel.role === "guest" || channel.viewerRole === "guest") return false;
+  return true;
+}
+
 /** Reads one retained community session: its agent members with owner, channel count, status line,
  * typing, presence and (for this computer's own agents) their turns. `follow` keeps the presence
  * subscriptions and typing clocks; `mounted` false reads without subscribing to anything. */
@@ -8308,7 +8317,9 @@ function fleetCommunityMembers(communityId, session, { now, follow, viewer, moun
     const turn = activity.get(pubkey);
     if (!typed) follow.typingStopped(communityId, pubkey);
     const about = typeof profile.about === "string" && profile.about.trim() ? profile.about.trim() : undefined;
-    const answerChannels = channels.filter((channel) => channel?.id).map((channel) => ({ id: channel.id, name: channel.name || channel.id }));
+    const answerChannels = channels
+      .filter((channel) => fleetSharedWritableChannel(channel, pubkey, viewer))
+      .map((channel) => ({ id: channel.id, name: channel.name || channel.id }));
     members.push({
       communityId, pubkey, bot: true,
       name: profile.nameIsFallback ? undefined : profile.name, picture: profile.picture,
@@ -9987,8 +9998,8 @@ function fleetInsertAccepted(result) {
  * 2. Arms only after opening succeeds; failed/cancelled opens clear the pending slot.
  * 3. Matches an existing recipient by pubkey (skipping duplicate insertMention).
  * 4. Checks what `insertMention({ pubkey, name })` returns before focusing, and never sends. */
-function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), viewerKey } = {}) {
-  const React = ctx?.react;
+function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), viewerKey, react } = {}) {
+  const React = react ?? ctx?.react;
   let pending = null;
   let seq = 0;
   const listeners = new Set();
@@ -10784,33 +10795,61 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
 
   const buzzCtx = hostCtx ?? ctx;
   const ownsHandoff = !askHandoff;
-  const handoff = askHandoff ?? fleetCreateAskHandoff(buzzCtx, { viewerKey });
+  const handoff = askHandoff ?? fleetCreateAskHandoff(buzzCtx, { viewerKey, react: ctx.react });
   if (ownsHandoff) ctx.effect?.(() => () => { try { handoff.dispose?.(); } catch {} });
 
   const noopFollow = { typingStopped() {}, typingSince: () => Date.now(), presence() {} };
   const readCommunityRoster = () => {
     let relaySnap = null;
     try { relaySnap = buzzCtx?.relay?.snapshot?.() ?? null; } catch { relaySnap = null; }
+    let reader = null;
+    try { reader = buzzCtx?.reflect?.get?.("communityReader") ?? null; } catch { reader = null; }
     let readerSnap = null;
-    try { readerSnap = buzzCtx?.reflect?.get?.("communityReader")?.snapshot?.() ?? null; } catch { readerSnap = null; }
+    try { readerSnap = reader?.snapshot?.() ?? null; } catch { readerSnap = null; }
+    const viewer = viewerKey() ?? relaySnap?.viewer ?? readerSnap?.viewer ?? null;
+    // Strictly bound to the selected origin; never fall back to another community.
     const origin = relaySnap?.origin ?? readerSnap?.selected ?? null;
+    let retained = null;
+    if (origin && viewer && typeof reader?.retained === "function") {
+      try { retained = reader.retained({ viewer, communityOrigin: origin }) ?? null; } catch { retained = null; }
+    }
+    const membershipEntry = origin && Array.isArray(readerSnap?.memberships)
+      ? readerSnap.memberships.find((m) => m?.id === origin)
+      : null;
     const readerEntry = origin && Array.isArray(readerSnap?.communities)
       ? readerSnap.communities.find((c) => c?.origin === origin)
       : null;
-    const session = relaySnap?.session ?? readerEntry?.session ?? null;
-    const name = session?.community?.name ?? readerEntry?.name ?? relaySnap?.name ?? null;
-    const viewer = viewerKey() ?? relaySnap?.viewer ?? readerSnap?.viewer ?? null;
+    const session = relaySnap?.session ?? retained?.session ?? readerEntry?.session ?? null;
+    const name = session?.community?.name
+      ?? membershipEntry?.localName
+      ?? membershipEntry?.publishedName
+      ?? membershipEntry?.name
+      ?? readerEntry?.name
+      ?? relaySnap?.name
+      ?? null;
+    const loading = !session && (
+      readerSnap?.status === "loading"
+      || relaySnap?.status === "connecting"
+      || Boolean(retained?.restoring)
+    );
+    const status = origin && session
+      ? "ready"
+      : loading
+        ? "loading"
+        : (origin || readerSnap || relaySnap) ? "unavailable" : "none";
     const members = origin && session
       ? fleetCommunityMembers(origin, session, { now: Date.now(), follow: noopFollow, viewer, mounted: false })
       : [];
-    return { origin, name, members, session };
+    return { origin, name, members, session, status };
   };
 
   const AskChannelActions = ({ agent, communityOrigin, onAsk }) => {
     const [asking, setAsking] = React.useState(null);
     const [askError, setAskError] = React.useState(null);
     const channels = Array.isArray(agent.answerChannels) ? agent.answerChannels.filter((c) => c?.id) : [];
-    if (!communityOrigin || !channels.length || typeof onAsk !== "function") return null;
+    if (!communityOrigin || !channels.length || typeof onAsk !== "function") {
+      return Caption("No shared channel found");
+    }
     const trigger = async (channel) => {
       setAsking(channel.id);
       setAskError(null);
@@ -11047,8 +11086,13 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       return agent.about || agent.status || (agent.owner?.name ? `By ${agent.owner.name}` : "Community agent");
     };
     const body = signedOut && SignInPrompt ? h(SignInPrompt, null)
-      : rows.loading && !all.length ? Status("Loading agents…")
+      : (rows.loading || (isCustomer && community.status === "loading")) && !all.length ? Status("Loading agents…")
+      : isCustomer && community.status === "unavailable" && !all.length && !failures.length
+        ? h(EmptyState, { title: "Community agents unavailable", description: "Open or reconnect this community to see the agents here." })
       : h(Stack, null,
+        isCustomer && community.status === "unavailable" && all.length
+          ? h(Notice, { title: "Community roster unavailable" }, Line("This community isn't connected yet. Showing your cloud agents."))
+          : null,
         askError ? h(Failure, { message: askError }) : null,
         ...failures.map((row) => h(Failure, { key: row.machine.id, message: `${row.machine.label}: ${row.error}`, retry: refresh })),
         shown.length

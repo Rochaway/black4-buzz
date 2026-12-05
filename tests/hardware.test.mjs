@@ -1735,19 +1735,27 @@ test("summaryOf says when an agent still needs its Builderlab sign-in", () => {
   assert.doesNotMatch(summaryOf({ pubkey: PUBKEY }, fine), /Builderlab/);
 });
 
-test("customer Agents in [community]: shows each agent's job, carries 4-logo shared cloud agents forward, and wires Ask in #channel", async (t) => {
+test("customer Agents in [community]: shows each agent's job, carries 4-logo shared cloud agents forward (including undeployed), enforces verified shared writable channels, and runs draft-preserving mention handoff", async (t) => {
   const cloudKey = "a".repeat(64);
+  const cloudOnlyKey = "c".repeat(64);
   const peerKey = "b".repeat(64);
+  const isolatedPeerKey = "d".repeat(64);
   const viewerKey = "9".repeat(64);
   const origin = "wss://northwind.communities.example.org";
   const profiles = new Map([
     [cloudKey, { isAgent: true, name: "Northwind Ops", about: "Daily inventory and order triage", ownerPubkey: viewerKey }],
     [peerKey, { isAgent: true, name: "Field Helper", about: "Answers store-floor questions", ownerPubkey: "8".repeat(64) }],
+    [isolatedPeerKey, { isAgent: true, name: "Backroom Bot", about: "Internal audit watcher", ownerPubkey: "8".repeat(64) }],
     ["8".repeat(64), { isAgent: false, name: "Pat" }],
   ]);
   const channels = [
-    { id: "ch-sales", name: "sales", members: [cloudKey, peerKey], lastActivityAt: Date.now() },
-    { id: "ch-ops", name: "ops", members: [cloudKey], lastActivityAt: Date.now() - 10_000 },
+    // Verified shared, writable channel (viewer + cloudKey + peerKey)
+    { id: "ch-sales", name: "sales", members: [viewerKey, cloudKey, peerKey], lastActivityAt: Date.now() },
+    // Non-shared channel (viewer is NOT a member) -> must never be offered
+    { id: "ch-private", name: "private-audit", members: [isolatedPeerKey], lastActivityAt: Date.now() },
+    // Read-only / archived channels -> must never be offered
+    { id: "ch-readonly", name: "announcements", members: [viewerKey, isolatedPeerKey], readOnly: true, lastActivityAt: Date.now() },
+    { id: "ch-archived", name: "old-audit", members: [viewerKey, isolatedPeerKey], archived: true, lastActivityAt: Date.now() },
   ];
   const session = {
     community: { name: "Northwind" },
@@ -1766,7 +1774,11 @@ test("customer Agents in [community]: shows each agent's job, carries 4-logo sha
   const cloudHosts = [{ id: "northwind", label: "Northwind Cloud", kind: "cloud", businessId: "biz-northwind", canManage: true }];
   const reply = (request) => {
     if (request.op === "list") {
-      return { ok: true, agents: [{ pubkey: cloudKey, name: "Northwind Ops", harness: "claude", createdBy: "alex@northwind.example", running: true, activated: true, yours: true }] };
+      return { ok: true, agents: [
+        { pubkey: cloudKey, name: "Northwind Ops", harness: "claude", createdBy: "alex@northwind.example", running: true, activated: true, yours: true },
+        // Authorized cloud agent with NO community deployment in Northwind
+        { pubkey: cloudOnlyKey, name: "Standby Cloud", harness: "claude", createdBy: "alex@northwind.example", running: false, activated: true, yours: true },
+      ] };
     }
     return fleet(request);
   };
@@ -1785,15 +1797,16 @@ test("customer Agents in [community]: shows each agent's job, carries 4-logo sha
   const tree = await settle(React.createElement(page.component));
   assert.match(textIn(tree), /Agents in Northwind/);
   const cards = all(tree, (node) => node.props?.role === "gridcell");
-  assert.deepEqual(cards.map((card) => card.props["aria-label"]), ["Northwind Ops", "Field Helper"]);
-  // Both agents show their job (`about`); shared cloud agent carries its 4-logo badge.
+  assert.deepEqual(cards.map((card) => card.props["aria-label"]), ["Northwind Ops", "Standby Cloud", "Field Helper", "Backroom Bot"]);
   assert.match(textIn(cards[0]), /Daily inventory and order triage/);
   assert.match(textIn(cards[0]), /Northwind Cloud/);
-  assert.match(textIn(cards[1]), /Answers store-floor questions/);
-  assert.doesNotMatch(textIn(cards[1]), /Northwind Cloud/);
+  assert.match(textIn(cards[1]), /Northwind Cloud/);
+  assert.match(textIn(cards[2]), /Answers store-floor questions/);
+  assert.doesNotMatch(textIn(cards[2]), /Northwind Cloud/);
 
-  // Clicking the non-cloud community agent opens a read-only panel with Ask in #sales and NO Settings/Edit.
-  cards[1].props.onClick({ target: { closest: () => null } });
+  // 1. Clicking Field Helper opens read-only panel with Ask in #sales, triggers scoped conversation open,
+  // and runs the draft-preserving mention handoff via the registered composer tool.
+  cards[2].props.onClick({ target: { closest: () => null } });
   const peerOpen = await settle(React.createElement(page.component));
   const peerPanel = find(peerOpen, (node) => node.props?.["aria-label"] === "Agent profile");
   assert.ok(peerPanel);
@@ -1805,12 +1818,82 @@ test("customer Agents in [community]: shows each agent's job, carries 4-logo sha
   await settle(React.createElement(page.component));
   assert.deepEqual(opened, [{ version: 1, kind: "conversation", scope: { viewer: viewerKey, communityOrigin: origin }, channelId: "ch-sales" }]);
 
-  // Clicking the 4-logo shared cloud agent still exposes Ask in #sales AND its full Identity/Settings panel.
-  all(peerOpen, (node) => node.props?.role === "gridcell")[0].props.onClick({ target: { closest: () => null } });
-  const cloudOpen = await settle(React.createElement(page.component));
-  const cloudPanel = find(cloudOpen, (node) => node.props?.["aria-label"] === "Agent profile");
-  assert.ok(cloudPanel);
-  assert.ok(buttonsIn(cloudPanel).some((b) => b.label === "Ask in #sales"));
-  assert.match(textIn(cloudPanel), /Identity/);
-  assert.match(textIn(cloudPanel), /Settings/);
+  // Simulate composer mounting on #sales with an existing user draft: mention is inserted without clobbering draft, and focused.
+  assert.equal(registeredTools.length, 1);
+  let draft = "Can you check yesterday's numbers?";
+  const inserted = [];
+  let focused = 0;
+  const ToolComp = registeredTools[0].component;
+  await settle(React.createElement(ToolComp, {
+    channelId: "ch-sales",
+    threadRootId: null,
+    viewer: viewerKey,
+    communityOrigin: origin,
+    recipients: [],
+    insertMention: (m) => { inserted.push(m); draft = `@${m.name} ${draft}`; return true; },
+    focus: () => { focused += 1; },
+  }));
+  assert.deepEqual(inserted, [{ pubkey: peerKey, name: "Field Helper" }]);
+  assert.equal(draft, "@Field Helper Can you check yesterday's numbers?");
+  assert.equal(focused, 1);
+
+  // 2. Clicking Backroom Bot (only private/read-only/archived channels) says "No shared channel found" with no Ask button.
+  all(peerOpen, (node) => node.props?.role === "gridcell")[3].props.onClick({ target: { closest: () => null } });
+  const isolatedOpen = await settle(React.createElement(page.component));
+  const isolatedPanel = find(isolatedOpen, (node) => node.props?.["aria-label"] === "Agent profile");
+  assert.ok(isolatedPanel);
+  assert.match(textIn(isolatedPanel), /No shared channel found/);
+  assert.equal(buttonsIn(isolatedPanel).find((b) => /^Ask in #/.test(b.label)), undefined);
+
+  // 3. Clicking Standby Cloud (authorized cloud agent with NO community deployment) opens TeamAgent with reachable Settings + No shared channel found.
+  all(isolatedOpen, (node) => node.props?.role === "gridcell")[1].props.onClick({ target: { closest: () => null } });
+  const standbyOpen = await settle(React.createElement(page.component));
+  const standbyPanel = find(standbyOpen, (node) => node.props?.["aria-label"] === "Agent profile");
+  assert.ok(standbyPanel);
+  assert.match(textIn(standbyPanel), /No shared channel found/);
+  assert.match(textIn(standbyPanel), /Identity/);
+  assert.match(textIn(standbyPanel), /Settings/);
+  find(standbyPanel, (node) => node.props?.role === "tab" && textIn(node).trim() === "Settings").props.onClick();
+  const standbySettings = await settle(React.createElement(page.component));
+  assert.ok(buttonsIn(find(standbySettings, (node) => node.props?.["aria-label"] === "Agent profile")).some((b) => b.label === "Restart"), "undeployed cloud agent keeps reachable Settings controls");
+});
+
+test("customer Agents in [community]: missing selected origin stays bound to selected origin and never falls back to another community", async (t) => {
+  const viewerKey = "9".repeat(64);
+  const selectedOrigin = "wss://bravo.communities.example.org";
+  const alphaOrigin = "wss://alpha.communities.example.org";
+  const alphaAgent = "e".repeat(64);
+  const alphaSession = {
+    community: { name: "Alpha Supply" },
+    profiles: { snapshot: () => new Map([[alphaAgent, { isAgent: true, name: "Alpha Scout", about: "Alpha work" }]]), subscribe: () => () => {} },
+    channels: { list: () => ({ channels: [{ id: "ch-a", name: "general", members: [viewerKey, alphaAgent] }] }), subscribe: () => () => {} },
+    typing: { snapshot: () => [] },
+    statuses: { snapshot: () => new Map() },
+  };
+  const hostCtx = {
+    relay: { snapshot: () => ({ viewer: viewerKey, origin: selectedOrigin, session: null }), subscribe: () => () => {} },
+    reflect: {
+      get: (name) => name === "communityReader"
+        ? {
+            snapshot: () => ({ status: "ready", viewer: viewerKey, selected: selectedOrigin, memberships: [{ id: alphaOrigin, name: "Alpha Supply" }] }),
+            retained: ({ communityOrigin }) => (communityOrigin === alphaOrigin ? { status: "ready", session: alphaSession } : null),
+            subscribe: () => () => {},
+          }
+        : undefined,
+    },
+    navigation: { open: async () => ({ status: "opened" }) },
+    conversation: { registerTool: () => () => {} },
+  };
+  const { pages, React, settle, unmount } = hardwareOn(fleet, {
+    hosts: [],
+    account: { kind: "customer", email: "owner@bravo.example" },
+    hostCtx,
+  });
+  t.after(unmount);
+
+  const tree = await settle(React.createElement(pages["black4-agents"].component));
+  const text = textIn(tree);
+  assert.doesNotMatch(text, /Alpha Supply/, "never falls back to another community");
+  assert.doesNotMatch(text, /Alpha Scout/, "never renders another community's agents");
+  assert.match(text, /Community agents unavailable/);
 });

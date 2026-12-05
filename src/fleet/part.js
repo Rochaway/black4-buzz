@@ -316,8 +316,8 @@ function fleetInsertAccepted(result) {
  * 2. Arms only after opening succeeds; failed/cancelled opens clear the pending slot.
  * 3. Matches an existing recipient by pubkey (skipping duplicate insertMention).
  * 4. Checks what `insertMention({ pubkey, name })` returns before focusing, and never sends. */
-function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), viewerKey } = {}) {
-  const React = ctx?.react;
+function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), viewerKey, react } = {}) {
+  const React = react ?? ctx?.react;
   let pending = null;
   let seq = 0;
   const listeners = new Set();
