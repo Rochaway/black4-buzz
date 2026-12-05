@@ -364,7 +364,13 @@ function fleetScreens(React, store, bridge) {
     };
 
     // Fleet KPI counts (Unknown is NEVER folded into Healthy)
-    const allAgents = snap?.agents ?? [];
+    // Retired agents (nothing runs them, nothing heard in 30 days) stay off every count, tile and list unless asked for.
+    const [showRetired, setShowRetiredState] = React.useState(memory.showRetired ?? false);
+    const setShowRetired = (value) => { memory.showRetired = value; setShowRetiredState(value); };
+    const retiredCount = React.useMemo(() => (snap?.agents ?? []).filter((a) => a.retired).length, [snap]);
+    const allAgents = React.useMemo(() => (snap?.agents ?? []).filter((a) => showRetired || !a.retired), [snap, showRetired]);
+    const retiredToggle = retiredCount ? h(Button, { key: "retired", size: "sm", variant: "ghost", onClick: () => setShowRetired(!showRetired) },
+      showRetired ? `Hide ${retiredCount} retired` : `Show ${retiredCount} retired`) : null;
     // "Needs you" is exactly the agents in the lane: broken or stuck. Quiet agents are warnings, found by the filter.
     const needsYou = React.useMemo(() => new Set((snap?.attention ?? []).flatMap((i) => (i.agentPubkey ? [i.agentPubkey] : i.agents ?? []))), [snap]);
     // The same issues, kept in the community they happened in: an agent stuck in Bravo doesn't put Alpha on the list.
@@ -521,7 +527,9 @@ function fleetScreens(React, store, bridge) {
       },
       {
         key: "health", label: "Health", sortable: true, width: "14%",
-        render: ({ agent }) => Lines(
+        render: ({ agent }) => agent.retired ? Lines(
+          h(StatusBadge, { tone: "stopped", title: "Nothing runs it and nothing has been heard from it in 30 days" }, "Retired"),
+          Caption(agent.retired.since ? `Last heard ${fleetFormatAge(Date.parse(agent.retired.since), now)} ago` : "No activity on record")) : Lines(
           h(StatusBadge, { tone: fleetHealthTone(agent.health), title: agent.reasons?.join(" · ") || fleetHealthLabel(agent.health) }, fleetHealthLabel(agent.health)),
           agent.reasons?.[0] ? Caption(agent.reasons[0]) : null),
       },
@@ -924,7 +932,7 @@ function fleetScreens(React, store, bridge) {
 
     // Table toolbar
     const communitiesHeader = h(Toolbar, {
-      trailing: [h(Fragment, { key: "count" }, Caption(`${tileCommunities.length} of ${snap?.communities?.length ?? 0} communities`)),
+      trailing: [h(Fragment, { key: "count" }, Caption(`${tileCommunities.length} of ${snap?.communities?.length ?? 0} communities`)), retiredToggle,
         hasFilters ? h(Button, { key: "clear", size: "sm", variant: "ghost", onClick: clearFilters }, "Clear") : null].filter(Boolean),
     },
       viewTabs,
@@ -932,6 +940,7 @@ function fleetScreens(React, store, bridge) {
     const mainHeader = view === "communities" ? communitiesHeader : h(Toolbar, {
       trailing: [
         h(Fragment, { key: "count" }, Caption(`Showing ${sortedAgents.length} of ${scopeAgents.length}${scopeName ? ` in ${scopeName}` : ""}${issueFocus ? ` · ${issueFocus.label}` : ""}`)),
+        retiredToggle,
         hasFilters ? h(Button, { key: "clear", size: "sm", variant: "ghost", onClick: clearFilters }, "Clear") : null,
       ].filter(Boolean),
     },

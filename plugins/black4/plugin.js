@@ -7919,6 +7919,8 @@ function agentGuidePage(React, { openReviews, openSettings } = {}) {
 
 /** How long without any sign of life before an agent expected to run is a warning. */
 const FLEET_QUIET_MS = 24 * 60 * 60 * 1000;
+/** No sign of life anywhere for this long, and nothing running it: a retired agent, kept off the counts and alerts. */
+const FLEET_RETIRED_MS = 30 * 24 * 60 * 60 * 1000;
 /** A turn still running after this long is probably stuck. */
 const FLEET_STUCK_MS = 30 * 60 * 1000;
 /** Typing or a running turn seen this recently counts as working now. */
@@ -8056,6 +8058,7 @@ function buildFleet(input) {
 
   const out = [...agents.values()].map((agent) => finishAgent(agent, now, communities));
   for (const agent of out) {
+    if (agent.retired) continue; // a retired agent doesn't make a community look busy, broken or unknown
     for (const d of agent.deployments) {
       const community = communities.get(d.communityId);
       if (!community) continue;
@@ -8119,6 +8122,12 @@ function finishAgent(agent, now, communities) {
   const lastSeen = lastSeens.sort((a, b) => b.at.localeCompare(a.at))[0] ?? null;
   const working = deployments.filter((d) => d.state === "working" && d.current).map((d) => ({ communityId: d.communityId, ...d.current }));
   const runs = [...new Set(deployments.map((d) => d.runs))];
+  // Retired: nothing runs it (no host, not this computer, not online, no turn now) and nothing has been heard from it
+  // anywhere, a Black 4 call included, for 30 days. A new agent becomes active the moment it runs or speaks.
+  const heard = [lastSeen?.at, agent.black4?.lastCalledAt].map(fleetTime).filter((ms) => ms != null);
+  const lastHeard = heard.length ? Math.max(...heard) : null;
+  const running = working.length > 0 || [...agent.deployments.values()].some((d) => d.flags.hostRunning || d.flags.device || d.flags.online);
+  const retired = !running && (lastHeard == null || now - lastHeard >= FLEET_RETIRED_MS);
   return {
     pubkey: agent.pubkey,
     name: agent.name ?? `${agent.pubkey.slice(0, 8)}…`,
@@ -8132,6 +8141,7 @@ function finishAgent(agent, now, communities) {
     state: working.length ? "working" : deployments.some((d) => d.state === "idle") ? "idle" : deployments[0]?.state ?? (health === "ok" ? "idle" : "unknown"),
     lastSeen,
     working,
+    ...(retired ? { retired: { since: lastHeard != null ? fleetIso(lastHeard) : null } } : {}),
     deployments,
     issues: agent.identityEvidence.map(({ health: h, source, at, text }) => ({ health: h, source, at, text })),
     black4: agent.black4,
@@ -8185,6 +8195,7 @@ function fleetAttention(agents, hosts, communities) {
       agents: affected, owner: null, actions: ["open-host"] });
   }
   for (const a of agents) {
+    if (a.retired) continue; // an old turn that never ended isn't a call on anyone's time
     const actions = [...(a.can.edit.scope ? ["edit"] : []), "open-conversation", "open-community"];
     const identity = (a.issues ?? []).filter((e) => e.health === "down");
     if (identity.length) {
@@ -8214,7 +8225,7 @@ function fleetAttention(agents, hosts, communities) {
   return issues.sort((a, b) => (a.severity === b.severity ? 0 : a.severity === "down" ? -1 : 1));
 }
 
-export { buildFleet, FLEET_HEALTH, FLEET_RUNS_LABEL, FLEET_QUIET_MS, FLEET_STUCK_MS, FLEET_WORKING_MS };
+export { buildFleet, FLEET_HEALTH, FLEET_RUNS_LABEL, FLEET_QUIET_MS, FLEET_RETIRED_MS, FLEET_STUCK_MS, FLEET_WORKING_MS };
 
 // ---- Command Center: live collectors -------------------------------------------
 // Fills buildFleet's inputs from what this Buzz already holds and what Black 4
@@ -9077,7 +9088,13 @@ function fleetScreens(React, store, bridge) {
     };
 
     // Fleet KPI counts (Unknown is NEVER folded into Healthy)
-    const allAgents = snap?.agents ?? [];
+    // Retired agents (nothing runs them, nothing heard in 30 days) stay off every count, tile and list unless asked for.
+    const [showRetired, setShowRetiredState] = React.useState(memory.showRetired ?? false);
+    const setShowRetired = (value) => { memory.showRetired = value; setShowRetiredState(value); };
+    const retiredCount = React.useMemo(() => (snap?.agents ?? []).filter((a) => a.retired).length, [snap]);
+    const allAgents = React.useMemo(() => (snap?.agents ?? []).filter((a) => showRetired || !a.retired), [snap, showRetired]);
+    const retiredToggle = retiredCount ? h(Button, { key: "retired", size: "sm", variant: "ghost", onClick: () => setShowRetired(!showRetired) },
+      showRetired ? `Hide ${retiredCount} retired` : `Show ${retiredCount} retired`) : null;
     // "Needs you" is exactly the agents in the lane: broken or stuck. Quiet agents are warnings, found by the filter.
     const needsYou = React.useMemo(() => new Set((snap?.attention ?? []).flatMap((i) => (i.agentPubkey ? [i.agentPubkey] : i.agents ?? []))), [snap]);
     // The same issues, kept in the community they happened in: an agent stuck in Bravo doesn't put Alpha on the list.
@@ -9234,7 +9251,9 @@ function fleetScreens(React, store, bridge) {
       },
       {
         key: "health", label: "Health", sortable: true, width: "14%",
-        render: ({ agent }) => Lines(
+        render: ({ agent }) => agent.retired ? Lines(
+          h(StatusBadge, { tone: "stopped", title: "Nothing runs it and nothing has been heard from it in 30 days" }, "Retired"),
+          Caption(agent.retired.since ? `Last heard ${fleetFormatAge(Date.parse(agent.retired.since), now)} ago` : "No activity on record")) : Lines(
           h(StatusBadge, { tone: fleetHealthTone(agent.health), title: agent.reasons?.join(" · ") || fleetHealthLabel(agent.health) }, fleetHealthLabel(agent.health)),
           agent.reasons?.[0] ? Caption(agent.reasons[0]) : null),
       },
@@ -9637,7 +9656,7 @@ function fleetScreens(React, store, bridge) {
 
     // Table toolbar
     const communitiesHeader = h(Toolbar, {
-      trailing: [h(Fragment, { key: "count" }, Caption(`${tileCommunities.length} of ${snap?.communities?.length ?? 0} communities`)),
+      trailing: [h(Fragment, { key: "count" }, Caption(`${tileCommunities.length} of ${snap?.communities?.length ?? 0} communities`)), retiredToggle,
         hasFilters ? h(Button, { key: "clear", size: "sm", variant: "ghost", onClick: clearFilters }, "Clear") : null].filter(Boolean),
     },
       viewTabs,
@@ -9645,6 +9664,7 @@ function fleetScreens(React, store, bridge) {
     const mainHeader = view === "communities" ? communitiesHeader : h(Toolbar, {
       trailing: [
         h(Fragment, { key: "count" }, Caption(`Showing ${sortedAgents.length} of ${scopeAgents.length}${scopeName ? ` in ${scopeName}` : ""}${issueFocus ? ` · ${issueFocus.label}` : ""}`)),
+        retiredToggle,
         hasFilters ? h(Button, { key: "clear", size: "sm", variant: "ghost", onClick: clearFilters }, "Clear") : null,
       ].filter(Boolean),
     },
