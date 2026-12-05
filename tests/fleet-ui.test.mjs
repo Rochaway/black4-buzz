@@ -1,0 +1,125 @@
+// Command Center screens and wiring: Buzz's real open-target contract, incidents that keep (agent, community),
+// a deploy that proves itself, and no sample data in the shipped plugin.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { buildFleet, fleetView, fleetScreens, fleetOpenTarget, fleetDeploy, fleetPart, FLEET_PAGE, FLEET_TITLE } from "../plugins/black4/plugin.js";
+import { fleetReviewInput } from "../src/fleet/fixtures.js";
+
+const VIEWER = "1".repeat(64);
+const A = "wss://alpha.communities.example.org", B = "wss://bravo.communities.example.org";
+const SCOUT = "a".repeat(64);
+
+function stubReact() {
+  return {
+    Fragment: "fragment",
+    createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children: children.flat() } }),
+    useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+    useMemo: (fn) => fn(),
+    useRef: (current) => ({ current }),
+    useId: () => "id",
+    useEffect: () => {},
+    useLayoutEffect: () => {},
+    useCallback: (fn) => fn,
+    Component: class {},
+  };
+}
+function walkText(node, out = []) {
+  if (node == null || typeof node === "boolean") return out;
+  if (typeof node === "string" || typeof node === "number") { out.push(String(node)); return out; }
+  if (Array.isArray(node)) { for (const c of node) walkText(c, out); return out; }
+  if (typeof node === "object") {
+    if (typeof node.type === "function") return walkText(node.type(node.props ?? {}), out);
+    for (const c of node.props?.children ?? []) walkText(c, out);
+  }
+  return out;
+}
+
+test("opens use Buzz's own targets: a scoped conversation, a thread by its root, and the agent roster for a community", () => {
+  assert.deepEqual(fleetOpenTarget({ communityId: B, channelId: "ch-b2" }, VIEWER),
+    { version: 1, kind: "conversation", scope: { viewer: VIEWER, communityOrigin: B }, channelId: "ch-b2" });
+  assert.deepEqual(fleetOpenTarget({ communityId: B, channelId: "ch-b1", threadId: "th-b1" }, VIEWER),
+    { version: 1, kind: "conversation", scope: { viewer: VIEWER, communityOrigin: B }, channelId: "ch-b1", messageId: "th-b1", threadRootId: "th-b1" });
+  assert.deepEqual(fleetOpenTarget({ communityId: B, agentPubkey: SCOUT }, VIEWER),
+    { version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", scope: { viewer: VIEWER, communityOrigin: B }, route: { version: 1, params: { agent: SCOUT } } });
+  assert.throws(() => fleetOpenTarget({ communityId: B }, null), /who is signed in/);
+  assert.throws(() => fleetOpenTarget({}, VIEWER), /No community/);
+});
+
+test("an incident names the agent and its community, and jumps to the affected conversation", () => {
+  const view = fleetView(buildFleet(fleetReviewInput()));
+  const issue = view.attention.find((i) => i.agentPubkey === SCOUT);
+  assert.equal(issue.title, "Scout in Bravo Goods");
+  assert.match(issue.detail, /turn has run for 50 minutes/);
+  assert.deepEqual(issue.jump, { communityId: B, channelId: "ch-b1", threadId: "th-b1" });
+  const scout = view.agents.find((a) => a.pubkey === SCOUT);
+  assert.deepEqual(scout.deployments.map((d) => d.name), ["Bravo Goods", "Alpha Supply"], "the deployment that needs a look comes first");
+  assert.equal(scout.current.communityId, A, "its work is where it is working");
+  assert.ok(scout.reasons.every((r) => /^(Bravo Goods|Alpha Supply|Charlie Farms): /.test(r)), "every reason says where it's from");
+});
+
+test("the page renders the live fleet: Needs you lists the incident with its community", () => {
+  const fleet = buildFleet(fleetReviewInput());
+  const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh: () => {} };
+  const { CommandCenterPage } = fleetScreens(stubReact(), store, {});
+  const text = walkText(CommandCenterPage({})).join(" ");
+  assert.match(text, /Needs you/);
+  assert.match(text, /Scout in Bravo Goods/);
+  assert.match(text, /Bravo Goods · Needs a look/);
+});
+
+function deployCtx({ switches = true, joinable = true, listed = true } = {}) {
+  let selected = A;
+  const joined = [];
+  const running = [{ pubkey: SCOUT, relay: A }];
+  const ctx = {
+    reflect: { get: (name) => name === "navigation"
+      ? { open: async (target) => { ctx.opened = target; if (switches) selected = target.scope.communityOrigin; } }
+      : name === "communityReader" ? { snapshot: () => ({ viewer: VIEWER, selected }) } : undefined },
+    agents: {
+      joinable: () => (joinable && selected === B ? [{ pubkey: SCOUT, key: "buzz-key-1" }] : []),
+      join: async (key) => { joined.push(key); if (listed) running.push({ pubkey: SCOUT, relay: `${B}/` }); return { notes: [] }; },
+      snapshot: () => ({ running }),
+    },
+  };
+  return { ctx, joined };
+}
+const scout = { pubkey: SCOUT, name: "Scout" };
+const opts = { viewerKey: () => VIEWER, wait: async () => {}, switchMs: 30 };
+
+test("deploy switches to the destination, joins once with Buzz's own key, and confirms the membership", async () => {
+  const { ctx, joined } = deployCtx();
+  const result = await fleetDeploy(ctx, opts, scout, B);
+  assert.equal(ctx.opened.scope.communityOrigin, B);
+  assert.deepEqual(joined, ["buzz-key-1"], "the key from joinable(), not the pubkey");
+  assert.deepEqual(result, { agent: SCOUT, communityId: B, confirmed: true });
+});
+
+test("deploy never joins when Buzz doesn't switch, or won't offer the agent there", async () => {
+  const still = deployCtx({ switches: false });
+  await assert.rejects(fleetDeploy(still.ctx, opts, scout, B), /didn't switch/);
+  assert.deepEqual(still.joined, []);
+  const refused = deployCtx({ joinable: false });
+  await assert.rejects(fleetDeploy(refused.ctx, opts, scout, B), /won't add Scout/);
+  assert.deepEqual(refused.joined, []);
+});
+
+test("a join Buzz accepted but doesn't list yet comes back unconfirmed, so the screen offers a check, not a second join", async () => {
+  const { ctx, joined } = deployCtx({ listed: false });
+  const result = await fleetDeploy(ctx, opts, scout, B);
+  assert.equal(result.confirmed, false);
+  assert.equal(joined.length, 1);
+});
+
+test("the dock entry is Black 4 Agents, and the shipped plugin carries no sample fleet", () => {
+  const pages = [];
+  const child = { react: stubReact(), pages: { register: (page) => { pages.push(page); return () => {}; } } };
+  const part = fleetPart(child, { ctx: { reflect: { get: () => undefined } } });
+  assert.equal(pages.length, 1);
+  assert.deepEqual([pages[0].id, pages[0].title, pages[0].primary, pages[0].placement], [FLEET_PAGE, FLEET_TITLE, true, "dock"]);
+  assert.equal(FLEET_TITLE, "Black 4 Agents");
+  assert.equal(part.store.snapshot().snapshot, null, "no data yet means loading, never samples");
+  part.dispose();
+  const shipped = readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8");
+  assert.ok(!/fleetFixture|fleetReviewInput|example\.org/.test(shipped.slice(shipped.indexOf("// ---- fleet:"), shipped.indexOf("// ---- end fleet ----"))));
+});

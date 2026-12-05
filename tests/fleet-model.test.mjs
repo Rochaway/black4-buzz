@@ -50,7 +50,46 @@ test("an agent this computer runs can be edited across every community it is in,
   const scout = agent(buildFleet(input), "Scout");
   assert.equal(scout.can.edit.scope, "all-communities");
   assert.deepEqual(scout.can.edit.communities.map(short), ["alpha", "bravo"]);
-  assert.deepEqual(scout.can.deploy.candidates.map(short), ["delta"], "not the offline community, not where it already is");
+  assert.deepEqual(scout.can.deploy.destinations.map((d) => [short(d.communityId), d.membership]), [["charlie", "unknown"], ["delta", "absent"]],
+    "not where it already is; a community whose members we can't read is unknown, never eligible");
+});
+
+test("deploy doesn't depend on the selected community: an agent Buzz won't offer to join here can still go elsewhere", () => {
+  const input = fleetReviewInput();
+  input.device[0].joinable = false; // joinable() is relative to the selected community, where Scout already is
+  input.communities.push({ id: "wss://delta.communities.example.org", name: "Delta Works", session: "live" });
+  const scout = agent(buildFleet(input), "Scout");
+  assert.ok(scout.can.deploy.destinations.some((d) => short(d.communityId) === "delta"));
+});
+
+test("a Black 4 call with no community never turns an unobserved deployment green", () => {
+  const now = Date.parse("2026-12-05T09:00:00Z");
+  const iso = (m) => new Date(now - m * 60000).toISOString();
+  const A = "wss://alpha.communities.example.org", B = "wss://bravo.communities.example.org", k = "9".repeat(64);
+  const input = {
+    now,
+    communities: [{ id: A, name: "Alpha", session: "live", selected: true }, { id: B, name: "Bravo", session: "not-open" }],
+    members: [{ communityId: A, pubkey: k, name: "Solo", bot: true, presence: "online", activity: { at: iso(1), channelId: "c1", summary: "Working", running: true } }],
+    device: [{ pubkey: k, name: "Solo", place: "here", relays: [A, B], editable: true }],
+    links: [], seats: [], hosts: [], sources: {},
+  };
+  const before = agent(buildFleet(input), "Solo").deployments.find((d) => short(d.communityId) === "bravo");
+  assert.equal(before.health, "unknown");
+  input.links = [{ ownerEmail: "joey@example.org", ownerKey: "1".repeat(64), linkId: "l", staff: true, agents: [{ agentKey: k, label: "Solo", lastUsedAt: iso(2), blocked: false }] }];
+  const solo = agent(buildFleet(input), "Solo");
+  const after = solo.deployments.find((d) => short(d.communityId) === "bravo");
+  assert.equal(after.health, "unknown", "an unscoped call isn't evidence from Bravo");
+  assert.equal(after.lastSeen, null);
+  assert.equal(solo.black4.lastCalledAt, iso(2), "the call stays on the identity");
+  assert.equal(solo.lastSeen.source, "buzz", "the row's last seen comes from a community");
+});
+
+test("an issue names its community and links its conversation", () => {
+  const issue = review().attention.find((i) => i.agentPubkey === "a".repeat(64));
+  assert.equal(issue.communityName, "Bravo Goods");
+  assert.match(issue.title, /^Scout in Bravo Goods: /);
+  assert.deepEqual(issue.where, { channelId: "ch-b1", threadId: "th-b1" });
+  assert.equal(issue.actions[0], "edit", "the recovery action comes first");
 });
 
 test("a stopped agent on a reachable host is down; an unreachable host is one issue, not one per agent", () => {

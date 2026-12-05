@@ -154,7 +154,8 @@ test("agent members come with owner, presence, typing and this computer's own tu
   assert.equal(scout.model, "claude-opus-5-5");
   assert.equal(scout.runs, "this-mac");
   assert.equal(scout.can.edit.scope, "all-communities");
-  assert.deepEqual(scout.can.deploy.candidates.map(short), ["delta"], "not where it already is, not the offline community");
+  assert.deepEqual(scout.can.deploy.destinations.map((d) => [short(d.communityId), d.membership]), [["charlie", "unknown"], ["delta", "unknown"]],
+    "not where it already is; a community this computer can't read members of is unknown, never offered as eligible");
   const courier = by(snapshot, "Courier");
   assert.equal(courier.owner.name, "Owner at Bravo");
   assert.equal(courier.runs, "hosted");

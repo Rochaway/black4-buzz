@@ -173,8 +173,10 @@ function finishAgent(agent, now, communities) {
     const working = d.signals.some((s) => s.working && s.ms && now - s.ms < FLEET_WORKING_MS);
     const evidence = [...d.evidence, ...agent.identityEvidence];
     const expectedOn = d.flags.hostRunning || d.flags.device;
-    const lastAny = Math.max(last?.ms ?? 0, black4Ms ?? 0) || null;
-    if (expectedOn && lastAny && now - lastAny > FLEET_QUIET_MS) evidence.push({ health: "warning", source: last?.source ?? "platform", at: fleetIso(lastAny), text: `No sign of life for ${Math.round((now - lastAny) / 3600000)} hours` });
+    // Only evidence from this community or its host counts here: a Black 4 call carries no community, so it can't make
+    // a deployment healthy (it stays on the identity as black4.lastCalledAt).
+    const lastAny = last?.ms ?? null;
+    if (expectedOn && lastAny && now - lastAny > FLEET_QUIET_MS) evidence.push({ health: "warning", source: last.source, at: fleetIso(lastAny), text: `No sign of life here for ${Math.round((now - lastAny) / 3600000)} hours` });
     if (session === "offline") evidence.push({ health: "unknown", source: "buzz", at: null, text: "This community isn't connected on this computer" });
     const seen = d.flags.hostRunning || d.flags.online || working || (lastAny && now - lastAny < FLEET_QUIET_MS);
     const health = evidence.some((e) => e.health === "down") ? "down" : evidence.some((e) => e.health === "warning") ? "warning"
@@ -198,7 +200,8 @@ function finishAgent(agent, now, communities) {
   });
   // An agent seen only through Black 4 has no community yet: one placeholder deployment keeps it visible.
   const health = deployments.length ? worstHealth(deployments.map((d) => d.health)) : agent.identityEvidence.some((e) => e.health === "down") ? "down" : black4Ms && now - black4Ms < FLEET_QUIET_MS ? "ok" : "unknown";
-  const lastSeens = [...deployments.map((d) => d.lastSeen).filter(Boolean), ...(black4Ms ? [{ at: fleetIso(black4Ms), source: "platform" }] : [])];
+  // The row's last seen is from communities; a Black 4 call only stands in when the agent is in none we can see.
+  const lastSeens = deployments.length ? deployments.map((d) => d.lastSeen).filter(Boolean) : black4Ms ? [{ at: fleetIso(black4Ms), source: "platform" }] : [];
   const lastSeen = lastSeens.sort((a, b) => b.at.localeCompare(a.at))[0] ?? null;
   const working = deployments.filter((d) => d.state === "working" && d.current).map((d) => ({ communityId: d.communityId, ...d.current }));
   const runs = [...new Set(deployments.map((d) => d.runs))];
@@ -221,7 +224,10 @@ function finishAgent(agent, now, communities) {
     // community it is in; picture, memory and Attention are per community.
     can: {
       edit: agent.editable ? { scope: "all-communities", communities: deployments.map((d) => d.communityId) } : { reason: editRefusal(agent) },
-      deploy: agent.joinable ? { candidates: [...communities.values()].filter((c) => !agent.deployments.has(c.id) && c.session !== "offline").map((c) => c.id) }
+      // Where it could go. Eligibility is Buzz's to decide, in the destination, right before joining: this only lists
+      // communities it isn't known to be in. A community whose member list we can't read is "unknown", never eligible.
+      deploy: agent.runtime === "this-mac" && agent.editable ? { destinations: [...communities.values()].filter((c) => !agent.deployments.has(c.id))
+        .map((c) => ({ communityId: c.id, membership: c.session === "live" || c.session === "cached" ? "absent" : "unknown" })) }
         : { reason: deployRefusal(agent) },
     },
   };
@@ -242,6 +248,7 @@ function deployRefusal(agent) {
 /** What needs a person, worst first. Each issue lands on one deployment with its evidence, owner and actions. */
 function fleetAttention(agents, hosts, communities) {
   const issues = [];
+  const communityNames = new Map(communities.map((c) => [c.id, c.name]));
   for (const h of hosts) if (h.healthy === false) {
     const affected = agents.filter((a) => a.deployments.some((d) => d.host?.id === h.id)).map((a) => a.pubkey);
     issues.push({ severity: "down", hostId: h.id, title: `${h.label} isn't answering`, evidence: [{ source: "host", at: h.checkedAt ?? null, text: h.error ?? "Its health check failed." }],
@@ -251,12 +258,15 @@ function fleetAttention(agents, hosts, communities) {
     for (const d of a.deployments) {
       if (d.health !== "down" && d.health !== "warning") continue;
       if (d.host && d.host.healthy === false) continue; // reported once, on its host
-      issues.push({ severity: d.health, agentPubkey: a.pubkey, communityId: d.communityId, title: `${a.name}: ${d.evidence.find((e) => e.health === d.health)?.text ?? "needs a look"}`,
-        evidence: d.evidence, owner: a.owner, actions: ["open-community", ...(a.can.edit.scope ? ["edit"] : [])] });
+      const place = communityNames.get(d.communityId) ?? d.communityId;
+      issues.push({ severity: d.health, agentPubkey: a.pubkey, communityId: d.communityId, communityName: place,
+        title: `${a.name} in ${place}: ${d.evidence.find((e) => e.health === d.health)?.text ?? "needs a look"}`,
+        where: d.evidence.find((e) => e.where)?.where ?? (d.current?.channelId ? { channelId: d.current.channelId, threadId: d.current.threadId } : null),
+        evidence: d.evidence, owner: a.owner, actions: [...(a.can.edit.scope ? ["edit"] : []), "open-conversation", "open-community"] });
     }
     if (!a.deployments.length && a.health === "down") issues.push({ severity: "down", agentPubkey: a.pubkey, communityId: null, title: `${a.name}: ${a.issues[0]?.text ?? "needs a look"}`, evidence: a.issues, owner: a.owner, actions: [] });
   }
-  for (const c of communities) if (c.session === "offline") issues.push({ severity: "warning", communityId: c.id, title: `${c.name} isn't connected`, evidence: [{ source: "buzz", at: null, text: "Its agents can't be seen until Buzz reconnects." }], owner: null, actions: ["open-community"] });
+  for (const c of communities) if (c.session === "offline") issues.push({ severity: "warning", communityId: c.id, communityName: c.name, title: `${c.name} isn't connected`, evidence: [{ source: "buzz", at: null, text: "Its agents can't be seen until Buzz reconnects." }], owner: null, actions: ["open-community"] });
   return issues.sort((a, b) => (a.severity === b.severity ? 0 : a.severity === "down" ? -1 : 1));
 }
 
