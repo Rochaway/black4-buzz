@@ -328,10 +328,10 @@ test("Ask in #channel opens the scoped conversation, pre-addresses via insertMen
   assert.deepEqual(openedTargets[0], { version: 1, kind: "conversation", scope: { viewer: VIEWER, communityOrigin: A }, channelId: "ch-sales" });
 
   // Wrong channel / thread / viewer / community fail closed (request stays pending until matching target renders).
-  assert.equal(handoff.tryConsume({ channelId: "ch-other", threadRootId: null, viewer: VIEWER, communityOrigin: A, recipients: [], insertMention: () => true, focus: () => {} }), false);
-  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: "t1", viewer: VIEWER, communityOrigin: A, recipients: [], insertMention: () => true, focus: () => {} }), false);
-  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: null, viewer: "2".repeat(64), communityOrigin: A, recipients: [], insertMention: () => true, focus: () => {} }), false);
-  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: null, viewer: VIEWER, communityOrigin: B, recipients: [], insertMention: () => true, focus: () => {} }), false);
+  assert.equal(handoff.tryConsume({ channelId: "ch-other", threadRootId: null, scope: `${A}:${VIEWER}`, recipients: [], insertMention: () => true, focus: () => {} }), false);
+  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: "t1", scope: `${A}:${VIEWER}`, recipients: [], insertMention: () => true, focus: () => {} }), false);
+  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: null, scope: `${A}:${"2".repeat(64)}`, recipients: [], insertMention: () => true, focus: () => {} }), false);
+  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: null, scope: `${B}:${VIEWER}`, recipients: [], insertMention: () => true, focus: () => {} }), false);
 
   // Accepted insertMention with another recipient already in the draft inserts Scout, focuses, never calls send, and consumes once.
   const OTHER = "f".repeat(64);
@@ -341,8 +341,7 @@ test("Ask in #channel opens the scoped conversation, pre-addresses via insertMen
   const ok = handoff.tryConsume({
     channelId: "ch-sales",
     threadRootId: null,
-    viewer: VIEWER,
-    communityOrigin: A,
+    scope: `${A}:${VIEWER}`,
     recipients: [{ pubkey: OTHER, name: "Other" }],
     insertMention: (arg) => { inserted.push(arg); return true; },
     focus: () => { focused += 1; },
@@ -357,22 +356,22 @@ test("Ask in #channel opens the scoped conversation, pre-addresses via insertMen
   // 2. Declined insertMention (false) clears pending immediately, tells customer to mention manually, and a second render without another click does NOT retry.
   await handoff.ask({ agent: { pubkey: SCOUT, name: "Scout" }, target: { communityId: A, channelId: "ch-sales", channelName: "#sales" } });
   let declineCalls = 0;
-  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: null, viewer: VIEWER, communityOrigin: A, recipients: [], insertMention: () => { declineCalls += 1; return false; }, focus: () => { focused += 1; } }), false);
+  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: null, scope: `${A}:${VIEWER}`, recipients: [], insertMention: () => { declineCalls += 1; return false; }, focus: () => { focused += 1; } }), false);
   assert.equal(handoff.peek(), null, "cleared immediately on decline");
   assert.equal(focused, 1, "does not focus on decline");
   assert.equal(notices.length, 1);
   assert.equal(notices[0].message, "Channel opened. Mention Scout to ask.");
   // Second render without another click must NOT call insertMention again.
-  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: null, viewer: VIEWER, communityOrigin: A, recipients: [], insertMention: () => { declineCalls += 1; return true; }, focus: () => { focused += 1; } }), false);
+  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: null, scope: `${A}:${VIEWER}`, recipients: [], insertMention: () => { declineCalls += 1; return true; }, focus: () => { focused += 1; } }), false);
   assert.equal(declineCalls, 1);
 
   // 3. Throwing insertMention also clears pending immediately, notifies customer, and never retries on a second render.
   await handoff.ask({ agent: { pubkey: SCOUT, name: "Scout" }, target: { communityId: A, channelId: "ch-sales", channelName: "#sales" } });
   let throwCalls = 0;
-  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: null, viewer: VIEWER, communityOrigin: A, recipients: [], insertMention: () => { throwCalls += 1; throw new Error("boom"); }, focus: () => { focused += 1; } }), false);
+  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: null, scope: `${A}:${VIEWER}`, recipients: [], insertMention: () => { throwCalls += 1; throw new Error("boom"); }, focus: () => { focused += 1; } }), false);
   assert.equal(handoff.peek(), null, "cleared immediately on exception");
   assert.equal(notices.length, 2);
-  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: null, viewer: VIEWER, communityOrigin: A, recipients: [], insertMention: () => { throwCalls += 1; return true; }, focus: () => { focused += 1; } }), false);
+  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: null, scope: `${A}:${VIEWER}`, recipients: [], insertMention: () => { throwCalls += 1; return true; }, focus: () => { focused += 1; } }), false);
   assert.equal(throwCalls, 1);
 
   // 4. Already-addressed draft with another recipient + Scout (case-insensitive pubkey): skip insertMention, still focus.
@@ -381,8 +380,7 @@ test("Ask in #channel opens the scoped conversation, pre-addresses via insertMen
   const deduped = handoff.tryConsume({
     channelId: "ch-sales",
     threadRootId: null,
-    viewer: VIEWER,
-    communityOrigin: A,
+    scope: `${A}:${VIEWER}`,
     recipients: [{ pubkey: OTHER, name: "Other" }, { pubkey: SCOUT.toUpperCase(), name: "Scout" }],
     insertMention: () => { duplicateCalls += 1; return true; },
     focus: () => { focused += 1; },
@@ -406,7 +404,50 @@ test("Ask in #channel opens the scoped conversation, pre-addresses via insertMen
   openStatus = "opened";
   await handoff.ask({ agent: { pubkey: SCOUT, name: "Scout" }, target: { communityId: A, channelId: "ch-sales" } });
   clock += 20_000;
-  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: null, viewer: VIEWER, communityOrigin: A, recipients: [], insertMention: () => true, focus: () => {} }), false);
+  assert.equal(handoff.tryConsume({ channelId: "ch-sales", threadRootId: null, scope: `${A}:${VIEWER}`, recipients: [], insertMention: () => true, focus: () => {} }), false);
   assert.equal(fleetMatchesAskTarget(null, null, null), false);
+  handoff.dispose();
+});
+
+test("Ask in #channel matches real Buzz ComposerToolProps `scope` (`${origin}:${viewer}`) exactly, rejecting prefix collisions", async () => {
+  const ctx = {
+    react: stubReact(),
+    relay: { snapshot: () => ({ viewer: VIEWER, origin: A, session: null }) },
+    navigation: { open: async () => ({ status: "opened" }) },
+    conversation: { registerTool: () => () => {} },
+  };
+  const handoff = fleetCreateAskHandoff(ctx, { viewerKey: () => VIEWER });
+  await handoff.ask({ agent: { pubkey: SCOUT, name: "Scout" }, target: { communityId: A, channelId: "ch-sales" } });
+
+  const inserted = [];
+  // Prefix-collision origin must NOT match (real ComposerToolProps have only `scope`, no `viewer`/`communityOrigin`).
+  assert.equal(handoff.tryConsume({
+    channelId: "ch-sales",
+    threadRootId: null,
+    scope: `${A}.other:${VIEWER}`,
+    recipients: [],
+    insertMention: (m) => { inserted.push(m); return true; },
+    focus: () => {},
+  }), false);
+  assert.equal(handoff.tryConsume({
+    channelId: "ch-sales",
+    threadRootId: null,
+    scope: "disconnected",
+    recipients: [],
+    insertMention: (m) => { inserted.push(m); return true; },
+    focus: () => {},
+  }), false);
+  assert.equal(inserted.length, 0);
+
+  // Exact `${origin}:${viewer}` matches and inserts once.
+  assert.equal(handoff.tryConsume({
+    channelId: "ch-sales",
+    threadRootId: null,
+    scope: `${A}:${VIEWER}`,
+    recipients: [],
+    insertMention: (m) => { inserted.push(m); return true; },
+    focus: () => {},
+  }), true);
+  assert.deepEqual(inserted, [{ pubkey: SCOUT, name: "Scout" }]);
   handoff.dispose();
 });

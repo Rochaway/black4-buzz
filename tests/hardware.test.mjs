@@ -1899,19 +1899,20 @@ test("customer Agents in [community]: missing selected origin stays bound to sel
   assert.match(text, /Community agents unavailable/);
 });
 
-test("customer Agents in [community]: enforces canWrite(), rechecks write access on click, and separates undeployed cloud directory", async (t) => {
+test("customer Agents in [community]: uses Buzz ChannelSummary writable signals, rechecks write access on click, and separates undeployed cloud directory", async (t) => {
   const viewerKey = "9".repeat(64);
   const scoutKey = "a".repeat(64);
   const undeployedKey = "d".repeat(64);
   const origin = "wss://harbor.communities.example.org";
-  let writable = true;
+  let salesRole = undefined; // ordinary member: viewerRole may be absent
   const profiles = new Map([
     [scoutKey, { isAgent: true, name: "Scout", about: "Bakery order status", ownerPubkey: "8".repeat(64) }],
   ]);
   const channels = [
-    { id: "ch-unnamed", name: "", members: [scoutKey, viewerKey], canWrite: () => true },
-    { id: "ch-guest", name: "announcements", members: [scoutKey, viewerKey], role: "guest", canWrite: () => false },
-    { id: "ch-sales", name: "sales", members: [scoutKey, viewerKey], canWrite: () => writable },
+    { id: "ch-unnamed", name: "", members: [scoutKey, viewerKey] },
+    { id: "ch-guest", name: "announcements", members: [scoutKey, viewerKey], viewerRole: "guest" },
+    { id: "ch-cached", name: "cached-room", members: [scoutKey, viewerKey], cached: true },
+    { id: "ch-sales", name: "sales", members: [scoutKey, viewerKey], get viewerRole() { return salesRole; } },
   ];
   const session = {
     profiles: { snapshot: () => profiles, subscribe: () => () => {} },
@@ -1963,8 +1964,8 @@ test("customer Agents in [community]: enforces canWrite(), rechecks write access
   const askBtns = buttonsIn(scoutPanel).filter((b) => /^Ask in #/.test(b.label));
   assert.deepEqual(askBtns.map((b) => b.label), ["Ask in #sales"]);
 
-  // Write access revoked before click: recheck on click refuses without opening and explains why!
-  writable = false;
+  // Write access revoked before click (viewer demoted to guest): recheck on click refuses without opening and explains why!
+  salesRole = "guest";
   askBtns[0].click();
   const revoked = await settle(React.createElement(pages["black4-agents"].component));
   assert.equal(opened.length, 0, "does not open when write access was revoked before click");
@@ -2044,17 +2045,17 @@ test("customer Agents in [community]: switching communities never renders stale 
   assert.doesNotMatch(errorText, /No Agents in Bravo Goods yet/);
 });
 
-test("customer Agents in [community]: subscribes via subscribeList so channel role changes update live", async (t) => {
+test("customer Agents in [community]: subscribes via subscribeList so channel viewerRole changes update live", async (t) => {
   const viewerKey = "9".repeat(64);
   const scoutKey = "a".repeat(64);
   const origin = "wss://harbor.communities.example.org";
-  let role = "member";
+  let viewerRole = undefined;
   let listListener = null;
   const session = {
     community: { name: "Harbor Bakery" },
     profiles: { snapshot: () => new Map([[scoutKey, { isAgent: true, name: "Scout", about: "Daily reports" }]]), subscribe: () => () => {} },
     channels: {
-      list: () => ({ channels: [{ id: "ch-sales", name: "sales", members: [viewerKey, scoutKey], role }] }),
+      list: () => ({ channels: [{ id: "ch-sales", name: "sales", members: [viewerKey, scoutKey], viewerRole }] }),
       subscribeList: (fn) => { listListener = fn; return () => { listListener = null; }; },
     },
     typing: { snapshot: () => [] },
@@ -2079,12 +2080,50 @@ test("customer Agents in [community]: subscribes via subscribeList so channel ro
   assert.ok(buttonsIn(find(openTree, (n) => n.props?.["aria-label"] === "Agent profile")).some((b) => b.label === "Ask in #sales"));
 
   // Demote viewer to guest and fire subscribeList: panel updates immediately to No shared channel found.
-  role = "guest";
+  viewerRole = "guest";
   listListener();
   const updatedTree = await settle(React.createElement(pages["black4-agents"].component));
   const panel = find(updatedTree, (n) => n.props?.["aria-label"] === "Agent profile");
   assert.match(textIn(panel), /No shared channel found/);
   assert.equal(buttonsIn(panel).find((b) => /^Ask in #/.test(b.label)), undefined);
+});
+
+test("customer Agents in [community]: when communityReader.selected is null, never falls back to relay snapshot", async (t) => {
+  const viewerKey = "9".repeat(64);
+  const alphaOrigin = "wss://alpha.communities.example.org";
+  const alphaScout = "a".repeat(64);
+  const alphaSession = {
+    community: { name: "Alpha Goods" },
+    profiles: { snapshot: () => new Map([[alphaScout, { isAgent: true, name: "Alpha Scout", about: "Alpha work" }]]), subscribe: () => () => {} },
+    channels: { list: () => ({ channels: [{ id: "ch-a", name: "general", members: [viewerKey, alphaScout] }] }), subscribeList: () => () => {} },
+    typing: { snapshot: () => [] },
+    statuses: { snapshot: () => new Map() },
+  };
+  const hostCtx = {
+    relay: { snapshot: () => ({ viewer: viewerKey, origin: alphaOrigin, status: "ready", session: alphaSession }), subscribe: () => () => {} },
+    reflect: {
+      get: (name) => name === "communityReader"
+        ? {
+            snapshot: () => ({ status: "ready", viewer: viewerKey, selected: null, memberships: [{ id: alphaOrigin, localName: "Alpha Goods" }] }),
+            retained: () => ({ status: "ready", session: alphaSession }),
+            subscribe: () => () => {},
+          }
+        : undefined,
+    },
+    navigation: { open: async () => ({ status: "opened" }) },
+    conversation: { registerTool: () => () => {} },
+  };
+  const { pages, React, settle, unmount } = hardwareOn(fleet, {
+    hosts: [],
+    account: { kind: "customer", email: "owner@alpha.example" },
+    hostCtx,
+  });
+  t.after(unmount);
+
+  const tree = await settle(React.createElement(pages["black4-agents"].component));
+  const text = textIn(tree);
+  assert.doesNotMatch(text, /Alpha Goods|Alpha Scout/, "selected: null must never fall back to relay snapshot");
+  assert.match(text, /Community agents unavailable/);
 });
 
 test("customer Ask handoff: renders manual-mention guidance in the destination composer even after the roster unmounts, and never retries on a second render", async (t) => {
@@ -2131,8 +2170,7 @@ test("customer Ask handoff: renders manual-mention guidance in the destination c
   const composerTree = await settle(React.createElement(ToolComp, {
     channelId: "ch-sales",
     threadRootId: null,
-    viewer: viewerKey,
-    communityOrigin: origin,
+    scope: `${origin}:${viewerKey}`,
     recipients: [],
     insertMention: () => { insertCalls += 1; return false; },
     focus: () => {},
@@ -2144,8 +2182,7 @@ test("customer Ask handoff: renders manual-mention guidance in the destination c
   const secondTree = await settle(React.createElement(ToolComp, {
     channelId: "ch-sales",
     threadRootId: null,
-    viewer: viewerKey,
-    communityOrigin: origin,
+    scope: `${origin}:${viewerKey}`,
     recipients: [],
     insertMention: () => { insertCalls += 1; return true; },
     focus: () => {},

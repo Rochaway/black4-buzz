@@ -8284,22 +8284,14 @@ function fleetActivity(session, now) {
   return found;
 }
 
-/** Whether a channel is a named, verified shared channel with confirmed write access for "Ask in #channel". */
-function fleetSharedWritableChannel(channel, pubkey, viewer, session) {
+/** Whether a channel is a named, verified shared, writable channel on Buzz's ChannelSummary. */
+function fleetSharedWritableChannel(channel, pubkey, viewer) {
   if (!channel?.id || !Array.isArray(channel.members) || !channel.members.includes(pubkey)) return false;
   const name = typeof channel.name === "string" ? channel.name.trim() : "";
   if (!name) return false;
-  if (viewer && !channel.members.includes(viewer) && channel.isMember !== true) return false;
-  if (channel.archived || channel.readOnly || channel.writable === false || channel.canPost === false || channel.canSend === false) return false;
-  if (channel.type === "system" || channel.role === "guest" || channel.viewerRole === "guest" || channel.myRole === "guest" || channel.membership?.role === "guest") return false;
-  if (typeof channel.canWrite === "function") {
-    try { if (channel.canWrite() === false) return false; } catch { return false; }
-  } else if (channel.canWrite === false) {
-    return false;
-  }
-  if (typeof session?.channels?.canWrite === "function") {
-    try { if (session.channels.canWrite(channel.id) === false) return false; } catch { return false; }
-  }
+  if (viewer && !channel.members.includes(viewer)) return false;
+  if (channel.readOnly || channel.archived || channel.cached) return false;
+  if (channel.viewerRole === "guest" || channel.type === "system") return false;
   return true;
 }
 
@@ -8328,7 +8320,7 @@ function fleetCommunityMembers(communityId, session, { now, follow, viewer, moun
     if (!typed) follow.typingStopped(communityId, pubkey);
     const about = typeof profile.about === "string" && profile.about.trim() ? profile.about.trim() : undefined;
     const answerChannels = channels
-      .filter((channel) => fleetSharedWritableChannel(channel, pubkey, viewer, session))
+      .filter((channel) => fleetSharedWritableChannel(channel, pubkey, viewer))
       .map((channel) => ({ id: channel.id, name: channel.name.trim() }));
     members.push({
       communityId, pubkey, bot: true,
@@ -9962,36 +9954,32 @@ function fleetSlot(ctx, bridge = {}) {
   };
 }
 
+/** Exact match against Buzz's real ComposerToolProps `scope` (`${relayUrl}:${viewer}`),
+ * never substring matching; falls back to relay snapshot only when `scope` is absent. */
+function fleetScopeMatches(expectedOrigin, expectedViewer, composerProps, relaySnap) {
+  const scopeStr = typeof composerProps?.scope === "string" ? composerProps.scope : "";
+  if (scopeStr === "disconnected") return false;
+  if (scopeStr) {
+    if (!expectedOrigin || !expectedViewer) return false;
+    return scopeStr === `${expectedOrigin}:${expectedViewer}`;
+  }
+  const activeViewer = relaySnap?.viewer ?? null;
+  const activeOrigin = relaySnap?.origin ?? null;
+  if (expectedViewer && activeViewer !== expectedViewer) return false;
+  if (expectedOrigin && activeOrigin !== expectedOrigin) return false;
+  return true;
+}
+
 /** Pure matcher for the one-time "Ask in #channel" composer mention handoff.
  * Fails closed unless the conversation open succeeded, the request is unexpired
- * and unconsumed, and viewer, community origin, channel, and thread all match. */
+ * and unconsumed, and scope (origin + viewer), channel, and thread all match. */
 function fleetMatchesAskTarget(pending, composerProps, relaySnap, now = Date.now()) {
   if (!pending || !pending.opened || pending.consumed) return false;
   if (now > pending.expiresAt) return false;
   if (!composerProps || composerProps.disabled) return false;
-  if (composerProps.scope === "disconnected") return false;
   if (!composerProps.channelId || composerProps.channelId !== pending.channelId) return false;
   if ((composerProps.threadRootId ?? null) !== (pending.threadRootId ?? null)) return false;
-
-  const activeViewer = composerProps.viewer ?? relaySnap?.viewer ?? null;
-  const activeOrigin = composerProps.communityOrigin ?? relaySnap?.origin ?? null;
-  const scopeStr = typeof composerProps.scope === "string" ? composerProps.scope : "";
-
-  if (pending.viewer) {
-    if (activeViewer) {
-      if (activeViewer !== pending.viewer) return false;
-    } else if (!scopeStr || !scopeStr.includes(pending.viewer)) {
-      return false;
-    }
-  }
-  if (pending.communityOrigin) {
-    if (activeOrigin) {
-      if (activeOrigin !== pending.communityOrigin) return false;
-    } else if (!scopeStr || !scopeStr.includes(pending.communityOrigin)) {
-      return false;
-    }
-  }
-  return true;
+  return fleetScopeMatches(pending.communityOrigin, pending.viewer, composerProps, relaySnap);
 }
 
 function fleetInsertAccepted(result) {
@@ -10031,10 +10019,7 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
     if (!notice || ts > notice.expiresAt || !composerProps) return false;
     if (!composerProps.channelId || composerProps.channelId !== notice.channelId) return false;
     if ((composerProps.threadRootId ?? null) !== (notice.threadRootId ?? null)) return false;
-    const activeViewer = composerProps.viewer ?? relaySnap?.viewer ?? null;
-    const activeOrigin = composerProps.communityOrigin ?? relaySnap?.origin ?? null;
-    if (notice.viewer && activeViewer && activeViewer !== notice.viewer) return false;
-    if (notice.communityOrigin && activeOrigin && activeOrigin !== notice.communityOrigin) return false;
+    if (!fleetScopeMatches(notice.communityOrigin, notice.viewer, composerProps, relaySnap)) return false;
     const recipients = Array.isArray(composerProps.recipients) ? composerProps.recipients : [];
     if (recipients.some((r) => String(r?.pubkey ?? "").toLowerCase() === notice.recipientPubkey)) return false;
     return true;
@@ -10881,8 +10866,8 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     try { reader = buzzCtx?.reflect?.get?.("communityReader") ?? null; } catch { reader = null; }
     let readerSnap = null;
     try { readerSnap = reader?.snapshot?.() ?? null; } catch { readerSnap = null; }
-    // Read selected membership first; require viewer and origin to match before using any session.
-    const origin = readerSnap?.selected ?? relaySnap?.origin ?? null;
+    // Read selected membership first; fall back to relay origin only when communityReader is absent (older Buzz).
+    const origin = readerSnap ? (readerSnap.selected ?? null) : (relaySnap?.origin ?? null);
     const viewer = readerSnap?.viewer ?? relaySnap?.viewer ?? viewerKey() ?? null;
     const relayMatches = Boolean(
       relaySnap && origin && relaySnap.origin === origin
@@ -10899,19 +10884,13 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     const membershipEntry = origin && Array.isArray(readerSnap?.memberships)
       ? readerSnap.memberships.find((m) => m?.id === origin)
       : null;
-    const readerEntry = origin && Array.isArray(readerSnap?.communities)
-      ? readerSnap.communities.find((c) => c?.origin === origin)
-      : null;
     const session = (relayMatches ? relaySnap?.session : null)
       ?? (retainedMatches ? retained?.session : null)
-      ?? readerEntry?.session
       ?? null;
     const name = session?.community?.name
       ?? membershipEntry?.localName
       ?? membershipEntry?.publishedName
       ?? membershipEntry?.name
-      ?? readerEntry?.name
-      ?? (relayMatches ? relaySnap?.name : null)
       ?? null;
     // Buzz can supply an empty session object while connecting or in error: check relay, retained, and roster status.
     const connStatus = (relayMatches ? relaySnap?.status : null)
@@ -11185,7 +11164,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           if (!liveChannel) throw new Error(`${chLabel} is no longer available.`);
           const members = Array.isArray(liveChannel.members) ? liveChannel.members : [];
           if (!members.includes(agent.pubkey)) throw new Error(`${agent.name || "This agent"} is no longer in ${chLabel}.`);
-          if (fresh.viewer && !members.includes(fresh.viewer) && liveChannel.isMember !== true) throw new Error(`You are no longer a member of ${chLabel}.`);
+          if (fresh.viewer && !members.includes(fresh.viewer)) throw new Error(`You are no longer a member of ${chLabel}.`);
           throw new Error(`You no longer have write access to ${chLabel}.`);
         }
         return await handoff.ask({

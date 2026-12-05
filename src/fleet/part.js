@@ -270,36 +270,32 @@ function fleetSlot(ctx, bridge = {}) {
   };
 }
 
+/** Exact match against Buzz's real ComposerToolProps `scope` (`${relayUrl}:${viewer}`),
+ * never substring matching; falls back to relay snapshot only when `scope` is absent. */
+function fleetScopeMatches(expectedOrigin, expectedViewer, composerProps, relaySnap) {
+  const scopeStr = typeof composerProps?.scope === "string" ? composerProps.scope : "";
+  if (scopeStr === "disconnected") return false;
+  if (scopeStr) {
+    if (!expectedOrigin || !expectedViewer) return false;
+    return scopeStr === `${expectedOrigin}:${expectedViewer}`;
+  }
+  const activeViewer = relaySnap?.viewer ?? null;
+  const activeOrigin = relaySnap?.origin ?? null;
+  if (expectedViewer && activeViewer !== expectedViewer) return false;
+  if (expectedOrigin && activeOrigin !== expectedOrigin) return false;
+  return true;
+}
+
 /** Pure matcher for the one-time "Ask in #channel" composer mention handoff.
  * Fails closed unless the conversation open succeeded, the request is unexpired
- * and unconsumed, and viewer, community origin, channel, and thread all match. */
+ * and unconsumed, and scope (origin + viewer), channel, and thread all match. */
 function fleetMatchesAskTarget(pending, composerProps, relaySnap, now = Date.now()) {
   if (!pending || !pending.opened || pending.consumed) return false;
   if (now > pending.expiresAt) return false;
   if (!composerProps || composerProps.disabled) return false;
-  if (composerProps.scope === "disconnected") return false;
   if (!composerProps.channelId || composerProps.channelId !== pending.channelId) return false;
   if ((composerProps.threadRootId ?? null) !== (pending.threadRootId ?? null)) return false;
-
-  const activeViewer = composerProps.viewer ?? relaySnap?.viewer ?? null;
-  const activeOrigin = composerProps.communityOrigin ?? relaySnap?.origin ?? null;
-  const scopeStr = typeof composerProps.scope === "string" ? composerProps.scope : "";
-
-  if (pending.viewer) {
-    if (activeViewer) {
-      if (activeViewer !== pending.viewer) return false;
-    } else if (!scopeStr || !scopeStr.includes(pending.viewer)) {
-      return false;
-    }
-  }
-  if (pending.communityOrigin) {
-    if (activeOrigin) {
-      if (activeOrigin !== pending.communityOrigin) return false;
-    } else if (!scopeStr || !scopeStr.includes(pending.communityOrigin)) {
-      return false;
-    }
-  }
-  return true;
+  return fleetScopeMatches(pending.communityOrigin, pending.viewer, composerProps, relaySnap);
 }
 
 function fleetInsertAccepted(result) {
@@ -339,10 +335,7 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
     if (!notice || ts > notice.expiresAt || !composerProps) return false;
     if (!composerProps.channelId || composerProps.channelId !== notice.channelId) return false;
     if ((composerProps.threadRootId ?? null) !== (notice.threadRootId ?? null)) return false;
-    const activeViewer = composerProps.viewer ?? relaySnap?.viewer ?? null;
-    const activeOrigin = composerProps.communityOrigin ?? relaySnap?.origin ?? null;
-    if (notice.viewer && activeViewer && activeViewer !== notice.viewer) return false;
-    if (notice.communityOrigin && activeOrigin && activeOrigin !== notice.communityOrigin) return false;
+    if (!fleetScopeMatches(notice.communityOrigin, notice.viewer, composerProps, relaySnap)) return false;
     const recipients = Array.isArray(composerProps.recipients) ? composerProps.recipients : [];
     if (recipients.some((r) => String(r?.pubkey ?? "").toLowerCase() === notice.recipientPubkey)) return false;
     return true;
