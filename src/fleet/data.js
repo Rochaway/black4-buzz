@@ -87,7 +87,7 @@ function fleetSharedWritableChannel(channel, pubkey, viewer) {
   if (!channel?.id || !Array.isArray(channel.members) || !channel.members.includes(pubkey)) return false;
   const name = typeof channel.name === "string" ? channel.name.trim() : "";
   if (!name) return false;
-  if (viewer && !channel.members.includes(viewer)) return false;
+  if (viewer && !channel.members.includes(viewer) && channel.viewerMembership?.joined !== true) return false;
   if (channel.readOnly || channel.archived || channel.cached) return false;
   if (channel.viewerRole === "guest" || channel.type === "system") return false;
   return true;

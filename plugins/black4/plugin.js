@@ -8289,7 +8289,7 @@ function fleetSharedWritableChannel(channel, pubkey, viewer) {
   if (!channel?.id || !Array.isArray(channel.members) || !channel.members.includes(pubkey)) return false;
   const name = typeof channel.name === "string" ? channel.name.trim() : "";
   if (!name) return false;
-  if (viewer && !channel.members.includes(viewer)) return false;
+  if (viewer && !channel.members.includes(viewer) && channel.viewerMembership?.joined !== true) return false;
   if (channel.readOnly || channel.archived || channel.cached) return false;
   if (channel.viewerRole === "guest" || channel.type === "system") return false;
   return true;
@@ -11164,7 +11164,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           if (!liveChannel) throw new Error(`${chLabel} is no longer available.`);
           const members = Array.isArray(liveChannel.members) ? liveChannel.members : [];
           if (!members.includes(agent.pubkey)) throw new Error(`${agent.name || "This agent"} is no longer in ${chLabel}.`);
-          if (fresh.viewer && !members.includes(fresh.viewer)) throw new Error(`You are no longer a member of ${chLabel}.`);
+          if (fresh.viewer && !members.includes(fresh.viewer) && liveChannel.viewerMembership?.joined !== true) throw new Error(`You are no longer a member of ${chLabel}.`);
           throw new Error(`You no longer have write access to ${chLabel}.`);
         }
         return await handoff.ask({
