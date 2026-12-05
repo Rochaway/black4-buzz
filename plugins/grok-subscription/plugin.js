@@ -1781,9 +1781,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       }, h(Avatar, { name: item.name, picture: item.picture, size: "tiny", shape: "squircle" }))),
       more > 0 ? h("span", { className: "text-caption text-subtle tabular-nums", style: { marginInlineStart: "var(--space-2)" } }, `+${more}`) : null);
   };
-  /** A community at a glance: name and status, its agents as rings, what's going on, and a way in. The whole card
+  /** A community at a glance: name and status, a headline naming who needs a look and why, its agents as rings, and a way in. The whole card
    * selects; `actions` sit beside it, never inside the button. */
-  const CommunityTile = ({ title, subtitle, status = null, avatars = null, stats = null, actions = null, selected = false, onSelect, tone = "unknown" }) =>
+  const CommunityTile = ({ title, subtitle, status = null, headline = null, avatars = null, stats = null, actions = null, selected = false, onSelect, tone = "unknown" }) =>
     h("div", {
       "data-buzz-ui": "",
       style: { display: "flex", alignItems: "stretch", minWidth: 0, borderRadius: "var(--radius-panel, 12px)",
@@ -1800,6 +1800,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
             h("span", { className: "text-body-lg text-standard", style: { fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, title),
             subtitle ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, subtitle) : null),
           status),
+        headline ? h("span", { className: "text-body-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, title: headline }, headline) : null,
         avatars ?? h("span", { className: "text-caption text-subtle", style: { minHeight: "28px", display: "flex", alignItems: "center" } }, "No agents seen"),
         stats ? h("span", { className: "text-caption text-secondary", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, stats) : null),
       actions ? h("span", { className: "flex flex-col items-center gap-1", style: { padding: "var(--space-2) var(--space-1)" } }, ...each(actions)) : null);

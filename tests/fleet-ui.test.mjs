@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { buildFleet, fleetView, fleetScreens, fleetOpenTarget, fleetDeploy, fleetJoins, fleetMember, fleetPart, FLEET_PAGE, FLEET_TITLE } from "../plugins/black4/plugin.js";
+import { buildFleet, fleetView, fleetScreens, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetOpenTarget, fleetDeploy, fleetJoins, fleetMember, fleetPart, FLEET_PAGE, FLEET_TITLE } from "../plugins/black4/plugin.js";
 import { fleetReviewInput } from "../src/fleet/fixtures.js";
 
 const VIEWER = "1".repeat(64);
@@ -205,4 +205,42 @@ test("two communities that share a first word stay apart: full names, and each i
   const supply = issues.find((i) => i.title === "Scout in Harbor Supply");
   assert.deepEqual(supply.jump, { communityId: HS, channelId: "ch-hs", threadId: "th-hs" });
   assert.deepEqual(fleetOpenTarget(supply.jump, VIEWER).threadRootId, "th-hs");
+});
+
+const tileRows = (view, communityId) => view.agents.flatMap((agent) => agent.deployments.filter((d) => d.communityId === communityId).map((d) => ({ agent, d })));
+
+test("Needs you keeps each incident in its community: Scout stuck in Bravo doesn't put Alpha on the list", () => {
+  const view = fleetView(buildFleet(fleetReviewInput()));
+  const places = fleetIssuePlaces(view.attention);
+  assert.ok(places.has(`${SCOUT}@${B}`));
+  assert.ok(!places.has(`${SCOUT}@${A}`), "Scout is working normally in Alpha");
+});
+
+test("a tile names who needs a look and why, counts down apart from warnings, and is never green with a missing reading", () => {
+  const view = fleetView(buildFleet(fleetReviewInput()));
+  const bravo = view.communities.find((c) => c.id === B);
+  const rows = tileRows(view, B);
+  assert.match(fleetTileHeadline(rows), /^Scout: .*50 minutes/);
+  const ok = (name, state = "idle") => ({ agent: { name }, d: { health: "ok", state, evidence: [] } });
+  const unknown = (name) => ({ agent: { name }, d: { health: "unknown", state: "unknown", evidence: [] } });
+  const down = (name, text) => ({ agent: { name }, d: { health: "down", state: "stopped", evidence: [{ health: "down", text }] } });
+  const warn = (name) => ({ agent: { name }, d: { health: "warning", state: "idle", evidence: [{ health: "warning", text: "Quiet for 3 hours" }] } });
+  const live = { session: "live" };
+  assert.deepEqual(fleetTileStatus(live, [ok("Ada"), unknown("Bo")]), { tone: "unknown", text: "Health known for 1 of 2" });
+  assert.deepEqual(fleetTileStatus(live, [ok("Ada"), ok("Bo")]), { tone: "ok", text: "All quiet" });
+  assert.deepEqual(fleetTileStatus(live, [down("Quarry Helper", "Stopped on Commerce Mac"), warn("Bo"), warn("Cy")]), { tone: "down", text: "1 down · 2 warnings" });
+  assert.deepEqual(fleetTileStatus(live, [warn("Bo")]), { tone: "warning", text: "1 warning" });
+  assert.equal(fleetTileHeadline([down("Quarry Helper", "Stopped on Commerce Mac"), warn("Bo")]), "Quarry Helper: Stopped on Commerce Mac (+1 more)");
+  assert.equal(fleetTileHeadline([ok("Ada")]), null);
+  assert.ok(bravo);
+});
+
+test("opening an agent from a community leads with its work there, not an incident elsewhere", () => {
+  const fleet = buildFleet(fleetReviewInput());
+  const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh: () => {} };
+  const fromAlpha = walkText(fleetScreens(stubReact(), store, { memory: { selectedPubkey: SCOUT, focusCommunity: A, view: "agents" } }).CommandCenterPage({})).join(" ");
+  assert.doesNotMatch(fromAlpha, /Needs a look in Bravo Goods/);
+  assert.match(fromAlpha, /Open in Alpha Supply/);
+  const fromIssue = walkText(fleetScreens(stubReact(), store, { memory: { selectedPubkey: SCOUT, focusCommunity: B, view: "agents" } }).CommandCenterPage({})).join(" ");
+  assert.match(fromIssue, /Needs a look in Bravo Goods/);
 });
