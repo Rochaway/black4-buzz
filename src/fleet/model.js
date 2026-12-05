@@ -20,7 +20,7 @@ const FLEET_STUCK_MS = 30 * 60 * 1000;
 const FLEET_WORKING_MS = 2 * 60 * 1000;
 
 const FLEET_HEALTH = Object.freeze(["down", "warning", "unknown", "ok"]);
-const FLEET_RUNS_LABEL = Object.freeze({ "this-mac": "This Mac", hosted: "Hosted", machine: "Agent machine", cloud: "Black 4 Cloud", "someone-else": "Someone's computer", unknown: "Unknown" });
+const FLEET_RUNS_LABEL = Object.freeze({ "this-mac": "This Mac", hosted: "Hosted", machine: "Black 4 machine", cloud: "Customer cloud", "someone-else": "Someone's computer", unknown: "Unknown" });
 
 const fleetTime = (value) => {
   const ms = typeof value === "number" ? value : Date.parse(value ?? "");
@@ -41,8 +41,10 @@ const worstHealth = (list) => list.reduce((worst, next) => (FLEET_HEALTH.indexOf
  *              editable?: bool, joinable?: bool, configProblem?, interrupted?: bool }],
  *   links: [{ ownerEmail, ownerKey, linkId, staff: bool, agents: [{agentKey, label?, lastUsedAt, blocked}] }],
  *   seats: [{ agentKey, businessId }],
- *   hosts: [{ id, label, kind: cloud|hardware, communityHost?, healthy: bool|null, checkedAt?, error?,
- *             agents?: [{ pubkey, name?, running: bool, lastTurnAt?, error?, harness?, model?, relays?: string[] }] }],
+ *   hosts: [{ id, label, kind: cloud|hardware, communityHost?, businessId?, healthy: bool|null, checkedAt?, error?,
+ *             agents?: [{ pubkey, name?, running: bool, lastTurnAt?, error?, harness?, model?, relays?: string[], businessId? }] }],
+ *   businessNames?: Map<businessId, name>,   // list_businesses, to name a customer's agents
+ *   owners?: Map<agentKey, { staff: bool, businessId? }>,  // owners verified by signature, as Black 4 knows them
  *   sources: { buzz, platform, hosts },
  * }
  */
@@ -64,7 +66,7 @@ function buildFleet(input) {
   const agentFor = (pubkey) => {
     const key = String(pubkey).toLowerCase();
     if (!agents.has(key)) agents.set(key, { pubkey: key, name: null, localName: null, picture: null, about: null, owner: null, harness: null, model: null, black4: null,
-      runtime: null, editable: false, joinable: false, definition: null, primaryHost: null, deployments: new Map(), identityEvidence: [] });
+      runtime: null, editable: false, joinable: false, definition: null, primaryHost: null, deployments: new Map(), identityEvidence: [], businessIds: new Set(), teamHost: null });
     return agents.get(key);
   };
   const deploymentFor = (agent, communityId) => {
@@ -127,6 +129,9 @@ function buildFleet(input) {
       const agent = agentFor(a.pubkey);
       named(agent, a.name);
       agent.runtime = h.kind === "cloud" ? "cloud" : "machine";
+      // A customer's cloud host outranks a Black 4 machine: the agent belongs to the customer wherever else it runs.
+      if (!agent.teamHost || h.kind === "cloud") agent.teamHost = { kind: h.kind === "cloud" ? "cloud" : "hardware", businessId: h.businessId ?? undefined };
+      if (a.businessId) agent.businessIds.add(a.businessId);
       agent.harness ??= a.harness ?? null;
       agent.model ??= a.model ?? null;
       if (a.definition?.id && !agent.definition) agent.definition = { ...a.definition };
@@ -167,18 +172,43 @@ function buildFleet(input) {
 
   // Black 4: every agent key that called Platform Control, its owner and last call (not tied to a community).
   const seats = new Map();
-  for (const s of input.seats ?? []) seats.set(s.agentKey, [...(seats.get(s.agentKey) ?? []), s.businessId]);
+  for (const s of input.seats ?? []) {
+    seats.set(s.agentKey, [...(seats.get(s.agentKey) ?? []), s.businessId]);
+    if (s.businessId) agentFor(s.agentKey).businessIds.add(s.businessId);
+  }
   for (const link of input.links ?? []) {
     for (const k of link.agents ?? []) {
       const agent = agentFor(k.agentKey);
       named(agent, k.label);
       if (!agent.owner) agent.owner = { pubkey: link.ownerKey, email: link.ownerEmail, staff: !!link.staff };
       else { agent.owner.email ??= link.ownerEmail; agent.owner.staff ??= !!link.staff; }
+      // Black 4 checked this agent key's owner when it linked: the one owner fact here nobody can type in.
+      agent.linkStaff = (agent.linkStaff ?? false) || !!link.staff;
       agent.black4 = { lastCalledAt: k.lastUsedAt ?? null, ownerEmail: link.ownerEmail, linkId: link.linkId, blocked: !!k.blocked, seats: seats.get(k.agentKey) ?? [] };
       if (k.blocked) agent.identityEvidence.push({ health: "down", source: "platform", at: k.lastUsedAt ?? null, text: "Its key is blocked in Black 4" });
     }
   }
 
+  // A host that didn't answer may run agents we would otherwise call staff by their owner alone.
+  const hostsComplete = !(input.hosts ?? []).some((h) => h.healthy !== true);
+  const names = input.businessNames instanceof Map ? input.businessNames : new Map();
+  const businessName = (id) => names.get(id) ?? [...communities.values()].find((c) => c.business?.id === id)?.business.name ?? null;
+  for (const agent of agents.values()) {
+    // Only a verified owner counts: a link Black 4 checked (agent.linkStaff) or a signed owner
+    // attestation the team directory checked (input.owners). A profile's owner field alone is a claim anyone can type.
+    const checked = input.owners instanceof Map ? input.owners.get(agent.pubkey) : null;
+    const ownerStaff = agent.linkStaff;
+    const held = [...new Set([...agent.deployments.keys()].map((id) => communities.get(id)?.business?.id).filter(Boolean))];
+    agent.team = fleetTeam({
+      host: agent.teamHost,
+      place: agent.runtime === "this-mac" || agent.runtime === "hosted" || agent.runtime === "someone-else" ? agent.runtime : null,
+      businessId: agent.businessIds.size === 1 ? [...agent.businessIds][0] : null,
+      owner: checked ?? (ownerStaff === undefined ? null : { staff: ownerStaff }),
+      hostsComplete,
+      businessName,
+      communityBusiness: held.length === 1 ? { id: held[0], name: businessName(held[0]) } : null,
+    });
+  }
   const out = [...agents.values()].map((agent) => finishAgent(agent, now, communities));
   const byDefinition = new Map();
   for (const agent of out) {
@@ -295,6 +325,7 @@ function finishAgent(agent, now, communities) {
     picture: agent.picture,
     ...(agent.about ? { about: agent.about } : {}),
     owner: agent.owner ?? null,
+    team: agent.team,
     harness: agent.harness,
     model: agent.model,
     ...(agent.definition ? { definition: agent.definition } : {}),
@@ -335,14 +366,16 @@ function finishAgent(agent, now, communities) {
 
 function editRefusal(agent) {
   if ((agent.runtime === "machine" || agent.runtime === "cloud") && agent.primaryHost?.healthy === false) return `${agent.primaryHost.label} isn't answering right now.`;
-  if (agent.runtime === "machine" || agent.runtime === "cloud") return "Runs on a Black 4 machine: edit it through that machine's agent settings.";
+  if (agent.runtime === "machine") return "Runs on a Black 4 machine: edit it through that machine's agent settings.";
+  if (agent.runtime === "cloud") return "Runs on a customer's cloud host: edit it through that host's agent settings.";
   if (agent.runtime === "hosted") return "Hosted agents are edited by their owner in Buzz.";
   if (agent.runtime === "someone-else") return "Runs on someone else's computer: only its owner can edit it.";
   return "This computer doesn't manage this agent.";
 }
 function deployRefusal(agent) {
   if ((agent.runtime === "machine" || agent.runtime === "cloud") && agent.primaryHost?.healthy === false) return `${agent.primaryHost.label} isn't answering right now.`;
-  if (agent.runtime === "machine" || agent.runtime === "cloud") return "Community access for this agent is managed on its Black 4 host.";
+  if (agent.runtime === "machine") return "Community access for this agent is managed on its Black 4 machine.";
+  if (agent.runtime === "cloud") return "Community access for this agent is managed on its customer cloud host.";
   if (agent.runtime === "hosted") return "The owner manages community access for this hosted agent in Buzz.";
   return "To add this agent to a community, open Buzz on the computer that runs it.";
 }

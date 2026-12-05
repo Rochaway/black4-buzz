@@ -656,7 +656,8 @@ test("agents nobody runs or has heard from in 30 days are retired: off the count
 
   const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh() {} };
   const render = statefulPage(store, { memory: { view: "agents" } });
-  const names = () => findNode(render(), (n) => n.props?.label === "Fleet agents").props.rows.map((r) => r.agent.name);
+  // Grouped by team by default: the rows sit in the team sections.
+  const names = () => { const t = findNode(render(), (n) => n.props?.label === "Fleet agents").props; return [...t.rows, ...(t.groups ?? []).flatMap((g) => g.rows)].map((r) => r.agent.name); };
   assert.ok(!names().includes("Old Helper") && !names().includes("Never Used"), "hidden by default");
   assert.ok(names().includes("New On Host"));
   const strip = findNode(render(), (n) => Array.isArray(n.props?.segments)).props;

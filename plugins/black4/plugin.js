@@ -1488,6 +1488,19 @@ export function apply(ctx) {
       })
     : undefined;
   let resolvedHosts = [];
+  // Whose team each agent is on (Black 4 staff or a customer's), for every Black 4 screen and Buzz's own
+  // mention picker and bylines. Any signed-in person reads it: customers too, without Command Center.
+  const teams = fleetTeamDirectory({
+    call: (name, args) => {
+      if (state.status !== "connected") return Promise.reject(Object.assign(new Error("Black 4 is reconnecting."), { code: "offline" }));
+      return request("tools/call", { name, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });
+    },
+    hosts: () => resolvedHosts,
+    askMachine: hardwareProxy ? (host, req, opts = {}) => askMachine(hardwareProxy, host, req, { ...opts, hosts: resolvedHosts }) : undefined,
+    community: () => { try { return ctx.relay?.snapshot?.()?.origin ?? null; } catch { return null; } },
+    session: () => { try { return ctx.relay?.snapshot?.()?.session ?? null; } catch { return null; } },
+  });
+  try { fleetTeamMarks(ctx, teams); } catch (error) { console.warn("[black4] team labels failed:", error); }
   const hardware = hardwareSlot(ctx, {
     report: (error) => {
       console.warn("[black4] Black 4 hardware failed:", error);
@@ -1502,6 +1515,7 @@ export function apply(ctx) {
     },
     // The businesses an agent can answer (its Audience), as the signed-in person sees them.
     businesses: () => callBlack4("list_businesses", {}),
+    teams,
     // Whose Builderlab sign-in an agent's grant comes from: this Buzz identity's.
     builderlab: { viewerKey: () => viewerKey(), open: openInBrowser },
     openGuide,
@@ -2148,6 +2162,7 @@ export function apply(ctx) {
     hosts: () => resolvedHosts,
     askMachine: hardwareProxy ? (host, req, opts = {}) => askMachine(hardwareProxy, host, req, { ...opts, hosts: resolvedHosts }) : undefined,
     viewerKey: () => viewerKey(),
+    teams,
     icon: BLACK4_MARK,
     report: (error) => console.warn("[black4] Command Center failed:", error),
   });
@@ -4689,6 +4704,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const MessageCard = ({ label, children }) =>
     h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, style: { ...card, display: "grid" } }, ...each(children));
   /** One row in a message's card: the question, its live state, Open or custom actions. */
+  /** A table cell's identity: the avatar held beside its lines (as MessageRow lays out its avatar), never wrapped above them. */
+  const AvatarCell = ({ avatar, children }) =>
+    h("div", { style: { display: "flex", alignItems: "flex-start", gap: "var(--space-2)", minWidth: 0 } },
+      avatar ? h("span", { style: { flex: "none", display: "grid" } }, avatar) : null,
+      h("span", { style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } }, ...each(children)));
   const MessageRow = ({ title, subtitle, avatar, thumbnail, loading = false, onOpen, openLabel = "Open", actions }) =>
     h("div", { style: { display: "flex", alignItems: "center", gap: "var(--space-3)", padding: "var(--space-2) var(--space-3)", minWidth: 0 } },
       thumbnail ? h("img", { src: thumbnail, alt: "", style: { width: "4.5rem", height: "3.25rem", objectFit: "cover", objectPosition: "top", flex: "none", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)" } })
@@ -5608,7 +5628,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   return { VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
-    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, DiffText, ChangeTable, MediaPair, DecisionBar, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard,
     StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
@@ -7905,6 +7925,74 @@ function agentGuidePage(React, { openReviews, openSettings } = {}) {
 // ---- end guide ----
 
 // ---- fleet: stamped from src/fleet/ by `npm run build`; edit it there ----
+// ---- Whose team an agent is on: Black 4 staff or a customer's -------------------
+// Joey, 2026-12-05: agents Black 4 runs on its own computers or the Commerce Mac are
+// Black 4 staff; agents on the cloud boxes Black 4 stood up for a customer, and a
+// customer's own local agents, are that customer's. Every Black 4 screen (Command
+// Center, the customer's Agents page, the mention picker, message bylines) reads one
+// answer from fleetTeam, so an agent carries the same label in every community.
+//
+// Where the agent runs decides first, because that is what Joey's rule is about.
+// Only when the machine is someone else's does the person behind it decide: an
+// assigned business first, then the owner Black 4 knows. A staff email alone never
+// makes a machine Black 4's while a host that could hold the agent didn't answer.
+
+/**
+ * @param {{
+ *   host?: { kind: "cloud"|"hardware", businessId?: string } | null,  // the Black 4 host that runs it
+ *   place?: "this-mac"|"hosted"|"someone-else"|null,                   // what this Buzz knows of where it runs
+ *   businessId?: string|null,                                          // the business it is assigned to (answers, seat)
+ *   owner?: { staff?: boolean, businessId?: string } | null,           // the owner as Black 4 knows them
+ *   hostsComplete?: boolean,                                           // false while a host that might run it didn't answer
+ *   businessName?: (id: string) => string|null|undefined,
+ *   communityBusiness?: { id: string, name?: string } | null,          // only names a business the evidence already gives
+ * }} evidence
+ * @returns {{ kind: "staff"|"customer"|"unconfirmed", business: {id: string|null, name: string|null}|null, why: string }}
+ */
+function fleetTeam(evidence = {}) {
+  const nameOf = (id) => {
+    if (!id) return null;
+    try { const name = evidence.businessName?.(id); if (typeof name === "string" && name.trim()) return name.trim(); } catch {}
+    return evidence.communityBusiness?.id === id && evidence.communityBusiness.name ? evidence.communityBusiness.name : null;
+  };
+  // The business comes only from the agent's own evidence, never from the community it is seen in: the same
+  // agent must read the same in every community (PMK, #119), so an unknown business stays "Customer agent".
+  const customer = (id, why) => ({ kind: "customer", business: { id: id ?? null, name: nameOf(id) }, why });
+  const staff = (why) => ({ kind: "staff", business: null, why });
+  const host = evidence.host ?? null;
+  if (host?.kind === "cloud") return customer(host.businessId ?? evidence.businessId ?? null, "Runs on a cloud host Black 4 set up for a customer");
+  if (host?.kind === "hardware") return staff("Runs on a Black 4 machine");
+  if (evidence.businessId) return customer(evidence.businessId, "Assigned to a customer business");
+  if (evidence.owner?.businessId) return customer(evidence.owner.businessId, "Its owner works for a customer");
+  // "This Mac" says where the viewer sits, not whose machine it is, so it never decides on its own (PMK, #119):
+  // a local agent is placed by the same assigned business or verified owner every other viewer sees.
+  if (evidence.owner?.staff === true && evidence.hostsComplete !== false) return staff("Its owner is Black 4 staff");
+  return { kind: "unconfirmed", business: null, why: evidence.owner?.staff === true
+    ? "Its owner is Black 4 staff, but a customer cloud host didn't answer, so where it runs isn't confirmed"
+    : "Black 4 can't confirm whose computer runs it" };
+}
+
+/** What sits beside an agent's name: "Black 4 staff", "Northwind agent" or "Team unconfirmed". */
+function fleetTeamLabel(team) {
+  if (team?.kind === "staff") return "Black 4 staff";
+  if (team?.kind === "customer") return team.business?.name ? `${team.business.name} agent` : "Customer agent";
+  return "Team unconfirmed";
+}
+/** A section heading over agents of one team: "Black 4 staff", "Northwind agents" or "Team unconfirmed". */
+function fleetTeamHeading(team) {
+  if (team?.kind === "staff") return "Black 4 staff";
+  if (team?.kind === "customer") return team.business?.name ? `${team.business.name} agents` : "Customer agents";
+  return "Team unconfirmed";
+}
+/** One key per section: staff, unconfirmed, or the customer's business. */
+const fleetTeamKey = (team) => (team?.kind === "customer" ? `customer:${team.business?.id ?? team.business?.name ?? ""}` : team?.kind ?? "unconfirmed");
+/** Customers first (their own agents lead their community), then Black 4 staff, then unconfirmed. */
+const fleetTeamRank = (team) => (team?.kind === "customer" ? 0 : team?.kind === "staff" ? 1 : 2);
+/** Badge tone: staff in Black 4's working blue, customers in green, unconfirmed grey. */
+const fleetTeamTone = (team) => (team?.kind === "staff" ? "working" : team?.kind === "customer" ? "ok" : "unknown");
+
+export { fleetTeam, fleetTeamLabel, fleetTeamHeading, fleetTeamKey, fleetTeamRank, fleetTeamTone };
+
 // ---- Command Center: the fleet model ------------------------------------------
 // One normalized picture of every agent Black 4 staff can see, across every Buzz
 // community they joined, every agent machine and every cloud host. The UI reads
@@ -7927,7 +8015,7 @@ const FLEET_STUCK_MS = 30 * 60 * 1000;
 const FLEET_WORKING_MS = 2 * 60 * 1000;
 
 const FLEET_HEALTH = Object.freeze(["down", "warning", "unknown", "ok"]);
-const FLEET_RUNS_LABEL = Object.freeze({ "this-mac": "This Mac", hosted: "Hosted", machine: "Agent machine", cloud: "Black 4 Cloud", "someone-else": "Someone's computer", unknown: "Unknown" });
+const FLEET_RUNS_LABEL = Object.freeze({ "this-mac": "This Mac", hosted: "Hosted", machine: "Black 4 machine", cloud: "Customer cloud", "someone-else": "Someone's computer", unknown: "Unknown" });
 
 const fleetTime = (value) => {
   const ms = typeof value === "number" ? value : Date.parse(value ?? "");
@@ -7948,8 +8036,10 @@ const worstHealth = (list) => list.reduce((worst, next) => (FLEET_HEALTH.indexOf
  *              editable?: bool, joinable?: bool, configProblem?, interrupted?: bool }],
  *   links: [{ ownerEmail, ownerKey, linkId, staff: bool, agents: [{agentKey, label?, lastUsedAt, blocked}] }],
  *   seats: [{ agentKey, businessId }],
- *   hosts: [{ id, label, kind: cloud|hardware, communityHost?, healthy: bool|null, checkedAt?, error?,
- *             agents?: [{ pubkey, name?, running: bool, lastTurnAt?, error?, harness?, model?, relays?: string[] }] }],
+ *   hosts: [{ id, label, kind: cloud|hardware, communityHost?, businessId?, healthy: bool|null, checkedAt?, error?,
+ *             agents?: [{ pubkey, name?, running: bool, lastTurnAt?, error?, harness?, model?, relays?: string[], businessId? }] }],
+ *   businessNames?: Map<businessId, name>,   // list_businesses, to name a customer's agents
+ *   owners?: Map<agentKey, { staff: bool, businessId? }>,  // owners verified by signature, as Black 4 knows them
  *   sources: { buzz, platform, hosts },
  * }
  */
@@ -7971,7 +8061,7 @@ function buildFleet(input) {
   const agentFor = (pubkey) => {
     const key = String(pubkey).toLowerCase();
     if (!agents.has(key)) agents.set(key, { pubkey: key, name: null, localName: null, picture: null, about: null, owner: null, harness: null, model: null, black4: null,
-      runtime: null, editable: false, joinable: false, definition: null, primaryHost: null, deployments: new Map(), identityEvidence: [] });
+      runtime: null, editable: false, joinable: false, definition: null, primaryHost: null, deployments: new Map(), identityEvidence: [], businessIds: new Set(), teamHost: null });
     return agents.get(key);
   };
   const deploymentFor = (agent, communityId) => {
@@ -8034,6 +8124,9 @@ function buildFleet(input) {
       const agent = agentFor(a.pubkey);
       named(agent, a.name);
       agent.runtime = h.kind === "cloud" ? "cloud" : "machine";
+      // A customer's cloud host outranks a Black 4 machine: the agent belongs to the customer wherever else it runs.
+      if (!agent.teamHost || h.kind === "cloud") agent.teamHost = { kind: h.kind === "cloud" ? "cloud" : "hardware", businessId: h.businessId ?? undefined };
+      if (a.businessId) agent.businessIds.add(a.businessId);
       agent.harness ??= a.harness ?? null;
       agent.model ??= a.model ?? null;
       if (a.definition?.id && !agent.definition) agent.definition = { ...a.definition };
@@ -8074,18 +8167,43 @@ function buildFleet(input) {
 
   // Black 4: every agent key that called Platform Control, its owner and last call (not tied to a community).
   const seats = new Map();
-  for (const s of input.seats ?? []) seats.set(s.agentKey, [...(seats.get(s.agentKey) ?? []), s.businessId]);
+  for (const s of input.seats ?? []) {
+    seats.set(s.agentKey, [...(seats.get(s.agentKey) ?? []), s.businessId]);
+    if (s.businessId) agentFor(s.agentKey).businessIds.add(s.businessId);
+  }
   for (const link of input.links ?? []) {
     for (const k of link.agents ?? []) {
       const agent = agentFor(k.agentKey);
       named(agent, k.label);
       if (!agent.owner) agent.owner = { pubkey: link.ownerKey, email: link.ownerEmail, staff: !!link.staff };
       else { agent.owner.email ??= link.ownerEmail; agent.owner.staff ??= !!link.staff; }
+      // Black 4 checked this agent key's owner when it linked: the one owner fact here nobody can type in.
+      agent.linkStaff = (agent.linkStaff ?? false) || !!link.staff;
       agent.black4 = { lastCalledAt: k.lastUsedAt ?? null, ownerEmail: link.ownerEmail, linkId: link.linkId, blocked: !!k.blocked, seats: seats.get(k.agentKey) ?? [] };
       if (k.blocked) agent.identityEvidence.push({ health: "down", source: "platform", at: k.lastUsedAt ?? null, text: "Its key is blocked in Black 4" });
     }
   }
 
+  // A host that didn't answer may run agents we would otherwise call staff by their owner alone.
+  const hostsComplete = !(input.hosts ?? []).some((h) => h.healthy !== true);
+  const names = input.businessNames instanceof Map ? input.businessNames : new Map();
+  const businessName = (id) => names.get(id) ?? [...communities.values()].find((c) => c.business?.id === id)?.business.name ?? null;
+  for (const agent of agents.values()) {
+    // Only a verified owner counts: a link Black 4 checked (agent.linkStaff) or a signed owner
+    // attestation the team directory checked (input.owners). A profile's owner field alone is a claim anyone can type.
+    const checked = input.owners instanceof Map ? input.owners.get(agent.pubkey) : null;
+    const ownerStaff = agent.linkStaff;
+    const held = [...new Set([...agent.deployments.keys()].map((id) => communities.get(id)?.business?.id).filter(Boolean))];
+    agent.team = fleetTeam({
+      host: agent.teamHost,
+      place: agent.runtime === "this-mac" || agent.runtime === "hosted" || agent.runtime === "someone-else" ? agent.runtime : null,
+      businessId: agent.businessIds.size === 1 ? [...agent.businessIds][0] : null,
+      owner: checked ?? (ownerStaff === undefined ? null : { staff: ownerStaff }),
+      hostsComplete,
+      businessName,
+      communityBusiness: held.length === 1 ? { id: held[0], name: businessName(held[0]) } : null,
+    });
+  }
   const out = [...agents.values()].map((agent) => finishAgent(agent, now, communities));
   const byDefinition = new Map();
   for (const agent of out) {
@@ -8202,6 +8320,7 @@ function finishAgent(agent, now, communities) {
     picture: agent.picture,
     ...(agent.about ? { about: agent.about } : {}),
     owner: agent.owner ?? null,
+    team: agent.team,
     harness: agent.harness,
     model: agent.model,
     ...(agent.definition ? { definition: agent.definition } : {}),
@@ -8242,14 +8361,16 @@ function finishAgent(agent, now, communities) {
 
 function editRefusal(agent) {
   if ((agent.runtime === "machine" || agent.runtime === "cloud") && agent.primaryHost?.healthy === false) return `${agent.primaryHost.label} isn't answering right now.`;
-  if (agent.runtime === "machine" || agent.runtime === "cloud") return "Runs on a Black 4 machine: edit it through that machine's agent settings.";
+  if (agent.runtime === "machine") return "Runs on a Black 4 machine: edit it through that machine's agent settings.";
+  if (agent.runtime === "cloud") return "Runs on a customer's cloud host: edit it through that host's agent settings.";
   if (agent.runtime === "hosted") return "Hosted agents are edited by their owner in Buzz.";
   if (agent.runtime === "someone-else") return "Runs on someone else's computer: only its owner can edit it.";
   return "This computer doesn't manage this agent.";
 }
 function deployRefusal(agent) {
   if ((agent.runtime === "machine" || agent.runtime === "cloud") && agent.primaryHost?.healthy === false) return `${agent.primaryHost.label} isn't answering right now.`;
-  if (agent.runtime === "machine" || agent.runtime === "cloud") return "Community access for this agent is managed on its Black 4 host.";
+  if (agent.runtime === "machine") return "Community access for this agent is managed on its Black 4 machine.";
+  if (agent.runtime === "cloud") return "Community access for this agent is managed on its customer cloud host.";
   if (agent.runtime === "hosted") return "The owner manages community access for this hosted agent in Buzz.";
   return "To add this agent to a community, open Buzz on the computer that runs it.";
 }
@@ -8556,6 +8677,15 @@ function fleetBusinesses(data) {
   for (const [host, business] of byHost) if (!business) byHost.delete(host);
   return byHost;
 }
+/** list_businesses as businessId -> name, to name a customer's agents. */
+function fleetBusinessNames(data) {
+  const names = new Map();
+  for (const row of data?.businesses ?? []) {
+    if (typeof row?.businessId !== "string") continue;
+    names.set(row.businessId, typeof row.name === "string" && row.name.trim() ? row.name.trim() : row.businessId);
+  }
+  return names;
+}
 /** One agentctl `list` row as the model's host agent. `heartbeat` is minutes between wakes, never a
  * time: a last turn comes only from a field that is one. `respondTo` is an audience, not a relay. */
 function fleetHostAgent(row) {
@@ -8588,6 +8718,8 @@ function fleetHostAgent(row) {
       ...(rawDef.profilePending === true ? { profilePending: true } : {}),
     }
     : undefined;
+  // The business it answers for: assigned to a customer, whichever machine runs it.
+  const businessId = row.respondTo === "business" ? row.audience?.businessId ?? row.businessId : undefined;
   return {
     pubkey: row.pubkey.toLowerCase(), name: typeof row.name === "string" ? row.name : undefined, running: row.running === true,
     harness: typeof row.harness === "string" ? row.harness : undefined, model: typeof row.model === "string" && row.model ? row.model : undefined,
@@ -8596,6 +8728,7 @@ function fleetHostAgent(row) {
     ...(relays.length ? { relays } : {}),
     ...(communities.length ? { communities } : {}),
     ...(definition ? { definition } : {}),
+    ...(typeof businessId === "string" && businessId ? { businessId } : {}),
   };
 }
 const fleetHostRow = (host) => ({ id: host.id, label: host.label ?? host.id, kind: host.kind === "hardware" ? "hardware" : "cloud",
@@ -8607,7 +8740,7 @@ const fleetHostRow = (host) => ({ id: host.id, label: host.label ?? host.id, kin
  * host's agentctl reply (bind the plugin's askMachine with its `ask` and host list); `viewerKey()` is this
  * Buzz's pubkey. Clocks are injectable for tests.
  */
-function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = () => Date.now(),
+function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = null, now = () => Date.now(),
   setTimer = setTimeout, clearTimer = clearTimeout, setRepeat = setInterval, clearRepeat = clearInterval } = {}) {
   const listeners = new Set();
   let snapshot = null;
@@ -8619,11 +8752,12 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
   let tick = null;
   let readerOff = null;
   let agentsOff = null;
+  let teamsOff = null;
   const sessionOffs = new Map(); // session -> () => void
   const leases = new Map(); // session -> release its agentActivity
   const follow = fleetFollowers(() => queue());
   const waiting = (note) => ({ state: "partial", at: null, note });
-  let remote = { at: 0, inFlight: null, links: [], businesses: new Map(), hostRows: [],
+  let remote = { at: 0, inFlight: null, links: [], businesses: new Map(), businessNames: new Map(), hostRows: [],
     platform: waiting("Asking Black 4…"), hostsSource: waiting("Asking the hosts…") };
 
   // An optional service, read the way Buzz's guide says, never injected.
@@ -8667,6 +8801,7 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
     else if (inventory.status !== "ready") buzz = noted(buzz, inventory.status === "unavailable" ? (inventory.error || "Buzz has no relay here") : "Buzz is still loading its communities");
     const communities = [];
     const members = [];
+    const owners = new Map();
     const seen = new Set();
     const notOpen = [];
     const offline = [];
@@ -8687,7 +8822,17 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
       // Absence in a community is only known from a roster that was actually read.
       let readable = false;
       try { readable = typeof retained.session.profiles?.snapshot?.()?.forEach === "function"; } catch { readable = false; }
-      try { members.push(...fleetCommunityMembers(membership.id, retained.session, { now: at, follow, viewer: inventory.viewer, mounted })); community.roster = readable ? "read" : "unread"; }
+      try {
+        const read = fleetCommunityMembers(membership.id, retained.session, { now: at, follow, viewer: inventory.viewer, mounted });
+        members.push(...read);
+        // Owners verified by signature (the team directory reads each agent's profile once), as Black 4 knows them.
+        if (teams) for (const m of read) {
+          const owner = teams.ownerOf(m.pubkey, retained.session);
+          const known = owner ? teams.ownerTeam(owner) : null;
+          if (known) owners.set(String(m.pubkey).toLowerCase(), known);
+        }
+        community.roster = readable ? "read" : "unread";
+      }
       catch (error) { community.roster = "unread"; buzz = noted(buzz, `${name}: ${fleetText(error)}`); }
     }
     for (const session of [...sessionOffs.keys()]) if (!seen.has(session)) unwatch(session);
@@ -8696,7 +8841,7 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
     const device = fleetDevice(ctx.agents, viewer);
     if (device.state !== "live") buzz = noted(buzz, device.note ?? "Buzz's agents are still loading");
     snapshot = buildFleet({
-      now: at, viewer, communities, members, device: device.device, links: remote.links, seats: [], hosts: remote.hostRows,
+      now: at, viewer, communities, members, device: device.device, links: remote.links, seats: [], hosts: remote.hostRows, businessNames: remote.businessNames, owners,
       sources: { buzz, platform: remote.platform, hosts: remote.hostsSource },
     });
     publish();
@@ -8719,9 +8864,10 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
     const parsed = (read, map) => { try { if (read.status === "rejected") throw read.reason; return map(fleetAnswer(read.value)); } catch (error) { failures.push(error); return undefined; } };
     const links = parsed(linksRead, fleetLinks);
     const businesses = parsed(businessesRead, fleetBusinesses);
-    if (!failures.length) return { links, businesses, platform: { state: "live", at } };
-    if (failures.every(fleetSignedOut)) return { links: [], businesses: new Map(), platform: { state: "signed-out", at, note: "Sign in to Black 4 to see its agent keys" } };
-    return { ...(links ? { links } : {}), ...(businesses ? { businesses } : {}),
+    const businessNames = businesses ? fleetBusinessNames(fleetAnswer(businessesRead.value)) : undefined;
+    if (!failures.length) return { links, businesses, businessNames, platform: { state: "live", at } };
+    if (failures.every(fleetSignedOut)) return { links: [], businesses: new Map(), businessNames: new Map(), platform: { state: "signed-out", at, note: "Sign in to Black 4 to see its agent keys" } };
+    return { ...(links ? { links } : {}), ...(businesses ? { businesses, businessNames } : {}),
       platform: { state: failures.length === 2 ? "error" : "partial", at, note: `Black 4 didn't answer: ${fleetText(failures[0])}` } };
   };
   /** Every authorized host's `list`, in parallel; a host that fails keeps its last agents and says so. */
@@ -8773,6 +8919,7 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
     mounted = true;
     try { readerOff = reader()?.subscribe?.(() => queue()) ?? null; } catch { readerOff = null; }
     try { agentsOff = ctx.agents?.subscribe?.(() => queue()) ?? null; } catch { agentsOff = null; }
+    try { teamsOff = teams?.subscribe?.(() => queue()) ?? null; } catch { teamsOff = null; }
     // Retained readiness and presence can change without an event; hosts and Black 4 age on their own clock.
     tick = setRepeat(() => {
       if (now() - remote.at >= FLEET_SLOW_MS) void readRemote();
@@ -8787,6 +8934,7 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
     if (buildTimer) { clearTimer(buildTimer); buildTimer = null; }
     try { readerOff?.(); } catch {} readerOff = null;
     try { agentsOff?.(); } catch {} agentsOff = null;
+    try { teamsOff?.(); } catch {} teamsOff = null;
     for (const session of [...sessionOffs.keys()]) unwatch(session);
     follow.dispose();
   };
@@ -8830,7 +8978,288 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, now = ()
   };
 }
 
-export { fleetCollector, fleetCommunityName, fleetSessionState, fleetLinks, fleetBusinesses, fleetHostAgent, fleetActivity, fleetCommunityMembers, FLEET_FAST_MS, FLEET_SLOW_MS, FLEET_PRESENCE_CAP };
+export { fleetCollector, fleetCommunityName, fleetSessionState, fleetLinks, fleetBusinesses, fleetBusinessNames, fleetHostAgent, fleetActivity, fleetCommunityMembers, FLEET_FAST_MS, FLEET_SLOW_MS, FLEET_PRESENCE_CAP };
+
+// ---- Team directory: the evidence fleetTeam needs, for any signed-in person --------
+// The customer's Agents page, the mention picker and message bylines label agents
+// for people who have no Command Center: a customer signed in to Black 4 included.
+// Everything here is evidence the viewer is entitled to and nobody can fake:
+//   - the hosts they may reach answer which agents they run (agentctl `list`);
+//   - Black 4 says which owner keys are staff and which are their company's people
+//     (get_buzz_audience, from links people made themselves and live membership);
+//   - an agent's owner is the NIP-OA owner whose signature over that agent key we
+//     checked here. A profile's ownerPubkey is only a hint: Buzz itself calls it
+//     "display metadata, never authorization", and anyone can type a staff key there.
+
+const FLEET_TEAM_MAX_AGE_MS = 5 * 60 * 1000;
+const FLEET_TEAM_RETRY_MS = 60 * 1000;
+const FLEET_HEX64 = /^[0-9a-f]{64}$/;
+const FLEET_HEX128 = /^[0-9a-f]{128}$/;
+
+// BIP-340 Schnorr verification over secp256k1, for NIP-OA owner attestations. Buzz runs
+// plug-ins without packages, and WebCrypto has no secp256k1, so this is the textbook check.
+const SECP_P = 2n ** 256n - 0x1000003d1n;
+const SECP_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+const SECP_G = [0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n, 0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8n, 1n];
+const secpMod = (a) => { const r = a % SECP_P; return r >= 0n ? r : r + SECP_P; };
+const secpPow = (base, exp) => { let r = 1n; let b = secpMod(base); let e = exp; while (e > 0n) { if (e & 1n) r = (r * b) % SECP_P; b = (b * b) % SECP_P; e >>= 1n; } return r; };
+const SECP_ZERO = [0n, 1n, 0n];
+function secpDouble([x, y, z]) {
+  if (z === 0n || y === 0n) return SECP_ZERO;
+  const yy = (y * y) % SECP_P;
+  const s = (4n * x * yy) % SECP_P;
+  const m = (3n * x * x) % SECP_P;
+  const x3 = secpMod(m * m - 2n * s);
+  return [x3, secpMod(m * (s - x3) - 8n * yy * yy), (2n * y * z) % SECP_P];
+}
+function secpAdd(a, b) {
+  if (a[2] === 0n) return b;
+  if (b[2] === 0n) return a;
+  const z1z1 = (a[2] * a[2]) % SECP_P, z2z2 = (b[2] * b[2]) % SECP_P;
+  const u1 = (a[0] * z2z2) % SECP_P, u2 = (b[0] * z1z1) % SECP_P;
+  const s1 = (a[1] * b[2] * z2z2) % SECP_P, s2 = (b[1] * a[2] * z1z1) % SECP_P;
+  if (u1 === u2) return s1 === s2 ? secpDouble(a) : SECP_ZERO;
+  const hh = secpMod(u2 - u1), r = secpMod(s2 - s1);
+  const h2 = (hh * hh) % SECP_P, h3 = (hh * h2) % SECP_P, v = (u1 * h2) % SECP_P;
+  const x3 = secpMod(r * r - h3 - 2n * v);
+  return [x3, secpMod(r * (v - x3) - s1 * h3), (hh * a[2] * b[2]) % SECP_P];
+}
+function secpMul(point, k) {
+  let out = SECP_ZERO;
+  let add = point;
+  for (let e = k; e > 0n; e >>= 1n) { if (e & 1n) out = secpAdd(out, add); add = secpDouble(add); }
+  return out;
+}
+const fleetHexBytes = (hex) => Uint8Array.from(hex.match(/../g).map((b) => parseInt(b, 16)));
+const fleetBytesHex = (bytes) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+const fleetSha256 = async (bytes) => new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes));
+
+/** True when `sigHex` is a BIP-340 signature by x-only key `keyHex` over the 32 bytes `message`. */
+async function fleetSchnorrVerify(sigHex, message, keyHex) {
+  if (!FLEET_HEX128.test(sigHex) || !FLEET_HEX64.test(keyHex) || message?.length !== 32) return false;
+  const x = BigInt(`0x${keyHex}`);
+  if (x >= SECP_P) return false;
+  const c = secpMod(x * x * x + 7n);
+  let y = secpPow(c, (SECP_P + 1n) / 4n);
+  if ((y * y) % SECP_P !== c) return false;
+  if (y & 1n) y = SECP_P - y;
+  const r = BigInt(`0x${sigHex.slice(0, 64)}`), s = BigInt(`0x${sigHex.slice(64)}`);
+  if (r >= SECP_P || s >= SECP_N) return false;
+  const tag = await fleetSha256(new TextEncoder().encode("BIP0340/challenge"));
+  const e = BigInt(`0x${fleetBytesHex(await fleetSha256(new Uint8Array([...tag, ...tag, ...fleetHexBytes(sigHex.slice(0, 64)), ...fleetHexBytes(keyHex), ...message])))}`) % SECP_N;
+  const point = secpAdd(secpMul(SECP_G, s), secpMul([x, y, 1n], (SECP_N - e) % SECP_N));
+  if (point[2] === 0n) return false;
+  const zi = secpPow(point[2], SECP_P - 2n), zi2 = (zi * zi) % SECP_P;
+  const ax = (point[0] * zi2) % SECP_P, ay = (point[1] * zi2 * zi) % SECP_P;
+  return (ay & 1n) === 0n && ax === r;
+}
+
+/** NIP-OA conditions ("kind=0&created_at<1800000000") hold for `event`; "" always does. */
+function fleetAuthConditions(conditions, event) {
+  if (conditions === "") return true;
+  return conditions.split("&").every((clause) => {
+    const m = /^(kind=|created_at<|created_at>)(0|[1-9][0-9]*)$/.exec(clause);
+    if (!m) return false;
+    const n = Number(m[2]);
+    return m[1] === "kind=" ? event.kind === n : m[1] === "created_at<" ? event.created_at < n : event.created_at > n;
+  });
+}
+
+/** The owner a signed NIP-OA `auth` tag on `event` attests for `event.pubkey`, or null. */
+async function fleetAgentOwner(event) {
+  const target = String(event?.pubkey ?? "").toLowerCase();
+  const tags = (Array.isArray(event?.tags) ? event.tags : []).filter((tag) => Array.isArray(tag) && tag[0] === "auth");
+  if (!FLEET_HEX64.test(target) || tags.length !== 1) return null;
+  const [, owner, conditions, sig] = tags[0];
+  if (tags[0].length !== 4 || !FLEET_HEX64.test(owner ?? "") || owner === target || typeof conditions !== "string" || !fleetAuthConditions(conditions, event)) return null;
+  try {
+    const digest = await fleetSha256(new TextEncoder().encode(`nostr:agent-auth:${target}:${conditions}`));
+    return (await fleetSchnorrVerify(sig ?? "", digest, owner)) ? owner : null;
+  } catch { return null; }
+}
+
+/**
+ * One directory per signed-in Buzz. `call(name, args)` is a Black 4 MCP call; `hosts()` the hosts this
+ * person may reach and `askMachine(host, request, opts)` asks one; `community()` the active community's
+ * origin and `session()` its relay session (to read an agent's profile for its owner attestation).
+ */
+function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = () => null, session = () => null,
+  now = () => Date.now(), maxAgeMs = FLEET_TEAM_MAX_AGE_MS, later = (fn) => setTimeout(fn, 25) } = {}) {
+  const listeners = new Set();
+  let version = 0;
+  let remote = null; // { at, community, available, hostAgents, hostsComplete, audience, names, communityBusiness }
+  let reading = null;
+  let failedAt = 0;
+  const owners = new Map(); // agent key -> verified owner key, or null for none
+  const pending = new Map(); // session -> Set of agent keys
+  let flushing = null;
+  const ownerFailed = new Map(); // agent key -> ms of a read that failed
+  const bump = () => { version += 1; for (const listener of [...listeners]) { try { listener(); } catch {} } };
+  const hostList = () => { try { const list = hosts(); return Array.isArray(list) ? list : []; } catch { return []; } };
+  const answer = async (name, args) => { try { return fleetAnswer(await call(name, args)); } catch { return null; } };
+
+  const readHosts = async () => {
+    const list = hostList();
+    if (!list.length || typeof askMachine !== "function") return { hostAgents: new Map(), hostsComplete: !list.length };
+    const hostAgents = new Map();
+    let complete = true;
+    await Promise.all(list.map(async (host) => {
+      try {
+        const reply = await askMachine(host, { op: "list" }, { timeoutMs: 15_000 });
+        if (reply && reply.ok === false) throw new Error(reply.error || "refused");
+        for (const row of reply?.agents ?? []) {
+          if (!FLEET_HEX64.test(String(row?.pubkey ?? "").toLowerCase())) continue;
+          const key = row.pubkey.toLowerCase();
+          const kind = host.kind === "hardware" ? "hardware" : "cloud";
+          const businessId = row.respondTo === "business" ? row.audience?.businessId ?? row.businessId : undefined;
+          const prior = hostAgents.get(key);
+          // A customer's cloud host outranks a Black 4 machine, as in the fleet model.
+          if (!prior || kind === "cloud") hostAgents.set(key, { host: { kind, businessId: host.businessId ?? undefined }, businessId: typeof businessId === "string" && businessId ? businessId : prior?.businessId });
+        }
+      } catch { complete = false; }
+    }));
+    return { hostAgents, hostsComplete: complete };
+  };
+
+  const readRemote = () => {
+    if (reading) return reading;
+    const where = fleetHost(community());
+    reading = (async () => {
+      const [audience, businesses, machines] = await Promise.all([answer("get_buzz_audience", {}), answer("list_businesses", {}), readHosts()]);
+      const names = businesses ? fleetBusinessNames(businesses) : new Map();
+      const held = businesses ? fleetBusinesses(businesses).get(where) ?? null : null;
+      const keys = new Map();
+      const take = (data) => { for (const entry of data?.keys ?? []) { const k = String(entry?.pubkey ?? "").toLowerCase(); if (FLEET_HEX64.test(k) && !keys.has(k)) keys.set(k, { kind: entry.kind === "staff" ? "staff" : "customer", businessId: entry.businessId ?? undefined }); } };
+      take(audience);
+      // Staff see only staff keys unless they name a business: name the one that holds this community.
+      if (held && audience && !(audience.keys ?? []).some((entry) => entry?.businessId === held.id)) take(await answer("get_buzz_audience", { businessId: held.id }));
+      const available = Boolean(audience || machines.hostAgents.size);
+      remote = { at: now(), community: where, available, ...machines, audience: keys, names, communityBusiness: held };
+      if (!available) failedAt = now();
+      reading = null;
+      bump();
+    })().catch(() => { reading = null; failedAt = now(); });
+    return reading;
+  };
+  const fresh = () => {
+    const where = fleetHost(community());
+    if (reading) return;
+    if (remote && remote.community === where && now() - remote.at < (remote.available ? maxAgeMs : FLEET_TEAM_RETRY_MS)) return;
+    if (!remote && failedAt && now() - failedAt < FLEET_TEAM_RETRY_MS) return;
+    void readRemote();
+  };
+
+  const flush = () => {
+    flushing = null;
+    for (const [relay, keys] of [...pending]) {
+      pending.delete(relay);
+      const authors = [...keys];
+      void Promise.resolve().then(() => relay.readRemote([{ kinds: [0], authors, limit: authors.length * 2 }])).then(async (events) => {
+        const newest = new Map();
+        for (const event of Array.isArray(events) ? events : []) {
+          const key = String(event?.pubkey ?? "").toLowerCase();
+          if (event?.kind !== 0 || !keys.has(key)) continue;
+          if (!newest.has(key) || newest.get(key).created_at < event.created_at) newest.set(key, event);
+        }
+        for (const key of authors) owners.set(key, newest.has(key) ? await fleetAgentOwner(newest.get(key)) : null);
+        bump();
+      }, () => { for (const key of authors) ownerFailed.set(key, now()); });
+    }
+  };
+  /** The verified owner of `pubkey`: a key, null for none, undefined while unread (it is then asked for). */
+  const ownerOf = (pubkey, relay = session()) => {
+    const key = String(pubkey ?? "").toLowerCase();
+    if (owners.has(key)) return owners.get(key);
+    if (!relay || typeof relay.readRemote !== "function" || now() - (ownerFailed.get(key) ?? -Infinity) < FLEET_TEAM_RETRY_MS) return undefined;
+    if (!pending.has(relay)) pending.set(relay, new Set());
+    pending.get(relay).add(key);
+    flushing ??= later(flush);
+    return undefined;
+  };
+
+  return {
+    version: () => version,
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    refresh() { remote = null; failedAt = 0; return readRemote(); },
+    ownerOf,
+    /** What Black 4 says of an owner key: { staff, businessId } or null. */
+    ownerTeam(ownerKey) {
+      fresh();
+      const entry = ownerKey ? remote?.audience?.get(String(ownerKey).toLowerCase()) : null;
+      return entry ? { staff: entry.kind === "staff", ...(entry.businessId ? { businessId: entry.businessId } : {}) } : null;
+    },
+    /** The team of `pubkey`, or null when nothing is known yet or it isn't an agent (`agent` false). */
+    teamOf(pubkey, { agent = true, relay } = {}) {
+      fresh();
+      const key = String(pubkey ?? "").toLowerCase();
+      // Its profile is read alongside Black 4 and the hosts, not after them.
+      if (agent && !remote?.hostAgents?.has(key)) ownerOf(key, relay);
+      if (!remote?.available) return null;
+      const entry = remote.hostAgents.get(key);
+      if (!entry && !agent) return null;
+      const owner = entry?.host ? null : ownerOf(key, relay);
+      if (!entry && owner === undefined) return null; // still reading its profile: no label beats a wrong one
+      const known = owner ? remote.audience.get(owner) : null;
+      return fleetTeam({
+        host: entry?.host ?? null,
+        businessId: entry?.businessId ?? null,
+        owner: known ? { staff: known.kind === "staff", ...(known.businessId ? { businessId: known.businessId } : {}) } : null,
+        hostsComplete: remote.hostsComplete,
+        businessName: (id) => remote.names.get(id),
+        communityBusiness: remote.communityBusiness,
+      });
+    },
+  };
+}
+
+/** Puts the team beside agents' names in Buzz itself: the mention picker (an identity mark) and every
+ * message byline (a message action's marker, the one byline slot Buzz gives plug-ins). Its menu entry
+ * says why. Draws nothing until the directory knows. */
+function fleetTeamMarks(ctx, teams) {
+  const React = ctx.react;
+  const conversation = ctx.conversation;
+  if (!React || !conversation) return;
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const useTeams = () => {
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => teams.subscribe(() => setTick((n) => n + 1)), []);
+  };
+  const isAgent = (profiles, pubkey) => { try { return profiles?.snapshot?.()?.get?.(pubkey)?.isAgent === true; } catch { return false; } };
+  const relayOf = (session) => (typeof session?.readRemote === "function" ? session : undefined);
+  const Badge = ({ team }) => h(ui.StatusBadge, { tone: fleetTeamTone(team), title: team.why }, fleetTeamLabel(team));
+
+  function TeamMark({ pubkey, profiles }) {
+    useTeams();
+    const team = teams.teamOf(pubkey, { agent: isAgent(profiles, pubkey) });
+    return team ? h(Badge, { team }) : null;
+  }
+  conversation.registerIdentityMark?.({ id: "black4-team", title: "Black 4 team", component: TeamMark });
+
+  const teamFor = (message, session) => teams.teamOf(message?.authorId, { agent: isAgent(session?.profiles, message?.authorId) || message?.agentEnvelope === true, relay: relayOf(session) });
+  conversation.registerMessageAction?.({
+    id: "black4-team",
+    title: "Whose agent is this?",
+    matches: (message, session) => Boolean(teamFor(message, session)),
+    subscribe: (listener) => teams.subscribe(listener),
+    marker: function TeamMarker({ message, session }) {
+      useTeams();
+      const team = teamFor(message, session);
+      return team ? h(Badge, { team }) : null;
+    },
+    component: function TeamWhy({ message, session, close }) {
+      useTeams();
+      const team = teamFor(message, session);
+      return h(ui.Stack, { gap: 2 },
+        team ? h(Badge, { team }) : null,
+        ui.Line(team?.why ?? "Black 4 can't confirm whose computer runs it."),
+        ui.Caption("Black 4 staff agents run on Black 4's own computers. A customer's agents run on the cloud host Black 4 set up for them, or on their own computers."),
+        h(ui.Actions, null, h(ui.Button, { size: "sm", onClick: close }, "Close")));
+    },
+  });
+}
+
+export { fleetTeamDirectory, fleetTeamMarks, fleetAgentOwner, fleetSchnorrVerify, FLEET_TEAM_MAX_AGE_MS };
 
 // ---- Fleet Command Center: UI screens --------------------------------------
 // Drawn strictly with the Buzz UI kit (kit/buzz-ui.js). Zero homemade CSS or
@@ -8904,8 +9333,8 @@ function fleetStateTone(state) {
 function fleetRunsLabel(runs) {
   if (runs === "this-mac") return "This Mac";
   if (runs === "hosted") return "Hosted";
-  if (runs === "machine") return "Machine";
-  if (runs === "cloud") return "Cloud";
+  if (runs === "machine") return "Black 4 machine";
+  if (runs === "cloud") return "Customer cloud";
   if (runs === "someone-else") return "Someone else";
   return "Unknown";
 }
@@ -8994,6 +9423,19 @@ function fleetTileHeadline(rows) {
   return `${first.agent.name}: ${why}${worst.length > 1 ? ` (+${worst.length - 1} more)` : ""}`;
 }
 
+/** "2 Northwind agents · 3 Black 4 staff": a community's agents by team, customers first. */
+function fleetTeamCounts(teams) {
+  const groups = new Map();
+  for (const team of teams) {
+    const key = fleetTeamKey(team);
+    if (!groups.has(key)) groups.set(key, { team, n: 0 });
+    groups.get(key).n += 1;
+  }
+  return [...groups.values()].sort((x, y) => fleetTeamRank(x.team) - fleetTeamRank(y.team))
+    .map(({ team, n }) => team?.kind === "staff" ? `${n} Black 4 staff` : team?.kind === "unconfirmed" ? `${n} team unconfirmed`
+      : `${n} ${n === 1 ? fleetTeamLabel(team) : fleetTeamHeading(team)}`).join(" · ");
+}
+
 /** The model's fleet (ISO times, health per deployment) as the screens read it: times in ms, each agent with its
  * deployments named, the conversation it's working in, and reasons that say which community they're from. */
 function fleetView(fleet) {
@@ -9053,8 +9495,13 @@ function fleetScreens(React, store, bridge) {
     Group, Row, Stack, Actions, CountBadge, ChipRow, Avatar, Notice, Failure, Input, TextField,
     EmptyState, Skeleton, Lines, Line, Strong, Caption, Value, Alert,
     StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow,
-    AvatarStack, CommunityTile, TileGrid, Tabs,
+    AvatarStack, CommunityTile, TileGrid, Tabs, AvatarCell,
   } = ui;
+
+  /** The team beside an agent's name, the same words on every Black 4 screen. */
+  function FleetTeamBadge({ team }) {
+    return h(StatusBadge, { tone: fleetTeamTone(team), title: team?.why ?? "Black 4 can't confirm whose computer runs it" }, fleetTeamLabel(team));
+  }
 
   function useFleetStore() {
     const [, setTick] = React.useState(0);
@@ -9092,7 +9539,9 @@ function fleetScreens(React, store, bridge) {
     const [healthFilter, setHealthFilter] = React.useState("all");
     const [stateFilter, setStateFilter] = React.useState("all");
     const [runsFilter, setRunsFilter] = React.useState("all");
-    const [groupBy, setGroupBy] = React.useState("none");
+    const [teamFilter, setTeamFilter] = React.useState("all");
+    // Black 4 staff and each customer's agents sit in their own sections by default (Joey, 2026-12-05).
+    const [groupBy, setGroupBy] = React.useState("team");
     // An alert that covers several agents (a host that won't answer) narrows the table to exactly those agents.
     const [issueFocus, setIssueFocus] = React.useState(null); // { label, pubkeys: Set }
     const [sort, setSort] = React.useState({ key: "severity", dir: "desc" });
@@ -9277,14 +9726,15 @@ function fleetScreens(React, store, bridge) {
         if (healthFilter !== "all" && healthFilter !== "attention" && a.health !== healthFilter) return false;
         if (stateFilter !== "all" && a.state !== stateFilter) return false;
         if (runsFilter !== "all" && a.runs !== runsFilter) return false;
+        if (teamFilter !== "all" && (a.team?.kind ?? "unconfirmed") !== teamFilter) return false;
         if (q) {
           const commNames = (a.communities ?? []).map((c) => communitiesById.get(c.id)?.name ?? c.id).join(" ");
-          const hay = [a.name, a.pubkey, a.owner?.name, a.owner?.email, a.host?.label, a.runs, a.harness, a.model, a.current?.summary, commNames, ...(a.reasons ?? [])].join(" ");
+          const hay = [a.name, a.pubkey, fleetTeamLabel(a.team), a.owner?.name, a.owner?.email, a.host?.label, a.runs, a.harness, a.model, a.current?.summary, commNames, ...(a.reasons ?? [])].join(" ");
           if (!fleetMatchesQuery(hay, q)) return false;
         }
         return true;
       });
-    }, [allAgents, selectedCommunity, kpiFilter, issueFocus, healthFilter, stateFilter, runsFilter, query, communitiesById, needsYou]);
+    }, [allAgents, selectedCommunity, kpiFilter, issueFocus, healthFilter, stateFilter, runsFilter, teamFilter, query, communitiesById, needsYou]);
 
     const sortedAgents = React.useMemo(() => {
       const dir = sort.dir === "asc" ? 1 : -1;
@@ -9310,7 +9760,7 @@ function fleetScreens(React, store, bridge) {
         : { key, dir: key === "name" || key === "runs" || key === "state" ? "asc" : "desc" });
     };
 
-    const hasFilters = Boolean(selectedCommunity || kpiFilter || issueFocus || healthFilter !== "all" || stateFilter !== "all" || runsFilter !== "all" || query.trim());
+    const hasFilters = Boolean(selectedCommunity || kpiFilter || issueFocus || healthFilter !== "all" || stateFilter !== "all" || runsFilter !== "all" || teamFilter !== "all" || query.trim());
     const clearFilters = () => {
       setSelectedCommunity(null);
       setKpiFilter(null);
@@ -9318,6 +9768,7 @@ function fleetScreens(React, store, bridge) {
       setHealthFilter("all");
       setStateFilter("all");
       setRunsFilter("all");
+      setTeamFilter("all");
       setQuery("");
     };
 
@@ -9333,7 +9784,9 @@ function fleetScreens(React, store, bridge) {
         entry.rows.push({ ...toTableRow(agent), key: `${agent.pubkey}@${id}` });
       };
       for (const agent of sortedAgents) {
-        if (groupBy === "community") {
+        if (groupBy === "team") {
+          add(fleetTeamKey(agent.team), fleetTeamHeading(agent.team), fleetTeamTone(agent.team), agent.team?.kind === "unconfirmed" ? "Black 4 can't confirm whose computer runs these" : "", agent);
+        } else if (groupBy === "community") {
           const ids = selectedCommunity ? [selectedCommunity] : (agent.communities ?? []).map((c) => c.id);
           for (const id of ids.length ? ids : ["unassigned"]) {
             const comm = communitiesById.get(id);
@@ -9342,7 +9795,7 @@ function fleetScreens(React, store, bridge) {
         } else if (groupBy === "owner") {
           const ownerKey = agent.owner?.pubkey ?? agent.owner?.email ?? agent.owner?.name ?? "unknown-owner";
           const ownerLabel = agent.owner?.name ?? agent.owner?.email ?? "Unknown owner";
-          add(ownerKey, ownerLabel, agent.owner?.staff ? "working" : "ok", agent.owner?.staff ? "Staff" : "Customer", agent);
+          add(ownerKey, ownerLabel, agent.owner?.staff ? "working" : "ok", agent.owner?.staff ? "Black 4 staff" : "", agent);
         } else if (groupBy === "host") {
           const hostKey = agent.host?.id ?? agent.runs ?? "unknown";
           const hostLabel = fleetRunsOn(agent);
@@ -9350,20 +9803,23 @@ function fleetScreens(React, store, bridge) {
           add(hostKey, hostLabel, hostTone, agent.host?.needsApproval ? "Waiting for your approval" : agent.host?.healthy === false ? "Not answering" : "", agent);
         }
       }
-      return [...buckets.values()].map((g) => ({ ...g, count: g.rows.length }));
+      const groups = [...buckets.values()].map((g) => ({ ...g, count: g.rows.length }));
+      // A customer's own agents lead, then Black 4 staff, then the unconfirmed.
+      if (groupBy === "team") groups.sort((x, y) => fleetTeamRank(x.rows[0].agent.team) - fleetTeamRank(y.rows[0].agent.team) || x.label.localeCompare(y.label));
+      return groups;
     }, [groupBy, sortedAgents, selectedCommunity, communitiesById]);
 
     const columns = [
       {
-        key: "name", label: "Agent", sortable: true, width: "22%",
-        render: ({ agent }) => h(ChipRow, null,
-          h(Avatar, { name: agent.name, picture: agent.picture, size: "tiny", shape: "squircle" }),
-          Lines(
-            Strong(agent.name),
-            Caption(`${agent.owner?.name ?? agent.owner?.email ?? "Unknown owner"}${agent.owner?.staff ? " · Staff" : ""}`))),
+        key: "name", label: "Agent", sortable: true, width: "27%",
+        // The avatar keeps its place beside the name; the team sits on its own line under it, on every row.
+        render: ({ agent }) => h(AvatarCell, { avatar: h(Avatar, { name: agent.name, picture: agent.picture, size: "tiny", shape: "squircle" }) },
+          Strong(agent.name),
+          h(FleetTeamBadge, { team: agent.team }),
+          Caption(agent.owner?.name ?? agent.owner?.email ?? "Unknown owner")),
       },
       {
-        key: "health", label: "Health", sortable: true, width: "14%",
+        key: "health", label: "Health", sortable: true, width: "12%",
         render: ({ agent }) => agent.retired ? Lines(
           h(StatusBadge, { tone: "stopped", title: "Nothing runs it and nothing has been heard from it in 30 days" }, "Retired"),
           Caption(agent.retired.since ? `Last heard ${fleetFormatAge(Date.parse(agent.retired.since), now)} ago` : "No activity on record")) : Lines(
@@ -9371,20 +9827,20 @@ function fleetScreens(React, store, bridge) {
           agent.reasons?.[0] ? Caption(agent.reasons[0]) : null),
       },
       {
-        key: "state", label: "Activity", sortable: true, width: "18%",
+        key: "state", label: "Activity", sortable: true, width: "17%",
         render: ({ agent }) => Lines(
           h(StatusBadge, { tone: fleetStateTone(agent.state) }, fleetStateLabel(agent.state)),
           agent.current?.summary ? Caption(agent.current.summary) : null),
       },
       {
-        key: "runs", label: "Runs on", sortable: true, width: "14%",
+        key: "runs", label: "Runs on", sortable: true, width: "13%",
         // One label, like the other columns: where it runs, and only a problem with that place as a second word.
         render: ({ agent }) => agent.host?.healthy === false ? h(StatusBadge, { tone: "down", title: `${fleetRunsOn(agent)} isn't answering` }, fleetRunsOn(agent))
           : agent.host?.needsApproval ? h(StatusBadge, { tone: "warning", title: "Waiting for you to approve your Black 4 sign-in" }, fleetRunsOn(agent))
           : h(Badge, null, fleetRunsOn(agent)),
       },
       {
-        key: "communities", label: "Communities", sortable: true, width: "19%",
+        key: "communities", label: "Communities", sortable: true, width: "17%",
         render: ({ agent }) => {
           const list = agent.deployments ?? [];
           if (!list.length) return Caption(agent.black4 ? "Black 4 only" : "None");
@@ -9442,7 +9898,7 @@ function fleetScreens(React, store, bridge) {
           kind: "agent",
           agent: a,
           title: a.name,
-          subtitle: `${a.owner?.name ?? "Unknown owner"} · ${a.host?.label ?? fleetRunsLabel(a.runs)}`,
+          subtitle: `${fleetTeamLabel(a.team)} · ${a.owner?.name ?? "Unknown owner"} · ${a.host?.label ?? fleetRunsLabel(a.runs)}`,
           meta: `${fleetHealthLabel(a.health)} · ${fleetStateLabel(a.state)}`,
           tone: a.health === "down" || a.health === "warning" ? fleetHealthTone(a.health) : fleetStateTone(a.state),
         }));
@@ -9717,7 +10173,8 @@ function fleetScreens(React, store, bridge) {
           h(ChipRow, null,
             h(Avatar, { name: agent.name, picture: agent.picture, size: "compact", shape: "squircle" }),
             Lines(
-              Strong(`${agent.owner?.name ?? agent.owner?.email ?? "Unknown owner"}${agent.owner?.staff ? " · Staff" : ""}`),
+              h(ChipRow, null, h(FleetTeamBadge, { team: agent.team }), Strong(agent.owner?.name ?? agent.owner?.email ?? "Unknown owner")),
+              Caption(agent.team?.why ?? ""),
               Caption([fleetRunsLabel(agent.runs), agent.harness, agent.model].filter(Boolean).join(" · ")),
               agent.black4?.blocked ? Alert("Its key is blocked in Black 4") : null)),
 
@@ -9824,7 +10281,7 @@ function fleetScreens(React, store, bridge) {
         if (!map.has(d.communityId)) map.set(d.communityId, []);
         map.get(d.communityId).push({ agent, d });
       }
-      for (const list of map.values()) list.sort((x, y) => (FLEET_HEALTH_RANK[x.d.health] ?? 2) - (FLEET_HEALTH_RANK[y.d.health] ?? 2)
+      for (const list of map.values()) list.sort((x, y) => fleetTeamRank(x.agent.team) - fleetTeamRank(y.agent.team) || (FLEET_HEALTH_RANK[x.d.health] ?? 2) - (FLEET_HEALTH_RANK[y.d.health] ?? 2)
         || (x.d.state === "working" ? -1 : 0) - (y.d.state === "working" ? -1 : 0) || x.agent.name.localeCompare(y.agent.name));
       return map;
     }, [allAgents]);
@@ -9845,10 +10302,10 @@ function fleetScreens(React, store, bridge) {
         avatars: rows.length ? h(AvatarStack, { max: 8, label: `Agents in ${c.name}`, items: rows.map(({ agent, d }) => ({
           key: agent.pubkey, name: agent.name, picture: agent.picture,
           tone: d.health === "ok" ? fleetStateTone(d.state) : fleetHealthTone(d.health),
-          label: `${agent.name}: ${d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text ?? "needs a look" : d.current?.summary ?? fleetStateLabel(d.state)}`,
+          label: `${agent.name} (${fleetTeamLabel(agent.team)}): ${d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text ?? "needs a look" : d.current?.summary ?? fleetStateLabel(d.state)}`,
         })) }) : null,
         headline: fleetTileHeadline(rows),
-        stats: rows.length ? [`${rows.length} agent${rows.length === 1 ? "" : "s"}`, Number.isFinite(latest) ? `last seen ${fleetAgo(latest, now)}` : "not seen yet"].join(" · ") : null,
+        stats: rows.length ? [fleetTeamCounts(rows.map((r) => r.agent.team)), Number.isFinite(latest) ? `last seen ${fleetAgo(latest, now)}` : "not seen yet"].join(" · ") : null,
         selected: selectedCommunity === c.id,
         onSelect: () => { setSelectedCommunity(c.id); setView("agents"); },
         actions: [
@@ -9890,10 +10347,20 @@ function fleetScreens(React, store, bridge) {
       h(Pill, {
         key: "group", label: "Group by", value: groupBy, onChange: setGroupBy,
         options: [
+          { id: "team", label: "Group: Team" },
           { id: "none", label: "Group: None" },
           { id: "community", label: "Group: Community" },
           { id: "owner", label: "Group: Owner" },
           { id: "host", label: "Group: Runs on" },
+        ],
+      }),
+      h(Pill, {
+        key: "team", label: "Team filter", value: teamFilter, onChange: setTeamFilter,
+        options: [
+          { id: "all", label: "Team: All" },
+          { id: "customer", label: "Customer agents" },
+          { id: "staff", label: "Black 4 staff" },
+          { id: "unconfirmed", label: "Team unconfirmed" },
         ],
       }),
       h(Pill, {
@@ -9924,8 +10391,8 @@ function fleetScreens(React, store, bridge) {
           { id: "all", label: "Runs: All" },
           { id: "this-mac", label: "This Mac" },
           { id: "hosted", label: "Hosted" },
-          { id: "machine", label: "Machine" },
-          { id: "cloud", label: "Cloud" },
+          { id: "machine", label: "Black 4 machine" },
+          { id: "cloud", label: "Customer cloud" },
           { id: "someone-else", label: "Someone else" },
           { id: "unknown", label: "Unknown" },
         ],
@@ -10024,7 +10491,7 @@ function fleetScreens(React, store, bridge) {
   return { CommandCenterPage };
 }
 
-export { fleetView, fleetScreens, fleetFormatAge, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline };
+export { fleetView, fleetScreens, fleetFormatAge, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetTeamCounts };
 
 // ---- Command Center: page, live data, navigation, edit and deploy -----------
 // Staff open "Black 4 Agents" in the dock and land here: every agent in every community, live. Data comes only from
@@ -10658,7 +11125,7 @@ function fleetPart(child, bridge = {}) {
   const ctx = bridge.ctx ?? child; // data and navigation from the plugin; only the page lives in the child scope
   const React = child.react;
   const ui = buzzUi(React);
-  const collector = fleetCollector(ctx, { call: bridge.call, hosts: bridge.hosts ?? [], askMachine: bridge.askMachine, viewerKey: bridge.viewerKey });
+  const collector = fleetCollector(ctx, { call: bridge.call, hosts: bridge.hosts ?? [], askMachine: bridge.askMachine, viewerKey: bridge.viewerKey, teams: bridge.teams ?? null });
   const joins = bridge.joins ?? fleetJoins();
   const receipts = bridge.receipts ?? fleetReceipts();
   const viewer = () => fleetViewer(ctx, bridge.viewerKey);
@@ -11067,7 +11534,7 @@ export const controlValue = (row, schema, id) => (id === "" ? null : Array.isArr
  * `sign` mints a door pass (the MCP's `sign_hardware_request`);
  * `access` is the Agent access link (`use()` reads it in a component, `link()`
  * asks for it), so the form can offer the one step it needs. */
-export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, hosts, account, builderlab, openGuide, hostCtx, askHandoff } = {}) {
+export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, teams = null, hosts, account, builderlab, openGuide, hostCtx, askHandoff } = {}) {
   const React = ctx.react;
   const h = React.createElement;
   const activeHosts = account?.kind === "customer"
@@ -11128,7 +11595,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
   // muted line on the left and its control on the right.
   const { SectionTitle, Group, Row, Button, Input, SwitchRow, Pill, TextField, Stack, Actions, ErrorLine, Spinner, Status, Value, Alert, Code,
     Page, PanelHeader, IconButton, EmptyState, Failure, Tabs, AgentBrowse, AgentGrid, AgentCard, CardMark, AgentPanel, AgentProfile, NameInput, NameActions,
-    Menu, AvatarChoices, Caption, Line, Picture, Glyph } = buzzUi(React, { nativeSelect: NATIVE_SELECT });
+    Menu, AvatarChoices, Caption, Line, Picture, Glyph, StatusBadge } = buzzUi(React, { nativeSelect: NATIVE_SELECT });
   // An unsaved edit per agent, kept across Buzz mounting the Identity and
   // Settings tabs apart (each tab mounts the component anew).
   const drafts = new Map();
@@ -11873,6 +12340,9 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     const [rosterTick, setRosterTick] = React.useState(0);
     const [askError, setAskError] = React.useState(null);
     const [askNotice, setAskNotice] = React.useState(null);
+    // Whose team each agent is on: re-render as the team directory learns more.
+    const [, setTeamTick] = React.useState(0);
+    React.useEffect(() => teams?.subscribe?.(() => setTeamTick((n) => n + 1)), []);
     const refresh = () => setRevision((value) => value + 1);
     React.useEffect(() => handoff.subscribeNotice?.((notice) => {
       if (notice?.message) setAskNotice(notice.message);
@@ -11954,7 +12424,16 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         }))
       : [];
 
-    const all = [...cloudList, ...communityOnly];
+    // One answer per agent from the shared rule (fleetTeam): the directory knows hosts and verified owners;
+    // an agent this page just read on a host is labelled from that host until the directory catches up.
+    const [, setNamesRead] = React.useState(false);
+    React.useEffect(() => { if (!businessList) void readBusinesses().then(() => setNamesRead(true)); }, [reachable]);
+    const businessNameOf = (id) => (businessList ?? []).find((b) => b.id === id)?.name ?? null;
+    const teamFor = (agent) => teams?.teamOf?.(agent.pubkey, { agent: true, relay: community.session ?? undefined })
+      ?? (agent.isCloud ? fleetTeam({ host: { kind: agent.machine.kind === "cloud" ? "cloud" : "hardware", businessId: agent.machine.businessId },
+        businessId: agent.respondTo === "business" ? agent.audience?.businessId ?? agent.businessId : null, businessName: businessNameOf }) : null)
+      ?? { kind: "unconfirmed", business: null, why: "Black 4 can't confirm whose computer runs it" };
+    const all = [...cloudList, ...communityOnly].map((agent) => ({ ...agent, team: teamFor(agent) }));
     const shown = show === "yours" ? all.filter((agent) => agent.yours) : all;
     const communityShown = isCustomer ? shown.filter((agent) => agent.inCommunity) : shown;
     const cloudDirectoryShown = isCustomer ? shown.filter((agent) => agent.isCloud && !agent.inCommunity) : [];
@@ -12033,15 +12512,24 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         picture: agent.picture,
         selected: agent.pubkey === selected,
         unavailable: agent.isCloud ? !agent.activated : false,
-        detail: detailOf(agent),
+        // The team first, then where it runs when that's a Black 4 host, then its job.
+        detail: [fleetTeamLabel(agent.team), agent.isCloud ? agent.machine.label : null, detailOf(agent)].filter(Boolean).join(" · "),
         art: robot(),
-        badge: agent.isCloud
-          ? h(CardMark, { art: Mark(16), label: agent.machine.kind === "cloud" ? agent.machine.label : "Black 4", color: BLACK4_BLUE })
-          : undefined,
+        badge: h(CardMark, agent.team.kind === "staff" ? { art: Mark(16), label: "Black 4 staff", color: BLACK4_BLUE }
+          : { label: fleetTeamLabel(agent.team), color: agent.team.kind === "customer" ? "var(--affordance-success)" : "var(--text-secondary)" }),
         menu: h(Menu, { label: `Actions for ${agent.name || "agent"}`, items: menuItems }),
         onSelect: () => setSelected((value) => (value === agent.pubkey ? null : agent.pubkey)),
         onOpen: () => setSelected(agent.pubkey),
       });
+    };
+    const teamSections = (list) => {
+      const sections = new Map();
+      for (const agent of list) {
+        const key = fleetTeamKey(agent.team);
+        if (!sections.has(key)) sections.set(key, { key, heading: fleetTeamHeading(agent.team), rank: fleetTeamRank(agent.team), agents: [] });
+        sections.get(key).agents.push(agent);
+      }
+      return [...sections.values()].sort((a, b) => a.rank - b.rank || a.heading.localeCompare(b.heading));
     };
     const cloudDirectoryTitle = primaryCloud ? `${primaryCloud.label} directory` : "Shared cloud directory";
     const body = signedOut && SignInPrompt ? h(SignInPrompt, null)
@@ -12059,7 +12547,10 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         askError ? h(Failure, { message: askError }) : null,
         ...failures.map((row) => h(Failure, { key: row.machine.id, message: `${row.machine.label}: ${row.error}`, retry: refresh })),
         communityShown.length
-          ? h(AgentGrid, { label: "Agents", busy: rows.loading }, ...communityShown.map(renderCard))
+          // Each team in its own section, the customer's own agents first (Joey, 2026-12-05).
+          ? h(Stack, { gap: 4 }, ...teamSections(communityShown).map(({ key, heading, agents }) => h(Stack, { key, gap: 2 },
+              h(SectionTitle, { title: heading }),
+              h(AgentGrid, { label: heading, busy: rows.loading }, ...agents.map(renderCard)))))
           : !cloudDirectoryShown.length && !failures.length && h(EmptyState, { title: show === "yours" ? "You have not made a cloud agent yet" : `No ${label} yet`,
               description: createHint }),
         cloudDirectoryShown.length
@@ -12155,7 +12646,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
  * to remove a registered agent type, but a registration lasts as long as the
  * scope that made it, so the types live in their own child scope (`ctx.plugin`),
  * disposed to withdraw or re-register when the authorized host list changes. */
-export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, builderlab, openGuide, register = applyHardware, onChange } = {}) {
+export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, teams, builderlab, openGuide, register = applyHardware, onChange } = {}) {
   let scope = null;
   let failed = false;
   let signature = null;
@@ -12169,7 +12660,7 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, bui
       if (typeof ctx.plugin !== "function") {
         // An older host: the type stays until the plugin stops.
         scope = { dispose() {} };
-        register(ctx, { report, access, sign, proxy, businesses, hosts, account, builderlab, openGuide, hostCtx: ctx });
+        register(ctx, { report, access, sign, proxy, businesses, teams, hosts, account, builderlab, openGuide, hostCtx: ctx });
         onChange?.();
         return;
       }
@@ -12177,7 +12668,7 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, bui
         name: "black4-hardware",
         inject: ["react", "host", "agents", "pages"],
         apply: (child) => {
-          try { register(child, { report, access, sign, proxy, businesses, hosts, account, builderlab, openGuide, hostCtx: ctx }); } catch (error) { fail(error); }
+          try { register(child, { report, access, sign, proxy, businesses, teams, hosts, account, builderlab, openGuide, hostCtx: ctx }); } catch (error) { fail(error); }
         },
       });
       onChange?.();
