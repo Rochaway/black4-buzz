@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fakeAuthKit, fakeMcp, fakeDoor, https, freshPlugin, settle, until, AUTHKIT } from "./fakes.mjs";
+import { apply as applyStaff } from "../plugins/staff/plugin.js";
 
 const REVIEW = "https://app.black4.ai/r/rv_example?item=hero&v=3";
 const QUEUE = "https://app.black4.ai/reviews";
@@ -29,26 +30,31 @@ async function harness(t, { signedIn = false, polls = ["authorization_pending", 
   const nav = navigation === undefined ? { open: async (target) => { opened.push(target); return opens(opened.length); } } : navigation;
   if (signedIn) await plugin.signInStore.save(authkit.issue().refresh_token);
   const regs = {};
+  const provided = new Map();
+  const serviceListeners = new Set();
   const tools = new Map();
   const relayListeners = new Set();
   const cleanups = [];
   // Children sit in props as well, as React keeps them, for components that render their children.
   const h = (type, props, ...children) => { const kids = children.flat(); return { type, props: { ...(props ?? {}), children: kids }, children: kids }; };
   const ctx = {
+    provide: (name, value) => { provided.set(name, value); for (const fn of serviceListeners) fn(name); },
+    on: (event, fn) => { if (event === "internal/service") { serviceListeners.add(fn); return () => serviceListeners.delete(fn); } return () => {}; },
     react: { createElement: h, useState: (v) => [typeof v === "function" ? v() : v, () => {}], useEffect: () => {}, useLayoutEffect: () => {}, useRef: (v) => ({ current: v }), useId: (() => { let n = 0; return () => `id-${++n}`; })(), Component: class { constructor(props) { this.props = props; } } },
     agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.set(tool.name, tool); return () => tools.delete(tool.name); }, register: (type) => { regs.hardware = type; } },
-    settingsCards: { register: (value) => { regs.card = value; } },
+    settingsCards: { register: (value) => { if (value.id === "black4-staff") regs.staffCard = value; else regs.card = value; } },
     pages: { register: (value) => { regs.pages = { ...(regs.pages ?? {}), [value.id]: value }; if (value.id === "reviews") regs.page = value; } },
     panels: { register: (value) => { regs.panel = value; } },
     conversation: { registerLink() {}, registerLinkPreview: (value) => { regs.preview = value; } },
     browser: { available: browser, View: "browser-view" },
-    reflect: { get: (name) => (name === "navigation" ? nav ?? undefined : services[name]) },
+    reflect: { get: (name) => (name === "navigation" ? nav ?? undefined : provided.has(name) ? provided.get(name) : services[name]) },
     effect: (fn) => { const off = fn(); if (off) cleanups.push(off); },
     host: { request: net.request },
     ...(owner || revision ? { pluginOwner: { id: owner ?? "ai.black4", ...(revision ? { revision } : {}) } } : {}),
     ...(relay ? { relay: { snapshot: () => ({ status: "ready", viewer: null, session: {} }), subscribe: (listener) => { relayListeners.add(listener); return () => relayListeners.delete(listener); } } } : {}),
   };
   plugin.apply(ctx);
+  applyStaff(ctx);
   t.after(() => { for (const off of cleanups.reverse()) off(); });
   const settings = () => expand(regs.card.component());
   return {

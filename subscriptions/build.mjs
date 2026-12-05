@@ -38,10 +38,32 @@ const PROVIDERS = [
 const check = process.argv.includes("--check");
 const common = read("src/common.js");
 const conversations = read("src/conversations.js");
+const unified = read("src/unified.js");
+const updatesWatch = read("../src/updates/watch.js").replace(/^export /gm, "");
+
+const KIT_BEGIN = "// ---- buzz-ui kit: stamped from kit/buzz-ui.js by `npm run kit`; edit it there ----";
+const KIT_END = "// ---- end buzz-ui kit ----";
+const kitStart = common.indexOf(KIT_BEGIN);
+const kitStop = common.indexOf(KIT_END, kitStart);
+if (kitStart < 0 || kitStop < 0) throw new Error("subscriptions/src/common.js is missing buzz-ui kit markers");
+const kitBlock = common.slice(kitStart, kitStop + KIT_END.length);
+const commonWithoutKit = `${common.slice(0, kitStart)}${common.slice(kitStop + KIT_END.length)}`;
+
 let stale = false;
+function writeOrCheck(dir, file, text) {
+  if (check) {
+    let current = "";
+    try { current = readFileSync(new URL(file, dir), "utf8"); } catch {}
+    if (current !== text) { console.error(`${dir.pathname}${file} is stale: run npm run build --prefix subscriptions`); stale = true; }
+  } else {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(new URL(file, dir), text);
+  }
+}
+
 for (const { provider, title, defaultModel, cli, program = provider, install, installWindows, windowsInstall, description } of PROVIDERS) {
   const name = provider[0].toUpperCase() + provider.slice(1);
-  const spec = JSON.stringify({ provider, title, defaultModel, ...(windowsInstall ? { windowsInstall } : {}) }).replace(/":/g, '": ').replace(/,"/g, ', "');
+  const spec = JSON.stringify({ provider, title, defaultModel, ...(windowsInstall ? { windowsInstall } : {}), deprecated: true }).replace(/":/g, '": ').replace(/,"/g, ', "');
   const plugin = `export const inject = ["agents", "host", "react"];\nexport function apply(ctx) {\nconst spec = ${spec};\n${common}\n${conversations}\n${read(`src/${provider}.js`)}\n}\n`;
   const manifest = `${JSON.stringify({
     id: `black4.${provider}-subscription`,
@@ -60,15 +82,60 @@ for (const { provider, title, defaultModel, cli, program = provider, install, in
     },
   }, null, 2)}\n`;
   const out = new URL(`../plugins/${provider}-subscription/`, here);
-  for (const [file, text] of [["plugin.js", plugin], ["manifest.json", manifest]]) {
-    if (check) {
-      let current = "";
-      try { current = readFileSync(new URL(file, out), "utf8"); } catch {}
-      if (current !== text) { console.error(`plugins/${provider}-subscription/${file} is stale: run npm run build --prefix subscriptions`); stale = true; }
-    } else {
-      mkdirSync(out, { recursive: true });
-      writeFileSync(new URL(file, out), text);
-    }
-  }
+  writeOrCheck(out, "plugin.js", plugin);
+  writeOrCheck(out, "manifest.json", manifest);
 }
+
+// Unified Black 4 Subscriptions plugin (`ai.black4.subscriptions`)
+const unifiedSpecs = PROVIDERS.map(({ provider, defaultModel, windowsInstall }) => ({
+  provider,
+  title: { claude: "Claude", gemini: "Gemini (Antigravity)", codex: "Codex (ChatGPT)", grok: "Grok" }[provider],
+  defaultModel,
+  ...(windowsInstall ? { windowsInstall } : {}),
+  installProcess: `${provider}-install`,
+  ...(windowsInstall ? { installWindowsProcess: `${provider}-install-windows` } : {}),
+}));
+const unifiedProcesses = PROVIDERS.flatMap(({ provider, cli, program = provider, install, installWindows }) => [
+  { id: provider, program },
+  { id: `${provider}-install`, ...(install ?? { program: "npm", args: ["install", "-g", cli] }) },
+  ...(installWindows ? [{ id: `${provider}-install-windows`, ...installWindows }] : []),
+]);
+const providerSwitch = PROVIDERS.map(({ provider }) =>
+  `if (spec.provider === ${JSON.stringify(provider)}) {\n${read(`src/${provider}.js`)}\n}`
+).join(" else ");
+const unifiedPlugin = `export const inject = ["agents", "host", "react"];
+${kitBlock}
+${updatesWatch}
+function mountSubscriptionProvider(ctx, spec) {
+${commonWithoutKit}
+${conversations}
+${providerSwitch}
+return { provider: spec.provider, title: spec.title, providerName, SignInRow, checkAccount, useAccount };
+}
+${unified}
+export function apply(ctx) {
+const PROVIDER_SPECS = ${JSON.stringify(unifiedSpecs, null, 2)};
+applyUnifiedSubscriptions(ctx, PROVIDER_SPECS, mountSubscriptionProvider);
+}
+`;
+const unifiedManifest = `${JSON.stringify({
+  id: "ai.black4.subscriptions",
+  name: "Black 4 Subscriptions",
+  apiVersion: 1,
+  description: "Use your personal Claude, Gemini (Antigravity), ChatGPT (Codex), or Grok subscription to run local agents on your computer. macOS and Windows.",
+  discovery: {
+    category: "productivity",
+    tags: ["black4", "subscriptions", "claude", "gemini", "codex", "grok", "agents"],
+  },
+  updates: { defaultEnabled: true },
+  host: {
+    processes: unifiedProcesses,
+    mcp: true,
+    files: true,
+  },
+}, null, 2)}\n`;
+const unifiedOut = new URL("../plugins/subscriptions/", here);
+writeOrCheck(unifiedOut, "plugin.js", unifiedPlugin);
+writeOrCheck(unifiedOut, "manifest.json", unifiedManifest);
+
 process.exit(stale ? 1 : 0);

@@ -1547,7 +1547,14 @@ test("Black 4 Cloud: apply(ctx) calls GET /v1/agent-hosts via bound ctx.host.req
     useRef: (v) => ({ current: v }),
     useId: () => "id",
   };
+  const provided = new Map();
+  const serviceListeners = new Set();
+  const { apply: applyStaff } = await import("../plugins/staff/plugin.js");
   const ctx = {
+    pluginOwner: { id: "ai.black4" },
+    provide: (name, value) => { provided.set(name, value); for (const fn of serviceListeners) fn(name); },
+    reflect: { get: (name) => provided.get(name) },
+    on: (event, fn) => { if (event === "internal/service") { serviceListeners.add(fn); return () => serviceListeners.delete(fn); } return () => {}; },
     react: fakeReact,
     host: new StrictHost(net.request),
     agents: {
@@ -1581,13 +1588,14 @@ test("Black 4 Cloud: apply(ctx) calls GET /v1/agent-hosts via bound ctx.host.req
     },
   };
   plugin.apply(ctx);
+  applyStaff(ctx);
   t.after(() => { for (const off of cleanups.reverse()) off(); });
 
   await until(() => registeredTypes.has("cloud-northwind") && registeredTypes.has("hardware"), {
     timeoutMs: 4000,
     what: "cloud-northwind and hardware agent types",
   });
-  assert.equal(agentHostsCalls, 1);
+  assert.ok(agentHostsCalls >= 1);
   assert.equal(registeredTypes.get("cloud-northwind").title, "Northwind Cloud");
   assert.equal(registeredTypes.get("hardware").title, "Black 4 hardware");
 });

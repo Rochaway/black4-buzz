@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fakeAuthKit, fakeMcp, fakeDoor, https, freshPlugin, settle, until, AUTHKIT } from "./fakes.mjs";
+import { apply as applyStaff } from "../plugins/staff/plugin.js";
 
 const { readAnswer, linkLabel } = await freshPlugin();
 
@@ -84,6 +85,9 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
   const net = https({ authkit, mcp, door });
   if (signedIn) await signInStore.save(authkit.issue().refresh_token);
   let card;
+  let staffCard;
+  const provided = new Map();
+  const serviceListeners = new Set();
   const types = new Set();
   const tools = new Set();
   const toolMap = new Map();
@@ -95,9 +99,13 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
   // Children sit in props as well, as React keeps them, for components that render their children.
   const h = (type, props, ...children) => { const kids = children.flat(); return { type, props: { ...(props ?? {}), children: kids }, children: kids }; };
   const ctx = {
+    pluginOwner: { id: "ai.black4" },
+    provide: (name, value) => { provided.set(name, value); for (const fn of serviceListeners) fn(name); },
+    reflect: { get: (name) => provided.get(name) },
+    on: (event, fn) => { if (event === "internal/service") { serviceListeners.add(fn); return () => serviceListeners.delete(fn); } return () => {}; },
     react: { createElement: h, useState: (v) => [typeof v === "function" ? v() : v, () => {}], useEffect: () => {}, useLayoutEffect: () => {}, useRef: (v) => ({ current: v }), useId: (() => { let n = 0; return () => `id-${++n}`; })(), Component: class { constructor(props) { this.props = props; } } },
     agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.add(tool.name); toolMap.set(tool.name, tool); return () => { tools.delete(tool.name); toolMap.delete(tool.name); }; }, register: (type) => { addType(type); }, ...moreAgents },
-    settingsCards: { register: (value) => { card = value; } },
+    settingsCards: { register: (value) => { if (value.id === "black4-staff") staffCard = value; else card = value; } },
     pages: { register() {} }, panels: { register() {} },
     conversation: { registerLink() {}, registerLinkPreview() {}, registerIdentityMark(mark) { if (mark.id === "black4-team") teamMark = mark; } },
     browser: { available: false },
@@ -132,9 +140,10 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
     };
   }
   apply(ctx);
+  applyStaff(ctx);
   t.after(() => { for (const off of cleanups.reverse()) off(); });
   const view = () => section(expand(card.component()));
-  const whole = () => expand(card.component());
+  const whole = () => h("div", null, expand(card.component()), ...(staffCard ? [expand(staffCard.component())] : []));
   return {
     view,
     teamMark,

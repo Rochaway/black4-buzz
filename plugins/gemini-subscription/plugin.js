@@ -1,6 +1,6 @@
 export const inject = ["agents", "host", "react"];
 export function apply(ctx) {
-const spec = {"provider": "gemini", "title": "Gemini Sub Plugin", "defaultModel": "gemini-4-hydrogen"};
+const spec = {"provider": "gemini", "title": "Gemini Sub Plugin", "defaultModel": "gemini-4-hydrogen", "deprecated": true};
 const {agents, host, react: R} = ctx, h = R.createElement, kit = agents.harness;
 if (!kit || !host.spawn || !host.serveMcp) throw new Error('Update Buzz desktop to use subscription agents.');
 const processes = new Set(), runtimes = new Map(), listeners = new Set();
@@ -175,7 +175,8 @@ async function install(){
  if(['installing','checking','signing-in'].includes(account.state))return;
  publish({state:'installing',message:'Installing the official CLI…'});
  let p,timer;try{
-  p=await host.spawn(windows&&spec.windowsInstall?'install-windows':'install',{});processes.add(p);
+  const installId=windows&&spec.windowsInstall?(spec.installWindowsProcess||'install-windows'):(spec.installProcess||'install');
+  p=await host.spawn(installId,{});processes.add(p);
   timer=setTimeout(()=>void p.kill(),180000);
   if(await p.exited!==0)throw new Error('Installation failed. Use the official setup guide below, then check connection.');
   // Buzz finds the new program on the PATH it read when it started.
@@ -1906,6 +1907,7 @@ function Configuration(props){
 function MachineRows({agent,disabled}){
  const [didReset,setDidReset]=R.useState(false);
  return h(R.Fragment,null,
+  spec.deprecated&&h(Row,{title:'Replaced by Black 4 Subscriptions',description:'Your existing agents keep working. Install Black 4 Subscriptions (ai.black4.subscriptions) for new agents and unified updates.'}),
   h(Row,{title:'Runs on',trailing:Value('This computer')}),
   h(Row,{title:'Runs',trailing:Value(cliName)}),
   h(Row,{title:'Pays with',trailing:Value('Your subscription')}),

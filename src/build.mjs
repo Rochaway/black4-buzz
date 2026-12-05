@@ -11,7 +11,12 @@ export const MODULES = [
   { name: "reviews", files: ["src/reviews/logos.js", "src/reviews/data.js", "src/reviews/ui.js", "src/reviews/part.js"] },
   { name: "updates", files: ["src/updates/watch.js"] },
   { name: "guide", files: ["src/guide/agent-guide.js"] },
+  { name: "roadmap", files: ["src/roadmap/part.js"] },
   { name: "fleet", files: ["src/fleet/team.js", "src/fleet/model.js", "src/fleet/data.js", "src/fleet/team-directory.js", "src/fleet/ui.js", "src/fleet/part.js"] },
+];
+export const TARGETS = [
+  { target: "plugins/black4/plugin.js", modules: MODULES },
+  { target: "plugins/staff/plugin.js", modules: [{ name: "updates", files: ["src/updates/watch.js"] }] },
 ];
 export const TARGET = "plugins/black4/plugin.js";
 export const begin = (name) => `// ---- ${name}: stamped from src/${name}/ by \`npm run build\`; edit it there ----`;
@@ -32,15 +37,18 @@ export const moduleBody = (module) => module.files.map((file) => read(file).trim
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const check = process.argv.includes("--check");
-  let text = read(TARGET);
-  const original = text;
-  for (const module of MODULES) {
-    const next = stampModule(text, module.name, moduleBody(module));
-    if (next === null) { console.error(`${TARGET} has no ${module.name} block (${begin(module.name)})`); process.exit(1); }
-    text = next;
+  let stale = false;
+  for (const { target, modules } of TARGETS) {
+    let text = read(target);
+    const original = text;
+    for (const module of modules) {
+      const next = stampModule(text, module.name, moduleBody(module));
+      if (next === null) { console.error(`${target} has no ${module.name} block (${begin(module.name)})`); process.exit(1); }
+      text = next;
+    }
+    if (text === original) continue;
+    if (check) { console.error(`${target} holds an old copy of src/: run npm run build`); stale = true; }
+    else { writeFileSync(new URL(target, root), text); console.log(`stamped ${target}`); }
   }
-  if (text === original) process.exit(0);
-  if (check) { console.error(`${TARGET} holds an old copy of src/: run npm run build`); process.exit(1); }
-  writeFileSync(new URL(TARGET, root), text);
-  console.log(`stamped ${TARGET}`);
+  process.exit(stale ? 1 : 0);
 }

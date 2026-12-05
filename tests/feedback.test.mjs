@@ -263,7 +263,16 @@ function chatEvent(id, content, { from = PERSON, root, mentions = [], secondsAgo
 }
 
 function fakeRelay(events) {
-  const hooks = { send: null, live: null };
+  const sendListeners = new Set();
+  const liveListeners = new Set();
+  const hooks = {
+    send: (event) => {
+      const afters = [...sendListeners].map((fn) => fn(event)).filter((r) => typeof r === "function");
+      if (!afters.length) return undefined;
+      return () => { for (const fn of afters) fn(); };
+    },
+    live: (event) => { for (const fn of liveListeners) fn(event); },
+  };
   const matches = (event, filter) => filter.kinds.includes(event.kind)
     && filter["#h"].some((id) => event.tags.some(([name, value]) => name === "h" && value === id))
     && (!filter.ids || filter.ids.includes(event.id))
@@ -272,8 +281,8 @@ function fakeRelay(events) {
     && (filter.until === undefined || event.created_at <= filter.until);
   const session = {
     async readRemote(filters) { return events.filter((event) => filters.some((filter) => matches(event, filter))); },
-    subscribeLive(listener) { hooks.live = listener; return () => { hooks.live = null; }; },
-    outbox: { observeSend(listener) { hooks.send = listener; return () => { hooks.send = null; }; } },
+    subscribeLive(listener) { liveListeners.add(listener); return () => { liveListeners.delete(listener); }; },
+    outbox: { observeSend(listener) { sendListeners.add(listener); return () => { sendListeners.delete(listener); }; } },
   };
   const relay = { snapshot: () => ({ status: "ready", session, viewer: PERSON, origin: ORIGIN }), subscribe: () => () => {} };
   return { relay, hooks, events };

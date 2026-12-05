@@ -1,0 +1,98 @@
+{
+  "id": "ai.black4.subscriptions",
+  "name": "Black 4 Subscriptions",
+  "apiVersion": 1,
+  "description": "Use your personal Claude, Gemini (Antigravity), ChatGPT (Codex), or Grok subscription to run local agents on your computer. macOS and Windows.",
+  "discovery": {
+    "category": "productivity",
+    "tags": [
+      "black4",
+      "subscriptions",
+      "claude",
+      "gemini",
+      "codex",
+      "grok",
+      "agents"
+    ]
+  },
+  "updates": {
+    "defaultEnabled": true
+  },
+  "host": {
+    "processes": [
+      {
+        "id": "claude",
+        "program": "claude"
+      },
+      {
+        "id": "claude-install",
+        "program": "bash",
+        "args": [
+          "-c",
+          "curl -fsSL https://claude.ai/install.sh | bash"
+        ]
+      },
+      {
+        "id": "claude-install-windows",
+        "program": "powershell",
+        "args": [
+          "-NoProfile",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-Command",
+          "$ErrorActionPreference = 'Stop'; irm https://claude.ai/install.ps1 | iex; $b = Join-Path $env:USERPROFILE '.local\\bin'; $p = [string][Environment]::GetEnvironmentVariable('Path','User'); if (($p -split ';') -notcontains $b) { [Environment]::SetEnvironmentVariable('Path', (($p.TrimEnd(';') + ';' + $b).TrimStart(';')), 'User') }"
+        ]
+      },
+      {
+        "id": "grok",
+        "program": "grok"
+      },
+      {
+        "id": "grok-install",
+        "program": "npm",
+        "args": [
+          "install",
+          "-g",
+          "@xai-official/grok"
+        ]
+      },
+      {
+        "id": "gemini",
+        "program": "agy"
+      },
+      {
+        "id": "gemini-install",
+        "program": "bash",
+        "args": [
+          "-c",
+          "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+        ]
+      },
+      {
+        "id": "codex",
+        "program": "codex"
+      },
+      {
+        "id": "codex-install",
+        "program": "bash",
+        "args": [
+          "-c",
+          "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh"
+        ]
+      },
+      {
+        "id": "codex-install-windows",
+        "program": "powershell",
+        "args": [
+          "-NoProfile",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-Command",
+          "$env:CODEX_NON_INTERACTIVE = '1'; irm https://chatgpt.com/codex/install.ps1 | iex"
+        ]
+      }
+    ],
+    "mcp": true,
+    "files": true
+  }
+}

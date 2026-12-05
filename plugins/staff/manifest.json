@@ -1,0 +1,17 @@
+{
+  "id": "ai.black4.staff",
+  "name": "Black 4 Staff",
+  "apiVersion": 1,
+  "description": "Black 4 staff cockpit: Command Center (all customer communities and waiting inbox) and Black 4 hardware agents (Commerce Mac). Requires Black 4 Core (ai.black4).",
+  "discovery": {
+    "category": "productivity",
+    "tags": ["black4", "staff", "command-center", "hardware", "fleet"]
+  },
+  "updates": { "defaultEnabled": true },
+  "host": {
+    "networkOrigins": [
+      "https://api.black4.ai",
+      "https://black4-commerce-01.tail50b7f0.ts.net"
+    ]
+  }
+}

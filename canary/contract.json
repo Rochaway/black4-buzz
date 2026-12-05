@@ -27,8 +27,10 @@
       ],
       "uses": [
         "effect",
+        "on",
         "react",
         "provide",
+        "conversation.ui",
         "host.spawn",
         "host.spawn(1).args",
         "host.spawn(1).onStdout",

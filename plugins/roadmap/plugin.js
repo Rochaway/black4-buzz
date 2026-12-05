@@ -2258,6 +2258,19 @@ export function apply(ctx) {
   const h = React.createElement;
   const { useEffect, useState, useSyncExternalStore } = React;
   const ui = buzzUi(React, { nativeSelect: true });
+  // When Black 4 Core (ai.black4) embeds Roadmap natively, avoid duplicate
+  // pages/panels/tools and surface a gentle deprecation notice in Settings.
+  const embedded = (() => { try { return !!ctx.reflect?.get?.("black4Roadmap")?.embeddedInCore; } catch { return false; } })();
+  if (embedded) {
+    const cards = (() => { try { return ctx.reflect?.get?.("settingsCards"); } catch { return undefined; } })();
+    cards?.register?.({
+      id: "roadmap-deprecated",
+      title: "Roadmap (legacy)",
+      description: "Roadmap is now built into Black 4 Core (ai.black4). You can safely remove this standalone Roadmap plugin.",
+      component: () => h(ui.Stack, { gap: 2 }, ui.Note("Roadmap is now built directly into Black 4 Core (ai.black4). Remove this standalone plugin in Settings → Plugins to keep things tidy.")),
+    });
+    return;
+  }
   const HostDialog = ctx.reflect.get("ui")?.Dialog;
   const HostMarkdown = ctx.conversation?.ui?.Markdown;
   const HostThread = ctx.conversation?.ui?.Thread;

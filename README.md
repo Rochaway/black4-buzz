@@ -10,12 +10,11 @@ a plugin in this repository, one folder each under `plugins/`:
 
 | Plugin | Folder | Who needs it |
 | --- | --- | --- |
-| **Black 4** (`ai.black4`) | `plugins/black4` | Everyone. Black 4 staff also get **Black 4 hardware** agents from it. |
-| **Roadmap** (`black4.roadmap`) | `plugins/roadmap` | Teams keeping a shared roadmap in Buzz. |
-| **Claude Sub Plugin** (`black4.claude-subscription`) | `plugins/claude-subscription` | A person who wants agents on their own Claude subscription. |
-| **Grok Sub Plugin** (`black4.grok-subscription`) | `plugins/grok-subscription` | A person who wants agents on their own Grok subscription. |
-| **Gemini Sub Plugin** (`black4.gemini-subscription`) | `plugins/gemini-subscription` | A person who wants agents on their own Google AI (Gemini) subscription, on Google's Antigravity. |
-| **Codex Sub Plugin** (`black4.codex-subscription`) | `plugins/codex-subscription` | A person who wants Codex agents on their own ChatGPT subscription, including on Windows, where Buzz's own Codex harness doesn't run. |
+| **Black 4** (`ai.black4`) | `plugins/black4` | Everyone (all SMB customers and staff). WorkOS SSO, Black 4 MCP tools, Reviews, Roadmap, and your company's own cloud agents. |
+| **Black 4 Subscriptions** (`ai.black4.subscriptions`) | `plugins/subscriptions` | Optional. Anyone who wants local agents on their own Claude, Gemini (Antigravity), ChatGPT (Codex), or Grok subscription (macOS and Windows). |
+| **Black 4 Staff** (`ai.black4.staff`) | `plugins/staff` | Black 4 team only. Command Center (all customer communities + waiting inbox) and Black 4 hardware agents (Commerce Mac). |
+
+*(Legacy standalone folders `plugins/roadmap` and `plugins/*-subscription` remain temporarily as non-breaking shims while existing installations migrate.)*
 
 ## Set up your Buzz
 
