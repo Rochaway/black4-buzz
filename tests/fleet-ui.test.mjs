@@ -153,9 +153,10 @@ test("fleet: review fixture drawer lands on stuck Bravo Goods deployment, shows 
   assert.match(hostedText, /Deploy unavailable: Hosted agents join communities from their owner's Buzz\./);
 });
 
-test("fleet: fleetDeployToCommunity switches to destination B, checks joinable() on B, joins, and re-reads membership", async () => {
+test("fleet: fleetDeployToCommunity switches to destination B, uses eligible entry's Buzz key, and verifies exact (community, agent) membership", async () => {
   const events = [];
   let selectedOrigin = "https://a.invalid";
+  let joinedInB = false;
   const ctx = {
     relay: { snapshot: () => ({ viewer: "viewer-1", origin: selectedOrigin }) },
     reflect: {
@@ -177,7 +178,8 @@ test("fleet: fleetDeployToCommunity switches to destination B, checks joinable()
           return {
             joinable: () => {
               events.push(`joinable@${selectedOrigin}`);
-              return selectedOrigin === "https://b.invalid" ? [{ pubkey: "agent-1" }] : [];
+              // Returns an entry whose Buzz join key differs from pubkey
+              return selectedOrigin === "https://b.invalid" ? [{ pubkey: "agent-1", key: "buzz-local-key-1" }] : [];
             },
             join: (key) => { events.push(`join:${key}@${selectedOrigin}`); },
           };
@@ -186,7 +188,12 @@ test("fleet: fleetDeployToCommunity switches to destination B, checks joinable()
       },
     },
   };
-  const store = { refresh: () => { events.push("refresh"); } };
+  const store = {
+    snapshot: () => ({
+      agents: [{ pubkey: "agent-1", deployments: joinedInB ? [{ communityId: "https://b.invalid" }] : [] }],
+    }),
+    refresh: () => { events.push("refresh"); joinedInB = true; },
+  };
   const receipt = await fleetDeployToCommunity(ctx, store, {
     pubkey: "agent-1",
     communityId: "https://b.invalid",
@@ -195,11 +202,71 @@ test("fleet: fleetDeployToCommunity switches to destination B, checks joinable()
   assert.deepEqual(events, [
     "open:https://b.invalid",
     "joinable@https://b.invalid",
-    "join:agent-1@https://b.invalid",
+    "join:buzz-local-key-1@https://b.invalid",
     "refresh",
   ]);
   assert.equal(receipt.communityName, "Cedar & Co");
   assert.equal(receipt.verified, true);
+
+  // If refresh does not confirm membership in B, verified must be false (never false positive)
+  const unconfirmedStore = {
+    snapshot: () => ({ agents: [{ pubkey: "agent-1", deployments: [] }] }),
+    refresh: () => {},
+  };
+  const unconfirmed = await fleetDeployToCommunity(ctx, unconfirmedStore, {
+    pubkey: "agent-1",
+    communityId: "https://b.invalid",
+    communityName: "Cedar & Co",
+  });
+  assert.equal(unconfirmed.verified, false);
+
+  // If selected origin is missing after navigation, refuse to join
+  const missingOriginCtx = {
+    relay: { snapshot: () => ({ viewer: "viewer-1", origin: null }) },
+    reflect: {
+      get: (name) => {
+        if (name === "navigation") return { open: async () => ({ status: "opened" }) };
+        if (name === "agents") return { joinable: () => [{ pubkey: "agent-1", key: "k1" }], join: () => { throw new Error("must not join"); } };
+        return undefined;
+      },
+    },
+  };
+  await assert.rejects(
+    () => fleetDeployToCommunity(missingOriginCtx, unconfirmedStore, { pubkey: "agent-1", communityId: "https://b.invalid", communityName: "Cedar & Co" }),
+    /Could not confirm Buzz switched to Cedar & Co/,
+  );
+});
+
+test("fleet: Deploy screen omits joinable() jargon and unverified receipt shows Check membership without claiming Deployed", () => {
+  const base = fleetReviewInput();
+  const snap = buildFleet({
+    ...base,
+    communities: [...base.communities, { id: "https://delta.invalid", name: "Delta Works", session: "live", members: [] }],
+  });
+  const store = makeStaticStore(snap);
+  const scout = snap.agents.find((a) => a.name === "Scout");
+  const delta = snap.communities.find((c) => c.name === "Delta Works");
+
+  // Deploy picker has no customer-facing joinable() jargon
+  const pickerState = new Map([
+    [12, scout.pubkey],
+    [15, "deploy"],
+    [18, delta.id],
+  ]);
+  const pickerText = walkText(fleetScreens(stubReact(pickerState), store, {}).CommandCenterPage()).join(" ");
+  assert.doesNotMatch(pickerText, /joinable\(\)/);
+  assert.match(pickerText, /Resolved destination: Delta Works/);
+
+  // Unverified receipt offers Check membership and never says "Deployed to" or "joined"
+  const unverifiedState = new Map([
+    [12, scout.pubkey],
+    [15, "deploy"],
+    [19, { receipt: { communityId: delta.id, communityName: delta.name, verified: false } }],
+  ]);
+  const unverifiedText = walkText(fleetScreens(stubReact(unverifiedState), store, {}).CommandCenterPage()).join(" ");
+  assert.match(unverifiedText, /membership not confirmed yet/);
+  assert.match(unverifiedText, /Check membership/);
+  assert.doesNotMatch(unverifiedText, /Deployed to Delta Works/);
 });
 
 test("fleet: fleetCommandCenter wires collector, badge, and Buzz Agents navigation", async () => {

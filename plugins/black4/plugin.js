@@ -9450,20 +9450,23 @@ function fleetScreens(React, store, bridge) {
         ? fleetNormalizeIssue(focusedIssue)
         : attentionList.find((i) => i.agentPubkey === selectedAgent.pubkey && (!activeDeployment || i.communityId === activeDeployment.communityId)) ?? null;
 
-      // Save handler for Edit agent
+      // Save handler for Edit agent: requires a real editAgent handler and re-reads saved state before reporting success.
       const handleSaveEdit = async () => {
+        if (typeof bridge?.editAgent !== "function") {
+          setEditStatus({ error: "Direct editing is not wired for this runtime. Open agent settings in Buzz instead." });
+          return;
+        }
         setEditStatus({ saving: true });
         try {
-          if (typeof bridge?.editAgent === "function") {
-            await bridge.editAgent(selectedAgent, editDraft, { destinations: depNames });
-          }
+          await bridge.editAgent(selectedAgent, editDraft, { destinations: depNames });
+          await Promise.resolve(store.refresh?.({ remote: true }));
           setEditStatus({ saved: `Saved shared fields across ${depNames.length} ${depNames.length === 1 ? "community" : "communities"} (${depNames.join(", ")}).` });
         } catch (err) {
           setEditStatus({ error: String(err?.message ?? err) });
         }
       };
 
-      // Deploy handler (4-step: resolved destination -> switch Buzz to B -> verify joinable on B & join -> re-read membership -> receipt)
+      // Deploy handler (resolved destination -> switch Buzz to B -> join -> confirm membership -> receipt)
       const deployedIds = new Set(selectedDeployments.map((d) => d.communityId));
       const candidateCommunities = (snap?.communities ?? []).filter((c) => !deployedIds.has(c.id));
       const unknownMembershipComms = candidateCommunities.filter((c) => c.membershipUnknown || c.session === "offline" || c.session === "not-open");
@@ -9472,22 +9475,47 @@ function fleetScreens(React, store, bridge) {
 
       const handleRunDeploy = async (dest) => {
         if (!dest) return;
+        if (typeof bridge?.deployAgent !== "function") {
+          setDeployStatus({ error: "Deploy is not available in this Buzz host." });
+          return;
+        }
         setDeployStatus({ running: true });
         try {
-          let receipt;
-          if (typeof bridge?.deployAgent === "function") {
-            receipt = await bridge.deployAgent({
-              pubkey: selectedAgent.pubkey,
-              agentName: selectedAgent.name,
-              communityId: dest.id,
-              communityName: dest.name,
-            });
-          } else {
-            receipt = { communityId: dest.id, communityName: dest.name, verified: true };
-          }
-          setDeployStatus({ receipt: receipt ?? { communityId: dest.id, communityName: dest.name, verified: true } });
+          const receipt = await bridge.deployAgent({
+            pubkey: selectedAgent.pubkey,
+            agentName: selectedAgent.name,
+            communityId: dest.id,
+            communityName: dest.name,
+          });
+          setDeployStatus({
+            receipt: {
+              communityId: receipt?.communityId ?? dest.id,
+              communityName: receipt?.communityName ?? dest.name,
+              verified: receipt?.verified === true,
+            },
+          });
         } catch (err) {
           setDeployStatus({ error: String(err?.message ?? err) });
+        }
+      };
+
+      const handleCheckMembership = async (receipt) => {
+        if (!receipt) return;
+        setDeployStatus({ receipt, checking: true });
+        try {
+          let verified = false;
+          if (typeof bridge?.checkMembership === "function") {
+            verified = Boolean(await bridge.checkMembership({ pubkey: selectedAgent.pubkey, communityId: receipt.communityId }));
+          } else {
+            await Promise.resolve(store.refresh?.({ remote: true }));
+            const raw = store.snapshot?.();
+            const latest = raw && typeof raw === "object" && "snapshot" in raw ? raw.snapshot : raw;
+            const refreshed = (latest?.agents ?? []).find((a) => a.pubkey === selectedAgent.pubkey);
+            verified = Boolean(refreshed && fleetDeploymentsOf(refreshed).some((d) => d.communityId === receipt.communityId));
+          }
+          setDeployStatus({ receipt: { ...receipt, verified }, checking: false });
+        } catch (err) {
+          setDeployStatus({ receipt, checking: false, error: `Could not confirm ${receipt.communityName} membership: ${String(err?.message ?? err)}` });
         }
       };
 
@@ -9563,12 +9591,21 @@ function fleetScreens(React, store, bridge) {
         drawerBody = h(Stack, { gap: 4 },
           deployStatus?.receipt
             ? h(Stack, { gap: 3 },
-              h(Notice, { title: `Deployed to ${deployStatus.receipt.communityName}` },
-                Line(`${selectedAgent.name} joined ${deployStatus.receipt.communityName} and membership was re-read.`),
-                Line("Your current fleet filters are preserved.")),
+              deployStatus.receipt.verified
+                ? h(Notice, { title: `Deployed to ${deployStatus.receipt.communityName}` },
+                  Line(`${selectedAgent.name} is confirmed in ${deployStatus.receipt.communityName}.`),
+                  Line("Your current fleet filters are preserved."))
+                : h(Notice, { title: `Join sent — ${deployStatus.receipt.communityName} membership not confirmed yet` },
+                  Line(`Could not confirm ${selectedAgent.name} in ${deployStatus.receipt.communityName} yet. Check membership before trying again.`)),
+              deployStatus?.error ? Alert(deployStatus.error) : null,
               h(Actions, null,
+                !deployStatus.receipt.verified ? h(Button, {
+                  key: "check-membership", variant: "prominent", size: "sm",
+                  loading: Boolean(deployStatus?.checking),
+                  onClick: () => void handleCheckMembership(deployStatus.receipt),
+                }, "Check membership") : null,
                 h(Button, {
-                  key: "open-dest", variant: "prominent", size: "sm",
+                  key: "open-dest", variant: deployStatus.receipt.verified ? "prominent" : "outline", size: "sm",
                   onClick: () => jumpTo({ communityId: deployStatus.receipt.communityId }),
                 }, `Open in ${deployStatus.receipt.communityName}`),
                 h(Button, {
@@ -9576,8 +9613,8 @@ function fleetScreens(React, store, bridge) {
                   onClick: () => { setDrawerMode("overview"); setDeployStatus(null); },
                 }, "Back to filtered fleet")))
             : h(Stack, { gap: 3 },
-              h(Notice, { title: "Deploy to another community" },
-                Line("Choosing a community switches Buzz to that community, checks joinable() there, joins this agent, and re-reads membership.")),
+              h(Notice, { title: `Deploy ${selectedAgent.name}` },
+                Line(`Choose a community to add ${selectedAgent.name} to.`)),
               eligibleComms.length
                 ? h(Group, { layout: "rows" },
                   ...eligibleComms.map((comm) => h(Row, {
@@ -9594,7 +9631,7 @@ function fleetScreens(React, store, bridge) {
               chosenDeployComm
                 ? h(Notice, { title: `Resolved destination: ${chosenDeployComm.name}` },
                   Line(`Origin: ${chosenDeployComm.id}`),
-                  Line(`Buzz will switch to ${chosenDeployComm.name}, confirm ${selectedAgent.name} is joinable there, join it, and verify membership.`),
+                  Line(`Buzz will switch to ${chosenDeployComm.name}, add ${selectedAgent.name}, and confirm membership.`),
                   h(Actions, null,
                     h(Button, {
                       key: "confirm-deploy", variant: "prominent", size: "sm",
@@ -9652,7 +9689,10 @@ function fleetScreens(React, store, bridge) {
                 title: caps.edit?.reason ?? "Edit agent settings",
                 onClick: () => {
                   if (typeof bridge?.openBuzzAgents === "function" && typeof bridge?.editAgent !== "function") {
-                    bridge.openBuzzAgents(selectedAgent.pubkey);
+                    setNavError(null);
+                    void Promise.resolve(bridge.openBuzzAgents(selectedAgent.pubkey, activeDeployment?.communityId)).catch((err) => {
+                      setNavError(String(err?.message ?? err ?? "Buzz could not open agent settings."));
+                    });
                   } else {
                     startEditMode(selectedAgent);
                   }
@@ -10110,28 +10150,72 @@ async function fleetOpenBuzzAgents(ctx, pubkey, communityId) {
   return { ok: true, target: dest, result };
 }
 
-/** Safe 4-step deploy: switch Buzz to destination B, verify selected origin is B,
- * resolve joinable() on B immediately before join, join, and re-read membership. */
+/** Reads `store.snapshot()` and confirms whether `pubkey` is present in `communityId`. */
+function fleetHasMembership(store, pubkey, communityId) {
+  if (!store?.snapshot || !pubkey || !communityId) return false;
+  const raw = store.snapshot();
+  const snap = raw && typeof raw === "object" && "snapshot" in raw ? raw.snapshot : raw;
+  const agent = (snap?.agents ?? []).find((a) => a.pubkey === pubkey);
+  if (!agent) return false;
+  if (Array.isArray(agent.deployments) && agent.deployments.some((d) => d.communityId === communityId)) return true;
+  if (Array.isArray(agent.communities) && agent.communities.some((c) => c.id === communityId)) return true;
+  return false;
+}
+
+/** Waits briefly for Buzz's selected relay origin to match `communityId` after switching. */
+async function fleetWaitForOrigin(ctx, communityId, timeoutMs = 2000) {
+  const readOrigin = () => { try { return ctx.relay?.snapshot?.()?.origin ?? null; } catch { return null; } };
+  if (readOrigin() === communityId) return communityId;
+  if (typeof ctx.relay?.subscribe !== "function") return readOrigin();
+  return new Promise((resolve) => {
+    let done = false;
+    let off = () => {};
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { off(); } catch {}
+      resolve(val);
+    };
+    const timer = setTimeout(() => finish(readOrigin()), timeoutMs);
+    off = ctx.relay.subscribe(() => {
+      const nowOrigin = readOrigin();
+      if (nowOrigin === communityId) finish(nowOrigin);
+    }) ?? (() => {});
+    const immediate = readOrigin();
+    if (immediate === communityId) finish(immediate);
+  });
+}
+
+/** Safe 4-step deploy: await switch to destination B, require selected origin === B,
+ * resolve eligible entry's Buzz join key on B immediately before join, join with that key,
+ * re-read membership, and confirm the exact (communityId, pubkey) pair. */
 async function fleetDeployToCommunity(ctx, store, { pubkey, communityId, communityName }) {
   let agentsSvc;
   try { agentsSvc = ctx.reflect?.get?.("agents") ?? ctx.agents; } catch { agentsSvc = undefined; }
   if (typeof agentsSvc?.join === "function") {
     await fleetOpenNavigation(ctx, { communityId });
-    const currentOrigin = ctx.relay?.snapshot?.()?.origin;
-    if (currentOrigin && currentOrigin !== communityId) {
-      throw new Error(`Switch Buzz to ${communityName} before joining (selected origin is still ${currentOrigin}).`);
+    const currentOrigin = await fleetWaitForOrigin(ctx, communityId);
+    if (!currentOrigin || currentOrigin !== communityId) {
+      throw new Error(`Could not confirm Buzz switched to ${communityName} before joining${currentOrigin ? ` (selected origin is ${currentOrigin})` : " (selected origin unavailable)"}.`);
     }
+    let joinKey = pubkey;
     if (typeof agentsSvc.joinable === "function") {
       const eligible = await Promise.resolve(agentsSvc.joinable());
       const list = Array.isArray(eligible) ? eligible : [];
-      const ok = list.some((entry) => (typeof entry === "string" ? entry : entry?.pubkey) === pubkey);
-      if (!ok) {
-        throw new Error(`This agent is not joinable in ${communityName} from this device.`);
+      const match = list.find((entry) => {
+        if (typeof entry === "string") return entry === pubkey;
+        return entry?.pubkey === pubkey || entry?.key === pubkey || entry?.agentKey === pubkey;
+      });
+      if (!match) {
+        throw new Error(`This agent cannot be added to ${communityName} from this device.`);
       }
+      joinKey = typeof match === "string" ? match : (match.key ?? match.agentKey ?? match.id ?? match.pubkey);
     }
-    await Promise.resolve(agentsSvc.join(pubkey));
+    await Promise.resolve(agentsSvc.join(joinKey));
     await Promise.resolve(store.refresh?.({ remote: true }));
-    return { communityId, communityName, verified: true };
+    const verified = fleetHasMembership(store, pubkey, communityId);
+    return { communityId, communityName, verified };
   }
   if (typeof store.deployAgent === "function") {
     return store.deployAgent({ pubkey, communityId, communityName });
@@ -10158,9 +10242,9 @@ function fleetCommandCenter(ctx, bridge = {}) {
       if (typeof bridge.openTarget === "function") return bridge.openTarget(target);
       return fleetOpenNavigation(ctx, target);
     },
-    openBuzzAgents: (pubkey) => {
-      if (typeof bridge.openBuzzAgents === "function") return bridge.openBuzzAgents(pubkey);
-      return fleetOpenBuzzAgents(ctx, pubkey);
+    openBuzzAgents: (pubkey, communityId) => {
+      if (typeof bridge.openBuzzAgents === "function") return bridge.openBuzzAgents(pubkey, communityId);
+      return fleetOpenBuzzAgents(ctx, pubkey, communityId);
     },
     openNewHardwareAgent: () => {
       if (typeof bridge.openNewHardwareAgent === "function") return bridge.openNewHardwareAgent();
@@ -10169,6 +10253,11 @@ function fleetCommandCenter(ctx, bridge = {}) {
     deployAgent: async (req) => {
       if (typeof bridge.deployAgent === "function") return bridge.deployAgent(req);
       return fleetDeployToCommunity(ctx, store, req);
+    },
+    checkMembership: async ({ pubkey, communityId }) => {
+      if (typeof bridge.checkMembership === "function") return bridge.checkMembership({ pubkey, communityId });
+      await Promise.resolve(store.refresh?.({ remote: true }));
+      return fleetHasMembership(store, pubkey, communityId);
     },
     retryCommunityMembership: async (communityId) => {
       if (typeof bridge.retryCommunityMembership === "function") return bridge.retryCommunityMembership(communityId);
@@ -10197,7 +10286,7 @@ function fleetCommandCenter(ctx, bridge = {}) {
   };
 }
 
-export { fleetCommandCenter, fleetBuildOpenTarget, fleetOpenNavigation, fleetOpenBuzzAgents, fleetDeployToCommunity };
+export { fleetCommandCenter, fleetBuildOpenTarget, fleetOpenNavigation, fleetOpenBuzzAgents, fleetDeployToCommunity, fleetHasMembership };
 // ---- end fleet ----
 export { AGENT_GUIDE_PAGE, AGENT_GUIDE_STEPS, AGENT_GUIDE_QUESTIONS, AGENT_GUIDE_DETAILS, AGENT_GUIDE_GLYPH, agentSetupSummary, agentSetupSummaryView, agentGuidePage };
 
