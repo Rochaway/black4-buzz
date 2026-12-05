@@ -8702,6 +8702,15 @@ function fleetCapabilitiesOf(agent) {
   };
 }
 
+function fleetDeploymentSummary(dep, commName) {
+  const shortName = String(commName ?? dep?.communityId ?? "").split(" ")[0] || commName;
+  if (dep?.health === "down" || dep?.health === "warning" || dep?.state === "stuck") return `Needs attention in ${shortName}`;
+  if (dep?.state === "working") return `Working in ${shortName}`;
+  if (dep?.state === "stopped") return `Stopped in ${shortName}`;
+  if (dep?.health === "unknown") return `Unknown in ${shortName}`;
+  return `Idle in ${shortName}`;
+}
+
 function fleetNormalizeIssue(issue, idx = 0) {
   if (!issue) return null;
   const evidence = Array.isArray(issue.evidence) ? issue.evidence : [];
@@ -8713,7 +8722,7 @@ function fleetNormalizeIssue(issue, idx = 0) {
   } : null);
   const actions = Array.isArray(issue.actions) ? issue.actions.map((act, aIdx) => {
     if (typeof act === "object" && act !== null) return act;
-    if (act === "open-community") return { id: `open-${aIdx}`, kind: "open", label: "Open in Buzz" };
+    if (act === "open-community") return { id: `open-${aIdx}`, kind: "open", label: jump?.channelId ? "Open affected conversation" : "Open in Buzz" };
     if (act === "edit") return { id: `edit-${aIdx}`, kind: "edit", label: "Edit agent" };
     if (act === "open-host") return { id: `host-${aIdx}`, kind: "refresh", label: "Retry host check" };
     return { id: `act-${aIdx}`, kind: "refresh", label: String(act) };
@@ -9129,12 +9138,17 @@ function fleetScreens(React, store, bridge) {
           return h(ChipRow, null,
             ...shown.map((dep) => {
               const name = communitiesById.get(dep.communityId)?.name ?? dep.communityId;
-              const shortName = name.split(" ")[0];
-              return h(StatusBadge, {
+              const label = fleetDeploymentSummary(dep, name);
+              return h(Button, {
                 key: dep.communityId,
-                tone: fleetDeploymentTone(dep),
+                size: "sm",
+                variant: "ghost",
                 title: `${name}: ${fleetHealthLabel(dep.health)} · ${fleetStateLabel(dep.state)}`,
-              }, shortName);
+                onClick: (event) => {
+                  event?.stopPropagation?.();
+                  openAgentDrawer(agent.pubkey, { communityId: dep.communityId });
+                },
+              }, h(StatusBadge, { tone: fleetDeploymentTone(dep) }, label));
             }),
             ordered.length > 2 ? Caption(`+${ordered.length - 2}`) : null);
         },

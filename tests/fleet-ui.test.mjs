@@ -83,7 +83,7 @@ test("fleet: review fixture drawer lands on stuck Bravo Goods deployment, shows 
   const scoutIssue = snap.attention.find((i) => i.agentPubkey === scout.pubkey && i.communityId === bravo.id);
   assert.ok(scoutIssue, "Scout's stuck Bravo Goods deployment is in attention[]");
 
-  // 1. Overview drawer landed on stuck deployment in Bravo Goods
+  // 1. Overview table + drawer landed on stuck deployment in Bravo Goods
   const overviewState = new Map([
     [12, scout.pubkey],
     [13, bravo.id],
@@ -92,10 +92,13 @@ test("fleet: review fixture drawer lands on stuck Bravo Goods deployment, shows 
   ]);
   const overviewTree = fleetScreens(stubReact(overviewState), store, {}).CommandCenterPage();
   const overviewText = walkText(overviewTree).join(" ");
+  assert.match(overviewText, /Working in Alpha/);
+  assert.match(overviewText, /Needs attention in Bravo/);
   assert.match(overviewText, /Edit agent/);
   assert.match(overviewText, /Deploy to community…/);
   assert.match(overviewText, /Bravo Goods/);
   assert.match(overviewText, /50 minutes/);
+  assert.match(overviewText, /Open affected conversation/);
   assert.match(overviewText, /Owner: Joey/);
 
   // 2. Edit mode shows "Applies in all 2 communities" naming both destinations + per-community note
@@ -110,7 +113,7 @@ test("fleet: review fixture drawer lands on stuck Bravo Goods deployment, shows 
   assert.match(editText, /Alpha Supply, Bravo Goods/);
   assert.match(editText, /Picture, Memory, and Attention/);
 
-  // 3. Deploy mode marks offline Charlie Farms as Membership unknown + Retry
+  // 3a. Deploy mode on default review fixture (0 eligible destinations) marks offline Charlie Farms as Membership unknown + Retry
   const deployState = new Map([
     [12, scout.pubkey],
     [13, bravo.id],
@@ -121,6 +124,23 @@ test("fleet: review fixture drawer lands on stuck Bravo Goods deployment, shows 
   assert.match(deployText, /Charlie Farms/);
   assert.match(deployText, /Membership unknown/);
   assert.match(deployText, /Retry/);
+
+  // 3b. Deploy mode with Delta added as a connected community offers Delta as a valid destination
+  const withDeltaInput = fleetReviewInput();
+  const deltaId = "wss://delta.communities.example.org";
+  withDeltaInput.communities.push({ id: deltaId, name: "Delta Works", session: "live" });
+  const deltaSnap = buildFleet(withDeltaInput);
+  const deltaDeployState = new Map([
+    [12, scout.pubkey],
+    [13, bravo.id],
+    [15, "deploy"],
+    [18, deltaId],
+  ]);
+  const deltaDeployTree = fleetScreens(stubReact(deltaDeployState), makeStaticStore(deltaSnap), {}).CommandCenterPage();
+  const deltaDeployText = walkText(deltaDeployTree).join(" ");
+  assert.match(deltaDeployText, /Resolved destination: Delta Works/);
+  assert.match(deltaDeployText, /Charlie Farms/);
+  assert.match(deltaDeployText, /Membership unknown/);
 
   // 4. Hosted Courier the viewer can't edit shows explicit refusal reasons
   const hostedState = new Map([
