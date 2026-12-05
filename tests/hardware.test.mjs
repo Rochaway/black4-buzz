@@ -2086,3 +2086,70 @@ test("customer Agents in [community]: subscribes via subscribeList so channel ro
   assert.match(textIn(panel), /No shared channel found/);
   assert.equal(buttonsIn(panel).find((b) => /^Ask in #/.test(b.label)), undefined);
 });
+
+test("customer Ask handoff: renders manual-mention guidance in the destination composer even after the roster unmounts, and never retries on a second render", async (t) => {
+  const viewerKey = "9".repeat(64);
+  const scoutKey = "a".repeat(64);
+  const origin = "wss://harbor.communities.example.org";
+  const session = {
+    community: { name: "Harbor Bakery" },
+    profiles: { snapshot: () => new Map([[scoutKey, { isAgent: true, name: "Scout", about: "Daily reports" }]]), subscribe: () => () => {} },
+    channels: {
+      list: () => ({ channels: [{ id: "ch-sales", name: "sales", members: [viewerKey, scoutKey] }] }),
+      subscribeList: () => () => {},
+    },
+    typing: { snapshot: () => [] },
+    statuses: { snapshot: () => new Map() },
+  };
+  const registeredTools = [];
+  const hostCtx = {
+    relay: { snapshot: () => ({ viewer: viewerKey, origin, status: "ready", session }), subscribe: () => () => {} },
+    navigation: { open: async () => ({ status: "opened" }) },
+    conversation: { registerTool: (tool) => { registeredTools.push(tool); return () => {}; } },
+  };
+  const { pages, React, settle, unmount } = hardwareOn(fleet, {
+    hosts: [],
+    account: { kind: "customer", email: "owner@harbor.example" },
+    hostCtx,
+  });
+
+  // Open Scout on the registered page and click Ask in #sales.
+  const tree = await settle(React.createElement(pages["black4-agents"].component));
+  all(tree, (n) => n.props?.role === "gridcell")[0].props.onClick({ target: { closest: () => null } });
+  const openTree = await settle(React.createElement(pages["black4-agents"].component));
+  buttonsIn(find(openTree, (n) => n.props?.["aria-label"] === "Agent profile")).find((b) => b.label === "Ask in #sales").click();
+  await settle(React.createElement(pages["black4-agents"].component));
+
+  // Unmount the roster page (simulating navigation away to #sales).
+  await settle(null);
+
+  // Mount the destination composer tool on #sales where insertMention declines (returns false).
+  assert.equal(registeredTools.length, 1);
+  t.after(unmount);
+  let insertCalls = 0;
+  const ToolComp = registeredTools[0].component;
+  const composerTree = await settle(React.createElement(ToolComp, {
+    channelId: "ch-sales",
+    threadRootId: null,
+    viewer: viewerKey,
+    communityOrigin: origin,
+    recipients: [],
+    insertMention: () => { insertCalls += 1; return false; },
+    focus: () => {},
+  }));
+  assert.equal(insertCalls, 1);
+  assert.match(textIn(composerTree), /Channel opened\. Mention Scout to ask\./);
+
+  // Second render in #sales without another Ask click makes no second insertion and keeps guidance visible.
+  const secondTree = await settle(React.createElement(ToolComp, {
+    channelId: "ch-sales",
+    threadRootId: null,
+    viewer: viewerKey,
+    communityOrigin: origin,
+    recipients: [],
+    insertMention: () => { insertCalls += 1; return true; },
+    focus: () => {},
+  }));
+  assert.equal(insertCalls, 1, "second render must not retry insertion");
+  assert.match(textIn(secondTree), /Channel opened\. Mention Scout to ask\./);
+});

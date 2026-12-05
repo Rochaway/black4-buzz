@@ -10010,7 +10010,9 @@ function fleetInsertAccepted(result) {
  * 4. Checks what `insertMention({ pubkey, name })` returns before focusing, and never sends. */
 function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), viewerKey, react, onNotice } = {}) {
   const React = react ?? ctx?.react;
+  const ui = React ? buzzUi(React) : null;
   let pending = null;
+  let activeNotice = null;
   let seq = 0;
   const listeners = new Set();
   const noticeListeners = new Set();
@@ -10024,6 +10026,18 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
     for (const fn of [...noticeListeners]) {
       try { fn(notice); } catch {}
     }
+  };
+  const noticeMatchesComposer = (notice, composerProps, relaySnap, ts) => {
+    if (!notice || ts > notice.expiresAt || !composerProps) return false;
+    if (!composerProps.channelId || composerProps.channelId !== notice.channelId) return false;
+    if ((composerProps.threadRootId ?? null) !== (notice.threadRootId ?? null)) return false;
+    const activeViewer = composerProps.viewer ?? relaySnap?.viewer ?? null;
+    const activeOrigin = composerProps.communityOrigin ?? relaySnap?.origin ?? null;
+    if (notice.viewer && activeViewer && activeViewer !== notice.viewer) return false;
+    if (notice.communityOrigin && activeOrigin && activeOrigin !== notice.communityOrigin) return false;
+    const recipients = Array.isArray(composerProps.recipients) ? composerProps.recipients : [];
+    if (recipients.some((r) => String(r?.pubkey ?? "").toLowerCase() === notice.recipientPubkey)) return false;
+    return true;
   };
 
   const tryConsume = (composerProps) => {
@@ -10051,13 +10065,24 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
     const failManual = () => {
       current.consumed = true;
       pending = null;
+      const message = `Channel opened. Mention ${recipient.name} to ask.`;
+      activeNotice = {
+        channelId: current.channelId,
+        threadRootId: current.threadRootId ?? null,
+        viewer: current.viewer ?? null,
+        communityOrigin: current.communityOrigin ?? null,
+        recipientPubkey: wantKey,
+        message,
+        expiresAt: now() + ttlMs,
+      };
       emitNotice({
         status: "manual-mention",
         channelId: current.channelId,
         channelName: current.channelName,
         agentName: recipient.name,
-        message: `Channel opened. Mention ${recipient.name} to ask.`,
+        message,
       });
+      notify();
       return false;
     };
     if (typeof composerProps.insertMention !== "function") return failManual();
@@ -10087,6 +10112,13 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
       React.useEffect(() => {
         tryConsume(composerProps);
       });
+      let relaySnap = null;
+      try { relaySnap = ctx?.relay?.snapshot?.() ?? null; } catch { relaySnap = null; }
+      const ts = now();
+      if (activeNotice && ts > activeNotice.expiresAt) activeNotice = null;
+      if (activeNotice && noticeMatchesComposer(activeNotice, composerProps, relaySnap, ts)) {
+        return ui ? ui.Caption(activeNotice.message) : null;
+      }
       return null;
     }
     try {
@@ -10128,6 +10160,7 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
       expiresAt: now() + ttlMs,
     };
     pending = entry;
+    activeNotice = null;
     try {
       const openTarget = fleetOpenTarget({
         communityId: communityOrigin,
@@ -10167,9 +10200,10 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
       return () => { noticeListeners.delete(fn); };
     },
     peek: () => (pending ? { ...pending, recipient: { ...pending.recipient } } : null),
-    clear: () => { pending = null; },
+    clear: () => { pending = null; activeNotice = null; },
     dispose: () => {
       pending = null;
+      activeNotice = null;
       listeners.clear();
       noticeListeners.clear();
       try { unregister?.(); } catch {}
