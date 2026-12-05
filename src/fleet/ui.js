@@ -285,6 +285,7 @@ function fleetScreens(React, store, bridge) {
     const [paletteQuery, setPaletteQuery] = React.useState("");
     const [copiedKey, setCopiedKey] = React.useState(null);
     const [scopeState, setScopeState] = React.useState(() => (isCustomer ? "community" : (props?.scope ?? bridge?.defaultScope ?? "all")));
+    const [navError, setNavError] = React.useState(null);
     const activeScope = isCustomer ? "community" : (props?.scope ?? scopeState);
 
     const searchRef = React.useRef(null);
@@ -344,7 +345,23 @@ function fleetScreens(React, store, bridge) {
 
     const jumpTo = (target) => {
       if (!target || !bridge?.openTarget) return;
-      bridge.openTarget(target);
+      setNavError(null);
+      try {
+        const res = bridge.openTarget(target);
+        if (res && typeof res.then === "function") {
+          void res.then((outcome) => {
+            if (outcome === false || outcome?.ok === false) {
+              setNavError(outcome?.error ?? "Buzz could not open that destination.");
+            }
+          }, (err) => {
+            setNavError(String(err?.message ?? err ?? "Buzz could not open that destination."));
+          });
+        } else if (res === false) {
+          setNavError("Buzz could not open that destination.");
+        }
+      } catch (err) {
+        setNavError(String(err?.message ?? err ?? "Buzz could not open that destination."));
+      }
     };
 
     const agentJumpTarget = (agent, preferredCommunityId = null) => {
@@ -1365,8 +1382,14 @@ function fleetScreens(React, store, bridge) {
     } else if (!snap) {
       content = h(PanelBody, null, h(Skeleton, { layout: "list" }));
     } else {
+      const navBanner = navError
+        ? h(Notice, { title: "Couldn't open destination" },
+          Line(navError, { danger: true }),
+          h(Actions, null, h(Button, { size: "sm", variant: "ghost", onClick: () => setNavError(null) }, "Dismiss")))
+        : null;
+
       const strip = isCustomer
-        ? null
+        ? navBanner
         : h(Fragment, null,
           h(ActivityStrip, {
             label: "Fleet status matrix",
@@ -1376,6 +1399,7 @@ function fleetScreens(React, store, bridge) {
             sparkline,
             trailing: Caption(`Updated ${fleetFormatAge(snap.at, now)}`),
           }),
+          navBanner,
           sourcesOpen ? h(Notice, { title: "Telemetry sources" },
             ...sourceEntries.map((s) => h(ChipRow, { key: s.id },
               h(StatusBadge, { tone: fleetSourceTone(s.state) }, `${s.label}: ${s.state}`),

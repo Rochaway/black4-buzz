@@ -4,42 +4,78 @@
 // on the community scope ("Agents in [community]"), staff land on "Command Center"
 // with a "This community | All communities" scope switch (defaulting to All).
 
-function fleetOpenNavigation(ctx, target) {
-  if (!target) return false;
-  let nav;
-  try { nav = ctx.reflect?.get?.("navigation") ?? ctx.navigation; } catch { nav = undefined; }
-  if (typeof nav?.open !== "function") return false;
+/** Builds a Buzz host `parseOpenTarget`-compatible navigation target:
+ * - thread: `{ version: 1, kind: "conversation", scope, channelId, messageId, threadRootId }`
+ *   (uses threadRootId for both messageId and threadRootId when no specific messageId is given)
+ * - channel: `{ version: 1, kind: "conversation", scope, channelId }`
+ * - community roster: `{ version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", scope }` */
+function fleetBuildOpenTarget(ctx, target) {
+  if (!target || typeof target !== "object") return null;
   let viewer;
-  try { viewer = ctx.relay?.snapshot?.()?.viewer; } catch { viewer = undefined; }
-  const scope = target.communityId && viewer ? { viewer, communityOrigin: target.communityId } : undefined;
-  let dest = null;
-  if (target.threadId && target.channelId) {
-    dest = { version: 1, kind: "thread", channelId: target.channelId, threadRootId: target.threadId, ...(scope ? { scope } : {}) };
-  } else if (target.channelId) {
-    dest = { version: 1, kind: "channel", channelId: target.channelId, ...(scope ? { scope } : {}) };
-  } else if (target.communityId) {
-    dest = { version: 1, kind: "community", communityOrigin: target.communityId, ...(scope ? { scope } : {}) };
+  try { viewer = ctx?.relay?.snapshot?.()?.viewer; } catch { viewer = undefined; }
+  const origin = target.communityId ?? target.communityOrigin;
+  const scope = origin && viewer ? { viewer, communityOrigin: origin } : undefined;
+  if (target.channelId) {
+    const base = {
+      version: 1,
+      kind: "conversation",
+      channelId: target.channelId,
+      ...(scope ? { scope } : {}),
+    };
+    const rootId = target.threadRootId ?? target.threadId;
+    if (rootId) {
+      return { ...base, messageId: target.messageId ?? rootId, threadRootId: rootId };
+    }
+    return base;
   }
-  if (!dest) return false;
-  try {
-    void Promise.resolve(nav.open(dest)).catch(() => {});
-    return true;
-  } catch {
-    return false;
+  if (origin) {
+    const params = target.agentPubkey ? { agent: target.agentPubkey } : undefined;
+    return {
+      version: 1,
+      kind: "page",
+      pluginId: "buzz.agents",
+      pageId: "agents",
+      ...(scope ? { scope } : {}),
+      ...(params ? { route: { version: 1, params } } : {}),
+    };
   }
+  return null;
 }
 
-function fleetOpenBuzzAgents(ctx, pubkey) {
+async function fleetOpenNavigation(ctx, target) {
+  const dest = fleetBuildOpenTarget(ctx, target);
+  if (!dest) throw new Error("No valid Buzz destination to open.");
   let nav;
   try { nav = ctx.reflect?.get?.("navigation") ?? ctx.navigation; } catch { nav = undefined; }
-  if (typeof nav?.open !== "function") return false;
-  const params = pubkey ? { agent: pubkey } : {};
-  try {
-    void Promise.resolve(nav.open({ version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", route: { version: 1, params } })).catch(() => {});
-    return true;
-  } catch {
-    return false;
+  if (typeof nav?.open !== "function") throw new Error("Navigation is unavailable in this Buzz host.");
+  const result = await Promise.resolve(nav.open(dest));
+  if (result && (result.status === "failed" || result.status === "rejected" || result.status === "unsupported" || result.ok === false)) {
+    throw new Error(result.reason ?? result.error ?? result.message ?? `Buzz could not open that destination (${result.status ?? "failed"}).`);
   }
+  return { ok: true, target: dest, result };
+}
+
+async function fleetOpenBuzzAgents(ctx, pubkey, communityId) {
+  let nav;
+  try { nav = ctx.reflect?.get?.("navigation") ?? ctx.navigation; } catch { nav = undefined; }
+  if (typeof nav?.open !== "function") throw new Error("Navigation is unavailable in this Buzz host.");
+  let viewer;
+  try { viewer = ctx.relay?.snapshot?.()?.viewer; } catch { viewer = undefined; }
+  const scope = communityId && viewer ? { viewer, communityOrigin: communityId } : undefined;
+  const params = pubkey ? { agent: pubkey } : {};
+  const dest = {
+    version: 1,
+    kind: "page",
+    pluginId: "buzz.agents",
+    pageId: "agents",
+    ...(scope ? { scope } : {}),
+    route: { version: 1, params },
+  };
+  const result = await Promise.resolve(nav.open(dest));
+  if (result && (result.status === "failed" || result.status === "rejected" || result.status === "unsupported" || result.ok === false)) {
+    throw new Error(result.reason ?? result.error ?? result.message ?? `Buzz could not open agent settings (${result.status ?? "failed"}).`);
+  }
+  return { ok: true, target: dest, result };
 }
 
 /** Safe 4-step deploy: switch Buzz to destination B, verify selected origin is B,
@@ -48,7 +84,7 @@ async function fleetDeployToCommunity(ctx, store, { pubkey, communityId, communi
   let agentsSvc;
   try { agentsSvc = ctx.reflect?.get?.("agents") ?? ctx.agents; } catch { agentsSvc = undefined; }
   if (typeof agentsSvc?.join === "function") {
-    fleetOpenNavigation(ctx, { communityId });
+    await fleetOpenNavigation(ctx, { communityId });
     const currentOrigin = ctx.relay?.snapshot?.()?.origin;
     if (currentOrigin && currentOrigin !== communityId) {
       throw new Error(`Switch Buzz to ${communityName} before joining (selected origin is still ${currentOrigin}).`);
@@ -129,4 +165,4 @@ function fleetCommandCenter(ctx, bridge = {}) {
   };
 }
 
-export { fleetCommandCenter, fleetOpenNavigation, fleetOpenBuzzAgents, fleetDeployToCommunity };
+export { fleetCommandCenter, fleetBuildOpenTarget, fleetOpenNavigation, fleetOpenBuzzAgents, fleetDeployToCommunity };

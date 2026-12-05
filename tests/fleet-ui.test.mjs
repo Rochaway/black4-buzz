@@ -162,9 +162,14 @@ test("fleet: fleetDeployToCommunity switches to destination B, checks joinable()
       get: (name) => {
         if (name === "navigation") {
           return {
-            open: (dest) => {
-              events.push(`open:${dest.communityOrigin}`);
-              selectedOrigin = dest.communityOrigin;
+            open: async (dest) => {
+              assert.equal(dest.kind, "page");
+              assert.equal(dest.pluginId, "buzz.agents");
+              assert.equal(dest.pageId, "agents");
+              const origin = dest.scope?.communityOrigin;
+              events.push(`open:${origin}`);
+              selectedOrigin = origin;
+              return { status: "opened" };
             },
           };
         }
@@ -197,19 +202,19 @@ test("fleet: fleetDeployToCommunity switches to destination B, checks joinable()
   assert.equal(receipt.verified, true);
 });
 
-test("fleet: fleetCommandCenter wires collector, badge, and Buzz Agents navigation", () => {
+test("fleet: fleetCommandCenter wires collector, badge, and Buzz Agents navigation", async () => {
   const snap = buildFleet(fleetReviewInput());
   const store = makeStaticStore(snap);
   const opened = [];
   const ctx = {
     react: stubReact(),
-    reflect: { get: (name) => name === "navigation" ? { open: (dest) => opened.push(dest) } : undefined },
+    reflect: { get: (name) => name === "navigation" ? { open: async (dest) => { opened.push(dest); return { status: "opened" }; } } : undefined },
   };
   const cc = fleetCommandCenter(ctx, { store });
   assert.ok(cc.CommandCenterPage);
   assert.ok(cc.FleetBadge());
-  assert.equal(fleetOpenBuzzAgents(ctx, "a".repeat(64)), true);
-  assert.equal(fleetOpenBuzzAgents(ctx), true);
+  assert.equal((await fleetOpenBuzzAgents(ctx, "a".repeat(64))).ok, true);
+  assert.equal((await fleetOpenBuzzAgents(ctx)).ok, true);
   assert.deepEqual(opened, [
     { version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", route: { version: 1, params: { agent: "a".repeat(64) } } },
     { version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", route: { version: 1, params: {} } },
@@ -217,19 +222,43 @@ test("fleet: fleetCommandCenter wires collector, badge, and Buzz Agents navigati
   cc.dispose();
 });
 
-test("fleet: fleetOpenNavigation routes thread, channel, and community targets", () => {
+test("fleet: fleetOpenNavigation emits host parseOpenTarget-valid conversation & scoped page targets and surfaces errors", async () => {
   const opened = [];
   const ctx = {
     relay: { snapshot: () => ({ viewer: "viewer-pubkey" }) },
-    reflect: { get: (name) => name === "navigation" ? { open: (dest) => opened.push(dest) } : undefined },
+    reflect: { get: (name) => name === "navigation" ? { open: async (dest) => { opened.push(dest); return { status: "opened" }; } } : undefined },
   };
-  assert.equal(fleetOpenNavigation(ctx, { communityId: "https://a.invalid", channelId: "ch-1", threadId: "th-1" }), true);
-  assert.equal(fleetOpenNavigation(ctx, { communityId: "https://a.invalid", channelId: "ch-2" }), true);
-  assert.equal(fleetOpenNavigation(ctx, { communityId: "https://a.invalid" }), true);
-  assert.equal(opened.length, 3);
-  assert.equal(opened[0].kind, "thread");
-  assert.equal(opened[1].kind, "channel");
-  assert.equal(opened[2].kind, "community");
+  // Thread: kind "conversation" with scope, channelId, messageId === threadRootId when opening root
+  await fleetOpenNavigation(ctx, { communityId: "https://a.invalid", channelId: "ch-1", threadId: "th-1" });
+  // Channel: kind "conversation" with scope and channelId
+  await fleetOpenNavigation(ctx, { communityId: "https://a.invalid", channelId: "ch-2" });
+  // Community roster: scoped page target
+  await fleetOpenNavigation(ctx, { communityId: "https://a.invalid" });
+
+  assert.deepEqual(opened, [
+    { version: 1, kind: "conversation", scope: { viewer: "viewer-pubkey", communityOrigin: "https://a.invalid" }, channelId: "ch-1", messageId: "th-1", threadRootId: "th-1" },
+    { version: 1, kind: "conversation", scope: { viewer: "viewer-pubkey", communityOrigin: "https://a.invalid" }, channelId: "ch-2" },
+    { version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", scope: { viewer: "viewer-pubkey", communityOrigin: "https://a.invalid" } },
+  ]);
+
+  // Rejections and failed statuses are surfaced, never swallowed
+  const failingCtx = {
+    relay: { snapshot: () => ({ viewer: "viewer-pubkey" }) },
+    reflect: { get: (name) => name === "navigation" ? { open: async () => ({ status: "failed", reason: "Community not joined" }) } : undefined },
+  };
+  await assert.rejects(
+    () => fleetOpenNavigation(failingCtx, { communityId: "https://a.invalid", channelId: "ch-1" }),
+    /Community not joined/,
+  );
+
+  const throwingCtx = {
+    relay: { snapshot: () => ({ viewer: "viewer-pubkey" }) },
+    reflect: { get: (name) => name === "navigation" ? { open: async () => { throw new Error("parseOpenTarget rejected"); } } : undefined },
+  };
+  await assert.rejects(
+    () => fleetOpenNavigation(throwingCtx, { communityId: "https://a.invalid" }),
+    /parseOpenTarget rejected/,
+  );
 });
 
 test("fleet: customer community scope shows Agents in [community], job, status, Open a channel where it answers, and hides Edit/Deploy for non-owned agents", () => {
