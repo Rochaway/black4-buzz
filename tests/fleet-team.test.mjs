@@ -255,3 +255,37 @@ test("Buzz's own screens: the mention picker's identity mark and the byline mark
   assert.equal(registered.action.matches({ authorId: staff.pubkey }, session), false);
   assert.match(text(drawn(registered.action.marker, { message, session })), /Black 4 staff/);
 });
+
+test("an agent created after the host list was read gets no label until the hosts are asked again, never its creator's team", async () => {
+  const staff = keypair(), fresh = keypair(), local = keypair();
+  let listed = [];
+  let lists = 0;
+  const t0 = Date.now();
+  const relay = { readRemote: async (filters) => filters[0].authors.map((key) => key === fresh.pubkey
+    ? attested(fresh, staff, { created_at: Math.floor(t0 / 1000) + 30 }) // made on the cloud host after the list was read
+    : attested(local, staff, { created_at: Math.floor(t0 / 1000) - 3600 })) };
+  const dir = fleetTeamDirectory({
+    call: async (name) => name === "get_buzz_audience" ? { keys: [{ pubkey: staff.pubkey, kind: "staff" }] }
+      : { businesses: [{ businessId: "biz-north", name: "Northwind" }] },
+    hosts: () => [{ id: "north", kind: "cloud", businessId: "biz-north" }],
+    askMachine: async () => { lists += 1; return { ok: true, agents: listed.map((pubkey) => ({ pubkey })) }; },
+    session: () => relay,
+    later: (fn) => { queueMicrotask(fn); return 1; },
+  });
+  await dir.refresh();
+  assert.equal(lists, 1);
+  listed = [fresh.pubkey]; // the host now runs it; the cached list doesn't know yet
+  const seen = [];
+  dir.subscribe(() => { const team = dir.teamOf(fresh.pubkey); if (team) seen.push(fleetTeamLabel(team)); });
+  dir.teamOf(fresh.pubkey);
+  await until(() => dir.teamOf(fresh.pubkey), "the host list to be read again");
+  assert.equal(fleetTeamLabel(dir.teamOf(fresh.pubkey)), "Northwind agent");
+  assert.deepEqual([...new Set(seen)], ["Northwind agent"], "never labelled with its creator's team on the way");
+  assert.equal(lists, 2, "one more read of the hosts, on its account");
+
+  // An agent that isn't on any host and whose profile is old is labelled by its owner, with no extra read.
+  dir.teamOf(local.pubkey);
+  await until(() => dir.teamOf(local.pubkey), "its profile to be checked");
+  assert.equal(fleetTeamLabel(dir.teamOf(local.pubkey)), "Black 4 staff");
+  assert.equal(lists, 2);
+});

@@ -109,6 +109,10 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
   let reading = null;
   let failedAt = 0;
   const owners = new Map(); // agent key -> verified owner key, or null for none
+  // agent key -> ms its newest profile was published. A host list read before an agent's profile
+  // existed can't say the agent isn't on a host: it was likely just created there.
+  const profileAt = new Map();
+  const recheckedFor = new Map(); // agent key -> the host list read that was asked for on its account
   const pending = new Map(); // session -> Set of agent keys
   let flushing = null;
   const ownerFailed = new Map(); // agent key -> ms of a read that failed
@@ -179,7 +183,11 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
           if (event?.kind !== 0 || !keys.has(key)) continue;
           if (!newest.has(key) || newest.get(key).created_at < event.created_at) newest.set(key, event);
         }
-        for (const key of authors) owners.set(key, newest.has(key) ? await fleetAgentOwner(newest.get(key)) : null);
+        for (const key of authors) {
+          owners.set(key, newest.has(key) ? await fleetAgentOwner(newest.get(key)) : null);
+          const at = Number(newest.get(key)?.created_at);
+          if (Number.isFinite(at)) profileAt.set(key, at * 1000);
+        }
         bump();
       }, () => { for (const key of authors) ownerFailed.set(key, now()); });
     }
@@ -193,6 +201,17 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
     pending.get(relay).add(key);
     flushing ??= later(flush);
     return undefined;
+  };
+
+  /** True while the host list predates `key`'s profile (with a minute's slack for clocks) and a
+   * fresh read is under way. Each agent gets one such read; after it, its owner decides. */
+  const newerThanHosts = (key) => {
+    const at = profileAt.get(key);
+    if (at === undefined || !hostList().length || remote.at >= at + FLEET_TEAM_RETRY_MS) return false;
+    const asked = recheckedFor.get(key);
+    if (asked !== undefined && remote.at > asked) return false; // the read asked for it is in: it isn't on a host
+    if (asked === undefined) { recheckedFor.set(key, remote.at); void readRemote(); }
+    return true;
   };
 
   return {
@@ -215,6 +234,7 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
       if (!remote?.available) return null;
       const entry = remote.hostAgents.get(key);
       if (!entry && !agent) return null;
+      if (!entry && newerThanHosts(key)) return null; // asked the hosts again: no label beats a wrong one
       const owner = entry?.host ? null : ownerOf(key, relay);
       if (!entry && owner === undefined) return null; // still reading its profile: no label beats a wrong one
       const known = owner ? remote.audience.get(owner) : null;
