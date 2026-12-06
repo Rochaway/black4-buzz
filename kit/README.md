@@ -85,6 +85,10 @@ is.
 | `AgentBrowse`, `AgentGrid`, `AgentCard`, `CardMark` | Agents page (`AgentsPage`, `AgentCard`, the Bestie mark) | A page of agents laid out as Buzz's Agents page: header tab, tabs, the card grid, a mark on a card. |
 | `AgentPanel`, `AgentProfile`, `NameInput`, `NameActions`, `AvatarChoices` | The agent panel (`PanelWorkspace`, `AgentDetails`, Change avatar's packs) | An open agent beside the grid: its hero, name editor and avatar choices. |
 | `AgentPortrait`, `Menu`, `HeaderTab`, `Picture`, `Glyph` | `AgentPortrait`, `Menu`, navigation `Tabs`, an icon | An agent's picture (pack avatars play); a "…" menu; a panel header's tab; a logo; a glyph. |
+| `Hero`, `FlowStrip` | `ProfileHero` (`.hero`, copied) over one of Buzz's backdrop treatments (`--gradient-4`); Attention's sonar rings (`sonar.css`, copied), `AgentPortrait`, `Switch` | A page's opening: a centred title and lede on Buzz's wash; a strip of agents on a dashed path with floating callouts and a Human gate (How Agents Work). |
+| `Accordion` | `Accordion` (form) items in a `SettingsGroup` | Several questions in one card, any open. |
+| `RosterTable` | Diffs' card, as `ChangeTable` | Column heads in the caption role, a row per entry, each cell a kit part (an agent with its portrait, chips, an action). |
+| `InfoCard` (`number`, `lead`, `tone`), `Chip` (`tone`) | Diffs' card; `ValueChip` on Buzz's categorical pairs (`--surface-categorical-*`, `--text-categorical-*`) | A numbered step with a tinted glyph tile; a tinted chip where colour carries meaning. |
 
 A part takes only variants Buzz styles (`VARIANTS` in the kit). Anything else
 draws the default, never an unstyled control.

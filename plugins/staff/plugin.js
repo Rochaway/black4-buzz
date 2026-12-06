@@ -59,6 +59,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     server: ["M3 4m0 3a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v2a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3z", "M3 12m0 3a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v2a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3z", "M7 8l0 .01", "M7 16l0 .01"],
     radar: ["M21 12h-8a1 1 0 1 0 -1 1v8a9 9 0 0 0 9 -9", "M16 9a5 5 0 1 0 -7 7", "M20.486 9a9 9 0 1 0 -11.482 11.495"],
     terminal: ["M5 7l5 5l-5 5", "M12 19l7 0"],
+    // settings (a gear), user, key: the guide's Technical details and its flow's marks
+    settings: ["M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065z", "M9 12a3 3 0 1 0 6 0a3 3 0 0 0 -6 0"],
+    user: ["M8 7a4 4 0 1 0 8 0a4 4 0 0 0 -8 0", "M6 21v-2a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4v2"],
+    key: ["M16.555 3.843l3.602 3.602a2.877 2.877 0 0 1 0 4.069l-2.643 2.643a2.877 2.877 0 0 1 -4.069 0l-.301 -.301l-6.558 6.558a2 2 0 0 1 -1.239 .578l-.175 .008h-1.172a1 1 0 0 1 -.993 -.883l-.007 -.117v-1.172a2 2 0 0 1 .467 -1.284l.119 -.13l.414 -.414h2v-2h2v-2l2.144 -2.144l-.301 -.301a2.877 2.877 0 0 1 0 -4.069l2.643 -2.643a2.877 2.877 0 0 1 4.069 0z", "M15 9h.01"],
     copy: ["M7 7m0 2.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z", "M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1"] };
   const h = React.createElement;
   const Fragment = React.Fragment;
@@ -438,7 +442,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   /** Accordion.tsx, variant "form", one item: a section that opens. */
-  const Disclosure = ({ title, children, defaultOpen = false }) => {
+  const Disclosure = ({ title, glyph, children, defaultOpen = false }) => {
     const id = React.useId();
     const [open, setOpen] = React.useState(defaultOpen);
     return h("div", { "data-buzz-ui": "", className: "buzz-accordion", "data-variant": "form" },
@@ -446,7 +450,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("h3", { className: "buzz-accordion-heading" },
           h("button", { type: "button", id: `${id}-trigger`, className: "buzz-accordion-trigger text-body", "aria-expanded": open, "aria-controls": `${id}-panel`,
               onClick: () => setOpen(!open) },
-            h("span", null, title), icon(ICON.chevron, 14))),
+            // `glyph`: an ICON name drawn before the title (a gear before Technical details).
+            h("span", { className: "flex items-center gap-2", style: { minWidth: 0 } }, glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", color: "var(--text-secondary)" } }, icon(ICON[glyph], 16)) : null, h("span", null, title)),
+            icon(ICON.chevron, 14))),
         h("div", { id: `${id}-panel`, role: "region", "aria-labelledby": `${id}-trigger`, className: "buzz-accordion-panel", hidden: !open },
           open ? children : null)));
   };
@@ -489,8 +495,18 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** ValueChip.tsx: a short read-only value (a stake, a fact). `glyph`: an
    * ICON name for its 12px mark; `emphasis`: the label in the standard weight
    * (the stake), else the chip's own. */
-  const Chip = ({ label, glyph, picture, title }) =>
-    h("span", { "data-buzz-ui": "", className: "buzz-value-chip" },
+  /** Buzz's categorical tints (tokens.css: a step-3 surface under step-12
+   * text, with a step-11 mark), the tones a chip, a glyph tile or a flow's
+   * dot takes. Anything else draws the default. */
+  const CATEGORICAL = {
+    blue: { background: "var(--surface-categorical-blue)", color: "var(--text-categorical-blue)", mark: "var(--icon-categorical-blue)" },
+    green: { background: "var(--surface-categorical-green)", color: "var(--text-categorical-green)", mark: "var(--icon-categorical-green)" },
+    amber: { background: "var(--surface-categorical-amber)", color: "var(--text-categorical-amber)", mark: "var(--icon-categorical-amber)" },
+    purple: { background: "var(--surface-categorical-purple)", color: "var(--text-categorical-purple)", mark: "var(--icon-categorical-purple)" },
+  };
+  const tinted = (tone) => (CATEGORICAL[tone] ? { background: CATEGORICAL[tone].background, color: CATEGORICAL[tone].color } : undefined);
+  const Chip = ({ label, glyph, picture, title, tone }) =>
+    h("span", { "data-buzz-ui": "", className: "buzz-value-chip", style: tinted(tone) },
       // `picture`: a product's own mark (a data URL) in place of a glyph.
       picture ? h("span", { className: "buzz-value-chip-icon", "aria-hidden": true },
         h("img", { src: picture, alt: "", width: 14, height: 14, style: { display: "block", width: "14px", height: "14px", objectFit: "contain" } }))
@@ -498,15 +514,100 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("span", { className: "buzz-value-chip-text", title: title ?? (typeof label === "string" ? label : undefined) }, label));
   /** An explainer card in Diffs' card frame: a glyph on the inset tile, an
    * eyebrow, a title and its body (a step in a flow, a question's answer). */
-  const InfoCard = ({ glyph, eyebrow, title, children }) =>
-    h("article", { "data-buzz-ui": "", style: { ...card, display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-4)" } },
-      glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", placeItems: "center", width: "var(--size-control)", height: "var(--size-control)",
-        borderRadius: "var(--radius-control)", background: "var(--surface-inset)", color: "var(--text-standard)" } }, icon(ICON[glyph], 18)) : null,
+  const InfoCard = ({ glyph, eyebrow, title, lead, number, tone, children }) => {
+    // `number` ("01") sits top right, across from the glyph's tile; `tone`
+    // tints the tile with one of Buzz's categorical pairs; `lead` is the
+    // emphasised line under the title.
+    const tile = glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", placeItems: "center", width: "var(--size-control)", height: "var(--size-control)",
+      borderRadius: "var(--radius-control)", background: CATEGORICAL[tone]?.background ?? "var(--surface-inset)", color: CATEGORICAL[tone]?.mark ?? "var(--text-standard)" } }, icon(ICON[glyph], 18)) : null;
+    return h("article", { "data-buzz-ui": "", style: { ...card, display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-4)" } },
+      number ? h("span", { className: "flex items-start justify-between gap-2" }, tile ?? h("span"), h("span", { className: "text-caption text-subtle tabular-nums" }, number)) : tile,
       eyebrow ? h("span", { className: "text-caption text-subtle" }, eyebrow) : null,
       title ? h("h3", { className: "m-0 text-label text-standard" }, title) : null,
+      lead ? h("p", { className: "m-0 text-label-sm text-standard" }, lead) : null,
       ...each(children));
+  };
   /** Chips in a row that wraps. */
   const ChipRow = ({ children }) => h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } }, ...each(children));
+
+  // ---- How Agents Work: a page's opening, drawn as Buzz opens a profile ----
+  /** ProfileHero's hero (`.hero`, copied) with one of Buzz's backdrop
+   * treatments washed in behind it (`--gradient-4`: orchid field by day,
+   * ultraviolet by night), the way an agent's picture washes in behind its
+   * profile and fades out below. A centred title and lede, then `children`
+   * (a FlowStrip). */
+  const Hero = ({ label, title, lede, children }) =>
+    h("section", { "aria-label": label, className: copied("hero", "hero"), style: { gap: "var(--space-6)", padding: "calc(var(--space-8) + var(--space-4)) var(--space-4) var(--space-6)", textAlign: "center", overflow: "hidden" } },
+      h(CopiedStyles),
+      h("div", { className: copied("hero", "avatarBackdrop"), "aria-hidden": true },
+        h("div", { className: copied("hero", "avatarBackdropImage"), style: { backgroundImage: "var(--gradient-4)", "--profile-backdrop-filter": "none", "--profile-backdrop-scale": "1", "--profile-backdrop-opacity": "0.85" } })),
+      h("div", { style: { display: "grid", gap: "var(--space-3)", justifyItems: "center", maxWidth: "40rem" } },
+        h("h2", { className: "m-0 text-title text-standard", style: { textWrap: "balance" } }, title),
+        lede ? h("p", { className: "m-0 text-body-lg text-secondary", style: { textWrap: "pretty" } }, lede) : null),
+      // What follows (a FlowStrip) keeps its width and scrolls sideways when the panel is narrow.
+      children ? h("div", { style: { width: "100%", overflowX: "auto", paddingBlock: "var(--space-2)" } }, ...each(children)) : null);
+
+  /** How a request becomes work, as a strip across a hero: agents on a dashed
+   * path, each named by a floating callout, Attention's sonar rings (copied)
+   * behind the first, and a Human gate (a Switch, set, that no one can flip
+   * here) before the last. `stages`: { title, detail, name, picture, glyph,
+   * tone, below }; `gate`: { label }. */
+  const FlowStrip = ({ label, stages = [], gate }) => {
+    const callout = (stage) => h("span", { style: { display: "inline-flex", alignItems: "center", gap: "var(--space-2)", padding: "var(--space-1h) var(--space-3)", borderRadius: "var(--radius-control)",
+        border: "1px solid var(--border-standard)", background: "var(--surface-panel)", boxShadow: "var(--shadow-xs)", whiteSpace: "nowrap" } },
+      h("span", { "aria-hidden": true, style: { flex: "none", width: "var(--space-2)", height: "var(--space-2)", borderRadius: "var(--radius-pill)", background: CATEGORICAL[stage.tone]?.mark ?? "var(--text-subtle)" } }),
+      h("span", { style: { display: "grid", textAlign: "start" } },
+        h("span", { className: "text-label-sm text-standard" }, stage.title),
+        stage.detail ? h("span", { className: "text-caption text-subtle" }, stage.detail) : null));
+    const node = (stage, index) => h("span", { style: { position: "relative", display: "grid", placeItems: "center", width: "3.75rem", height: "3.75rem" } },
+      index === 0 ? h("span", { "aria-hidden": true, style: { position: "absolute", inset: "-2rem", color: "var(--text-subtle)", "--sonar-ring-opacity": 0.2 } },
+        ...[0, 1, 2].map((ring) => h("span", { key: ring, className: copied("sonar", "attention-sonar-ring"), style: { inset: `${ring * 15}%` } }))) : null,
+      h("span", { style: { position: "relative", display: "grid", placeItems: "center", width: "100%", height: "100%", borderRadius: "50%", background: "var(--surface-panel)",
+          border: `1px solid ${index === 0 ? CATEGORICAL[stage.tone]?.mark ?? "var(--border-prominent)" : "var(--border-standard)"}`, boxShadow: "var(--shadow-xs)" } },
+        h("span", { "aria-hidden": true, style: { display: "grid", width: "2.5rem", height: "2.5rem" } }, h(AgentPortrait, { name: stage.name, picture: stage.picture })),
+        stage.glyph && ICON[stage.glyph] ? h("span", { "aria-hidden": true, style: { position: "absolute", right: "-0.25rem", bottom: "-0.25rem", display: "grid", placeItems: "center", width: "1.375rem", height: "1.375rem",
+          borderRadius: "var(--radius-pill)", background: "var(--surface-panel)", border: "1px solid var(--border-standard)", boxShadow: "var(--shadow-xs)", color: "var(--text-secondary)" } }, icon(ICON[stage.glyph], 12)) : null));
+    const rows = { display: "grid", gridTemplateRows: "3.25rem 3.75rem 3.25rem", rowGap: "var(--space-2)", justifyItems: "center", minWidth: 0 };
+    const gateMark = gate ? h("span", { style: rows },
+      h("span"),
+      h("span", { role: "img", "aria-label": gate.label, style: { alignSelf: "center", display: "inline-flex", alignItems: "center", gap: "var(--space-2)", padding: "var(--space-1) var(--space-3) var(--space-1) var(--space-1h)",
+          borderRadius: "var(--radius-pill)", border: "1px solid var(--border-standard)", background: "var(--surface-panel)", boxShadow: "var(--shadow-xs)", whiteSpace: "nowrap" } },
+        h("span", { "aria-hidden": true, style: { display: "grid", pointerEvents: "none" } }, h(Switch, { checked: true, onCheckedChange: () => {}, tabIndex: -1, "aria-hidden": true })),
+        h("span", { className: "text-label-sm text-standard" }, gate.label)),
+      h("span")) : null;
+    const columns = stages.map((stage, index) => (gate && index === stages.length - 1 ? "auto minmax(0, 1fr)" : "minmax(0, 1fr)")).join(" ");
+    return h("div", { role: "group", "aria-label": label, style: { position: "relative", width: "100%", minWidth: "38rem" } },
+      h("svg", { "aria-hidden": true, xmlns: "http://www.w3.org/2000/svg", style: { position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" } },
+        h("line", { x1: "4%", x2: "96%", y1: "50%", y2: "50%", stroke: "var(--border-prominent)", strokeWidth: 2, strokeDasharray: "4 6", strokeLinecap: "round" })),
+      h("div", { role: "list", style: { position: "relative", display: "grid", gridTemplateColumns: columns, columnGap: "var(--space-2)", alignItems: "center" } },
+        ...stages.flatMap((stage, index) => [
+          h("span", { key: stage.title, role: "listitem", "aria-label": stage.detail ? `${stage.title}: ${stage.detail}` : stage.title, style: rows },
+            h("span", { style: { alignSelf: "end" } }, stage.below ? null : callout(stage)),
+            node(stage, index),
+            h("span", { style: { alignSelf: "start" } }, stage.below ? callout(stage) : null)),
+          gate && index === stages.length - 2 ? h(Fragment, { key: "gate" }, gateMark) : null,
+        ])));
+  };
+
+  /** Accordion.tsx, several items (variant "form") in one SettingsGroup card,
+   * so they read as Buzz's rows: `items` { id, title, content }; `open`: the
+   * ids open at first. */
+  const Accordion = ({ label, items = [], open = [] }) =>
+    h("div", { "data-buzz-ui": "", className: "buzz-settings-group", "data-layout": "rows", role: "list", "aria-label": label },
+      ...items.map((item) => h("div", { key: item.id, role: "listitem", style: { paddingBlock: "var(--space-1)" } },
+        h(Disclosure, { title: item.title, defaultOpen: open.includes(item.id) }, item.content))));
+
+  /** A table in Diffs' card frame (as ChangeTable draws its rows): column
+   * heads in the caption role, a row per entry, each cell a kit part.
+   * `columns`: { key, label, align, width }; `rows`: { id, cells: { [key] } }. */
+  const RosterTable = ({ label, columns = [], rows = [] }) =>
+    h("div", { "data-buzz-ui": "", role: "region", "aria-label": label, style: { ...card, overflowX: "auto" } },
+      h("table", { style: { width: "100%", borderCollapse: "collapse" } },
+        h("thead", null, h("tr", null, ...columns.map((col) => h("th", { key: col.key, scope: "col", className: "text-caption text-subtle whitespace-nowrap",
+          style: { textAlign: col.align ?? "start", fontWeight: "var(--type-weight-medium)", padding: "var(--space-3) var(--space-4)", borderBottom: "1px solid var(--border-standard)", width: col.width } }, col.label)))),
+        h("tbody", null, ...rows.map((row, index) => h("tr", { key: row.id }, ...columns.map((col) => h("td", { key: col.key,
+          style: { padding: "var(--space-3) var(--space-4)", verticalAlign: "middle", textAlign: col.align ?? "start", borderTop: index ? "1px solid var(--border-standard)" : undefined, whiteSpace: col.wrap ? "normal" : "nowrap" } },
+          row.cells?.[col.key] ?? null)))))));
 
   /** Diffs' card (bundled/diffs, Diffs.module.css `.card`/`.fileHeader`):
    * the frame around a change. */
@@ -758,7 +859,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   // ---- Agents: Buzz's Agents page (src/bundled/agents), drawn with Buzz's own
   // rules copied under the kit's names (see kit/copy.mjs) ----
   // ---- copied from Buzz by kit/copy.mjs; the canary checks it; never edit it here ----
-  const COPIED_FROM = "desktop-v1.0.12";
+  const COPIED_FROM = "v1.0.12-preview.5-2-g54aa56bbb";
   const COPIED = [
    {
     "file": "src/bundled/agents/AgentCard.module.css",
@@ -837,6 +938,13 @@ function buzzUi(React, { nativeSelect = false } = {}) {
      ".workspaceBody {\n  display: grid;\n  flex: 1;\n  min-height: 0;\n  min-width: 0;\n}",
      ".workspacePane {\n  display: grid;\n  grid-area: 1 / 1;\n  min-height: 0;\n  min-width: 0;\n}",
      ".workspaceBody {\n  --workspace-push-duration: 300ms;\n  --workspace-push-easing: cubic-bezier(0.2, 0, 0, 1);\n}"
+    ]
+   },
+   {
+    "file": "src/bundled/watching/sonar.css",
+    "prefix": "sonar",
+    "rules": [
+     ".attention-sonar-ring {\n  position: absolute;\n  border: 1px solid currentColor;\n  border-radius: 50%;\n  opacity: var(--sonar-ring-opacity);\n}"
     ]
    }
   ];
@@ -1010,9 +1118,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         side ?? null));
 
   /** Agents grid gap and the design system's auto-fit component tracks. */
-  const Columns = ({ label, children }) =>
+  const Columns = ({ label, min = "14rem", children }) =>
     h("div", { className: copied("card", "grid"), role: "region", "aria-label": label,
-      style: { gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 14rem), 1fr))" } },
+      style: { gridTemplateColumns: `repeat(auto-fit, minmax(min(100%, ${min}), 1fr))` } },
       h(CopiedStyles), ...each(children));
 
   /** Board workspace: scrolling Kanban columns on the left with an optional
@@ -1663,7 +1771,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   return { VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
-    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard,
     StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
