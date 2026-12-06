@@ -200,7 +200,7 @@ function fleetTileStatus(c, rows) {
   if (c.session === "not-open" && !rows.length) return { tone: "unknown", text: "Not open here" };
   if (!rows.length) return { tone: "unknown", text: "No agents" };
   if (unknown === rows.length) return { tone: "unknown", text: "No signal" };
-  if (unknown) return { tone: "unknown", text: `Health known for ${rows.length - unknown} of ${rows.length}` };
+  if (unknown) return { tone: "unknown", text: `${unknown} not checked yet` };
   if (working) return { tone: "working", text: `${working} working` };
   return { tone: "ok", text: "All quiet" };
 }

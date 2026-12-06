@@ -226,7 +226,9 @@ test("a tile names who needs a look and why, counts down apart from warnings, an
   const down = (name, text) => ({ agent: { name }, d: { health: "down", state: "stopped", evidence: [{ health: "down", text }] } });
   const warn = (name) => ({ agent: { name }, d: { health: "warning", state: "idle", evidence: [{ health: "warning", text: "Quiet for 3 hours" }] } });
   const live = { session: "live" };
-  assert.deepEqual(fleetTileStatus(live, [ok("Ada"), unknown("Bo")]), { tone: "unknown", text: "Health known for 1 of 2" });
+  assert.deepEqual(fleetTileStatus(live, [ok("Ada"), unknown("Bo")]), { tone: "unknown", text: "1 not checked yet" });
+  assert.deepEqual(fleetTileStatus(live, [ok("Ada", "working"), unknown("Bo"), unknown("Cy")]), { tone: "unknown", text: "2 not checked yet" }, "a missing reading outranks working, in plain words");
+  assert.deepEqual(fleetTileStatus(live, [ok("Ada", "working"), ok("Bo")]), { tone: "working", text: "1 working" });
   assert.deepEqual(fleetTileStatus(live, [ok("Ada"), ok("Bo")]), { tone: "ok", text: "All quiet" });
   assert.deepEqual(fleetTileStatus(live, [down("Quarry Helper", "Stopped on Commerce Mac"), warn("Bo"), warn("Cy")]), { tone: "down", text: "1 down · 2 warnings" });
   assert.deepEqual(fleetTileStatus(live, [warn("Bo")]), { tone: "warning", text: "1 warning" });
@@ -279,6 +281,53 @@ test("a tile shows its newest reading even when a quieter agent ranks first", ()
   const text = walkText(fleetScreens(stubReact(), store, { memory: { view: "communities" } }).CommandCenterPage({})).join(" ");
   assert.match(text, /Older: Quiet for 2 hours/, "the warning agent still leads the tile");
   assert.match(text, /last seen 30s ago/);
+});
+
+/** The first element (before it is drawn) that `pred` accepts, expanding function components on the way down. */
+function findElement(node, pred) {
+  if (node == null || typeof node !== "object") return null;
+  if (Array.isArray(node)) { for (const c of node) { const hit = findElement(c, pred); if (hit) return hit; } return null; }
+  if (pred(node)) return node;
+  if (typeof node.type === "function") return findElement(node.type(node.props ?? {}), pred);
+  for (const c of node.props?.children ?? []) { const hit = findElement(c, pred); if (hit) return hit; }
+  return null;
+}
+
+test("a community card never lets its status chip crowd the name, says 'not checked yet' plainly, and keeps a working agent on the same rows as a quiet card", () => {
+  const at = Date.parse("2026-12-05T08:00:00Z");
+  const K = "wss://black4.communities.example.org", C = "wss://cedar.communities.example.org";
+  const deployment = (communityId, health, state, extra = {}) => ({ communityId, health, state, evidence: [], lastSeen: { at: "2026-12-05T07:59:00Z", source: "buzz" }, ...extra });
+  const fleet = { at: new Date(at).toISOString(), attention: [],
+    communities: [{ id: K, name: "Black 4", session: "live" }, { id: C, name: "Cedar Goods", session: "live" }],
+    agents: [
+      { pubkey: "d".repeat(64), name: "Black 4 Chief", runs: "local", deployments: [deployment(K, "ok", "working", { current: { channelId: "ch-k", summary: "Working", since: "2026-12-05T07:50:00Z" } })] },
+      { pubkey: "e".repeat(64), name: "Black 4 Ops", runs: "unknown", deployments: [deployment(K, "unknown", "unknown", { lastSeen: null })] },
+      { pubkey: "f".repeat(64), name: "Black 4 Ads", runs: "unknown", deployments: [deployment(K, "unknown", "unknown", { lastSeen: null })] },
+      { pubkey: "g".repeat(64), name: "Cedar Helper", runs: "local", deployments: [deployment(C, "ok", "idle")] },
+    ] };
+  const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh: () => {} };
+  const page = fleetScreens(stubReact(), store, { memory: { view: "communities" } }).CommandCenterPage({});
+  const tile = (name) => {
+    const el = findElement(page, (n) => typeof n.type === "function" && n.props?.title === name && "status" in (n.props ?? {}));
+    assert.ok(el, `${name} has a tile`);
+    const [button] = el.type(el.props).props.children;
+    return { el, rows: button.props.children.filter((r) => r != null) };
+  };
+  const black4 = tile("Black 4"), cedar = tile("Cedar Goods");
+  // The name's row holds the name and its line and nothing else: no chip shares its width.
+  assert.deepEqual(walkText(black4.rows[0]), ["Black 4", "Connected"]);
+  // The chip reads plainly (M-N unread, not "known for N of M"), on the status line with who is working, not beside the name.
+  const statusLine = walkText(black4.rows[1]).join(" ");
+  assert.match(statusLine, /2 not checked yet/);
+  assert.doesNotMatch(statusLine, /Health known/);
+  assert.match(statusLine, /Black 4 Chief: Working/);
+  assert.equal(black4.el.props.status.props.tone, "unknown", "a missing reading keeps the card off green and blue");
+  // A working agent adds no row: both cards have the same four rows (name, status line, agents, stats).
+  assert.equal(black4.rows.length, 4);
+  assert.equal(cedar.rows.length, 4);
+  assert.deepEqual(walkText(cedar.rows[0]), ["Cedar Goods", "Connected"]);
+  assert.match(walkText(cedar.rows[1]).join(" "), /All quiet/);
+  assert.ok(walkText(page).join(" ").includes("Black 4 Chief: Working"), "who is working still reads on the card");
 });
 
 test("a stuck turn Buzz couldn't place offers Open in the community, never Open the conversation", () => {

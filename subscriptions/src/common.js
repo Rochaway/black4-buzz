@@ -1685,7 +1685,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     warning: { background: "color-mix(in srgb, var(--affordance-danger) 14%, var(--affordance-success) 10%)", color: "var(--text-standard)", border: "1px solid color-mix(in srgb, var(--affordance-danger) 30%, var(--border-standard))" },
     down: { background: "var(--affordance-danger)", color: "var(--text-standard)", border: "1px solid transparent" },
     stopped: { background: "var(--surface-inset)", color: "var(--text-secondary)", border: "1px solid var(--border-standard)" },
-    unknown: { background: "transparent", color: "var(--text-secondary)", border: "1px dashed var(--border-prominent)" },
+    // Drawn as the strip's "Unknown" pill is: the inset surface and a solid border; the hollow dot says "no reading", not a dashed edge.
+    unknown: { background: "var(--surface-inset)", color: "var(--text-standard)", border: "1px solid var(--border-standard)" },
   };
 
   /** Compact semantic status indicator. `unknown` renders as a hollow ring so it is never confused with ok. */
@@ -2059,8 +2060,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       }, h(Avatar, { name: item.name, picture: item.picture, size: "tiny", shape: "squircle" }))),
       more > 0 ? h("span", { className: "text-caption text-subtle tabular-nums", style: { marginInlineStart: "var(--space-2)" } }, `+${more}`) : null);
   };
-  /** A community at a glance: name and status, a headline naming who needs a look and why, its agents as rings, and a way in. The whole card
-   * selects; `actions` sit beside it, never inside the button. */
+  /** A community at a glance: its name, one status line, its agents as rings, a stats line, and a way in. Every tile has the
+   * same four rows, so a grid of them lines up: the name's row holds nothing else (a status chip beside it would eat its width),
+   * and the status line carries the chip and, on the same line, who needs a look or who is working. The whole card selects;
+   * `actions` sit beside it, never inside the button. */
   const CommunityTile = ({ title, subtitle, status = null, headline = null, avatars = null, stats = null, actions = null, selected = false, onSelect, tone = "unknown" }) =>
     h("div", {
       "data-buzz-ui": "",
@@ -2073,14 +2076,14 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         style: { flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-3)",
           background: "transparent", border: 0, textAlign: "left", cursor: "pointer", color: "inherit" },
       },
-        h("span", { className: "flex items-center justify-between gap-2", style: { minWidth: 0 } },
-          h("span", { style: { display: "flex", flexDirection: "column", minWidth: 0 } },
-            h("span", { className: "text-body-lg text-standard", style: { fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, title),
-            subtitle ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, subtitle) : null),
-          status),
-        headline ? h("span", { className: "text-body-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, title: headline }, headline) : null,
+        h("span", { style: { display: "flex", flexDirection: "column", minWidth: 0 } },
+          h("span", { className: "text-body-lg text-standard", style: { fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, title),
+          subtitle ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, subtitle) : null),
+        h("span", { className: "flex items-center gap-2", style: { minWidth: 0, minHeight: "1.5rem" } },
+          status,
+          headline ? h("span", { className: "text-body-sm text-standard", style: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, title: headline }, headline) : null),
         avatars ?? h("span", { className: "text-caption text-subtle", style: { minHeight: "28px", display: "flex", alignItems: "center" } }, "No agents seen"),
-        stats ? h("span", { className: "text-caption text-secondary", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, stats) : null),
+        h("span", { className: "text-caption text-secondary", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, stats ?? " ")),
       actions ? h("span", { className: "flex flex-col items-center gap-1", style: { padding: "var(--space-2) var(--space-1)" } }, ...each(actions)) : null);
   /** Tiles that fill the width and scale to dozens of communities. */
   const TileGrid = ({ label, children }) =>
