@@ -65,7 +65,7 @@ test("the page renders the live fleet: Needs you lists the incident with its com
   const text = walkText(CommandCenterPage({})).join(" ");
   assert.match(text, /Needs you/);
   assert.match(text, /Scout in Bravo Goods/);
-  assert.match(text, /Black 4 Agents · 2 in 3 communities/);
+  assert.match(text, /Command Center · 2 in 3 communities/);
 });
 
 function deployCtx({ switches = true, joinable = true, listed = true, visit = { status: "opened" } } = {}) {
@@ -112,13 +112,13 @@ test("a join Buzz accepted but doesn't list yet comes back unconfirmed, so the s
   assert.equal(joined.length, 1);
 });
 
-test("the dock entry is Black 4 Agents, and the shipped plugin carries no sample fleet", () => {
+test("the dock entry is Command Center, and the shipped plugin carries no sample fleet", () => {
   const pages = [];
   const child = { react: stubReact(), pages: { register: (page) => { pages.push(page); return () => {}; } } };
   const part = fleetPart(child, { ctx: { reflect: { get: () => undefined } } });
   assert.equal(pages.length, 1);
   assert.deepEqual([pages[0].id, pages[0].title, pages[0].primary, pages[0].placement], [FLEET_PAGE, FLEET_TITLE, true, "dock"]);
-  assert.equal(FLEET_TITLE, "Black 4 Agents");
+  assert.equal(FLEET_TITLE, "Command Center");
   assert.equal(part.store.snapshot().snapshot, null, "no data yet means loading, never samples");
   part.dispose();
   const shipped = readFileSync(new URL("../plugins/staff/plugin.js", import.meta.url), "utf8");

@@ -4,7 +4,7 @@
 
 const FLEET_INJECT = Object.freeze(["react", "pages"]);
 const FLEET_PAGE = "black4-command-center";
-const FLEET_TITLE = "Black 4 Agents";
+const FLEET_TITLE = "Command Center";
 const FLEET_SWITCH_MS = 8000;
 
 /** Joins this page asked for, by viewer, agent and destination, kept across remounts and navigation: "pending" until

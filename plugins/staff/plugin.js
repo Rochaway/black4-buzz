@@ -4754,9 +4754,9 @@ function fleetScreens(React, store, bridge) {
     }
 
     return h(Page, {
-      label: "Black 4 Agents",
+      label: "Command Center",
       fill: true,
-      header: h(PanelHeader, { title: `Black 4 Agents · ${allAgents.length} in ${snap?.communities?.length ?? 0} communities`, actions: headerActions }),
+      header: h(PanelHeader, { title: `Command Center · ${allAgents.length} in ${snap?.communities?.length ?? 0} communities`, actions: headerActions }),
       onFocus: () => { focusedRef.current = true; },
       onBlur: (event) => { if (!event?.currentTarget?.contains?.(event.relatedTarget)) focusedRef.current = false; },
     },
@@ -4783,7 +4783,7 @@ export { fleetView, fleetScreens, fleetFormatAge, fleetIssuePlaces, fleetTileSta
 
 const FLEET_INJECT = Object.freeze(["react", "pages"]);
 const FLEET_PAGE = "black4-command-center";
-const FLEET_TITLE = "Black 4 Agents";
+const FLEET_TITLE = "Command Center";
 const FLEET_SWITCH_MS = 8000;
 
 /** Joins this page asked for, by viewer, agent and destination, kept across remounts and navigation: "pending" until

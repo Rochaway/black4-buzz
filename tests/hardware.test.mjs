@@ -1294,7 +1294,7 @@ test("door: a door that is overloaded or broken says so with its own words", asy
   await assert.rejects(askMachine(d.ask, "commerce", { op: "list" }), /^Error: Could not reach the Commerce Mac: its door answered HTTP 503 \(too many requests in flight\)\.$/);
 });
 
-test("Black 4 team: a dock page with Black 4's mark draws every agent as Buzz's Agents page does, with who made it, and opens its profile and settings", async (t) => {
+test("Team Agents: stays out of the dock (no second Agents icon), opens via sidebar or deep link without a competing Made by you tab, and opens profile and settings", async (t) => {
   const profiles = [];
   const { pages, React, settle, unmount } = hardwareOn((request) => {
     if (request.op === "list") return { ok: true, agents: [
@@ -1306,8 +1306,8 @@ test("Black 4 team: a dock page with Black 4's mark draws every agent as Buzz's 
   });
   t.after(unmount);
   const page = pages["black4-agents"];
-  // Buzz lists a plugin page only when it is primary; the dock shows Black 4's own mark.
-  assert.deepEqual([page.title, page.primary, page.placement, page.icon], ["Black 4 Agents", true, "dock", BLACK4_MARK]);
+  // Keep one Agents icon in the dock (Buzz's native Agents); Team Agents is reached from the Channels sidebar or deep link.
+  assert.deepEqual([page.title, page.primary, page.placement, page.icon], ["Team Agents", false, "dock", BLACK4_MARK]);
   assert.match(BLACK4_MARK, /^data:image\/svg\+xml;base64,/);
   const tree = await settle(React.createElement(page.component));
   const cards = all(tree, (node) => node.props?.role === "gridcell");
@@ -1315,14 +1315,9 @@ test("Black 4 team: a dock page with Black 4's mark draws every agent as Buzz's 
   assert.match(textIn(cards[0]), /Claude Code · Chris/);
   assert.match(textIn(cards[0]), /Black 4/, "each card carries Black 4's mark");
   assert.ok(find(tree, (node) => node.type === "style" && /b4copy-card-agentCard/.test(textIn(node))), "Buzz's own card rules, copied");
-  // Made by you: only the viewer's own.
-  const yours = find(tree, (node) => node.props?.role === "tab" && textIn(node).trim() === "Made by you");
-  yours.props.onClick();
-  const mine = await settle(React.createElement(page.component));
-  assert.deepEqual(all(mine, (node) => node.props?.role === "gridcell").map((card) => card.props["aria-label"]), ["Queen Qwen"]);
-  find(mine, (node) => node.props?.role === "tab" && textIn(node).trim() === "All agents").props.onClick();
-  const again = await settle(React.createElement(page.component));
-  all(again, (node) => node.props?.role === "gridcell")[0].props.onClick({ target: { closest: () => null } });
+  // No competing "Made by you" tab — Buzz's native Agents -> Your agents owns personal agents.
+  assert.equal(find(tree, (node) => node.props?.role === "tab" && textIn(node).trim() === "Made by you"), null);
+  all(tree, (node) => node.props?.role === "gridcell")[0].props.onClick({ target: { closest: () => null } });
   const opened = await settle(React.createElement(page.component));
   const profile = find(opened, (node) => node.props?.["aria-label"] === "Agent profile");
   assert.ok(profile, "the profile opens beside the cards");
@@ -1837,7 +1832,7 @@ test("customer Agents in [community]: shows each agent's job, carries 4-logo sha
   t.after(unmount);
 
   const page = pages["black4-agents"];
-  assert.equal(page.primary, true);
+  assert.equal(page.primary, false);
   assert.equal(page.icon, BLACK4_MARK);
 
   const tree = await settle(React.createElement(page.component));
@@ -2347,4 +2342,74 @@ test("customer Agents in [community]: resolves saved community alias via reader.
     focus: () => {},
   }));
   assert.deepEqual(inserted, [{ pubkey: scoutKey, name: "Scout" }]);
+});
+
+test("Team Agents sidebar section: lists live community agents, stays out of the dock, and opens the clicked agent directly", async (t) => {
+  const viewerKey = "1".repeat(64);
+  const scoutKey = "2".repeat(64);
+  const origin = "wss://meadowlark.communities.buzz.xyz";
+  const sidebarRegistered = [];
+  const profiles = new Map([
+    [scoutKey, { pubkey: scoutKey, name: "Scout", about: "Handles weekly summaries", isAgent: true }],
+  ]);
+  const session = {
+    community: { name: "Meadowlark" },
+    profiles: { snapshot: () => profiles, subscribe: () => () => {} },
+    channels: {
+      list: () => ({ channels: [{ id: "ch-general", name: "general", members: [viewerKey, scoutKey], viewerMembership: { joined: true }, viewerRole: "member", permissions: { send: true } }] }),
+      subscribeList: () => () => {},
+      subscribe: () => () => {},
+      ensureList: () => {},
+    },
+    typing: { snapshot: () => [] },
+    statuses: { snapshot: () => new Map() },
+  };
+  const hostCtx = {
+    pluginOwner: { id: "ai.black4" },
+    relay: { snapshot: () => ({ origin, viewer: viewerKey, status: "ready", session }), subscribe: () => () => {} },
+    reflect: {
+      get: (name) => name === "communityReader"
+        ? {
+            snapshot: () => ({ status: "ready", selected: origin, viewer: viewerKey, memberships: [{ id: origin, localName: "Meadowlark" }] }),
+            retained: () => ({ status: "ready", viewer: viewerKey, origin, session }),
+            subscribe: () => () => {},
+          }
+        : name === "sidebarSections"
+          ? { register: (def) => { sidebarRegistered.push(def); return () => {}; } }
+          : undefined,
+    },
+  };
+  const { pages, React, settle, unmount } = hardwareOn(fleet, {
+    hosts: [{ id: "meadowlark", label: "Meadowlark Cloud", kind: "cloud", businessId: "business-meadowlark" }],
+    account: { kind: "customer", email: "owner@meadowlark.example" },
+    hostCtx,
+  });
+  t.after(unmount);
+
+  assert.equal(pages["black4-agents"].primary, false, "no second Agents dock icon");
+  assert.equal(sidebarRegistered.length, 1);
+  const section = sidebarRegistered[0];
+  assert.equal(section.id, "team-agents");
+  assert.equal(section.title, "Team Agents");
+  const rows = section.rows.snapshot();
+  assert.deepEqual(rows.map((r) => r.label), ["Scout", "All Meadowlark Cloud"]);
+  assert.deepEqual(section.select(rows[0]), {
+    version: 1,
+    kind: "page",
+    pluginId: "ai.black4",
+    pageId: "black4-agents",
+    route: { version: 1, params: { agent: scoutKey } },
+  });
+  assert.deepEqual(section.select(rows[1]), {
+    version: 1,
+    kind: "page",
+    pluginId: "ai.black4",
+    pageId: "black4-agents",
+  });
+
+  // Opening black4-agents with route.params.agent preselects that agent's profile immediately.
+  const routed = await settle(React.createElement(pages["black4-agents"].component, { route: { params: { agent: scoutKey } } }));
+  const profile = find(routed, (n) => n.props?.["aria-label"] === "Agent profile");
+  assert.ok(profile, "route.params.agent opens that agent's profile immediately");
+  assert.match(textIn(profile), /Handles weekly summaries/);
 });
