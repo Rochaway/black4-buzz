@@ -9727,7 +9727,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
    * Shows every agent in the active community (with its job and "Ask in #channel"),
    * while carrying forward 4-logo shared cloud agents with their settings and profile. */
   const AllAgents = () => {
-    const { signedOut, reachable, epoch } = useBlack4();
+    const { signedOut, reachable, needsApproval, epoch } = useBlack4();
     const [rows, setRows] = React.useState({ loading: activeHosts.length > 0, machines: [] });
     const [selected, setSelected] = React.useState(null);
     const [show, setShow] = React.useState("team");
@@ -9757,7 +9757,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
             const agents = (reply.agents ?? []).filter((row) => row?.pubkey);
             for (const row of agents) directory.remember(row.pubkey, { machine: machine.id, harness: row.harness, respondTo: audienceValue(row.respondTo, row.audience?.businessId) });
             return { machine, agents };
-          }, (error) => ({ machine, agents: [], error: String(error?.message ?? error) }))))
+          }, (error) => ({ machine, agents: [], error: String(error?.message ?? error), needsApproval: error?.code === "approval" }))))
         .then((machines) => { if (live) setRows({ loading: false, machines }); });
       return () => { live = false; };
     }, [reachable, epoch, revision]);
@@ -9841,6 +9841,8 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     const cloudDirectoryShown = isCustomer ? shown.filter((agent) => agent.isCloud && !agent.inCommunity) : [];
     const open = shown.find((agent) => agent.pubkey === selected);
     const failures = rows.machines.filter((row) => row.error);
+    const waitingForApproval = failures.filter((row) => row.needsApproval);
+    const showApproval = needsApproval && ApprovalPrompt && waitingForApproval.length > 0;
     const customerCloudOnly = isCustomer && cloudHosts.length > 0 && hardwareHosts.length === 0;
     const primaryCloud = cloudHosts.length === 1 ? cloudHosts[0] : null;
     const label = isCustomer && community.name
@@ -9957,7 +9959,11 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           : null,
         askNotice ? h(Notice, { title: "Channel opened" }, Line(askNotice)) : null,
         askError ? h(Failure, { message: askError }) : null,
-        ...failures.map((row) => h(Failure, { key: row.machine.id, message: `${row.machine.label}: ${row.error}`, retry: refresh })),
+        showApproval && h(Notice, { title: "Approve your Black 4 sign-in" },
+          Line(`Approve in your browser to load agents from ${waitingForApproval.map((row) => row.machine.label).join(", ")}.`),
+          h(ApprovalPrompt, null)),
+        ...failures.filter((row) => !showApproval || !row.needsApproval)
+          .map((row) => h(Failure, { key: row.machine.id, message: `${row.machine.label}: ${row.error}`, retry: refresh })),
         communityShown.length
           // Each team in its own section, the customer's own agents first (Joey, 2026-12-05).
           ? h(Stack, { gap: 4 }, ...teamSections(communityShown).map(({ key, heading, agents }) => h(Stack, { key, gap: 2 },

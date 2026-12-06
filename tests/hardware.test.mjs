@@ -359,7 +359,7 @@ const pillsIn = (tree) => rowsIn(tree).filter((row) => row.options);
 const buttonsIn = (tree) => all(tree, (node) => has(node, "buzz-button")).map((button) => ({ label: textIn(button).trim(), disabled: button.props.disabled, click: () => button.props.onClick?.({ preventDefault() {} }) }));
 
 /** The hardware type registered on a test host whose machine answers `reply`. */
-function hardwareOn(reply, { businesses, builderlab, hosts, account, hostCtx, proxy } = {}) {
+function hardwareOn(reply, { access, businesses, builderlab, hosts, account, hostCtx, proxy } = {}) {
   const { React, settle, unmount } = testReact();
   const asked = [];
   const pages = {};
@@ -370,7 +370,7 @@ function hardwareOn(reply, { businesses, builderlab, hosts, account, hostCtx, pr
     agents: { register: (registered) => { type = registered; } },
     pages: { register: (page) => { pages[page.id] = page; } },
   };
-  applyHardware(ctx, { sign: async () => ({ pass: "test-pass" }), businesses, builderlab, hosts, account, hostCtx, proxy });
+  applyHardware(ctx, { access, sign: async () => ({ pass: "test-pass" }), businesses, builderlab, hosts, account, hostCtx, proxy });
   return { type, pages, React, settle, unmount, asked };
 }
 
@@ -1331,6 +1331,51 @@ test("Black 4 team: a dock page with Black 4's mark draws every agent as Buzz's 
   find(profile, (node) => node.props?.role === "tab" && textIn(node).trim() === "Settings").props.onClick();
   const settings = await settle(React.createElement(page.component));
   assert.ok(buttonsIn(find(settings, (node) => node.props?.["aria-label"] === "Agent profile")).some((button) => button.label === "Restart"), "its Settings, with Restart");
+});
+
+test("the agent roster offers one browser approval for cloud hosts and reloads them after approval", async (t) => {
+  let needed = false;
+  let epoch = 0;
+  const read = [];
+  const hosts = [
+    { id: "harbor", label: "Harbor Cloud", kind: "cloud" },
+    { id: "summit", label: "Summit Cloud", kind: "cloud" },
+    { id: "offline", label: "Offline Cloud", kind: "cloud" },
+  ];
+  const { pages, React, settle, unmount } = hardwareOn(fleet, {
+    hosts, account: { kind: "staff" },
+    proxy: async (host, request) => {
+      assert.equal(request.op, "list");
+      read.push(host.id);
+      if (host.id === "offline") throw new Error("The host did not answer.");
+      if (!epoch) {
+        needed = true;
+        throw Object.assign(new Error("Approval needed."), { code: "approval" });
+      }
+      return { ok: true, agents: [{ pubkey: (host.id === "harbor" ? "a" : "b").repeat(64), name: `${host.label} Agent`, activated: true }] };
+    },
+    access: { approval: {
+      use: () => ({ needed, epoch }),
+      Prompt: () => React.createElement(buzzUi(React).Button, { onClick: () => { needed = false; epoch += 1; } }, "Approve in browser"),
+    } },
+  });
+  t.after(unmount);
+  const view = React.createElement(pages["black4-agents"].component);
+  const blocked = await settle(view);
+  const approval = buttonsIn(blocked).filter((button) => button.label === "Approve in browser");
+  assert.equal(approval.length, 1);
+  assert.equal(buttonsIn(blocked).filter((button) => button.label === "Retry").length, 1, "unreachable hosts still have Retry");
+  assert.match(textIn(blocked), /Harbor Cloud/);
+  assert.match(textIn(blocked), /Summit Cloud/);
+  assert.doesNotMatch(textIn(blocked), /Approval needed\./);
+  assert.equal(epoch, 0, "passive roster loads never open approval");
+  const before = read.length;
+  approval[0].click();
+  const refreshed = await settle(view);
+  assert.equal(buttonsIn(refreshed).some((button) => button.label === "Approve in browser"), false);
+  assert.match(textIn(refreshed), /Harbor Cloud Agent/);
+  assert.match(textIn(refreshed), /Summit Cloud Agent/);
+  assert.deepEqual(new Set(read.slice(before)), new Set(hosts.map((host) => host.id)));
 });
 
 // Fictional businesses: no customer names in this repository.
