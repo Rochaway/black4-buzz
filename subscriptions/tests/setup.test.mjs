@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import {create,act} from 'react-test-renderer';
-import {apply} from '../../plugins/claude-subscription/plugin.js';
+import {apply} from '../bundles/claude-subscription/plugin.js';
 globalThis.IS_REACT_ACT_ENVIRONMENT=true;
 const text=node=>typeof node==='string'?node:(node.children||[]).map(text).join('');
 test('creation blocks signed-out users, signs in locally, becomes ready and saves choices',async()=>{

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import React from 'react';
 import { act, create } from 'react-test-renderer';
-import { apply } from '../../plugins/claude-subscription/plugin.js';
+import { apply } from '../bundles/claude-subscription/plugin.js';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 

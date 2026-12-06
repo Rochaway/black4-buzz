@@ -4,7 +4,7 @@ const text=node=>typeof node==='string'?node:(node.children||[]).map(text).join(
 const MODELS={models:[{slug:'gpt-a',display_name:'GPT-A',visibility:'list',supported_reasoning_levels:[{effort:'low'}]},{slug:'hidden',visibility:'hide'}]};
 async function setup(platform,{signedIn}){
  Object.defineProperty(globalThis,'navigator',{value:{platform,userAgent:''},configurable:true});
- const {apply}=await import('../../plugins/codex-subscription/plugin.js?'+platform+signedIn);
+ const {apply}=await import('../bundles/codex-subscription/plugin.js?'+platform+signedIn);
  let type,cleanup,ready=false;const launches=[];
  apply({react:React,effect:f=>cleanup=f(),agents:{harness:{},register:t=>type=t},host:{serveMcp(){},spawn:async(id,o={})=>{
   launches.push({id,args:o.args||[]});let resolve;const exited=new Promise(r=>resolve=r);

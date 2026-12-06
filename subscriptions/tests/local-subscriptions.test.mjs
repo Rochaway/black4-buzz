@@ -26,7 +26,7 @@ test("one subscription plugin registers the available providers and names each i
     });
     assert.deepEqual(types.map((type) => type.id).sort(), expected);
     assert.equal(cleanups.length, expected.length + 1);
-    assert.deepEqual(settings.map(({ title }) => title), ["Local AI Subscriptions"]);
+    assert.deepEqual(settings.map(({ title }) => title), ["Black 4 Local Subscriptions"]);
     cleanups.forEach((dispose) => dispose());
   }
   const ids = manifest.host.processes.map(({ id }) => id);

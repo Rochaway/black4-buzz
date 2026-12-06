@@ -2,7 +2,7 @@
 // signed-in Google account. AGY points at agy; AGY_GEMINI_DIR (optional) is
 // a signed-in Antigravity folder to use instead of ~/.gemini. Not in CI.
 import {spawn} from 'node:child_process';import {createServer} from 'node:http';import fs from 'node:fs/promises';import path from 'node:path';import os from 'node:os';import assert from 'node:assert/strict';
-import {apply} from '../../plugins/gemini-subscription/plugin.js';
+import {apply} from '../bundles/gemini-subscription/plugin.js';
 const agy=process.env.AGY||'agy',dir=process.env.AGY_GEMINI_DIR;
 let type,cleanup,toolCalls=0,replies=[];const cwd=await fs.mkdtemp(path.join(os.tmpdir(),'buzz-gemini-test-'));const wire=[];
 const kit={conversation:async()=>({key:'test'}),systemPrompt:async()=>'You are testing a Buzz plugin. Follow the user request. Use the buzz MCP echo tool once. Do not send messages to any real service.',

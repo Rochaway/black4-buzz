@@ -7,10 +7,6 @@
 - [ ] `plugins/black4`
 - [ ] `plugins/staff`
 - [ ] `plugins/subscriptions`
-- [ ] `plugins/claude-subscription`
-- [ ] `plugins/codex-subscription`
-- [ ] `plugins/gemini-subscription`
-- [ ] `plugins/grok-subscription`
 - [ ] Other (docs / CI / tooling)
 
 ## Security & compatibility

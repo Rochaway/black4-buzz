@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import assert from 'node:assert/strict';
-import {apply} from '../../plugins/grok-subscription/plugin.js';
+import {apply} from '../bundles/grok-subscription/plugin.js';
 let type,cleanup,toolCalls=0,replies=[];
 const cwd=await fs.mkdtemp(path.join(os.tmpdir(),'buzz-grok-test-'));
 const kit={conversation:async()=>({key:'test'}),systemPrompt:async()=> 'You are testing a Buzz plugin. Follow the user request. Use the buzz MCP echo tool once. Do not send messages to any real service.',turnPrompt:async()=>({text:'Call buzz echo with cobalt. Then write a file named proof.txt containing cobalt in the working directory. Read it back and answer with cobalt.',cursor:'one',restore(){}}),tools:()=>async m=>{

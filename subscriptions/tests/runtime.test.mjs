@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {apply} from '../../plugins/claude-subscription/plugin.js';
+import {apply} from '../bundles/claude-subscription/plugin.js';
 test('Claude isolates sessions, forwards overrides, removes API auth and suppresses duplicate finals',async()=>{
  let type,cleanup,mcp,final=false,replies=[],launches=[],closed=0;
  const kit={conversation:async d=>({key:d.thread}),turnPrompt:async()=>({text:'test',cursor:'c1',restore(){}}),systemPrompt:async()=>'',tools:()=>async()=>({result:{ok:true}}),reply:async(a,c,t)=>replies.push(t)};

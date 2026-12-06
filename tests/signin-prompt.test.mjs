@@ -911,7 +911,7 @@ test("an update waiting on this device: a notice with Update now, first on the S
   const notices = { show: (content) => { shown.push(content); return new Promise(() => {}); } };
   const app = await harness(t, { signedIn: true, services: { pluginInstaller: { updates }, notices } });
   await app.connected();
-  assert.equal(shown[0]?.title, "Update Black 4");
+  assert.equal(shown[0]?.title, "Update Black 4 Core");
   assert.deepEqual(shown[0].actions.map((action) => action.label), ["Update now", "Later"]);
   assert.match(texts(app.settings()).join(" "), /Update ready/);
   app.click("Update now");

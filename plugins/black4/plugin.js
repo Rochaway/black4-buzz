@@ -728,7 +728,7 @@ export const UPDATE_OVERDUE_REMIND_MS = 15 * 60 * 1000;
 export const UPDATE_GRACE_MS = 24 * 60 * 60 * 1000;
 export const UPDATE_REQUIRED_TEXT =
   "The Black 4 plugin in this Buzz is out of date, so Black 4's tools are paused here until it is updated. " +
-  "Ask the person to update it in Buzz: choose Update now on the \"Update Black 4 now\" notice or in Settings → Black 4, " +
+  "Ask the person to update it in Buzz: choose Update now on the \"Update Black 4 Core now\" notice or in Settings → Black 4, " +
   "or Update next to Black 4 in Settings → Plugins. Buzz installs it in a few seconds; then try again.";
 
 /**
@@ -737,7 +737,7 @@ export const UPDATE_REQUIRED_TEXT =
  * either may be missing on an older Buzz, and then the watch does nothing.
  * `storage` is the device's localStorage.
  */
-export function createUpdateWatch({ pluginId, updates, notices, storage, label = "Black 4", pauseTools = true, now = () => Date.now(), timers = globalThis, onChange = () => {} }) {
+export function createUpdateWatch({ pluginId, updates, notices, storage, label = "Black 4 Core", pauseTools = true, now = () => Date.now(), timers = globalThis, onChange = () => {} }) {
   const seenKey = pluginId === "ai.black4" ? UPDATE_SEEN_KEY : `${pluginId}.update-seen`;
   let pending = null; // { token, installed, candidate, since }
   let showing = null; // AbortController of the notice on screen
@@ -2810,10 +2810,6 @@ export const LOCAL_HARNESSES = [
   { key: "ai.black4.subscriptions/codex", label: "Codex (your ChatGPT plan)" },
   { key: "ai.black4.subscriptions/gemini", label: "Gemini (your Google AI plan)" },
   { key: "ai.black4.subscriptions/grok", label: "Grok (your Grok plan)" },
-  { key: "black4.claude-subscription/claude", label: "Claude (your Claude plan)" },
-  { key: "black4.codex-subscription/codex", label: "Codex (your ChatGPT plan)" },
-  { key: "black4.gemini-subscription/gemini", label: "Gemini (your Google AI plan)" },
-  { key: "black4.grok-subscription/grok", label: "Grok (your Grok plan)" },
 ];
 export const SUBSCRIPTION_PLUGINS_REPO = "https://github.com/joeyblack4/black4-buzz";
 export const SUBSCRIPTION_PLUGINS_REF = "stable";
