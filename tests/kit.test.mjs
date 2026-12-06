@@ -12,14 +12,12 @@ const uses = JSON.parse(read("kit/uses.json"));
 /** A className or style, or a raw control or <style>, drawn outside the kit. */
 const HOMEMADE = /\bclassName\s*:|\bstyle\s*:|\b(?:h|createElement)\(\s*["'](?:button|input|select|textarea|style)["']/g;
 /** Plugins built from subscriptions/src: their sources are what people edit. */
-const BUILT = new Set(["subscriptions", "claude-subscription", "grok-subscription", "gemini-subscription", "codex-subscription"]);
+const BUILT = new Set(["subscriptions"]);
 
 function sources() {
   const out = [];
   for (const dir of readdirSync(new URL("../plugins", import.meta.url))) {
-    // A retired folder is frozen: nobody edits it, so it is not a source.
-    const retired = JSON.parse(read(`plugins/${dir}/manifest.json`)).name.startsWith("Retired: ");
-    if (!BUILT.has(dir) && !retired) out.push(`plugins/${dir}/plugin.js`);
+    if (!BUILT.has(dir)) out.push(`plugins/${dir}/plugin.js`);
   }
   for (const name of readdirSync(new URL("../subscriptions/src", import.meta.url))) out.push(`subscriptions/src/${name}`);
   return out;
@@ -95,9 +93,7 @@ test("kit: Black 4 hardware, after the kit, draws nothing of its own", () => {
   assert.equal((text.slice(text.indexOf(END)).match(HOMEMADE) ?? []).length, 0);
 });
 
-test("Buzz offers three Black 4 plugins; every other folder is labelled retired", () => {
-  const manifests = readdirSync(new URL("../plugins", import.meta.url)).map((dir) => [dir, JSON.parse(read(`plugins/${dir}/manifest.json`))]);
-  const live = manifests.filter(([, m]) => !m.name.startsWith("Retired: ")).map(([dir, m]) => [dir, m.name]).sort();
-  assert.deepEqual(live, [["black4", "Black 4 Core"], ["staff", "Black 4 Staff"], ["subscriptions", "Black 4 Local Subscriptions"]]);
-  for (const [dir, m] of manifests) if (m.name.startsWith("Retired: ")) assert.match(m.description, /^Retired: /, dir);
+test("Buzz offers exactly three Black 4 plugins: Core, Staff and Local Subscriptions", () => {
+  const plugins = readdirSync(new URL("../plugins", import.meta.url)).map((dir) => [dir, JSON.parse(read(`plugins/${dir}/manifest.json`)).name]).sort();
+  assert.deepEqual(plugins, [["black4", "Black 4 Core"], ["staff", "Black 4 Staff"], ["subscriptions", "Black 4 Local Subscriptions"]]);
 });

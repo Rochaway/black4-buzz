@@ -159,7 +159,7 @@ test('a Google sign-in that fails says why, from what agy wrote on stderr',async
 });
 test('every subscription manifest declares processes the way Buzz accepts them',async()=>{
  const {readFileSync}=await import('node:fs');
- for(const dir of ['claude-subscription','grok-subscription','gemini-subscription','codex-subscription']){
+ for(const dir of ['subscriptions']){
   const m=JSON.parse(readFileSync(new URL(`../../plugins/${dir}/manifest.json`,import.meta.url)));
   // Buzz's plugin manager (crates/plugin-manager valid_program): a bare program name, at most 16 arguments.
   for(const p of m.host.processes){assert.match(p.program,/^[A-Za-z0-9._-]{1,80}$/,dir+' '+p.id);assert((p.args||[]).length<=16);}

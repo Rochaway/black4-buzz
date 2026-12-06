@@ -2810,10 +2810,6 @@ export const LOCAL_HARNESSES = [
   { key: "ai.black4.subscriptions/codex", label: "Codex (your ChatGPT plan)" },
   { key: "ai.black4.subscriptions/gemini", label: "Gemini (your Google AI plan)" },
   { key: "ai.black4.subscriptions/grok", label: "Grok (your Grok plan)" },
-  { key: "black4.claude-subscription/claude", label: "Claude (your Claude plan)" },
-  { key: "black4.codex-subscription/codex", label: "Codex (your ChatGPT plan)" },
-  { key: "black4.gemini-subscription/gemini", label: "Gemini (your Google AI plan)" },
-  { key: "black4.grok-subscription/grok", label: "Grok (your Grok plan)" },
 ];
 export const SUBSCRIPTION_PLUGINS_REPO = "https://github.com/joeyblack4/black4-buzz";
 export const SUBSCRIPTION_PLUGINS_REF = "stable";

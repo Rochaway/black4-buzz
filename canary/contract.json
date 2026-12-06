@@ -11,7 +11,17 @@
       "title": "Black 4 Core",
       "$compatibility": "Buzz v1.0.11 supplies settingsContent to the runtime tab. It is rendered when present and optional because newer Buzz renders its own controls.",
       "dir": "plugins/black4",
-      "inject": ["react", "host", "agents", "settingsCards", "panels", "browser", "conversation", "pages", "relay"],
+      "inject": [
+        "react",
+        "host",
+        "agents",
+        "settingsCards",
+        "panels",
+        "browser",
+        "conversation",
+        "pages",
+        "relay"
+      ],
       "aliases": {},
       "manifest": [
         "id",
@@ -58,22 +68,22 @@
         "agents.snapshot=>.running[].owner",
         "agents.snapshot=>.running[].pubkey",
         "agents.types",
-      "agents.types=>[].key",
-      "agents.types=>[].provider",
-      "agents.types=>[].defaults",
-      "agents.types=>[].admitsCreation",
-      "agents.create",
-      "agents.create(0).type",
-      "agents.create(0).name",
-      "agents.create(0).config",
-      "agents.create=>.pubkey",
-      "agents.snapshot=>.agents",
-      "agents.snapshot=>.agents[].owner",
-      "agents.snapshot=>.agents[].name",
-      "agents.snapshot=>.agents[].pubkey",
-      "agents.snapshot=>.agents[].picture",
-      "agents.snapshot=>.agents[].place",
-      "agents.subscribe",
+        "agents.types=>[].key",
+        "agents.types=>[].provider",
+        "agents.types=>[].defaults",
+        "agents.types=>[].admitsCreation",
+        "agents.create",
+        "agents.create(0).type",
+        "agents.create(0).name",
+        "agents.create(0).config",
+        "agents.create=>.pubkey",
+        "agents.snapshot=>.agents",
+        "agents.snapshot=>.agents[].owner",
+        "agents.snapshot=>.agents[].name",
+        "agents.snapshot=>.agents[].pubkey",
+        "agents.snapshot=>.agents[].picture",
+        "agents.snapshot=>.agents[].place",
+        "agents.subscribe",
         "agents.wake",
         "agents.wake(0)",
         "browser.available",
@@ -204,23 +214,111 @@
         "sidebarSections.register"
       ],
       "provides": {
-        "agents.addInstructions(0)": ["id", "text"],
-        "agents.addTool(0)": ["name", "description", "inputSchema", "call"],
-        "agents.wake(1)": ["channel", "root", "text"],
-        "pages.register(0)": ["id", "title", "primary", "placement", "layout", "route", "badge", "component"],
-        "pages.register(0).route": ["version", "validate"],
-        "conversation.registerMessageAction(0)": ["id", "title", "matches", "component"],
-        "conversation.registerAccessory(0)": ["id", "title", "order", "placement", "component"],
-        "conversation.registerTool(0)": ["id", "title", "order", "component"],
-        "shortcuts.register(0)": ["id", "title", "binding", "run", "when"],
-        "notifications.register(0)": ["id", "label"],
-        "notifications.register=>.submit(0)": ["sourceKey", "title", "body", "target"],
-        "sidebarSections.register(0)": ["version", "id", "title", "icon", "rows", "select"],
-        "sidebarSections.register(0).rows": ["snapshot", "subscribe"],
-        "panels.register(0)": ["id", "title", "order", "matches", "component", "channelPlacement", "channelLauncher"],
-        "conversation.registerLink(0)": ["id", "title", "order", "matches", "component"],
-        "conversation.registerLinkPreview(0)": ["id", "title", "order", "matches", "component"],
-        "settingsCards.register(0)": ["id", "title", "component"],
+        "agents.addInstructions(0)": [
+          "id",
+          "text"
+        ],
+        "agents.addTool(0)": [
+          "name",
+          "description",
+          "inputSchema",
+          "call"
+        ],
+        "agents.wake(1)": [
+          "channel",
+          "root",
+          "text"
+        ],
+        "pages.register(0)": [
+          "id",
+          "title",
+          "primary",
+          "placement",
+          "layout",
+          "route",
+          "badge",
+          "component"
+        ],
+        "pages.register(0).route": [
+          "version",
+          "validate"
+        ],
+        "conversation.registerMessageAction(0)": [
+          "id",
+          "title",
+          "matches",
+          "component"
+        ],
+        "conversation.registerAccessory(0)": [
+          "id",
+          "title",
+          "order",
+          "placement",
+          "component"
+        ],
+        "conversation.registerTool(0)": [
+          "id",
+          "title",
+          "order",
+          "component"
+        ],
+        "shortcuts.register(0)": [
+          "id",
+          "title",
+          "binding",
+          "run",
+          "when"
+        ],
+        "notifications.register(0)": [
+          "id",
+          "label"
+        ],
+        "notifications.register=>.submit(0)": [
+          "sourceKey",
+          "title",
+          "body",
+          "target"
+        ],
+        "sidebarSections.register(0)": [
+          "version",
+          "id",
+          "title",
+          "icon",
+          "rows",
+          "select"
+        ],
+        "sidebarSections.register(0).rows": [
+          "snapshot",
+          "subscribe"
+        ],
+        "panels.register(0)": [
+          "id",
+          "title",
+          "order",
+          "matches",
+          "component",
+          "channelPlacement",
+          "channelLauncher"
+        ],
+        "conversation.registerLink(0)": [
+          "id",
+          "title",
+          "order",
+          "matches",
+          "component"
+        ],
+        "conversation.registerLinkPreview(0)": [
+          "id",
+          "title",
+          "order",
+          "matches",
+          "component"
+        ],
+        "settingsCards.register(0)": [
+          "id",
+          "title",
+          "component"
+        ],
         "agents.register(0)": [
           "id",
           "title",
@@ -233,11 +331,30 @@
           "tabs",
           "remote"
         ],
-        "agents.register(0).tabs[]": ["id", "title", "role", "component"],
-        "agents.register(0).defaults=>": ["config"],
-        "agents.register(0).remote": ["provision", "activate", "profile", "instructions", "remove"],
-        "agents.register(0).remote.instructions": ["get", "set"],
-        "agents.register(0).remote.provision=>": ["pubkey", "picture"]
+        "agents.register(0).tabs[]": [
+          "id",
+          "title",
+          "role",
+          "component"
+        ],
+        "agents.register(0).defaults=>": [
+          "config"
+        ],
+        "agents.register(0).remote": [
+          "provision",
+          "activate",
+          "profile",
+          "instructions",
+          "remove"
+        ],
+        "agents.register(0).remote.instructions": [
+          "get",
+          "set"
+        ],
+        "agents.register(0).remote.provision=>": [
+          "pubkey",
+          "picture"
+        ]
       },
       "accepts": {
         "pages.register(0).placement": "dock",
@@ -248,184 +365,6 @@
         "sidebarSections.register(0).version": 1,
         "agents.register(0).tabs[].role": "settings"
       }
-    },
-    "black4.claude-subscription": {
-      "title": "Retired: Claude Sub Plugin",
-      "dir": "plugins/claude-subscription",
-      "inject": ["agents", "host", "react"],
-      "aliases": {
-        "agents": "agents",
-        "host": "host",
-        "kit": "agents.harness"
-      },
-      "manifest": [
-        "id",
-        "name",
-        "apiVersion",
-        "description",
-        "updates.defaultEnabled",
-        "host.processes[].id",
-        "host.processes[].program",
-        "host.processes[].args",
-        "host.mcp",
-        "host.files"
-      ],
-      "uses": [
-        "effect",
-        "react",
-        "agents.harness",
-        "agents.harness.conversation",
-        "agents.harness.conversation=>.key",
-        "agents.harness.turnPrompt",
-        "agents.harness.turnPrompt(2).cursor",
-        "agents.harness.turnPrompt=>.text",
-        "agents.harness.turnPrompt=>.cursor",
-        "agents.harness.turnPrompt=>.restore",
-        "agents.harness.systemPrompt",
-        "agents.harness.systemPrompt(1).scope",
-        "agents.harness.systemPrompt(1).cwd",
-        "agents.harness.systemPrompt(1).tools",
-        "agents.harness.systemPrompt(1).instructions",
-        "agents.harness.tools",
-        "agents.harness.tools(2).read",
-        "agents.harness.reply",
-        "agents.register",
-        "agents.register(0).run(0).agent.key",
-        "agents.register(0).run(0).trigger.type",
-        "agents.register(0).run(0).signal",
-        "agents.register(0).run(0).current",
-        "agents.register(0).run(0).ignored",
-        "agents.register(0).run(0).acknowledged",
-        "agents.register(0).run(0).interruptible",
-        "agents.register(0).run(0).model",
-        "agents.register(0).run(0).effort",
-        "agents.register(0).run(0).config",
-        "agents.register(0).CreateConfiguration(0).harnessControl",
-        "agents.register(0).CreateConfiguration(0).onReadyChange",
-        "agents.register(0).CreateConfiguration(0).showEffort",
-        "agents.register(0).CreateConfiguration(0).rowsOnly",
-        "agents.register(0).CreateConfiguration(0).config",
-        "agents.register(0).CreateConfiguration(0).onChange",
-        "agents.register(0).CreateConfiguration(0).disabled",
-        "agents.register(0).CreateConfiguration(0).harnessControl",
-        "agents.register(0).CreateModel(0).config",
-        "agents.register(0).CreateModel(0).onChange",
-        "agents.register(0).CreateModel(0).disabled",
-        "agents.register(0).CreateModel(0).onReadyChange",
-        "agents.register(0).Create(0).config",
-        "agents.register(0).Create(0).onChange",
-        "agents.register(0).Create(0).disabled",
-        "agents.register(0).CreateThinking(0).config",
-        "agents.register(0).CreateThinking(0).onChange",
-        "agents.register(0).CreateThinking(0).disabled",
-        "agents.register(0).tabs[].component(0).agent.config",
-        "agents.register(0).tabs[].component(0).agent.key",
-        "agents.register(0).tabs[].component(0).save",
-        "agents.register(0).tabs[].component(0).settingsHost.typeControl",
-        "agents.register(0).tabs[].component(0).settingsSection",
-        "agents.register(0).summary(0).config",
-        "agents.register(0).models(0).config",
-        "host.spawn",
-        "host.spawn(1).env",
-        "host.spawn(1).args",
-        "host.spawn(1).cwd",
-        "host.spawn(1).onStdout",
-        "host.spawn(1).onStderr",
-        "host.spawn=>.write",
-        "host.spawn=>.end",
-        "host.spawn=>.kill",
-        "host.spawn=>.exited",
-        "host.serveMcp",
-        "host.serveMcp=>.url",
-        "host.serveMcp=>.headers",
-        "host.serveMcp=>.headers[].name",
-        "host.serveMcp=>.headers[].value",
-        "host.serveMcp=>.close",
-        "host.resolveDirectory",
-        "host.readFile",
-        "host.readFile(1).cwd"
-      ],
-      "provides": {
-        "agents.register(0)": [
-          "id",
-          "title",
-          "description",
-          "Create",
-          "CreateConfiguration",
-          "CreateModel",
-          "createModelReportsReadiness",
-          "CreateThinking",
-          "tabs",
-          "defaults",
-          "models",
-          "summary",
-          "timeoutMs",
-          "protectionUnavailable",
-          "run"
-        ],
-        "agents.register(0).tabs[]": ["id", "title", "role", "splitSettings", "component"],
-        "agents.register(0).defaults=>": ["config"],
-        "agents.register(0).models=>": ["current", "models"],
-        "agents.register(0).models=>.models[]": ["id", "label", "efforts"],
-        "agents.register(0).models=>.models[].efforts[]": ["id", "label"]
-      },
-      "accepts": {
-        "agents.register(0).tabs[].role": "settings"
-      }
-    },
-    "black4.codex-subscription": {
-      "title": "Retired: Codex Sub Plugin",
-      "dir": "plugins/codex-subscription",
-      "sameAs": "black4.claude-subscription",
-      "$comment": "Built from the same subscriptions/src/common.js as the Claude plugin; only the provider file differs, and that file uses no further Buzz API.",
-      "manifest": [
-        "id",
-        "name",
-        "apiVersion",
-        "description",
-        "updates.defaultEnabled",
-        "host.processes[].id",
-        "host.processes[].program",
-        "host.processes[].args",
-        "host.mcp",
-        "host.files"
-      ]
-    },
-    "black4.gemini-subscription": {
-      "title": "Retired: Gemini Sub Plugin",
-      "dir": "plugins/gemini-subscription",
-      "sameAs": "black4.claude-subscription",
-      "$comment": "Built from the same subscriptions/src/common.js as the Claude plugin; only the provider file differs, and that file uses no further Buzz API.",
-      "manifest": [
-        "id",
-        "name",
-        "apiVersion",
-        "description",
-        "updates.defaultEnabled",
-        "host.processes[].id",
-        "host.processes[].program",
-        "host.processes[].args",
-        "host.mcp",
-        "host.files"
-      ]
-    },
-    "black4.grok-subscription": {
-      "title": "Retired: Grok Sub Plugin",
-      "dir": "plugins/grok-subscription",
-      "sameAs": "black4.claude-subscription",
-      "$comment": "Built from the same subscriptions/src/common.js as the Claude plugin; only the provider file differs, and that file uses no further Buzz API.",
-      "manifest": [
-        "id",
-        "name",
-        "apiVersion",
-        "description",
-        "updates.defaultEnabled",
-        "host.processes[].id",
-        "host.processes[].program",
-        "host.processes[].args",
-        "host.mcp",
-        "host.files"
-      ]
     },
     "ai.black4.staff": {
       "title": "Black 4 Staff",
@@ -603,7 +542,10 @@
         "pluginStatus.subscribe"
       ],
       "provides": {
-        "agents.addInstructions(0)": ["id", "text"],
+        "agents.addInstructions(0)": [
+          "id",
+          "text"
+        ],
         "agents.addTool(0)": [
           "name",
           "description",
@@ -697,12 +639,28 @@
     "ai.black4.subscriptions": {
       "title": "Black 4 Local Subscriptions",
       "dir": "plugins/subscriptions",
-      "sameAs": "black4.claude-subscription",
       "inject": [
         "agents",
         "host",
         "react",
         "settingsCards"
+      ],
+      "aliases": {
+        "agents": "agents",
+        "host": "host",
+        "kit": "agents.harness"
+      },
+      "manifest": [
+        "id",
+        "name",
+        "apiVersion",
+        "description",
+        "updates.defaultEnabled",
+        "host.processes[].id",
+        "host.processes[].program",
+        "host.processes[].args",
+        "host.mcp",
+        "host.files"
       ],
       "uses": [
         "effect",
@@ -827,151 +785,9 @@
           "title",
           "component"
         ]
-      }
-    },
-    "black4.roadmap": {
-      "title": "Retired: Roadmap",
-      "dir": "plugins/roadmap",
-      "inject": [
-        "react",
-        "relay",
-        "pages",
-        "panels",
-        "conversation",
-        "navigation",
-        "agents"
-      ],
-      "aliases": {},
-      "manifest": [
-        "id",
-        "name",
-        "apiVersion",
-        "description",
-        "discovery.category",
-        "discovery.tags",
-        "updates.defaultEnabled"
-      ],
-      "uses": [
-        "effect",
-        "react",
-        "reflect.get",
-        "on",
-        "relay.snapshot",
-        "relay.subscribe",
-        "relay.snapshot=>.status",
-        "relay.snapshot=>.scope",
-        "relay.snapshot=>.viewer",
-        "relay.snapshot=>.origin",
-        "relay.snapshot=>.session.scope",
-        "relay.snapshot=>.session.channels.list",
-        "relay.snapshot=>.session.channels.list=>.channels",
-        "relay.snapshot=>.session.channels.get",
-        "relay.snapshot=>.session.channels.subscribeList",
-        "relay.snapshot=>.session.canvas.available",
-        "relay.snapshot=>.session.canvas.read",
-        "relay.snapshot=>.session.canvas.save",
-        "relay.snapshot=>.session.canvas.save(3).preserveApproval",
-        "relay.snapshot=>.session.readRemote",
-        "relay.snapshot=>.session.subscribeLive(0)(0).events",
-        "relay.snapshot=>.session.channelWrites.delivered",
-        "relay.snapshot=>.session.outbox.observeSend",
-        "relay.snapshot=>.session.outbox.sendHeld",
-        "relay.snapshot=>.session.outbox.supports",
-        "relay.snapshot=>.session.outbox.recovery",
-        "relay.snapshot=>.session.outbox.snapshot",
-        "relay.snapshot=>.session.outbox.retry",
-        "relay.snapshot=>.session.outbox.dismiss",
-        "relay.snapshot=>.session.outbox.acknowledge",
-        "pages.register",
-        "panels.register",
-        "panels.register(0).channelLauncher(0).context.channelName",
-        "panels.register(0).channelLauncher(0).available",
-        "panels.register(0).channelLauncher(0).toggle",
-        "panels.register(0).channelLauncher(0).pressed",
-        "conversation.registerMessageAction",
-        "conversation.registerAccessory",
-        "conversation.ui.Markdown",
-        "conversation.ui.Thread",
-        "conversation.ui.DocumentEditor",
-        "conversation.registerMessageAction(0).component(0).message",
-        "conversation.registerMessageAction(0).component(0).session",
-        "conversation.registerMessageAction(0).component(0).close",
-        "conversation.registerAccessory(0).component(0).message",
-        "conversation.registerAccessory(0).component(0).session",
-        "navigation.open",
-        "navigation.open(0).channelId",
-        "navigation.open(0).messageId",
-        "navigation.open(0).threadRootId",
-        "navigation.open(0).scope.viewer",
-        "navigation.open(0).scope.communityOrigin",
-        "navigation.open=>.status",
-        "navigation.snapshot",
-        "navigation.snapshot=>.entry",
-        "navigation.snapshot=>.entry.target",
-        "shortcuts.register",
-        "notifications.register",
-        "notifications.register=>.submit",
-        "agents.snapshot=>.running[].key",
-        "agents.snapshot=>.running[].relay",
-        "agents.addInstructions",
-        "agents.addTool",
-        "agents.addTool(0).call(0).key",
-        "agents.addTool(0).call(0).owner",
-        "agents.addTool(0).call(0).query",
-        "agents.addTool(0).call(0).signal",
-        "agents.addTool(0).call(1).channel"
-      ],
-      "provides": {
-        "pages.register(0)": [
-          "id",
-          "title",
-          "primary",
-          "placement",
-          "layout",
-          "icon",
-          "badge",
-          "component"
-        ],
-        "shortcuts.register(0)": ["id", "title", "binding", "run", "when"],
-        "notifications.register(0)": ["id", "label"],
-        "notifications.register=>.submit(0)": ["sourceKey", "title", "body", "target"],
-        "panels.register(0)": [
-          "id",
-          "title",
-          "matches",
-          "component",
-          "channelPlacement",
-          "channelLauncher"
-        ],
-        "conversation.registerMessageAction(0)": [
-          "id",
-          "title",
-          "matches",
-          "component"
-        ],
-        "conversation.registerAccessory(0)": [
-          "id",
-          "title",
-          "placement",
-          "component"
-        ],
-        "agents.addInstructions(0)": [
-          "id",
-          "text"
-        ],
-        "agents.addTool(0)": [
-          "name",
-          "description",
-          "inputSchema",
-          "call"
-        ]
       },
       "accepts": {
-        "relay.snapshot=>.status": "ready",
-        "pages.register(0).placement": "dock",
-        "pages.register(0).layout": "workspace",
-        "panels.register(0).channelPlacement": "tab",
-        "conversation.registerAccessory(0).placement": "message"
+        "agents.register(0).tabs[].role": "settings"
       }
     }
   }
