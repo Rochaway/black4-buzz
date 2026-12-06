@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { apply, createStore, createWorkStarter, findSimilarCards, parseFeedbackDraft } from "../plugins/roadmap/plugin.js";
+import { apply, createStore, createWorkStarter, findSimilarCards, parseFeedbackDraft } from "../src/roadmap/plugin.js";
 
 const hex = (char) => char.repeat(64);
 const viewer = hex("a");

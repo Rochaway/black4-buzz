@@ -1,8 +1,0 @@
-{
-  "id": "black4.roadmap",
-  "name": "Roadmap",
-  "apiVersion": 1,
-  "description": "Save ideas from Buzz chats to a shared roadmap and start a work thread from any card.",
-  "discovery": { "category": "productivity", "tags": ["roadmap", "kanban", "canvas"] },
-  "updates": { "defaultEnabled": true }
-}

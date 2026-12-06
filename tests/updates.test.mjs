@@ -72,7 +72,7 @@ test("overdue after a day on this device: tools refuse, the notice says so and r
   const w = world({ stored: { installed: "old", since: 1_000_000 - 25 * HOUR } });
   w.watch.start();
   assert.equal(w.watch.refusal(), UPDATE_REQUIRED_TEXT);
-  assert.equal(w.shown[0].title, "Update Black 4 now");
+  assert.equal(w.shown[0].title, "Update Black 4 Core now");
   await w.close("later");
   w.later(16 * 60 * 1000);
   assert.equal(w.shown.length, 2);
@@ -103,7 +103,7 @@ test("no candidate for this plugin: nothing shown, nothing refused; another plug
 test("the day runs out while Buzz is open: Settings flips to Update required and the notice says the tools are paused, without a restart", async () => {
   const w = world();
   w.watch.start();
-  assert.equal(w.shown[0].title, "Update Black 4");
+  assert.equal(w.shown[0].title, "Update Black 4 Core");
   assert.deepEqual(w.changes.map((status) => status.overdue), [false], "Settings drew Update ready when the update appeared");
   w.later(23 * HOUR);
   assert.equal(w.watch.refusal(), null, "still within the day");
@@ -113,7 +113,7 @@ test("the day runs out while Buzz is open: Settings flips to Update required and
   assert.equal(w.watch.refusal(), UPDATE_REQUIRED_TEXT, "the tools pause");
   assert.deepEqual(w.changes.map((status) => status.overdue), [false, true], "and Settings is told to draw Update required at that moment");
   assert.equal(w.shown.length, 2, "the notice on screen is replaced");
-  assert.equal(w.shown[1].title, "Update Black 4 now");
+  assert.equal(w.shown[1].title, "Update Black 4 Core now");
   assert.match(w.shown[1].description, /tools are paused/);
   // Closed earlier, waiting for its hourly return: the flip still redraws Settings.
   const closed = world();
@@ -122,7 +122,7 @@ test("the day runs out while Buzz is open: Settings flips to Update required and
   closed.later(24 * HOUR + 1);
   assert.equal(closed.watch.refusal(), UPDATE_REQUIRED_TEXT);
   assert.deepEqual(closed.changes.map((status) => status.overdue), [false, true]);
-  assert.equal(closed.shown.at(-1).title, "Update Black 4 now");
+  assert.equal(closed.shown.at(-1).title, "Update Black 4 Core now");
   // Updated in time: the clock is dropped with the candidate, nothing flips later.
   const current = world();
   current.watch.start();
@@ -135,7 +135,7 @@ test("the day runs out while Buzz is open: Settings flips to Update required and
 });
 
 test("the refusal tells the agent exactly where the person updates", () => {
-  for (const place of ["Update now", "Settings → Black 4", "Settings → Plugins", "Update Black 4 now"]) assert.ok(UPDATE_REQUIRED_TEXT.includes(place), place);
+  for (const place of ["Update now", "Settings → Black 4", "Settings → Plugins", "Update Black 4 Core now"]) assert.ok(UPDATE_REQUIRED_TEXT.includes(place), place);
 });
 
 test("an older Buzz without the update or notice services: the watch does nothing", () => {
@@ -149,14 +149,14 @@ test("an older Buzz without the update or notice services: the watch does nothin
 test("optional plugin reminders use their own clock and don't claim Core's tools are paused", () => {
   const id = "ai.black4.subscriptions";
   const w = world({
-    pluginId: id, label: "Local AI Subscriptions", pauseTools: false,
+    pluginId: id, label: "Black 4 Local Subscriptions", pauseTools: false,
     candidate: { id, token: "t1", installedRevision: "old", candidateRevision: "new" },
     stored: { installed: "old", since: 1_000_000 - 25 * HOUR },
   });
   const coreStored = w.values.get(UPDATE_SEEN_KEY);
   w.watch.start();
   assert.equal(w.values.get(UPDATE_SEEN_KEY), coreStored);
-  assert.equal(w.shown[0].title, "Update Local AI Subscriptions");
+  assert.equal(w.shown[0].title, "Update Black 4 Local Subscriptions");
   w.later(25 * HOUR);
   assert.equal(w.watch.refusal(), null);
   assert.doesNotMatch(w.shown.at(-1).description, /pause/i);

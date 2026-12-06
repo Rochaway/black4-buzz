@@ -45,7 +45,17 @@ const commonRuntime = common.slice(0, kitStart) + common.slice(kitEnd);
 let stale = false;
 const combinedProviders = [];
 const combinedProcesses = [];
+// The single-provider bundles are what the tests start (one provider each).
+// They no longer ship: the old per-provider plugin folders are retired and
+// frozen (see README), and Black 4 Local Subscriptions carries every provider.
+const bundlesOnly = process.argv.includes("--bundles");
+function writeTestBundle(directory, files) {
+  const out = new URL(`bundles/${directory}/`, here);
+  mkdirSync(out, { recursive: true });
+  for (const [file, text] of Object.entries(files)) writeFileSync(new URL(file, out), text);
+}
 function writeBundle(directory, files) {
+  if (bundlesOnly) return;
   const out = new URL(`../plugins/${directory}/`, here);
   for (const [file, text] of Object.entries(files)) {
     if (check) {
@@ -81,7 +91,7 @@ for (const { provider, title, defaultModel, cli, program = provider, install, in
       files: true,
     },
   }, null, 2)}\n`;
-  writeBundle(`${provider}-subscription`, { "plugin.js": plugin, "manifest.json": manifest });
+  writeTestBundle(`${provider}-subscription`, { "plugin.js": plugin, "manifest.json": manifest });
 
   const specCombined = {
     provider, title: `${name} · Local subscription`, defaultModel,
@@ -111,9 +121,9 @@ const plugin = [
 ].join("\n");
 const manifest = {
   id: "ai.black4.subscriptions",
-  name: "Local AI Subscriptions",
+  name: "Black 4 Local Subscriptions",
   apiVersion: 1,
-  description: "Run agents on this computer using your own Claude, ChatGPT, Gemini or Grok subscription. Buzz shows the providers available on your operating system.",
+  description: "Optional. Agents on this computer on your own Claude, ChatGPT, Gemini or Grok subscription, in one plugin. Buzz shows the providers your operating system can run.",
   updates: { defaultEnabled: true },
   host: { processes: combinedProcesses, mcp: true, files: true },
 };

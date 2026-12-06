@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import React from 'react';
 import {create,act} from 'react-test-renderer';
-import {apply} from '../../plugins/claude-subscription/plugin.js';
+import {apply} from '../bundles/claude-subscription/plugin.js';
 globalThis.IS_REACT_ACT_ENVIRONMENT=true;
 const text=node=>typeof node==='string'?node:(node.children||[]).map(text).join('');
-const manifest=JSON.parse(readFileSync(new URL('../../plugins/claude-subscription/manifest.json',import.meta.url),'utf8'));
+const manifest=JSON.parse(readFileSync(new URL('../bundles/claude-subscription/manifest.json',import.meta.url),'utf8'));
 
 test('Claude Code installs with Anthropic\'s native installer, never npm, on macOS and Windows',()=>{
  const processes=Object.fromEntries(manifest.host.processes.map(p=>[p.id,p]));

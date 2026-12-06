@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { apply as applyClaude } from '../../plugins/claude-subscription/plugin.js';
-import { apply as applyGemini } from '../../plugins/gemini-subscription/plugin.js';
-import { apply as applyGrok } from '../../plugins/grok-subscription/plugin.js';
+import { apply as applyClaude } from '../bundles/claude-subscription/plugin.js';
+import { apply as applyGemini } from '../bundles/gemini-subscription/plugin.js';
+import { apply as applyGrok } from '../bundles/grok-subscription/plugin.js';
 
 const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
 

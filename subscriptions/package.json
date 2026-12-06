@@ -4,9 +4,9 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "test": "node --test tests/*.test.mjs",
-    "test:live": "node tests/live-grok.mjs",
-    "test:live:gemini": "node tests/live-gemini.mjs"
+    "test": "node build.mjs --bundles && node --test tests/*.test.mjs",
+    "test:live": "node build.mjs --bundles && node tests/live-grok.mjs",
+    "test:live:gemini": "node build.mjs --bundles && node tests/live-gemini.mjs"
   },
   "devDependencies": { "react": "^19.0.0", "react-test-renderer": "^19.0.0" }
 }

@@ -1,8 +1,8 @@
 {
   "id": "ai.black4.subscriptions",
-  "name": "Local AI Subscriptions",
+  "name": "Black 4 Local Subscriptions",
   "apiVersion": 1,
-  "description": "Run agents on this computer using your own Claude, ChatGPT, Gemini or Grok subscription. Buzz shows the providers available on your operating system.",
+  "description": "Optional. Agents on this computer on your own Claude, ChatGPT, Gemini or Grok subscription, in one plugin. Buzz shows the providers your operating system can run.",
   "updates": {
     "defaultEnabled": true
   },

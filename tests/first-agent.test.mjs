@@ -6,9 +6,9 @@ const type = (key, readiness, extra = {}) => ({ key, defaults: () => ({ config: 
   ...(readiness ? { provider: { snapshot: () => ({ readiness, attentionLabel: readiness === "attention" ? "Install Claude integration" : undefined }) } } : {}), ...extra });
 
 test("first agent: lists only the harnesses this Buzz has, best first, with Buzz's own readiness", () => {
-  const choices = harnessChoices([type("black4.codex-subscription/codex"), type("buzz.codex/codex", "ready"), type("buzz.claude-code/claude-code", "attention"), type("other/x", "ready")]);
+  const choices = harnessChoices([type("ai.black4.subscriptions/codex"), type("buzz.codex/codex", "ready"), type("buzz.claude-code/claude-code", "attention"), type("other/x", "ready")]);
   assert.deepEqual(choices.map((choice) => [choice.key, choice.readiness]), [
-    ["buzz.claude-code/claude-code", "attention"], ["buzz.codex/codex", "ready"], ["black4.codex-subscription/codex", "unknown"]]);
+    ["buzz.claude-code/claude-code", "attention"], ["buzz.codex/codex", "ready"], ["ai.black4.subscriptions/codex", "unknown"]]);
   assert.equal(choices[0].why, "Install Claude integration");
   assert.deepEqual(choices[0].fix, { section: "buzz.claude-code/credentials" });
   assert.deepEqual(harnessChoices(undefined), []);

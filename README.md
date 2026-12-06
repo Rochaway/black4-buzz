@@ -2,7 +2,7 @@
 
 Status: current  
 Owner: Black 4 platform  
-Updated: 2026-11-28
+Updated: 2026-12-06
 
 Black 4 runs its AI workforce in [Buzz](https://github.com/block/buzz-app).
 Buzz stays stock, so it can be updated at any time; everything Black 4 adds is
@@ -10,14 +10,15 @@ a plugin in this repository, one folder each under `plugins/`:
 
 | Plugin | Folder | Who needs it |
 | --- | --- | --- |
-| **Black 4** (`ai.black4`) | `plugins/black4` | Everyone. Sign-in, Reviews, Black 4 tools, and your company’s agents. |
-| **Local AI Subscriptions** (`ai.black4.subscriptions`) | `plugins/subscriptions` | Optional. Run agents on your computer with your Claude or ChatGPT subscription, including Windows, or Gemini or Grok on Mac and Linux. |
-| **Black 4 Staff** (`ai.black4.staff`) | `plugins/staff` | Black 4 staff. Command Center, Waiting on you, Roadmap, and Black 4 machines. |
+| **Black 4 Core** (`ai.black4`) | `plugins/black4` | Everyone. Sign-in, Reviews, Black 4 tools, and your company’s agents. |
+| **Black 4 Staff** (`ai.black4.staff`) | `plugins/staff` | Black 4 staff only. Command Center, Waiting on you, Roadmap, and Black 4 machines. |
+| **Black 4 Local Subscriptions** (`ai.black4.subscriptions`) | `plugins/subscriptions` | Optional. Agents on your computer on your own Claude or ChatGPT subscription (Windows included), or Gemini or Grok on Mac and Linux. |
 
-The older Roadmap and individual subscription folders remain available for existing installations.
-Buzz records the plugin ID on each agent. Keep its existing subscription plugin enabled while
-the agent uses that type. Installing Local AI Subscriptions adds choices for new agents without
-moving existing ones.
+There are no other Black 4 plugins. The old per-provider subscription plugins
+(Claude, Codex, Gemini, Grok Sub Plugin) and the standalone Roadmap are gone:
+Local Subscriptions carries every provider, and Roadmap is part of Staff. Buzz
+records the plugin on each agent, so move an agent made with an old plugin to
+the matching **· Local subscription** type before removing the old plugin.
 
 ## Set up your Buzz
 
@@ -439,7 +440,7 @@ yet.
 | Path | What it is |
 | --- | --- |
 | `plugins/<name>/` | Each plugin exactly as Buzz installs it: `manifest.json` and `plugin.js`. Buzz never runs a build, so nothing else belongs in these folders. |
-| `subscriptions/` | Source, build and tests for the two subscription plugins. `npm run build --prefix subscriptions` writes their folders under `plugins/`; the check refuses a stale copy. |
+| `subscriptions/` | Source, build and tests for Black 4 Local Subscriptions. `npm run build --prefix subscriptions` writes `plugins/subscriptions`; the check refuses a stale copy. Its tests start one provider at a time from `subscriptions/bundles/` (built, not committed). |
 | `bridge/black4-agent-mcp/` | The Black 4 MCP for agents that run on a Black 4 machine. `buzz-acp` starts it as the agent's MCP server; it signs every request with the agent's own Buzz key and owner attestation (`Authorization: Nostr`), so there is no sign-in. One pinned dependency, `@noble/curves`. |
 | `machine/` | The machine side: `agentctl` (what Black 4 hardware in the plugin calls through the machine's door), `setup.sh` and `deploy.sh <ssh-host>`, which installs it on a machine, and `teammates.sh`, legacy forced-command keys. |
 | `install.sh` | Optional: opens Buzz's install review for the plugin, and with `--hardware` / `--check-hardware` sets up legacy direct SSH access for admins. |
@@ -451,7 +452,7 @@ yet.
 
 ## Roadmap
 
-Install the standalone **Roadmap** plugin in Buzz desktop and join the
+Roadmap is part of **Black 4 Staff**. Join the
 community's `#roadmap` channel. The board uses that channel's Canvas, with
 four columns: **Now**, **Next**, **Later**, and **Done**. A second channel with
 the same name must be renamed before Roadmap can pick a destination.
@@ -669,17 +670,15 @@ sudo sh ~/workforce/.staging/machine/platform-user.sh
 
 After that, `machine/deploy.sh` installs the release for that user too.
 
-## Agents on your own Claude, Grok or Gemini subscription
+## Agents on your own Claude, ChatGPT, Gemini or Grok subscription
 
-The subscription plugins add agent types that run the provider's official
-command-line tool on your computer, signed in as you: Claude Code for Claude,
-Grok Build for Grok, Antigravity (`agy`) for Gemini. Install any from its folder:
+**Black 4 Local Subscriptions** adds an agent type per provider that runs the
+provider's official command-line tool on your computer, signed in as you:
+Claude Code for Claude, Codex for ChatGPT, Antigravity (`agy`) for Gemini,
+Grok Build for Grok. Install it from its folder:
 
 ```
-buzz://plugin-install?repository=joeyblack4%2Fblack4-buzz&ref=stable&path=plugins%2Fclaude-subscription
-buzz://plugin-install?repository=joeyblack4%2Fblack4-buzz&ref=stable&path=plugins%2Fgrok-subscription
-buzz://plugin-install?repository=joeyblack4%2Fblack4-buzz&ref=stable&path=plugins%2Fgemini-subscription
-buzz://plugin-install?repository=joeyblack4%2Fblack4-buzz&ref=stable&path=plugins%2Fcodex-subscription
+buzz://plugin-install?repository=joeyblack4%2Fblack4-buzz&ref=stable&path=plugins%2Fsubscriptions
 ```
 
 Codex: each turn is one `codex exec --json` (resuming the conversation's

@@ -1,4 +1,4 @@
-import test from 'node:test';import assert from 'node:assert/strict';import {apply} from '../../plugins/grok-subscription/plugin.js';
+import test from 'node:test';import assert from 'node:assert/strict';import {apply} from '../bundles/grok-subscription/plugin.js';
 for(const rejectModel of [false,true])test('Grok confirms model and effort before inference; rejection='+rejectModel,async()=>{
  let type,cleanup,handler,calls=[],replies=[],closed=0;
  const kit={conversation:async()=>({key:'thread'}),turnPrompt:async()=>({text:'hello',cursor:'cursor',restore(){}}),systemPrompt:async()=> 'Buzz instructions',tools:()=>async()=>({result:{}}),reply:async(a,c,t)=>replies.push(t)};
