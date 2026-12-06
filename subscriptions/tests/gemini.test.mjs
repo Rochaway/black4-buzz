@@ -12,6 +12,9 @@ function fake({signedIn=true,confirm=true,answers=session}={}){
  const spawn=async(id,o)=>{launches.push({id,...o});let resolve;const exited=new Promise(r=>resolve=r);
   return {exited,kill:async()=>resolve(0),end:async()=>resolve(0),write:async s=>{const m=JSON.parse(s);calls.push(m);let result={},error;
    if(m.method==='session/new'||m.method==='session/load'){if(signedIn)result=answers;else error={code:-32000,message:'Authentication required'};}
+   // Loading a session replays the conversation so far, as ACP says, before the answer.
+   if(m.method==='session/load'&&signedIn)for(const [kind,text] of [['user_message_chunk','earlier question'],['agent_message_chunk','an earlier reply']])
+    o.onStdout(JSON.stringify({jsonrpc:'2.0',method:'session/update',params:{sessionId:m.params.sessionId,update:{sessionUpdate:kind,content:{type:'text',text}}}})+'\n');
    if(m.method==='session/set_config_option')result={configOptions:[{id:m.params.configId,currentValue:confirm?m.params.value:'other'}]};
    if(m.method==='session/prompt'){o.onStdout(JSON.stringify({jsonrpc:'2.0',method:'session/update',params:{update:{sessionUpdate:'agent_message_chunk',content:{text:'hello'}}}})+'\n');result={stopReason:'end_turn'};}
    o.onStdout(JSON.stringify(error?{jsonrpc:'2.0',id:m.id,error}:{jsonrpc:'2.0',id:m.id,result})+'\n');}};};
@@ -39,6 +42,7 @@ test('Gemini runs agy acp with every tool allowed and no key in its environment,
  assert.deepEqual(p.replies,['hello']);assert.equal(p.closed(),1);
  await p.type.run(delivery({model:'gemini-4-neon'}));
  assert.equal(f.calls.filter(m=>m.method==='session/load').length,1,'the thread goes on in its session');
+ assert.deepEqual(p.replies,['hello','hello'],'the second turn replies with its own answer, not the history session/load replays in front of it');
  p.cleanup();
 });
 test('Gemini sends no prompt when Antigravity does not confirm the pick, and asks for a sign-in when signed out',async()=>{

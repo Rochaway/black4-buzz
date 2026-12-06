@@ -2133,7 +2133,7 @@ function limitReplyContext(text, limit) {
 
 register(async(delivery,conversation,runtime,settings)=>{
  if(disposed||delivery.signal.aborted||!delivery.current())return;
- let c,client,consumed=false,stopped=false,text='';
+ let c,client,consumed=false,stopped=false,text='',answering=false;
  const stop=async()=>{stopped=true;await client?.close();};
  delivery.signal.addEventListener('abort',stop,{once:true});delivery.interruptible?.(stop);
  try{
@@ -2141,7 +2141,7 @@ register(async(delivery,conversation,runtime,settings)=>{
   if(stopped||disposed||delivery.signal.aborted||!delivery.current())return;
   const model=delivery.model||delivery.config?.model||spec.defaultModel,effort=delivery.effort||delivery.config?.effort;
   const args=['--no-subagents','--rules',c.system,'--model',model];if(effort)args.push('--effort',effort);
-  client=await rpc(args,{cwd:c.cwd,allowTools:true,onUpdate:u=>{if(u?.sessionUpdate==='agent_message_chunk'&&u.content?.text){text+=u.content.text;if(text.length>8000000)void stop();}}});
+  client=await rpc(args,{cwd:c.cwd,allowTools:true,onUpdate:u=>{if(answering&&u?.sessionUpdate==='agent_message_chunk'&&u.content?.text){text+=u.content.text;if(text.length>8000000)void stop();}}});
   c.onActivity(()=>client.touch());
   if(stopped||disposed||delivery.signal.aborted){await stop();return;}
   await client.request('initialize',{protocolVersion:1,clientCapabilities:{}});
@@ -2156,6 +2156,9 @@ register(async(delivery,conversation,runtime,settings)=>{
   const effectiveEffort=effort||(session.models?.availableModels||[]).find(m=>m.modelId===model)?._meta?.reasoningEfforts?.find(e=>e.default)?.id;
   if(effectiveEffort){const selectedEffort=await client.request('session/set_config_option',{sessionId:id,configId:'reasoning_effort',value:effectiveEffort});if(!selectedEffort.configOptions?.some(o=>o.id==='reasoning_effort'&&o.currentValue===effectiveEffort))throw new Error('Grok did not confirm the selected effort.');}
   delivery.acknowledged?.();consumed=true;
+  // session/load replays the whole conversation as agent_message_chunk updates (ACP): only
+  // this prompt's answer is the reply, or every turn re-posts the thread's history before it.
+  text='';answering=true;
   const result=await client.request('session/prompt',{sessionId:id,prompt:[{type:'text',text:c.system+'\n\n'+c.prompt.text}]},PROMPT_TIMEOUT);
   if(stopped||delivery.signal.aborted||!delivery.current())return;
   if(result.stopReason!=='end_turn')throw new Error('Grok stopped: '+result.stopReason);
