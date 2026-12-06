@@ -1547,7 +1547,10 @@ export function apply(ctx) {
   listeners.add(syncTeams);
   if (ctx.relay?.subscribe) ctx.effect(() => ctx.relay.subscribe(syncTeams));
   try { fleetTeamMarks(ctx, teams); } catch (error) { console.warn("[black4] team labels failed:", error); }
+  // What Black 4 hosts say about the person's agents, for How Agents Work.
+  const guideHosted = hostedAgentsStore();
   const hardware = hardwareSlot(ctx, {
+    guide: guideHosted,
     report: (error) => {
       const label = state.account?.kind === "staff" ? "Black 4 hardware" : "Your company’s agents";
       console.warn("[black4] Agent setup failed:", error);
@@ -2631,6 +2634,11 @@ export function apply(ctx) {
   const AgentGuide = agentGuidePage(React, {
     openReviews: () => { try { void navigation()?.open?.({ version: 1, kind: "page", pluginId: ctx.pluginOwner?.id ?? "ai.black4", pageId: REVIEWS_PAGE }); } catch {} },
     openSettings: () => { try { void navigation()?.open?.({ version: 1, kind: "settings", section: `${ctx.pluginOwner?.id ?? "ai.black4"}/connection` }); } catch {} },
+    // Buzz's Agents page, on one agent: where its Audience is changed. This page never writes one.
+    openAgent: (pubkey) => { try { void navigation()?.open?.({ version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", route: { version: 1, params: pubkey ? { agent: pubkey } : {} } }); } catch {} },
+    reviews: { use: () => useBridgeState().waiting },
+    source: guideAgentSource({ agents: ctx.agents, relay: ctx.relay, hosted: guideHosted,
+      businesses: () => callBlack4("list_businesses", {}).then(businessesOf) }),
   });
   ctx.pages?.register?.({
     id: AGENT_GUIDE_PAGE,
@@ -4151,6 +4159,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     server: ["M3 4m0 3a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v2a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3z", "M3 12m0 3a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v2a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3z", "M7 8l0 .01", "M7 16l0 .01"],
     radar: ["M21 12h-8a1 1 0 1 0 -1 1v8a9 9 0 0 0 9 -9", "M16 9a5 5 0 1 0 -7 7", "M20.486 9a9 9 0 1 0 -11.482 11.495"],
     terminal: ["M5 7l5 5l-5 5", "M12 19l7 0"],
+    // settings (a gear), user, key: the guide's Technical details and its flow's marks
+    settings: ["M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065z", "M9 12a3 3 0 1 0 6 0a3 3 0 0 0 -6 0"],
+    user: ["M8 7a4 4 0 1 0 8 0a4 4 0 0 0 -8 0", "M6 21v-2a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4v2"],
+    key: ["M16.555 3.843l3.602 3.602a2.877 2.877 0 0 1 0 4.069l-2.643 2.643a2.877 2.877 0 0 1 -4.069 0l-.301 -.301l-6.558 6.558a2 2 0 0 1 -1.239 .578l-.175 .008h-1.172a1 1 0 0 1 -.993 -.883l-.007 -.117v-1.172a2 2 0 0 1 .467 -1.284l.119 -.13l.414 -.414h2v-2h2v-2l2.144 -2.144l-.301 -.301a2.877 2.877 0 0 1 0 -4.069l2.643 -2.643a2.877 2.877 0 0 1 4.069 0z", "M15 9h.01"],
     copy: ["M7 7m0 2.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z", "M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1"] };
   const h = React.createElement;
   const Fragment = React.Fragment;
@@ -4530,7 +4542,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   /** Accordion.tsx, variant "form", one item: a section that opens. */
-  const Disclosure = ({ title, children, defaultOpen = false }) => {
+  const Disclosure = ({ title, glyph, children, defaultOpen = false }) => {
     const id = React.useId();
     const [open, setOpen] = React.useState(defaultOpen);
     return h("div", { "data-buzz-ui": "", className: "buzz-accordion", "data-variant": "form" },
@@ -4538,7 +4550,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("h3", { className: "buzz-accordion-heading" },
           h("button", { type: "button", id: `${id}-trigger`, className: "buzz-accordion-trigger text-body", "aria-expanded": open, "aria-controls": `${id}-panel`,
               onClick: () => setOpen(!open) },
-            h("span", null, title), icon(ICON.chevron, 14))),
+            // `glyph`: an ICON name drawn before the title (a gear before Technical details).
+            h("span", { className: "flex items-center gap-2", style: { minWidth: 0 } }, glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", color: "var(--text-secondary)" } }, icon(ICON[glyph], 16)) : null, h("span", null, title)),
+            icon(ICON.chevron, 14))),
         h("div", { id: `${id}-panel`, role: "region", "aria-labelledby": `${id}-trigger`, className: "buzz-accordion-panel", hidden: !open },
           open ? children : null)));
   };
@@ -4581,8 +4595,18 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** ValueChip.tsx: a short read-only value (a stake, a fact). `glyph`: an
    * ICON name for its 12px mark; `emphasis`: the label in the standard weight
    * (the stake), else the chip's own. */
-  const Chip = ({ label, glyph, picture, title }) =>
-    h("span", { "data-buzz-ui": "", className: "buzz-value-chip" },
+  /** Buzz's categorical tints (tokens.css: a step-3 surface under step-12
+   * text, with a step-11 mark), the tones a chip, a glyph tile or a flow's
+   * dot takes. Anything else draws the default. */
+  const CATEGORICAL = {
+    blue: { background: "var(--surface-categorical-blue)", color: "var(--text-categorical-blue)", mark: "var(--icon-categorical-blue)" },
+    green: { background: "var(--surface-categorical-green)", color: "var(--text-categorical-green)", mark: "var(--icon-categorical-green)" },
+    amber: { background: "var(--surface-categorical-amber)", color: "var(--text-categorical-amber)", mark: "var(--icon-categorical-amber)" },
+    purple: { background: "var(--surface-categorical-purple)", color: "var(--text-categorical-purple)", mark: "var(--icon-categorical-purple)" },
+  };
+  const tinted = (tone) => (CATEGORICAL[tone] ? { background: CATEGORICAL[tone].background, color: CATEGORICAL[tone].color } : undefined);
+  const Chip = ({ label, glyph, picture, title, tone }) =>
+    h("span", { "data-buzz-ui": "", className: "buzz-value-chip", style: tinted(tone) },
       // `picture`: a product's own mark (a data URL) in place of a glyph.
       picture ? h("span", { className: "buzz-value-chip-icon", "aria-hidden": true },
         h("img", { src: picture, alt: "", width: 14, height: 14, style: { display: "block", width: "14px", height: "14px", objectFit: "contain" } }))
@@ -4590,15 +4614,100 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("span", { className: "buzz-value-chip-text", title: title ?? (typeof label === "string" ? label : undefined) }, label));
   /** An explainer card in Diffs' card frame: a glyph on the inset tile, an
    * eyebrow, a title and its body (a step in a flow, a question's answer). */
-  const InfoCard = ({ glyph, eyebrow, title, children }) =>
-    h("article", { "data-buzz-ui": "", style: { ...card, display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-4)" } },
-      glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", placeItems: "center", width: "var(--size-control)", height: "var(--size-control)",
-        borderRadius: "var(--radius-control)", background: "var(--surface-inset)", color: "var(--text-standard)" } }, icon(ICON[glyph], 18)) : null,
+  const InfoCard = ({ glyph, eyebrow, title, lead, number, tone, children }) => {
+    // `number` ("01") sits top right, across from the glyph's tile; `tone`
+    // tints the tile with one of Buzz's categorical pairs; `lead` is the
+    // emphasised line under the title.
+    const tile = glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", placeItems: "center", width: "var(--size-control)", height: "var(--size-control)",
+      borderRadius: "var(--radius-control)", background: CATEGORICAL[tone]?.background ?? "var(--surface-inset)", color: CATEGORICAL[tone]?.mark ?? "var(--text-standard)" } }, icon(ICON[glyph], 18)) : null;
+    return h("article", { "data-buzz-ui": "", style: { ...card, display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-4)" } },
+      number ? h("span", { className: "flex items-start justify-between gap-2" }, tile ?? h("span"), h("span", { className: "text-caption text-subtle tabular-nums" }, number)) : tile,
       eyebrow ? h("span", { className: "text-caption text-subtle" }, eyebrow) : null,
       title ? h("h3", { className: "m-0 text-label text-standard" }, title) : null,
+      lead ? h("p", { className: "m-0 text-label-sm text-standard" }, lead) : null,
       ...each(children));
+  };
   /** Chips in a row that wraps. */
   const ChipRow = ({ children }) => h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } }, ...each(children));
+
+  // ---- How Agents Work: a page's opening, drawn as Buzz opens a profile ----
+  /** ProfileHero's hero (`.hero`, copied) with one of Buzz's backdrop
+   * treatments washed in behind it (`--gradient-4`: orchid field by day,
+   * ultraviolet by night), the way an agent's picture washes in behind its
+   * profile and fades out below. A centred title and lede, then `children`
+   * (a FlowStrip). */
+  const Hero = ({ label, title, lede, children }) =>
+    h("section", { "aria-label": label, className: copied("hero", "hero"), style: { gap: "var(--space-6)", padding: "calc(var(--space-8) + var(--space-4)) var(--space-4) var(--space-6)", textAlign: "center", overflow: "hidden" } },
+      h(CopiedStyles),
+      h("div", { className: copied("hero", "avatarBackdrop"), "aria-hidden": true },
+        h("div", { className: copied("hero", "avatarBackdropImage"), style: { backgroundImage: "var(--gradient-4)", "--profile-backdrop-filter": "none", "--profile-backdrop-scale": "1", "--profile-backdrop-opacity": "0.85" } })),
+      h("div", { style: { display: "grid", gap: "var(--space-3)", justifyItems: "center", maxWidth: "40rem" } },
+        h("h2", { className: "m-0 text-title text-standard", style: { textWrap: "balance" } }, title),
+        lede ? h("p", { className: "m-0 text-body-lg text-secondary", style: { textWrap: "pretty" } }, lede) : null),
+      // What follows (a FlowStrip) keeps its width and scrolls sideways when the panel is narrow.
+      children ? h("div", { style: { width: "100%", overflowX: "auto", paddingBlock: "var(--space-2)" } }, ...each(children)) : null);
+
+  /** How a request becomes work, as a strip across a hero: agents on a dashed
+   * path, each named by a floating callout, Attention's sonar rings (copied)
+   * behind the first, and a Human gate (a Switch, set, that no one can flip
+   * here) before the last. `stages`: { title, detail, name, picture, glyph,
+   * tone, below }; `gate`: { label }. */
+  const FlowStrip = ({ label, stages = [], gate }) => {
+    const callout = (stage) => h("span", { style: { display: "inline-flex", alignItems: "center", gap: "var(--space-2)", padding: "var(--space-1h) var(--space-3)", borderRadius: "var(--radius-control)",
+        border: "1px solid var(--border-standard)", background: "var(--surface-panel)", boxShadow: "var(--shadow-xs)", whiteSpace: "nowrap" } },
+      h("span", { "aria-hidden": true, style: { flex: "none", width: "var(--space-2)", height: "var(--space-2)", borderRadius: "var(--radius-pill)", background: CATEGORICAL[stage.tone]?.mark ?? "var(--text-subtle)" } }),
+      h("span", { style: { display: "grid", textAlign: "start" } },
+        h("span", { className: "text-label-sm text-standard" }, stage.title),
+        stage.detail ? h("span", { className: "text-caption text-subtle" }, stage.detail) : null));
+    const node = (stage, index) => h("span", { style: { position: "relative", display: "grid", placeItems: "center", width: "3.75rem", height: "3.75rem" } },
+      index === 0 ? h("span", { "aria-hidden": true, style: { position: "absolute", inset: "-2rem", color: "var(--text-subtle)", "--sonar-ring-opacity": 0.2 } },
+        ...[0, 1, 2].map((ring) => h("span", { key: ring, className: copied("sonar", "attention-sonar-ring"), style: { inset: `${ring * 15}%` } }))) : null,
+      h("span", { style: { position: "relative", display: "grid", placeItems: "center", width: "100%", height: "100%", borderRadius: "50%", background: "var(--surface-panel)",
+          border: `1px solid ${index === 0 ? CATEGORICAL[stage.tone]?.mark ?? "var(--border-prominent)" : "var(--border-standard)"}`, boxShadow: "var(--shadow-xs)" } },
+        h("span", { "aria-hidden": true, style: { display: "grid", width: "2.5rem", height: "2.5rem" } }, h(AgentPortrait, { name: stage.name, picture: stage.picture })),
+        stage.glyph && ICON[stage.glyph] ? h("span", { "aria-hidden": true, style: { position: "absolute", right: "-0.25rem", bottom: "-0.25rem", display: "grid", placeItems: "center", width: "1.375rem", height: "1.375rem",
+          borderRadius: "var(--radius-pill)", background: "var(--surface-panel)", border: "1px solid var(--border-standard)", boxShadow: "var(--shadow-xs)", color: "var(--text-secondary)" } }, icon(ICON[stage.glyph], 12)) : null));
+    const rows = { display: "grid", gridTemplateRows: "3.25rem 3.75rem 3.25rem", rowGap: "var(--space-2)", justifyItems: "center", minWidth: 0 };
+    const gateMark = gate ? h("span", { style: rows },
+      h("span"),
+      h("span", { role: "img", "aria-label": gate.label, style: { alignSelf: "center", display: "inline-flex", alignItems: "center", gap: "var(--space-2)", padding: "var(--space-1) var(--space-3) var(--space-1) var(--space-1h)",
+          borderRadius: "var(--radius-pill)", border: "1px solid var(--border-standard)", background: "var(--surface-panel)", boxShadow: "var(--shadow-xs)", whiteSpace: "nowrap" } },
+        h("span", { "aria-hidden": true, style: { display: "grid", pointerEvents: "none" } }, h(Switch, { checked: true, onCheckedChange: () => {}, tabIndex: -1, "aria-hidden": true })),
+        h("span", { className: "text-label-sm text-standard" }, gate.label)),
+      h("span")) : null;
+    const columns = stages.map((stage, index) => (gate && index === stages.length - 1 ? "auto minmax(0, 1fr)" : "minmax(0, 1fr)")).join(" ");
+    return h("div", { role: "group", "aria-label": label, style: { position: "relative", width: "100%", minWidth: "38rem" } },
+      h("svg", { "aria-hidden": true, xmlns: "http://www.w3.org/2000/svg", style: { position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" } },
+        h("line", { x1: "4%", x2: "96%", y1: "50%", y2: "50%", stroke: "var(--border-prominent)", strokeWidth: 2, strokeDasharray: "4 6", strokeLinecap: "round" })),
+      h("div", { role: "list", style: { position: "relative", display: "grid", gridTemplateColumns: columns, columnGap: "var(--space-2)", alignItems: "center" } },
+        ...stages.flatMap((stage, index) => [
+          h("span", { key: stage.title, role: "listitem", "aria-label": stage.detail ? `${stage.title}: ${stage.detail}` : stage.title, style: rows },
+            h("span", { style: { alignSelf: "end" } }, stage.below ? null : callout(stage)),
+            node(stage, index),
+            h("span", { style: { alignSelf: "start" } }, stage.below ? callout(stage) : null)),
+          gate && index === stages.length - 2 ? h(Fragment, { key: "gate" }, gateMark) : null,
+        ])));
+  };
+
+  /** Accordion.tsx, several items (variant "form") in one SettingsGroup card,
+   * so they read as Buzz's rows: `items` { id, title, content }; `open`: the
+   * ids open at first. */
+  const Accordion = ({ label, items = [], open = [] }) =>
+    h("div", { "data-buzz-ui": "", className: "buzz-settings-group", "data-layout": "rows", role: "list", "aria-label": label },
+      ...items.map((item) => h("div", { key: item.id, role: "listitem", style: { paddingBlock: "var(--space-1)" } },
+        h(Disclosure, { title: item.title, defaultOpen: open.includes(item.id) }, item.content))));
+
+  /** A table in Diffs' card frame (as ChangeTable draws its rows): column
+   * heads in the caption role, a row per entry, each cell a kit part.
+   * `columns`: { key, label, align, width }; `rows`: { id, cells: { [key] } }. */
+  const RosterTable = ({ label, columns = [], rows = [] }) =>
+    h("div", { "data-buzz-ui": "", role: "region", "aria-label": label, style: { ...card, overflowX: "auto" } },
+      h("table", { style: { width: "100%", borderCollapse: "collapse" } },
+        h("thead", null, h("tr", null, ...columns.map((col) => h("th", { key: col.key, scope: "col", className: "text-caption text-subtle whitespace-nowrap",
+          style: { textAlign: col.align ?? "start", fontWeight: "var(--type-weight-medium)", padding: "var(--space-3) var(--space-4)", borderBottom: "1px solid var(--border-standard)", width: col.width } }, col.label)))),
+        h("tbody", null, ...rows.map((row, index) => h("tr", { key: row.id }, ...columns.map((col) => h("td", { key: col.key,
+          style: { padding: "var(--space-3) var(--space-4)", verticalAlign: "middle", textAlign: col.align ?? "start", borderTop: index ? "1px solid var(--border-standard)" : undefined, whiteSpace: col.wrap ? "normal" : "nowrap" } },
+          row.cells?.[col.key] ?? null)))))));
 
   /** Diffs' card (bundled/diffs, Diffs.module.css `.card`/`.fileHeader`):
    * the frame around a change. */
@@ -4850,7 +4959,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   // ---- Agents: Buzz's Agents page (src/bundled/agents), drawn with Buzz's own
   // rules copied under the kit's names (see kit/copy.mjs) ----
   // ---- copied from Buzz by kit/copy.mjs; the canary checks it; never edit it here ----
-  const COPIED_FROM = "desktop-v1.0.12";
+  const COPIED_FROM = "v1.0.12-preview.5-2-g54aa56bbb";
   const COPIED = [
    {
     "file": "src/bundled/agents/AgentCard.module.css",
@@ -4929,6 +5038,13 @@ function buzzUi(React, { nativeSelect = false } = {}) {
      ".workspaceBody {\n  display: grid;\n  flex: 1;\n  min-height: 0;\n  min-width: 0;\n}",
      ".workspacePane {\n  display: grid;\n  grid-area: 1 / 1;\n  min-height: 0;\n  min-width: 0;\n}",
      ".workspaceBody {\n  --workspace-push-duration: 300ms;\n  --workspace-push-easing: cubic-bezier(0.2, 0, 0, 1);\n}"
+    ]
+   },
+   {
+    "file": "src/bundled/watching/sonar.css",
+    "prefix": "sonar",
+    "rules": [
+     ".attention-sonar-ring {\n  position: absolute;\n  border: 1px solid currentColor;\n  border-radius: 50%;\n  opacity: var(--sonar-ring-opacity);\n}"
     ]
    }
   ];
@@ -5102,9 +5218,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         side ?? null));
 
   /** Agents grid gap and the design system's auto-fit component tracks. */
-  const Columns = ({ label, children }) =>
+  const Columns = ({ label, min = "14rem", children }) =>
     h("div", { className: copied("card", "grid"), role: "region", "aria-label": label,
-      style: { gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 14rem), 1fr))" } },
+      style: { gridTemplateColumns: `repeat(auto-fit, minmax(min(100%, ${min}), 1fr))` } },
       h(CopiedStyles), ...each(children));
 
   /** Board workspace: scrolling Kanban columns on the left with an optional
@@ -5755,7 +5871,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   return { VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
-    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard,
     StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
@@ -8047,9 +8163,10 @@ export { reviewScreens, reviewReplaces, reviewByline, reviewQueueOf, reviewCommu
 
 // ---- guide: stamped from src/guide/ by `npm run build`; edit it there ----
 // ---- How Agents Work: bundled explainer guide & setup summary ----------------
-// Drawn only with the Buzz UI kit. Shows how a request becomes work (who can
-// ask, where it runs, whose access it uses, who decides), answers common
-// questions in plain words, and keeps the technical detail folded away.
+// Drawn only with the Buzz UI kit. Opens like Buzz's own Agents page: a hero
+// with the four-step flow across it, then tabs for the overview, the person's
+// own agents (real rows, never a sample), common questions and the technical
+// detail, kept folded away.
 
 const AGENT_GUIDE_PAGE = "how-agents-work";
 /** The page's dock glyph: a light bulb, so it isn't a second Black 4 mark beside Black 4 team. */
@@ -8076,13 +8193,39 @@ const AGENT_GUIDE_STEPS = Object.freeze([
     eyebrow: "3 · It acts as its owner",
     title: "With its owner's access, never more",
     body: "Not the access of whoever asked. A team agent set to one business sees only that business.",
+    chips: ["One business"],
   },
   {
     glyph: "circleCheck",
     eyebrow: "4 · You decide",
     title: "Changes wait in Reviews",
     body: "Ads, emails, prices, storefront and CRM edits: a person approves before anything goes live.",
+    chips: ["Review required"],
   },
+]);
+
+/** Each step's tint (Buzz's categorical pairs), in the order of the steps. */
+const AGENT_GUIDE_TONES = Object.freeze(["blue", "amber", "green", "purple"]);
+/** A chip's tint, where one carries meaning; the rest stay neutral. */
+const AGENT_GUIDE_CHIP_TONES = Object.freeze({ "Only me": "blue", Local: "blue", "Cloud · 24/7": "amber", "One business": "green", "Review required": "purple" });
+
+/** The flow across the hero: the four steps, each an agent from Buzz's own
+ * avatar packs (carried by the kit; nothing remote of our own), in the
+ * mock's cyan, yellow, teal and pink. */
+const AGENT_GUIDE_FLOW = Object.freeze([
+  { title: "You ask", detail: "from a channel or DM", pack: "fuzzies-3", name: "Asker", glyph: "user", tone: "blue" },
+  { title: "It runs", detail: "local or cloud · 24/7", pack: "buzzies-1", name: "Runner", glyph: "terminal", tone: "amber" },
+  { title: "It acts as its owner", detail: "your access, never more", pack: "fuzzies-7", name: "Owner's agent", glyph: "key", tone: "green", below: true },
+  { title: "You decide", detail: "before it goes live", pack: "fuzzies-6", name: "Decider", glyph: "check", tone: "purple" },
+]);
+const AGENT_GUIDE_GATE = Object.freeze({ label: "Human" });
+
+/** The page's sections, one shown at a time. */
+const AGENT_GUIDE_TABS = Object.freeze([
+  { value: "overview", label: "Overview" },
+  { value: "agents", label: "Your agents" },
+  { value: "questions", label: "Common questions" },
+  { value: "details", label: "Technical details" },
 ]);
 
 /** Common questions, answered in a sentence or two. Fictional names only. */
@@ -8217,38 +8360,229 @@ function agentSetupSummaryView(React, { summary, onOpenGuide }) {
         : null));
 }
 
-/** The bundled "How Agents Work" page in Buzz, drawn solely with the Buzz UI kit. */
-function agentGuidePage(React, { openReviews, openSettings } = {}) {
+// ---- "Your agents right now": real rows from Buzz and Black 4 hosts ---------
+
+/** An audience value's label, in the guide's words. */
+function guideAudienceLabel(respondTo, businessRows = []) {
+  const value = String(respondTo ?? "");
+  if (value === "owner-only") return "Only me";
+  if (value === "staff") return "Staff";
+  if (value === "anyone") return "Anyone in channel";
+  if (value.startsWith("business:")) {
+    const id = value.slice("business:".length);
+    return (businessRows ?? []).find((row) => row.id === id)?.name || "One business";
+  }
+  return "";
+}
+
+/** What Black 4 hosts say about the person's agents, kept for the guide: the
+ * hardware part offers a `list` while it is mounted (`use`), the guide reads
+ * and refreshes it. No provider means no hosts to ask: the page then shows
+ * only what Buzz knows. */
+function hostedAgentsStore() {
+  let provider = null;
+  let state = { status: "idle", rows: [], error: null };
+  let inflight = null;
+  const listeners = new Set();
+  const notify = () => { for (const listener of [...listeners]) { try { listener(); } catch {} } };
+  const set = (next) => { state = { ...state, ...next }; notify(); };
+  const refresh = () => {
+    if (!provider) return Promise.resolve();
+    if (inflight) return inflight;
+    const mine = provider;
+    set({ status: "loading", error: null });
+    inflight = Promise.resolve()
+      .then(() => mine.list())
+      .then((rows) => { if (provider === mine) set({ status: "ready", rows: Array.isArray(rows) ? rows : [], error: null }); },
+        (error) => { if (provider === mine) set({ status: "failed", error: String(error?.message ?? error) }); })
+      .finally(() => { inflight = null; });
+    return inflight;
+  };
+  return {
+    use(next) {
+      provider = next ?? null;
+      if (!provider) { set({ status: "idle", rows: [], error: null }); return; }
+      void refresh();
+    },
+    read: () => state,
+    refresh,
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+  };
+}
+
+/** The rows of "Your agents right now": Buzz's agents owned by the viewer,
+ * each told more by a Black 4 host's `list` where one holds it (audience,
+ * access, where it runs), plus hosted agents the host says are the viewer's
+ * that this Buzz does not list. A row is risky when the agent acts with the
+ * person's full seat and anyone, or any staff member, may wake it. */
+function guideAgentRows({ local = [], viewer = null, hosted = { status: "idle", rows: [] }, businessRows = [] } = {}) {
+  const mine = (Array.isArray(local) ? local : []).filter((agent) => agent?.pubkey && (!viewer || agent.owner === viewer));
+  const byKey = new Map();
+  for (const row of hosted?.rows ?? []) if (row?.pubkey) byKey.set(String(row.pubkey).toLowerCase(), row);
+  const seen = new Set();
+  const rows = [];
+  const build = (agent, host) => {
+    const pubkey = String(agent?.pubkey ?? host?.pubkey);
+    const name = agent?.name || host?.name || pubkey.slice(0, 8);
+    const picture = agent?.picture ?? host?.picture ?? undefined;
+    const place = host ? (host.machine?.kind === "cloud" ? "cloud" : "hosted") : agent?.place === "here" ? "local" : agent?.place === "elsewhere" ? "elsewhere" : "hosted";
+    const runsOn = place === "cloud" ? "Cloud · 24/7" : place === "hosted" ? (host?.machine?.label ? `${host.machine.label} · 24/7` : "Hosted · 24/7") : place === "elsewhere" ? "Another computer" : "Local";
+    const audience = host ? String(host.respondTo ?? "") : "";
+    const audienceLabel = guideAudienceLabel(audience, businessRows);
+    // A hosted agent its host has not described yet: nothing is assumed about it.
+    const unread = !host && place !== "local" && place !== "elsewhere";
+    const access = host?.access === "platform" ? "platform" : unread ? "" : "full";
+    const scoped = access === "platform";
+    const accessLabel = unread ? "" : scoped ? (audience.startsWith("business:") ? "One business only" : "Black 4 tools only") : "Your full Black 4 seat";
+    const risky = !scoped && (audience === "anyone" || audience === "staff");
+    const summary = risky ? `${audienceLabel} on your full seat`
+      : audience === "owner-only" ? "Only you can ask"
+      : audience.startsWith("business:") ? `Team agent · ${audienceLabel}`
+      : audience === "anyone" || audience === "staff" ? `${audienceLabel} · Black 4 tools only`
+      : place === "local" || place === "elsewhere" ? "Audience set in Agents" : "";
+    rows.push({ id: pubkey, pubkey, name, picture, place, runsOn, audience, audienceLabel, access, accessLabel, risky, summary, unread, hostedBy: host?.machine?.label ?? null });
+  };
+  for (const agent of mine) {
+    const key = String(agent.pubkey).toLowerCase();
+    seen.add(key);
+    build(agent, byKey.get(key));
+  }
+  for (const [key, host] of byKey) if (!seen.has(key) && host.yours !== false) build(null, host);
+  rows.sort((a, b) => Number(b.risky) - Number(a.risky) || a.name.localeCompare(b.name));
+  return { rows, loading: hosted?.status === "loading" && !(hosted.rows ?? []).length, error: hosted?.status === "failed" ? hosted.error || "Black 4 hosts did not answer." : null };
+}
+
+/** The guide's view of the person's agents: Buzz's `agents` and `relay`
+ * (whose they are), the hosted store, and `businesses` (a business's name
+ * for an audience), read together and refreshed on demand. */
+function guideAgentSource({ agents, relay, hosted, businesses } = {}) {
+  const listeners = new Set();
+  let businessRows = null;
+  let businessRead = null;
+  const notify = () => { for (const listener of [...listeners]) { try { listener(); } catch {} } };
+  const readBusinesses = () => {
+    if (businessRows || typeof businesses !== "function" || businessRead) return;
+    businessRead = Promise.resolve().then(() => businesses())
+      .then((rows) => { businessRows = Array.isArray(rows) ? rows : []; }, () => {})
+      .finally(() => { businessRead = null; notify(); });
+  };
+  const read = () => {
+    let viewer = null;
+    let local = [];
+    try { viewer = relay?.snapshot?.()?.viewer ?? null; } catch {}
+    try { local = agents?.snapshot?.()?.agents ?? []; } catch {}
+    return guideAgentRows({ local, viewer, hosted: hosted?.read?.() ?? { status: "idle", rows: [] }, businessRows: businessRows ?? [] });
+  };
+  return {
+    read,
+    subscribe(listener) {
+      listeners.add(listener);
+      const offs = [];
+      for (const service of [agents, relay, hosted]) { try { offs.push(service?.subscribe?.(notify)); } catch {} }
+      return () => { listeners.delete(listener); for (const off of offs) { try { off?.(); } catch {} } };
+    },
+    refresh() { readBusinesses(); try { void hosted?.refresh?.(); } catch {} },
+  };
+}
+
+/** The bundled "How Agents Work" page in Buzz, drawn solely with the Buzz UI
+ * kit. `source`: a guideAgentSource; `openAgent(pubkey)`: Buzz's Agents page
+ * on that agent (where its Audience is changed); `reviews.use()`: the number
+ * of decisions waiting, for the header's Reviews. */
+function agentGuidePage(React, { openReviews, openSettings, openAgent, source, reviews } = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
-  const { Page, PanelHeader, PanelBody, Stack, Title, SectionTitle, Columns, InfoCard, ChipRow, Chip, Paragraph, Line, Disclosure, Button, Actions } = ui;
+  const { Page, PanelHeader, PanelBody, Stack, SectionTitle, Columns, InfoCard, ChipRow, Chip, Paragraph, Line, Caption, Disclosure, Accordion, Button, Actions, Tabs, Hero, FlowStrip,
+    RosterTable, AvatarCell, Avatar, StatusBadge, Skeleton, EmptyState, Note, Glyph, CountBadge, Strong, QuietLine, AVATARS } = ui;
+  const packUrl = (id) => AVATARS.find((avatar) => avatar.id === id)?.url;
+  const flow = AGENT_GUIDE_FLOW.map((stage) => ({ ...stage, picture: packUrl(stage.pack) }));
+  const stepNumber = (eyebrow) => `0${eyebrow.split(" · ")[0]}`;
+  const stepHeading = (eyebrow) => eyebrow.split(" · ").slice(1).join(" · ");
+
+  /** The person's agents, as the source reads them now, kept current. */
+  const useAgents = () => {
+    const [state, setState] = React.useState(() => (source ? source.read() : { rows: [], loading: false, error: null }));
+    React.useEffect(() => {
+      if (!source) return undefined;
+      const sync = () => setState(source.read());
+      const off = source.subscribe(sync);
+      source.refresh();
+      sync();
+      return off;
+    }, []);
+    return state;
+  };
+
+  function AgentsNow() {
+    const { rows, loading, error } = useAgents();
+    const columns = [
+      { key: "agent", label: "Agent", wrap: true },
+      { key: "runsOn", label: "Runs on" },
+      { key: "audience", label: "Audience" },
+      { key: "access", label: "Access" },
+      { key: "action", label: "", align: "end" },
+    ];
+    const table = rows.length ? h(RosterTable, { label: "Your agents right now", columns, rows: rows.map((row) => ({
+      id: row.id,
+      cells: {
+        agent: h(AvatarCell, { avatar: h(Avatar, { name: row.name, picture: row.picture, size: "small", shape: "squircle" }) },
+          Strong(row.name),
+          row.summary ? h(QuietLine, { glyph: row.risky ? "alert" : row.access === "platform" ? "lock" : "user" }, row.summary) : null),
+        runsOn: h(Chip, { label: row.runsOn, tone: row.place === "cloud" ? "amber" : undefined }),
+        audience: row.audienceLabel
+          ? (row.risky ? h(StatusBadge, { tone: "warning", title: "Anyone who can see the channel can put this agent to work with your access." }, row.audienceLabel)
+            : h(Chip, { label: row.audienceLabel, tone: row.audience === "owner-only" ? "blue" : row.audience.startsWith("business:") ? "green" : undefined }))
+          : Caption(row.unread ? "Not read yet" : "Set in Agents"),
+        access: row.accessLabel ? Line(row.accessLabel) : Caption("Not read yet"),
+        action: row.risky && openAgent ? h(Button, { size: "sm", variant: "outline", onClick: () => openAgent(row.pubkey) }, "Open agent") : null,
+      },
+    })) }) : null;
+    return h("section", { "aria-label": "Your agents right now" },
+      h(Stack, { gap: 2 },
+        h(SectionTitle, { title: "Your agents right now", subtitle: rows.some((row) => row.risky)
+          ? "An agent marked Anyone in channel or Staff works with your full seat for whoever asks. Open it to narrow its Audience."
+          : "Where each of your agents runs, who can wake it, and whose access it uses." }),
+        table,
+        loading && !rows.length ? h(Skeleton, { layout: "list" }) : null,
+        !loading && !rows.length && !error ? h(EmptyState, { glyph: "robot", title: "No agents yet", description: "Make one in Agents. It will show here with where it runs and who can ask it.",
+          action: openAgent ? h(Button, { size: "sm", variant: "subtle", onClick: () => openAgent() }, "Open Agents") : undefined }) : null,
+        error ? Note(`Black 4 hosted agents are not shown: ${error}`) : null));
+  }
+
   return function AgentGuidePage() {
+    const [tab, setTab] = React.useState("overview");
+    const waiting = reviews?.use?.() ?? 0;
     const headerActions = [
-      openReviews ? h(Button, { key: "reviews", size: "sm", variant: "outline", onClick: openReviews }, "Reviews") : null,
+      openReviews ? h(Button, { key: "reviews", size: "sm", variant: "outline", onClick: openReviews }, "Reviews", waiting > 0 ? h(CountBadge, { count: waiting, label: `${waiting} decisions waiting` }) : null) : null,
       openSettings ? h(Button, { key: "settings", size: "sm", variant: "outline", onClick: openSettings }, "Settings") : null,
     ].filter(Boolean);
+    const section = tab === "agents" ? h(AgentsNow)
+      : tab === "questions" ? h("section", { "aria-label": "Common questions" },
+        h(Stack, { gap: 2 },
+          h(SectionTitle, { title: "Common questions" }),
+          h(Accordion, { label: "Common questions", open: [AGENT_GUIDE_QUESTIONS[0].question],
+            items: AGENT_GUIDE_QUESTIONS.map((item) => ({ id: item.question, title: item.question, content: Paragraph(item.answer) })) })))
+      : tab === "details" ? h("section", { "aria-label": "Technical details" },
+        h(Disclosure, { title: "Technical details", glyph: "settings", defaultOpen: true },
+          h(Stack, { gap: 2 }, ...AGENT_GUIDE_DETAILS.map((line, index) => h("div", { key: String(index) }, Paragraph(line))))))
+      : h("section", { "aria-label": "How it works" },
+        h(Columns, { label: "How it works", min: "24rem" },
+          ...AGENT_GUIDE_STEPS.map((step, index) => h(InfoCard, { key: step.eyebrow, glyph: step.glyph, tone: AGENT_GUIDE_TONES[index], number: stepNumber(step.eyebrow), title: stepHeading(step.eyebrow), lead: step.title },
+            Line(step.body),
+            step.chips ? h(ChipRow, null, ...step.chips.map((chip) => h(Chip, { key: chip, label: chip, tone: AGENT_GUIDE_CHIP_TONES[chip] }))) : null))));
     return h(Page, {
       label: "How Agents Work",
       header: h(PanelHeader, { title: "How Agents Work", glyph: AGENT_GUIDE_GLYPH, actions: headerActions }),
     },
       h(PanelBody, null,
         h(Stack, { gap: "section" },
-          h(Stack, { gap: 2 },
-            Title("What your agents do, and what they can't"),
-            Paragraph("Agents read your business, do the work and draft changes. Anything that touches a customer, money or a live system waits for a person to approve it.")),
-          h("section", { "aria-label": "How it works" },
-            h(Columns, { label: "How it works" },
-              ...AGENT_GUIDE_STEPS.map((step) => h(InfoCard, { key: step.eyebrow, glyph: step.glyph, eyebrow: step.eyebrow, title: step.title },
-                Line(step.body),
-                step.chips ? h(ChipRow, null, ...step.chips.map((chip) => h(Chip, { key: chip, label: chip }))) : null)))),
-          h("section", { "aria-label": "Common questions" },
-            h(SectionTitle, { title: "Common questions" }),
-            h(Columns, { label: "Common questions" },
-              ...AGENT_GUIDE_QUESTIONS.map((item) => h(InfoCard, { key: item.question, title: item.question }, Line(item.answer))))),
-          h(Disclosure, { title: "Technical details" },
-            h(Stack, { gap: 2 }, ...AGENT_GUIDE_DETAILS.map((line, index) => h("div", { key: String(index) }, Paragraph(line))))),
+          h(Hero, { label: "What agents do", title: "What your agents do, and what they can't",
+            lede: "Agents read your business, do the work and draft changes. Anything that touches a customer, money or a live system waits for a person to approve it." },
+            h(FlowStrip, { label: "How a request becomes work", stages: flow, gate: AGENT_GUIDE_GATE })),
+          h(Tabs, { label: "Guide sections", value: tab, items: AGENT_GUIDE_TABS.map((item) => ({ ...item })), onChange: setTab }),
+          section,
           (openReviews || openSettings) ? h(Actions, null,
-            openSettings ? h(Button, { key: "settings-cta", variant: "prominent", onClick: openSettings }, "Check your Black 4 settings") : null,
+            openSettings ? h(Button, { key: "settings-cta", variant: "prominent", onClick: openSettings }, "Check your Black 4 settings", h(Glyph, { name: "arrowRight", size: 14 })) : null,
             openReviews ? h(Button, { key: "reviews-cta", variant: "outline", onClick: openReviews }, "Go to Reviews") : null) : null)));
   };
 }
@@ -9110,7 +9444,7 @@ function fleetTeamMarks(ctx, teams) {
 
 export { fleetTeamSession, fleetTeamDirectory, fleetTeamMarks, fleetAgentOwner, fleetSchnorrVerify, FLEET_TEAM_MAX_AGE_MS };
 // ---- end fleet ----
-export { AGENT_GUIDE_PAGE, AGENT_GUIDE_STEPS, AGENT_GUIDE_QUESTIONS, AGENT_GUIDE_DETAILS, AGENT_GUIDE_GLYPH, agentSetupSummary, agentSetupSummaryView, agentGuidePage };
+export { AGENT_GUIDE_PAGE, AGENT_GUIDE_STEPS, AGENT_GUIDE_QUESTIONS, AGENT_GUIDE_DETAILS, AGENT_GUIDE_GLYPH, AGENT_GUIDE_FLOW, AGENT_GUIDE_TABS, agentSetupSummary, agentSetupSummaryView, agentGuidePage, guideAgentRows, guideAgentSource, hostedAgentsStore, guideAudienceLabel };
 
 /** buzz-acp's own conversation levers, by the names the machine lists them
  * under (`controls` in its models reply: the bounds or values of each, and
@@ -9156,7 +9490,7 @@ export const controlValue = (row, schema, id) => (id === "" ? null : Array.isArr
  * `sign` mints a door pass (the MCP's `sign_hardware_request`);
  * `access` is the Agent access link (`use()` reads it in a component, `link()`
  * asks for it), so the form can offer the one step it needs. */
-export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, teams = null, hosts, account, builderlab, openGuide, hostCtx, askHandoff } = {}) {
+export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, teams = null, hosts, account, builderlab, openGuide, guide, hostCtx, askHandoff } = {}) {
   const React = ctx.react;
   const h = React.createElement;
   const activeHosts = Array.isArray(hosts) ? hosts : account?.kind === "customer" ? [] : MACHINES;
@@ -9185,6 +9519,26 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     connect: ({ machine, pubkey, signal }) => connectSignin({ ask, machine, pubkey, me: viewerKey(), sessions, login: signinLogin, hosts: activeHosts, signal }),
   });
   const beats = heartbeatRemote(ask, directory);
+  // "Your agents right now" (How Agents Work) reads each machine's `list`
+  // through here, in the plugin's own shape, while this part is mounted.
+  if (guide && ask && activeHosts.length) {
+    const listHosted = async () => {
+      const settled = await Promise.allSettled(activeHosts.map((machine) =>
+        askMachine(ask, machine, { op: "list" }, { timeoutMs: STATUS_TIMEOUT_MS, hosts: activeHosts }).then((reply) => {
+          if (reply && reply.ok === false) throw new Error(reply.error || "refused");
+          return (reply?.agents ?? []).filter((row) => row?.pubkey).map((row) => ({
+            pubkey: row.pubkey, name: typeof row.name === "string" ? row.name : "", picture: typeof row.picture === "string" ? row.picture : undefined,
+            machine: { id: machine.id, label: machine.label, kind: machine.kind },
+            respondTo: audienceValue(row.respondTo, row.audience?.businessId), access: row.access === "platform" ? "platform" : "full",
+            yours: row.yours !== false, createdBy: typeof row.createdBy === "string" ? row.createdBy : null }));
+        })));
+      const rows = settled.filter((entry) => entry.status === "fulfilled").flatMap((entry) => entry.value);
+      if (!rows.length && settled.length && settled.every((entry) => entry.status === "rejected")) throw settled[0].reason;
+      return rows;
+    };
+    const offer = () => { guide.use({ list: listHosted }); return () => guide.use(null); };
+    if (typeof ctx.effect === "function") ctx.effect(offer); else offer();
+  }
 
   // Builderlab sign-in for agents in communities that require it (see
   // builderlabLogin): the person's session on this computer, and the grants
@@ -10376,7 +10730,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
  * to remove a registered agent type, but a registration lasts as long as the
  * scope that made it, so the types live in their own child scope (`ctx.plugin`),
  * disposed to withdraw or re-register when the authorized host list changes. */
-export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, teams, builderlab, openGuide, register = applyHardware, onChange } = {}) {
+export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, teams, builderlab, openGuide, guide, register = applyHardware, onChange } = {}) {
   let scope = null;
   let failed = false;
   let signature = null;
@@ -10390,7 +10744,7 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, tea
       if (typeof ctx.plugin !== "function") {
         // An older host: the type stays until the plugin stops.
         scope = { dispose() {} };
-        register(ctx, { report, access, sign, proxy, businesses, teams, hosts, account, builderlab, openGuide, hostCtx: ctx });
+        register(ctx, { report, access, sign, proxy, businesses, teams, hosts, account, builderlab, openGuide, guide, hostCtx: ctx });
         onChange?.();
         return;
       }
@@ -10398,7 +10752,7 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, tea
         name: "black4-hardware",
         inject: ["react", "host", "agents", "pages"],
         apply: (child) => {
-          try { register(child, { report, access, sign, proxy, businesses, teams, hosts, account, builderlab, openGuide, hostCtx: ctx }); } catch (error) { fail(error); }
+          try { register(child, { report, access, sign, proxy, businesses, teams, hosts, account, builderlab, openGuide, guide, hostCtx: ctx }); } catch (error) { fail(error); }
         },
       });
       onChange?.();

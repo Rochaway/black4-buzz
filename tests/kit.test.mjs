@@ -60,6 +60,8 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
     "Switch", "SwitchRow", "Tabs", "TextField", "Title", "Toolbar", "VARIANTS", "Value",
     "AVATARS", "AgentBrowse", "AgentCard", "AgentGrid", "AgentPanel", "AgentPortrait", "AgentProfile", "AvatarChoices", "COPIED", "COPIED_FROM", "CardMark",
     "Glyph", "HeaderTab", "InfoCard", "Menu", "NameActions", "NameInput", "Picture", "glyphImage",
+    // How Agents Work
+    "Hero", "FlowStrip", "Accordion", "RosterTable",
     // Reviews
     "ChangeTable", "Checkbox", "Chip", "ChipRow", "DecisionBar", "DecisionCard", "DiffText", "Frame", "ListGroup", "MediaPair", "MessageCard", "MessageRow", "SelectRow", "Skeleton",
     "Split", "Surface", "Avatar", "Byline", "Canvas", "CanvasImage", "QuietLine", "Question", "Permits", "Article", "Layers",

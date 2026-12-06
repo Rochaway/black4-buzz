@@ -28,6 +28,8 @@ export const TAKEN = {
   "src/features/profiles/ProfileHero.module.css": { prefix: "hero", rules: [".hero", ".actions", ".avatarBackdrop", ".avatarBackdropImage",
     ".panelHero", ".panelHero:first-child", ".hero :is(h2, h3)"] },
   "src/features/panels/Panels.module.css": { prefix: "panels", rules: [".workspace", ".workspace > header", ".workspaceBody", ".workspacePane"] },
+  // Attention's sonar (the concentric rings behind an agent), for the guide's first step.
+  "src/bundled/watching/sonar.css": { prefix: "sonar", rules: [".attention-sonar-ring"] },
 };
 export const CATALOG = "src/features/agents/avatar-packs/catalog.json";
 

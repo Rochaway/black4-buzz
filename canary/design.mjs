@@ -98,7 +98,7 @@ for (const name of uses.utilities) {
 }
 for (const name of uses.customProperties) {
   checks++;
-  if (!css.includes(`var(${name}`)) missing(`the custom property ${name}`, "no longer reads it in any stylesheet");
+  if (!css.includes(`var(${name}`) && !new RegExp(`${escape(name)}\\s*:`).test(css)) missing(`the custom property ${name}`, "no longer reads or defines it in any stylesheet");
 }
 
 // Buzz's own rules the kit copies, and the avatar packs it offers.
