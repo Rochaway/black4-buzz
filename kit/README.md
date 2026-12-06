@@ -75,7 +75,7 @@ is.
 | `DiffText` | Diffs' card and insert/delete fills (`bundled/diffs`) | A word diff: added words on the insert tint, removed words struck through on the delete tint. Never red text. |
 | `ChangeTable` | Diffs' card | Fields before and after: each row's label, Now and After; unchanged rows read once, quietly. |
 | `MediaPair`, `Frame` | Diffs' card and `.preview` | Before and after images; the finished work as a page in a bounded frame. |
-| `DecisionBar` | Activity's toolbar border, at the bottom | The bar under a panel's body: a status line, then the actions. |
+| `DecisionBar`, `DecisionCard` | Activity's toolbar border, at the bottom; full-width message card | The bar under a panel's body (status line + actions); a full-sized in-chat decision card with header strip, work body and inline `DecisionBar`. |
 | `Skeleton` | (Buzz has none) inset bars in the real layout | Loading, without a spinner in place of the content. |
 | `Checkbox` | `Checkbox` | A checkbox the row names. |
 | `SelectRow`, `ListGroup`, `Split` | Activity's `MessageListRow` in a `NavigationCard`; Inbox's workspace | A list row with an optional Checkbox beside it; a titled list; the list beside the preview. |

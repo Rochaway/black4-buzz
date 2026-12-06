@@ -673,8 +673,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * `.preview`), with its Now / After toggle at the top. The live work area is
    * sized by the article's grid. Buzz places the native browser using its
    * measured bounds, regardless of any DOM overflow clipping. */
-  const Canvas = ({ label, toolbar, fit = false, children }) =>
-    h("figure", { "aria-label": label, style: { ...card, margin: 0, position: "relative", display: "flex", flexDirection: "column", flex: "1 1 auto", minHeight: fit ? 0 : "min(34rem, 64vh)" } },
+  const Canvas = ({ label, toolbar, fit = false, compact = false, children }) =>
+    h("figure", { "aria-label": label, style: { ...card, margin: 0, position: "relative", display: "flex", flexDirection: "column", flex: compact ? "0 0 auto" : "1 1 auto", minHeight: fit ? 0 : compact ? "14rem" : "min(34rem, 64vh)", maxHeight: compact ? "26rem" : undefined } },
       toolbar ? h("div", { style: { ...cardHeader, justifyContent: "space-between" } }, ...each(toolbar)) : null,
       h("div", { style: { flex: 1, minHeight: 0, display: "flex", alignItems: "stretch", justifyContent: "center", overflow: "auto", background: "var(--surface-inset)" } }, ...each(children)));
   /** Layers in the canvas, each filling it, the last on top (a live page over its capture). */
@@ -708,6 +708,15 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * scrolling frame) with an embedded view inside. */
   const Frame = ({ label, children }) =>
     h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, style: { ...card, display: "flex", height: "min(28rem, 60vh)", minHeight: "16rem" } }, ...each(children));
+  /** A full-sized, Buzz-native decision card inside a conversation message:
+   * header strip on inset surface, bold work body, and an inline DecisionBar. */
+  const DecisionCard = ({ label, header, footer, children }) =>
+    h("article", { "data-buzz-ui": "", "aria-label": label, style: { minWidth: 0, width: "100%", overflow: "hidden", border: "1px solid var(--border-standard)",
+        borderRadius: "var(--radius-container)", background: "var(--surface-panel)", color: "var(--text-standard)", boxShadow: "var(--shadow-sm)", display: "flex", flexDirection: "column" } },
+      header ? h("div", { style: { display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2) var(--space-3)",
+        padding: "var(--space-3) var(--space-panel-inset)", background: "var(--surface-inset)", borderBottom: "1px solid var(--border-standard)" } }, ...each(header)) : null,
+      h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-3)", padding: "var(--space-4) var(--space-panel-inset)", minWidth: 0 } }, ...each(children)),
+      footer ?? null);
   /** A message's card (Diffs' DiffMessage card): a quiet frame around rows. */
   const MessageCard = ({ label, children }) =>
     h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, style: { ...card, display: "grid" } }, ...each(children));
@@ -1651,7 +1660,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   return { VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
-    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, DiffText, ChangeTable, MediaPair, DecisionBar, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard,
     StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,

@@ -60,7 +60,7 @@ function reviewsPart(ctx, bridge) {
   const businessNames = new Map();
   const screens = reviewScreens(React, store, { use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
     businessName: (id) => businessNames.get(id) });
-  const { ReviewItem, QueueList, QueueFilters, useStore, useConnection, NotConnected, decideTogether } = screens;
+  const { ReviewItem, InlineReviewCard, QueueList, QueueFilters, useStore, useConnection, NotConnected, decideTogether } = screens;
   const disposers = [];
   const own = (dispose) => { if (typeof dispose === "function") disposers.push(dispose); else if (dispose?.dispose) disposers.push(() => dispose.dispose()); };
 
@@ -331,47 +331,19 @@ function reviewsPart(ctx, bridge) {
     matches: (url) => Boolean(reviewUrl(url)),
     component: function ReviewLink() { return h(ui.LinkChip, { label: "Black 4 review" }); },
   });
-  /** One row per review link: the question and its live state. */
-  function LinkRow({ url, open }) {
-    useStore();
-    const link = useConnection();
-    const locator = reviewLocator(url);
-    const [failed, setFailed] = React.useState(null);
-    const [opened, setOpened] = React.useState(null); // { businessId, assetId } once read
-    React.useEffect(() => {
-      if (link.status !== "connected" || !locator?.assetId) return;
-      store.open(locator).then((review) => { setFailed(null); setOpened({ businessId: review.businessId, assetId: review.assetId }); }, (error) => setFailed(error));
-    }, [url, link.status]);
-    const businessId = opened?.businessId ?? locator?.businessId ?? reviewOrder(store.queue).find((entry) => entry.assetId === locator?.assetId)?.businessId;
-    const review = locator?.assetId && businessId ? store.cachedReview(businessId, locator.assetId) : null;
-    const item = review ? (review.items.find((candidate) => candidate.key === locator.itemKey) ?? review.items[0]) : null;
-    const receipt = review && item ? store.receipt(reviewItemId(review.businessId, review.assetId, item.key)) : null;
-    const state = item ? reviewState(item, receipt) : null;
-    const title = item ? reviewHeadline({ question: item.card?.question, title: item.title, reviewTitle: review.title }) : failed?.code === "elsewhere" ? "A Black 4 review" : failed ? "A Black 4 review" : "Loading the review…";
-    const { maker } = item ? reviewByline(review, item) : { maker: null };
-    const profile = maker?.pubkey ? bridge.profile?.(maker.pubkey) : null;
-    const kind = item ? store.pictureKind(review.businessId, review.assetId, item.key) : null;
-    const queued = item ? reviewOrder(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key) : null;
-    React.useEffect(() => { if (kind) store.image(review.businessId, review.assetId, item.key, kind); }, [kind, item?.key]);
-    return h(ui.MessageRow, { title,
-      subtitle: state ? `${review.businessName} · ${screens.bylineWords(review, item)} · ${state.text}` : failed ? (failed.code === "elsewhere" ? "Not in your queue" : "Couldn't read it") : "",
-      avatar: maker ? h(ui.Avatar, { name: profile?.name || maker.name, picture: profile?.picture, size: "small", shape: maker.agent ? "squircle" : "circle" }) : null,
-      thumbnail: (queued ? store.queuePicture(queued) : null) ?? (kind ? store.picture(review.businessId, review.assetId, item.key, kind) : null),
-      loading: !item && !failed && link.status === "connected", onOpen: open, openLabel: "Open" });
-  }
   function ReviewPreview({ url, open }) {
     const link = useConnection();
     if (link.status !== "connected") return h(ui.MessageCard, { label: "Black 4 review" }, h(NotConnected, { link, compact: true }));
-    return h(ui.MessageCard, { label: "Black 4 review" }, h(LinkRow, { url, open }));
+    return h(InlineReviewCard, { url, open });
   }
-  /** One card per message for every review link in it, under the message. */
+  /** Full-sized, Buzz-native decision cards for every review link in a message. */
   function ReviewMessageCard({ message, open }) {
     const link = useConnection();
     const urls = reviewLinksIn(message?.content);
     if (!urls.length) return null;
     const label = urls.length === 1 ? "Black 4 decision" : `${urls.length} Black 4 decisions`;
     if (link.status !== "connected") return h(ui.MessageCard, { label }, h(NotConnected, { link, compact: true }));
-    return h(ui.MessageCard, { label }, ...urls.map((url) => h(LinkRow, { key: url, url, open: () => open?.(url) })));
+    return h(ui.Stack, { gap: 2 }, ...urls.map((url) => h(InlineReviewCard, { key: url, url, open: () => open?.(url) })));
   }
   if (typeof ctx.conversation.registerAccessory === "function") {
     ctx.conversation.registerAccessory({ id: "review-decisions", title: "Black 4 decisions", order: -10, placement: "message", component: ReviewMessageCard });

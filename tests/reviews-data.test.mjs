@@ -659,3 +659,56 @@ test("the community's one business: matched by host, none or several is no busin
   assert.equal(reviewCommunityBusiness(answer([row("a", "one.test", "retired")]), "one.test"), null, "a retired business is not one");
   assert.equal(reviewCommunityBusiness(answer([row("a", "one.test")]), ""), null, "no community open");
 });
+
+test("shelve and unshelve use the single-use voidToken, update the queue, and refresh the token", async () => {
+  let shelved = null;
+  let tokenIndex = 0;
+  const listed = () => ({ kind: "black4_review_queue", total: shelved ? 0 : 1, listed: shelved ? 0 : 1, reviews: shelved ? [] : [
+    { businessId: "business-crumb", businessName: "Crumb & Co", assetId: "rv_bakery", title: "Menu", items: [{ key: "hero", version: 1, title: "Change hero", age: "1m" }] }] });
+  const { store, calls } = data({
+    review_queue: () => tool(listed()),
+    open_review: () => {
+      tokenIndex += 1;
+      return tool({ ...bakery({ version: 1 }), shelved }, {
+        decisionTokens: { hero: { token: `dt_${tokenIndex}`, version: 1, expiresAt: new Date(Date.now() + 600_000).toISOString() } },
+        voidToken: { token: `vt_${tokenIndex}`, expiresAt: new Date(Date.now() + 600_000).toISOString() },
+        previews: {},
+        beforePreviews: {},
+      });
+    },
+    shelve_review: (args) => {
+      assert.equal(args.businessId, "business-crumb");
+      assert.equal(args.assetId, "rv_bakery");
+      assert.equal(args.voidToken, "vt_1");
+      shelved = { by: "Operator", at: "2026-12-05T19:00:00Z", note: null };
+      return tool({ review: { businessId: "business-crumb", assetId: "rv_bakery", shelved }, next: "Shelved." });
+    },
+    unshelve_review: (args) => {
+      assert.equal(args.businessId, "business-crumb");
+      assert.equal(args.assetId, "rv_bakery");
+      assert.equal(args.voidToken, "vt_2");
+      shelved = null;
+      return tool({ review: { businessId: "business-crumb", assetId: "rv_bakery", shelved: null }, next: "Unshelved." });
+    },
+  });
+  await store.readQueue();
+  const review = await store.open({ businessId: "business-crumb", assetId: "rv_bakery" });
+  assert.equal(store.canShelve(review), true);
+  const shelveResult = await store.shelve(review, { unshelve: false });
+  assert.equal(shelveResult.ok, true);
+  assert.equal(shelveResult.shelved, true);
+  assert.equal(store.queue.reviews.length, 0, "shelved review leaves the queue");
+  await settle();
+  const afterShelve = store.cachedReview("business-crumb", "rv_bakery");
+  assert.equal(afterShelve.shelved.by, "Operator");
+  assert.equal(store.canShelve(afterShelve), true, "fresh voidToken allows immediate unshelve");
+
+  const unshelveResult = await store.shelve(afterShelve, { unshelve: true });
+  assert.equal(unshelveResult.ok, true);
+  assert.equal(unshelveResult.shelved, false);
+  await settle();
+  assert.equal(store.cachedReview("business-crumb", "rv_bakery").shelved, null);
+  assert.deepEqual(calls.filter((call) => call.name.endsWith("_review")).map((call) => call.name), [
+    "open_review", "shelve_review", "open_review", "unshelve_review", "open_review",
+  ]);
+});

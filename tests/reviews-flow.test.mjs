@@ -186,14 +186,59 @@ test("the Goal filter: drawn only when the server counts goals; a goal is asked 
   assert.match(a.label(a.page()), /Change the price\?/, "No goal: the other one, opened at once");
 });
 
-test("the message card: one card for every review link in a message, each with its question and live state", async (t) => {
-  const a = await app(t);
+test("the message card: full-sized Buzz-native decision card per review link, with inline Approve, Undo, Expand, and live state", async (t) => {
+  const SPRING = { path: "goals/spring-orders.md", title: "More spring orders" };
+  const a = await app(t, {
+    reviews: {
+      goals: { hero: [SPRING], price: [] },
+      preview: { url: "https://content.example.test/v/preview/menu.html", contentType: "text/html" },
+    },
+    browser: { available: true, View: () => ({ type: "browser-view" }) },
+  });
+  const [hero] = a.reviews.review.items;
+  Object.assign(hero, { change: { method: "PUT", endpoint: "/admin/api/2025-01/pages/7.json", connector: "shopify", connection: "crumb-shop", lines: [], more: 0 } });
+  const opened = [];
   const message = { content: `Two for you: ${LINK} and https://app.black4.ai/r/rv_bakery?v=1&item=price, plus https://example.test/r/x.` };
-  a.expand(a.registered.accessory.component({ message, open: () => true }));
+  const renderCard = () => a.expand(a.registered.accessory.component({ message, open: (url) => { opened.push(url); return true; } }));
+  renderCard();
   await settle();
-  const card = a.expand(a.registered.accessory.component({ message, open: () => true }));
-  assert.match(a.label(card), /Change the hero\?.*Crumb & Co · copy-bot · Mira · Asked by Weekly refresh · Waiting for you.*Change the price\?/, "question, business, who made it and what set it off, live state");
+  await settle();
+  let card = renderCard();
+  const words = a.label(card);
+  assert.match(words, /Crumb & Co/, "business name in header");
+  assert.match(words, /Goal: More spring orders/, "goal chip in header");
+  assert.match(words, /copy-bot · Mira/, "maker byline in header");
+  assert.match(words, /Asked by Weekly refresh/, "origin in header");
+  assert.match(words, /Updates Shopify/, "destination chip in header");
+  assert.match(words, /Waiting for you/, "live state badge in header");
+  assert.match(words, /Change the hero\?/, "first review headline");
+  assert.match(words, /Change the price\?/, "second review headline");
+  assert.ok(a.find(card, (node) => node.type === "h2" && a.label(node) === "Change the hero?"), "bold h2 headline");
+  assert.ok(a.find(card, (node) => node.type === "img" && /^data:image\//.test(String(node.props?.src ?? ""))), "inline hero capture image");
+  assert.equal(a.find(card, (node) => node.type === "browser-view"), null, "never mounts native browser overlay inside scrolling chat");
+  assert.doesNotMatch(JSON.stringify(card), /b4rd_|grant-secret/, "no decision token or grant URL on screen");
+  assert.ok(a.button(card, "Expand"), "Expand button opens full side panel");
+  a.button(card, "Expand").props.onClick();
+  assert.deepEqual(opened, [LINK], "Expand opens the review URL");
+  assert.ok(a.button(card, "Approve"), "inline Approve button");
+  assert.ok(a.button(card, "Ask for changes"), "inline Ask for changes button");
+  assert.ok(a.button(card, "Reject"), "inline Reject button");
   assert.equal(a.expand(a.registered.accessory.component({ message: { content: "no links here" }, open: () => true })), null);
+
+  // Inline Approve + Undo + live post-approval status right inside chat.
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  a.button(card, "Approve").props.onClick();
+  card = renderCard();
+  assert.match(a.label(card), /Approving in 8 s/, "8 s Undo countdown inline");
+  a.button(card, "Undo").props.onClick();
+  t.mock.timers.tick(9000); await settle();
+  assert.equal(decided(a).length, 0, "inline Undo cancels decision");
+
+  card = renderCard();
+  a.button(card, "Approve").props.onClick();
+  t.mock.timers.tick(8100); await settle(); await settle();
+  assert.equal(decided(a).length, 1, "inline Approve sends once with token");
+  assert.match(a.label(renderCard()), /Approved by Sam Rivera · waiting to run/, "live post-approval status inline");
 });
 
 test("the queue the badge polls carries each review's capture into the queue rows, from _meta", async (t) => {

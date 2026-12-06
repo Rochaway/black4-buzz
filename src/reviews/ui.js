@@ -10,7 +10,7 @@ function reviewScreens(React, store, bridge) {
   const h = React.createElement;
   const ui = buzzUi(React);
   const { Button, IconButton, PanelHeader, Subview, PanelBody, EmptyState, Column, Actions, Stack, SectionTitle, Title, Caption, Strong, Lines, Line, Note, Status,
-    Disclosure, Group, Row, Pre, Failure, TextField, CountBadge, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, Skeleton, SelectRow, ListGroup, Split, Toolbar,
+    Disclosure, Group, Row, Pre, Failure, TextField, CountBadge, Badge, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, MessageCard, MessageRow, Skeleton, SelectRow, ListGroup, Split, Toolbar,
     Avatar, Byline: BylineLine, Canvas, CanvasImage, QuietLine, Question, Tabs } = ui;
 
   const CONNECTION_TEXT = {
@@ -216,14 +216,27 @@ function reviewScreens(React, store, bridge) {
         h(Button, { key: "cancel", variant: "outline", onClick: () => store.clear(id) }, "Cancel"));
     }
     const decision = receipt?.decision ?? item.decision;
+    const shelf = store.shelfStatus?.(review) ?? null;
+    const canShelve = Boolean(store.canShelve?.(review));
+    const shelfLine = review.shelved
+      ? h(QuietLine, { glyph: "inbox" }, `Shelved${review.shelved.by ? ` by ${review.shelved.by}` : ""}${review.shelved.note ? ` · ${review.shelved.note}` : ""}`)
+      : null;
+    const shelfError = shelf?.state === "failed" ? Line(shelf.message, { danger: true, role: "alert" }) : null;
+    const shelfButton = canShelve
+      ? (review.shelved
+        ? h(Button, { key: "unshelve", variant: "outline", loading: shelf?.state === "saving" && shelf.action === "unshelve", onClick: () => void store.shelve(review, { unshelve: true }) }, "Unshelve")
+        : h(Button, { key: "shelve", variant: "ghost", loading: shelf?.state === "saving" && shelf.action === "shelve", onClick: () => void store.shelve(review, { unshelve: false }) }, "Shelve"))
+      : null;
     if (decision || !item.decidable) {
-      return h(DecisionBar, { status: Strong(reviewState(item, receipt).text) },
-        decision?.feedback ? Caption(decision.feedback) : null);
+      return h(DecisionBar, { status: h(Stack, { gap: 2 }, Strong(reviewState(item, receipt).text), shelfLine, shelfError) },
+        decision?.feedback ? Caption(decision.feedback) : null,
+        review.shelved ? shelfButton : null);
     }
     if (!store.canDecide(review, item)) {
       // This connection got no decision token: say so quietly; never the website.
-      return h(DecisionBar, { status: Line("Deciding isn't available on this connection yet.") },
-        h(Button, { key: "retry", variant: "outline", onClick: onReload }, "Retry"));
+      return h(DecisionBar, { status: h(Stack, { gap: 2 }, Line("Deciding isn't available on this connection yet."), shelfLine, shelfError) },
+        h(Button, { key: "retry", variant: "outline", onClick: onReload }, "Retry"),
+        shelfButton);
     }
     if (compose) {
       const words = COMPOSE[compose];
@@ -239,10 +252,13 @@ function reviewScreens(React, store, bridge) {
     return h(DecisionBar, { status: h(Stack, { gap: 2 },
         // No stake and no facts: no line (the header already names the business).
         card.stake?.text || card.facts?.length ? h(QuietLine, { glyph: STAKE_GLYPH[card.stake?.kind] ?? null }, card.stake?.text || card.facts.join(" · ")) : null,
-        item.action ? ui.Permits(item.action) : null) },
+        item.action ? ui.Permits(item.action) : null,
+        shelfLine,
+        shelfError) },
       h(Button, { key: "approve", variant: "prominent", autoFocus, "aria-keyshortcuts": "A", onClick: () => store.propose({ review, item, verdict: "approved" }) }, "Approve"),
       h(Button, { key: "changes", variant: "outline", "aria-keyshortcuts": "C", onClick: () => setCompose("changes_requested") }, "Ask for changes"),
-      h(Button, { key: "reject", variant: "ghost", onClick: () => setCompose("rejected") }, "Reject"));
+      h(Button, { key: "reject", variant: "ghost", onClick: () => setCompose("rejected") }, "Reject"),
+      shelfButton);
   }
 
   // ---- one item --------------------------------------------------------------------
@@ -358,6 +374,139 @@ function reviewScreens(React, store, bridge) {
       details: h(Details, { review, item }) },
       h(Work, { review, item, link: preview }));
     return wrap(review.businessName, body, bar ?? h(Decide, { review, item, compose, setCompose, onReload: () => setRevision((n) => n + 1) }), fit);
+  }
+
+  /** Inline hero preview for a chat DecisionCard. Never mounts a native
+   * browser overlay inside a scrolling message list; shows the platform
+   * capture or media image with Now/After toggle, or native structured diffs. */
+  function InlineWork({ review, item, open }) {
+    const kind = store.pictureKind(review.businessId, review.assetId, item.key);
+    const hasBefore = kind === "capture"
+      ? store.hasBeforeCapture(review.businessId, review.assetId, item.key)
+      : store.hasBefore(review.businessId, review.assetId, item.key);
+    const [which, setWhich] = React.useState("after");
+    const shown = hasBefore ? which : "after";
+    const activeKind = shown === "before" ? (kind === "capture" ? "beforeCapture" : "before") : kind;
+    const queued = reviewOrder(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key);
+    const fetched = usePicture(review, item, activeKind);
+    const src = (shown === "after" && queued ? store.queuePicture(queued) : null) ?? fetched;
+    const show = item.card?.show;
+    const brief = item.brief ?? {};
+    const hasStructured = Boolean(
+      (show?.type === "fields" && show.rows?.length)
+      || show?.type === "text"
+      || (show?.type === "list" && show.rows?.length)
+      || brief.before
+      || brief.after,
+    );
+    const older = item.workFirst === false && show && show.type !== "media";
+    if (!older && (kind || show?.type === "media")) {
+      const toolbar = hasBefore
+        ? [Caption(show?.label ?? item.title), h(Tabs, { key: "toggle", variant: "segmented", label: "Show", value: shown, onChange: setWhich,
+          items: [{ value: "before", label: "Now" }, { value: "after", label: "After" }] })]
+        : null;
+      return h(Canvas, { label: `The work: ${item.title}`, toolbar, compact: true },
+        src
+          ? h(CanvasImage, { src, alt: `${item.title}: ${shown === "before" ? "now" : "after"}` })
+          : h(Column, { gap: 2 },
+              Note(item.capture === "pending" ? "Preparing a preview of the page." : "Preview isn't ready inline yet."),
+              open ? h(Button, { size: "sm", variant: "outline", onClick: open }, "Open live preview") : null));
+    }
+    if (hasStructured) return h(CANVAS.fallback, { item });
+    const preview = store.preview(review.businessId, review.assetId, item.key);
+    if (preview) {
+      return h(Column, { gap: 2 },
+        Note(item.capture === "pending" ? "Preparing a preview of the page." : "Open the full view to inspect the live page."),
+        open ? h(Button, { size: "sm", variant: "outline", onClick: open }, "Open live preview") : null);
+    }
+    return h(CANVAS.fallback, { item });
+  }
+
+  /** Full-sized, Buzz-native decision card rendered right inside a chat message. */
+  function InlineReviewCard({ url, open }) {
+    useStore();
+    const link = useConnection();
+    const locator = reviewLocator(url);
+    const [failed, setFailed] = React.useState(null);
+    const [opened, setOpened] = React.useState(null);
+    const [revision, setRevision] = React.useState(0);
+    const [compose, setCompose] = React.useState(null);
+    React.useEffect(() => {
+      let live = true;
+      if (link.status !== "connected" || !locator?.assetId) return () => { live = false; };
+      store.open(locator, { fresh: revision > 0 }).then(
+        (review) => { if (live) { setFailed(null); setOpened({ businessId: review.businessId, assetId: review.assetId }); } },
+        (error) => { if (live) setFailed(error); },
+      );
+      return () => { live = false; };
+    }, [url, link.status, revision]);
+    const businessId = opened?.businessId ?? locator?.businessId ?? reviewOrder(store.queue).find((entry) => entry.assetId === locator?.assetId)?.businessId;
+    const review = locator?.assetId && businessId ? store.cachedReview(businessId, locator.assetId) : null;
+    const item = review ? (review.items.find((candidate) => candidate.key === locator.itemKey) ?? review.items.find((candidate) => candidate.key === review.focusItemKey) ?? review.items[0]) : null;
+    const id = review && item ? reviewItemId(review.businessId, review.assetId, item.key) : null;
+    React.useEffect(() => setCompose(null), [id, item?.version]);
+    if (failed && !review) {
+      return h(MessageCard, { label: "Black 4 review" },
+        h(MessageRow, {
+          title: "A Black 4 review",
+          subtitle: failed.code === "elsewhere" ? "Not in your queue" : "Couldn't read it",
+          onOpen: open,
+          openLabel: "Open",
+        }));
+    }
+    if (!review || !item) {
+      return h(DecisionCard, {
+        label: "Loading Black 4 decision",
+        header: [
+          Strong("Black 4 review"),
+          open ? h(Button, { key: "expand", size: "sm", variant: "outline", onClick: open }, "Expand") : null,
+        ],
+      }, h(Skeleton, { layout: "item" }));
+    }
+    const card = item.card ?? {};
+    const headline = reviewHeadline({ question: card.question, title: item.title, reviewTitle: review.title });
+    const receipt = store.receipt(id);
+    const state = reviewState(item, receipt);
+    const destination = reviewDestination(item);
+    const itemAssignee = reviewAssigneeOf(review, item);
+    const assigneeLabel = reviewAssigneeLabel({ assignedToMe: itemAssignee.assignedToMe, assigneeName: itemAssignee.name });
+    const ownGoals = reviewGoalsOf(item.goals ?? review.goals);
+    const goals = ownGoals.length ? ownGoals : reviewListed(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key)?.goals ?? [];
+    const at = review.items.indexOf(item);
+    const among = review.items.length > 1 ? Caption(`Decision ${at + 1} of ${review.items.length}${review.title ? ` in ${review.title}` : ""}`) : null;
+    const replaced = reviewReplaces(review);
+    const isPositiveState = state.tone === "done" || state.tone === "approved";
+    const metaChips = [
+      card.stake?.text ? h(Chip, { key: "stake", glyph: STAKE_GLYPH[card.stake?.kind] ?? null, label: card.stake.text }) : null,
+      ...(card.facts ?? []).slice(0, 4).map((fact, index) => h(Chip, { key: `fact-${index}`, label: fact })),
+      card.recommend?.answer ? h(Chip, { key: "recommend", label: `Recommend: ${capital(String(card.recommend.answer))}${card.recommend.why ? ` · ${card.recommend.why}` : ""}` }) : null,
+    ].filter(Boolean);
+    const header = [
+      h(Stack, { key: "context", gap: 2 },
+        h(Actions, null,
+          Strong(review.businessName),
+          ...goals.map((goal) => h(Chip, { key: goal.path, label: `Goal: ${goal.title}` }))),
+        h(Byline, { review, item, size: "tiny" })),
+      h(Actions, { key: "controls" },
+        assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel }) : null,
+        destination ? h(Chip, { key: "writes", label: destination.name, picture: destination.logo ?? undefined,
+          title: destination.state === "known" ? `Approving changes ${destination.system}` : destination.name }) : null,
+        h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, state.text),
+        open ? h(Button, { key: "expand", size: "sm", variant: "outline", onClick: open }, "Expand") : null),
+    ];
+    return h(DecisionCard, {
+      key: `${id}@${item.version}`,
+      label: headline,
+      header,
+      footer: h(Decide, { review, item, compose, setCompose, onReload: () => setRevision((n) => n + 1), autoFocus: false }),
+    },
+      h(Stack, { gap: 2 },
+        replaced ? Caption(replaced) : null,
+        among,
+        Title(headline),
+        metaChips.length ? h(ChipRow, null, ...metaChips) : null),
+      h(InlineWork, { review, item, open }),
+      h(Details, { review, item }));
   }
 
   // ---- the queue -----------------------------------------------------------------
@@ -476,5 +625,5 @@ function reviewScreens(React, store, bridge) {
     return { proposed, refused };
   };
 
-  return { useStore, useConnection, NotConnected, ReviewItem, QueueList, QueueFilters, Work, Decide, Byline, bylineWords, decideTogether, approveTogether: (ids, order) => decideTogether(ids, order, "approved"), questionOf, receiptWords };
+  return { useStore, useConnection, NotConnected, ReviewItem, InlineReviewCard, QueueList, QueueFilters, Work, Decide, Byline, bylineWords, decideTogether, approveTogether: (ids, order) => decideTogether(ids, order, "approved"), questionOf, receiptWords };
 }
