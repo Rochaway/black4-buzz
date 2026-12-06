@@ -2748,7 +2748,7 @@ class Health(DeviceBase):
         self.assertEqual(r["problems"], [
             "pins.json is missing; run machine/deploy.sh again.",
             "The Black 4 connector (mcp/black4) is missing; run machine/deploy.sh again.",
-            "The cron lines that bring agents back after a reboot are missing; start any agent to restore them."])
+            "The cron lines that bring agents back after a reboot are missing; run machine/deploy.sh again to restore them."])
         self.crontab = "\n".join(self.a.cron_lines()) + "\n"
         self.assertEqual(self.req(op="doctor")["cron"], "present")
         self.a.DISK_MIN_GB = 10 ** 9
@@ -3053,10 +3053,76 @@ class LinuxPersistence(unittest.TestCase):
         crontab = ""
         self.a.read_crontab = lambda: crontab
         self.assertEqual(self.a.persistence_state(False), ("not needed", None))
-        self.assertEqual(self.a.persistence_state(True)[1], "The cron lines that bring agents back after a reboot are missing; start any agent to restore them.")
+        self.assertEqual(self.a.persistence_state(True)[1], "The cron lines that bring agents back after a reboot are missing; run machine/deploy.sh again to restore them.")
         crontab = "\n".join(self.a.cron_lines()) + "\n"
         self.assertEqual(self.a.persistence_state(True), ("present", None))
         self.assertEqual(self.calls, [], "systemctl is never run on a Mac")
+
+
+class MacCron(unittest.TestCase):
+    """On a Mac, starting an agent from the door or the supervisor (both run by
+    cron) must work even though macOS refuses `crontab -` there ("tmp/tmp.N:
+    Operation not permitted" without Full Disk Access for cron): agentctl
+    leaves cron lines that are already in place alone, never fails a start on
+    them, and never writes a crontab it could not read."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.saved = os.environ.pop("AGENTCTL_NO_CRON", None)
+        self.a = load()
+        self.a.set_root(self.home)
+        self.a.LINUX = False
+        self.written = []
+        self.refusal = None
+        def write(text):
+            self.written.append(text)
+            return self.refusal
+        self.a.write_crontab = write
+        self.door = ["* * * * * node door.mjs # black4-door"]
+
+    def tearDown(self):
+        if self.saved is not None: os.environ["AGENTCTL_NO_CRON"] = self.saved
+        self.tmp.cleanup()
+
+    def test_lines_already_in_place_are_not_rewritten_whatever_their_order(self):
+        current = "\n".join(self.a.cron_lines() + self.door) + "\n"  # ours first, as setup.sh leaves it
+        self.a.read_crontab = lambda: current
+        self.a.ensure_persistence()
+        self.assertEqual(self.written, [], "nothing to change: crontab is not run")
+
+    def test_a_refused_write_does_not_fail_the_start_and_is_logged(self):
+        self.a.read_crontab = lambda: "\n".join(self.door) + "\n"
+        self.refusal = "crontab: tmp/tmp.76972: Operation not permitted"
+        self.a.ensure_persistence()  # no exception
+        self.assertEqual(len(self.written), 1)
+        self.assertIn("cron lines not written: crontab: tmp/tmp.76972: Operation not permitted",
+                      (self.a.RUN / "supervisor.log").read_text())
+
+    def test_an_unreadable_crontab_is_never_written(self):
+        self.a.read_crontab = lambda: None
+        self.a.ensure_persistence()
+        self.assertEqual(self.written, [], "writing would drop the door's lines")
+        self.assertEqual(self.a.persistence_state(False), ("unknown", None))
+        self.assertIn("could not be read", self.a.persistence_state(True)[1])
+
+    def test_read_crontab_tells_none_from_unreadable(self):
+        def run(out, err, code):
+            return lambda *a, **k: subprocess.CompletedProcess(a, code, out, err)
+        with mock.patch.object(self.a.subprocess, "run", run("x\n", "", 0)):
+            self.assertEqual(self.a.read_crontab(), "x\n")
+        with mock.patch.object(self.a.subprocess, "run", run("", "crontab: no crontab for someone\n", 1)):
+            self.assertEqual(self.a.read_crontab(), "")
+        with mock.patch.object(self.a.subprocess, "run", run("", "crontab: Operation not permitted\n", 1)):
+            self.assertIsNone(self.a.read_crontab())
+
+    def test_write_crontab_returns_what_crontab_said_and_never_raises(self):
+        self.a = load()  # the real write_crontab
+        done = subprocess.CompletedProcess([], 1, "", "crontab: tmp/tmp.1: Operation not permitted\n")
+        with mock.patch.object(self.a.subprocess, "run", lambda *a, **k: done):
+            self.assertEqual(self.a.write_crontab("a\n"), "crontab: tmp/tmp.1: Operation not permitted")
+        with mock.patch.object(self.a.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 0, "", "")):
+            self.assertIsNone(self.a.write_crontab("a\n"))
 
 
 class SetupPins(unittest.TestCase):

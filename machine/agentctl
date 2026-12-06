@@ -3640,8 +3640,12 @@ def cron_lines():
 
 
 def read_crontab():
-    done = subprocess.run(["/usr/bin/crontab", "-l"], capture_output=True, text=True)
-    return done.stdout if done.returncode == 0 else ""
+    """This user's crontab: "" when there is none, None when crontab could not
+    be read (writing then would drop every other line, the door's included)."""
+    try: done = subprocess.run(["/usr/bin/crontab", "-l"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired): return None
+    if done.returncode == 0: return done.stdout
+    return "" if "no crontab" in done.stderr else None
 
 
 def systemd_unit():
@@ -3714,10 +3718,11 @@ def persistence_state(active):
     "missing" or "not needed") and, when something must be done, one line
     saying what."""
     if not LINUX:
-        present = all(line in read_crontab() for line in cron_lines())
-        if present: return "present", None
+        current = read_crontab()
+        if current is None: return "unknown", ("This user's crontab could not be read; run `crontab -l` over SSH to check the cron lines." if active else None)
+        if all(line in current for line in cron_lines()): return "present", None
         if not active: return "not needed", None
-        return "missing", "The cron lines that bring agents back after a reboot are missing; start any agent to restore them."
+        return "missing", "The cron lines that bring agents back after a reboot are missing; run machine/deploy.sh again to restore them."
     enabled = systemctl("is-enabled", "--quiet", f"{UNIT_NAME}.service") if systemd_written() else False
     if enabled: return "present", (linger_problem() if linger_on() is False else None)
     if not active: return "not needed", None
@@ -3729,10 +3734,23 @@ def persistence_state(active):
 
 
 def write_crontab(text):
-    if text.strip():
-        subprocess.run(["/usr/bin/crontab", "-"], input=text, text=True, check=True, capture_output=True)
-    else:
-        subprocess.run(["/usr/bin/crontab", "-r"], capture_output=True)
+    """Install `text` as this user's crontab. Returns None, or what crontab
+    said when it refused. macOS refuses a crontab started from cron itself (the
+    door, the supervisor) unless cron has Full Disk Access ("tmp/tmp.N:
+    Operation not permitted"), so callers log this and carry on: the lines a
+    deploy installs over SSH are what keep agents up."""
+    args = ["/usr/bin/crontab", "-"] if text.strip() else ["/usr/bin/crontab", "-r"]
+    try: done = subprocess.run(args, input=text if text.strip() else None, text=True, capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e: return str(e)
+    if done.returncode == 0 or not text.strip(): return None
+    return (done.stderr or done.stdout).strip()[-300:] or f"exit status {done.returncode}"
+
+
+def cron_current(current):
+    """Whether `current` already holds exactly this runner's cron lines, in any
+    order (other lines may sit between them)."""
+    mine = [line for line in current.splitlines() if line.rstrip().endswith(CRON_MARK)]
+    return sorted(mine) == sorted(cron_lines())
 
 
 def merged_crontab(current, install):
@@ -3753,8 +3771,12 @@ def ensure_persistence():
         if changed or systemctl("is-enabled", "--quiet", unit) is not True: systemctl("enable", "--now", unit)
         return
     current = read_crontab()
-    wanted = merged_crontab(current, True)
-    if current != wanted: write_crontab(wanted)
+    if current is None:
+        log_line("supervisor", "cron lines not checked: crontab -l failed"); return
+    if cron_current(current): return
+    refused = write_crontab(merged_crontab(current, True))
+    # Never fatal: the agent is already running, and a missing line shows in doctor.
+    if refused: log_line("supervisor", f"cron lines not written: {refused}")
 
 
 def drop_persistence():
@@ -3773,8 +3795,9 @@ def drop_persistence():
             systemctl("daemon-reload")
         else:
             current = read_crontab()
-            wanted = merged_crontab(current, False)
-            if current != wanted: write_crontab(wanted)
+            wanted = current if current is None else merged_crontab(current, False)
+            refused = current != wanted and write_crontab(wanted)
+            if refused: log_line("supervisor", f"cron lines not removed: {refused}")
     pid = read_json(RUN / "supervisor.json", {}).get("pid")
     if pid and pid != os.getpid():
         try: os.kill(pid, signal.SIGTERM)
