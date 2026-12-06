@@ -125,6 +125,7 @@ fi
 
 log "5. Reconciling VM (${VM_NAME} in ${ZONE})"
 if ! exists g compute instances describe "$VM_NAME" --zone "$ZONE"; then
+  # gcloud compute ssh installs the provisioning key on this VM through instance metadata.
   # shellcheck disable=SC2086
   g compute instances create "$VM_NAME" \
     --zone "$ZONE" \
@@ -138,7 +139,7 @@ if ! exists g compute instances describe "$VM_NAME" --zone "$ZONE"; then
     --shielded-secure-boot \
     --shielded-vtpm \
     --shielded-integrity-monitoring \
-    --metadata "enable-oslogin=FALSE,block-project-ssh-keys=FALSE" \
+    --metadata "enable-oslogin=FALSE,block-project-ssh-keys=TRUE" \
     $NET_ARGS
 else
   STATUS="$(g compute instances describe "$VM_NAME" --zone "$ZONE" --format='value(status)')"
