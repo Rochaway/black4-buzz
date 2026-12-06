@@ -9725,12 +9725,14 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
 
   /** Customer "Agents in [community]" & shared cloud agents page.
    * Shows every agent in the active community (with its job and "Ask in #channel"),
-   * while carrying forward 4-logo shared cloud agents with their settings and profile. */
-  const AllAgents = () => {
+   * while carrying forward shared cloud agents with their settings and profile. */
+  const AllAgents = ({ route } = {}) => {
     const { signedOut, reachable, needsApproval, epoch } = useBlack4();
     const [rows, setRows] = React.useState({ loading: activeHosts.length > 0, machines: [] });
-    const [selected, setSelected] = React.useState(null);
-    const [show, setShow] = React.useState("team");
+    const [selected, setSelected] = React.useState(() => route?.params?.agent ?? null);
+    React.useEffect(() => {
+      if (route?.params?.agent) setSelected(route.params.agent);
+    }, [route?.params?.agent]);
     const [query, setQuery] = React.useState("");
     const [revision, setRevision] = React.useState(0);
     const [rosterTick, setRosterTick] = React.useState(0);
@@ -9830,9 +9832,8 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         businessId: agent.respondTo === "business" ? agent.audience?.businessId ?? agent.businessId : null, businessName: businessNameOf }) : null)
       ?? { kind: "unconfirmed", business: null, why: "Black 4 can't confirm whose computer runs it" };
     const all = [...cloudList, ...communityOnly].map((agent) => ({ ...agent, team: teamFor(agent) }));
-    const tabAgents = show === "yours" ? all.filter((agent) => agent.yours) : all;
     const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const shown = !isCustomer || !words.length ? tabAgents : tabAgents.filter((agent) => {
+    const shown = !isCustomer || !words.length ? all : all.filter((agent) => {
       const fields = [agent.name, agent.about || agent.status, fleetTeamLabel(agent.team), ...agent.answerChannels.map((c) => `#${c.name}`)];
       const searchable = fields.filter(Boolean).join(" ").toLowerCase();
       return words.every((word) => searchable.includes(word));
@@ -9891,16 +9892,13 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       }
     };
 
-    const showTabs = activeHosts.length > 0 || all.some((agent) => agent.yours);
-    const tabs = showTabs
-      ? h(Tabs, { label: "Agent tabs", value: show, onChange: setShow,
-          items: [{ value: "team", label: "All agents" }, { value: "yours", label: "Made by you" }] })
-      : null;
+    // Buzz's native Agents → Your agents already owns every agent you created (local + cloud),
+    // so this directory focuses purely on the team's live roster without a competing "Made by you" tab.
     const createHint = primaryCloud
-      ? `Make one in Agents → New agent → ${primaryCloud.label}. Every teammate sees it here.`
+      ? `Create or edit your own agents in Agents → New agent → ${primaryCloud.label}. Every teammate sees them here.`
       : isCustomer
-        ? "Agents added to this community appear here with their job and channel."
-        : "Make one in Agents → New agent → Black 4 hardware. Every staff member sees it here.";
+        ? "Create or edit your own agents in Agents. Team agents in this community appear here with their job and channel."
+        : "Create or edit your own agents in Agents → New agent → Black 4 hardware. Every staff member sees them here.";
     const detailOf = (agent) => {
       if (agent.isCloud) return `${harnessLabel(agent.harness) ?? agent.harness} · ${personOf(agent.createdBy)}`;
       return agent.about || agent.status || (agent.owner?.name ? `By ${agent.owner.name}` : "Community agent");
@@ -9950,7 +9948,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       : isCustomer && community.status === "unavailable" && !all.length && !failures.length
         ? h(EmptyState, { title: "Community agents unavailable", description: "Open or reconnect this community to see the agents here." })
       : h(Stack, null,
-        isCustomer && tabAgents.length > 0 ? h(SearchField, { label: "Find an agent", placeholder: "Search by job, name, team or channel", value: query, onChange: setQuery, width: "100%" }) : null,
+        isCustomer && all.length > 0 ? h(SearchField, { label: "Find an agent", placeholder: "Search by job, name, team or channel", value: query, onChange: setQuery, width: "100%" }) : null,
         isCustomer && community.status === "loading" && all.length
           ? Status("Loading community agents…")
           : null,
@@ -9969,8 +9967,8 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           ? h(Stack, { gap: 4 }, ...teamSections(communityShown).map(({ key, heading, agents }) => h(Stack, { key, gap: 2 },
               h(SectionTitle, { title: heading }),
               h(AgentGrid, { rows: isCustomer, label: heading, busy: rows.loading }, ...agents.map(renderCard)))))
-          : isCustomer && words.length && tabAgents.length ? (!cloudDirectoryShown.length && h(EmptyState, { title: "No matching agents", description: "Try another job, name, team or channel." }))
-          : !cloudDirectoryShown.length && !failures.length && h(EmptyState, { title: show === "yours" ? "You have not made a cloud agent yet" : `No ${label} yet`,
+          : isCustomer && words.length && all.length ? (!cloudDirectoryShown.length && h(EmptyState, { title: "No matching agents", description: "Try another job, name, team or channel." }))
+          : !cloudDirectoryShown.length && !failures.length && h(EmptyState, { title: `No ${label} yet`,
               description: createHint }),
         cloudDirectoryShown.length
           ? h(Stack, { gap: 2 },
@@ -9983,7 +9981,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       : open.isCloud
         ? h(TeamAgent, { key: open.pubkey, agent: open, communityOrigin: community.origin, onAsk: runAsk, onClose: () => setSelected(null), onChanged: refresh })
         : h(CommunityAgent, { key: open.pubkey, agent: open, communityOrigin: community.origin, onAsk: runAsk, onClose: () => setSelected(null) });
-    return h(AgentBrowse, { label, art: Mark(16), tabs,
+    return h(AgentBrowse, { label, art: Mark(16),
       action: openGuide ? h(Button, { size: "sm", variant: "subtle", onClick: openGuide }, "How Agents Work") : undefined,
       side }, body);
   };
@@ -10054,11 +10052,92 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
 
   const pageTitle = account?.kind === "customer" && cloudHosts.length === 1 && hardwareHosts.length === 0
     ? cloudHosts[0].label
-    : "Black 4 Agents";
-  // Primary in the dock: Buzz lists a plugin page only when it is primary.
-  // One Black 4 entry in the dock. Staff get "Black 4 Agents" (the Command Center, every community); this page stays
-  // reachable for machine settings but leaves the dock. Customers keep it as their Black 4 Agents.
-  ctx.pages?.register?.({ id: "black4-agents", title: pageTitle, primary: account?.kind !== "staff" || hardwareHosts.length === 0, placement: "dock", layout: "workspace", icon: BLACK4_MARK, component: guarded(AllAgents, "agents", account?.kind === "customer" ? "Your company’s roster" : "Black 4 hardware") });
+    : "Team Agents";
+  const TEAM_AGENTS_ROUTE = Object.freeze({
+    version: 1,
+    validate: (params) => !!params && typeof params === "object" && !Array.isArray(params)
+      && Object.entries(params).every(([k, v]) => k === "agent" && typeof v === "string" && v.length <= 128),
+  });
+  // Keep one Agents icon in Buzz's dock (Buzz's native Agents). The company's live team roster
+  // is reachable from the Channels sidebar ("Team Agents") and deep links, without a second dock entry.
+  ctx.pages?.register?.({
+    id: "black4-agents",
+    title: pageTitle,
+    primary: false,
+    placement: "dock",
+    layout: "workspace",
+    route: TEAM_AGENTS_ROUTE,
+    icon: BLACK4_MARK,
+    component: guarded(AllAgents, "agents", account?.kind === "customer" ? "Your company’s roster" : "Black 4 hardware"),
+  });
+
+  // Channels sidebar: "Team Agents", right beside Decisions, listing live agents in the open community.
+  const sidebarSections = (() => {
+    try { return ctx.reflect?.get?.("sidebarSections") ?? buzzCtx?.reflect?.get?.("sidebarSections"); } catch { return undefined; }
+  })();
+  if (sidebarSections && typeof sidebarSections.register === "function") {
+    const pluginId = buzzCtx?.pluginOwner?.id ?? ctx.pluginOwner?.id ?? "ai.black4";
+    let cachedRows = [];
+    const rowsNow = () => {
+      const roster = readCommunityRoster();
+      const memberRows = roster.members
+        .slice()
+        .sort((a, b) => String(a.name || a.pubkey).localeCompare(String(b.name || b.pubkey)))
+        .map((member) => ({ id: member.pubkey, label: member.name || member.pubkey.slice(0, 8) }));
+      const next = [
+        ...memberRows,
+        ...(activeHosts.length > 0 || memberRows.length === 0
+          ? [{ id: "__all__", label: activeHosts.length > 0 ? `All ${pageTitle}` : "Browse team agents" }]
+          : []),
+      ];
+      if (JSON.stringify(next) !== JSON.stringify(cachedRows)) cachedRows = next;
+      return cachedRows;
+    };
+    const subscribe = (listener) => {
+      const offs = [];
+      let sessionOffs = [];
+      const attachSession = () => {
+        for (const off of sessionOffs) { try { off(); } catch {} }
+        sessionOffs = [];
+        try {
+          const active = readCommunityRoster();
+          const sess = active.rawSession ?? active.session;
+          const offP = sess?.profiles?.subscribe?.(listener);
+          const offC = sess?.channels?.subscribe?.(listener);
+          const offCL = sess?.channels?.subscribeList?.(listener);
+          if (typeof offP === "function") sessionOffs.push(offP);
+          if (typeof offC === "function") sessionOffs.push(offC);
+          if (typeof offCL === "function") sessionOffs.push(offCL);
+        } catch {}
+      };
+      const bump = () => { attachSession(); listener(); };
+      try { const off = buzzCtx?.relay?.subscribe?.(bump); if (typeof off === "function") offs.push(off); } catch {}
+      try { const off = buzzCtx?.reflect?.get?.("communityReader")?.subscribe?.(bump); if (typeof off === "function") offs.push(off); } catch {}
+      try { const off = teams?.subscribe?.(listener); if (typeof off === "function") offs.push(off); } catch {}
+      attachSession();
+      return () => {
+        for (const off of sessionOffs) { try { off(); } catch {} }
+        for (const off of offs) { try { off(); } catch {} }
+      };
+    };
+    try {
+      const disposeSidebar = sidebarSections.register({
+        version: 1,
+        id: "team-agents",
+        title: "Team Agents",
+        icon: h(Glyph, { name: "robot" }),
+        rows: { snapshot: rowsNow, subscribe },
+        select: (row) => ({
+          version: 1,
+          kind: "page",
+          pluginId,
+          pageId: "black4-agents",
+          ...(row?.id && row.id !== "__all__" ? { route: { version: 1, params: { agent: row.id } } } : {}),
+        }),
+      });
+      if (typeof disposeSidebar === "function") ctx.effect?.(() => disposeSidebar);
+    } catch (error) { report(error); }
+  }
 }
 
 /** Offers the hardware/cloud agent types and takes them back. Buzz has no call
