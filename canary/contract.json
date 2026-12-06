@@ -250,7 +250,7 @@
       }
     },
     "black4.claude-subscription": {
-      "title": "Claude Sub Plugin",
+      "title": "Retired: Claude Sub Plugin",
       "dir": "plugins/claude-subscription",
       "inject": ["agents", "host", "react"],
       "aliases": {
@@ -374,7 +374,7 @@
       }
     },
     "black4.codex-subscription": {
-      "title": "Codex Sub Plugin",
+      "title": "Retired: Codex Sub Plugin",
       "dir": "plugins/codex-subscription",
       "sameAs": "black4.claude-subscription",
       "$comment": "Built from the same subscriptions/src/common.js as the Claude plugin; only the provider file differs, and that file uses no further Buzz API.",
@@ -392,7 +392,7 @@
       ]
     },
     "black4.gemini-subscription": {
-      "title": "Gemini Sub Plugin",
+      "title": "Retired: Gemini Sub Plugin",
       "dir": "plugins/gemini-subscription",
       "sameAs": "black4.claude-subscription",
       "$comment": "Built from the same subscriptions/src/common.js as the Claude plugin; only the provider file differs, and that file uses no further Buzz API.",
@@ -410,7 +410,7 @@
       ]
     },
     "black4.grok-subscription": {
-      "title": "Grok Sub Plugin",
+      "title": "Retired: Grok Sub Plugin",
       "dir": "plugins/grok-subscription",
       "sameAs": "black4.claude-subscription",
       "$comment": "Built from the same subscriptions/src/common.js as the Claude plugin; only the provider file differs, and that file uses no further Buzz API.",
@@ -695,7 +695,7 @@
       }
     },
     "ai.black4.subscriptions": {
-      "title": "Local AI Subscriptions",
+      "title": "Black 4 Local Subscriptions",
       "dir": "plugins/subscriptions",
       "sameAs": "black4.claude-subscription",
       "inject": [
@@ -830,7 +830,7 @@
       }
     },
     "black4.roadmap": {
-      "title": "Roadmap",
+      "title": "Retired: Roadmap",
       "dir": "plugins/roadmap",
       "inject": [
         "react",

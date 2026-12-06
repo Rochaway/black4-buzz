@@ -41,7 +41,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     text = next;
   }
   const staffPath = "plugins/staff/plugin.js";
-  const roadmapSource = read("plugins/roadmap/plugin.js");
+  const roadmapSource = read("src/roadmap/plugin.js");
   const roadmapStart = roadmapSource.indexOf('const PLUGIN = "black4.roadmap";');
   if (roadmapStart < 0) throw new Error("The Roadmap entry point is missing.");
   const roadmap = roadmapSource.slice(roadmapStart)

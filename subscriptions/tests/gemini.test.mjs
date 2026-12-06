@@ -1,4 +1,4 @@
-import test from 'node:test';import assert from 'node:assert/strict';import {apply} from '../../plugins/gemini-subscription/plugin.js';
+import test from 'node:test';import assert from 'node:assert/strict';import {apply} from '../bundles/gemini-subscription/plugin.js';
 // A fake `agy acp`: what Antigravity 1.5.18 answers (trimmed). `confirm` false: it does not confirm the pick.
 const session={sessionId:'session',_meta:{antigravity:{tier:{name:'Google AI Ultra'}}},
  configOptions:[{id:'model',category:'model',currentValue:'gemini-4-neon',options:[{value:'gemini-4-neon',name:'Gemini 4 Neon'},{value:'gemini-4-carbon',name:'Gemini 4 Carbon'}]}],

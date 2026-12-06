@@ -1,8 +1,17 @@
 {
   "id": "black4.roadmap",
-  "name": "Roadmap",
+  "name": "Retired: Roadmap",
   "apiVersion": 1,
-  "description": "Save ideas from Buzz chats to a shared roadmap and start a work thread from any card.",
-  "discovery": { "category": "productivity", "tags": ["roadmap", "kanban", "canvas"] },
-  "updates": { "defaultEnabled": true }
+  "description": "Retired: Roadmap is part of Black 4 Staff, and Send to Black 4 is in Black 4 Core. Remove this plugin; it no longer gets updates.",
+  "discovery": {
+    "category": "productivity",
+    "tags": [
+      "roadmap",
+      "kanban",
+      "canvas"
+    ]
+  },
+  "updates": {
+    "defaultEnabled": true
+  }
 }

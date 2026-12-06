@@ -7,7 +7,7 @@ export function apply(ctx) {
   const ui = buzzUi(React);
   const lookup = (name) => { try { return ctx.reflect?.get?.(name); } catch { return undefined; } };
   const updates = createUpdateWatch({
-    pluginId: "ai.black4.subscriptions", label: "Local AI Subscriptions", pauseTools: false,
+    pluginId: "ai.black4.subscriptions", label: "Black 4 Local Subscriptions", pauseTools: false,
     updates: lookup("pluginInstaller")?.updates, notices: lookup("notices"),
     storage: (() => { try { return globalThis.localStorage; } catch { return undefined; } })(),
   });
@@ -15,10 +15,10 @@ export function apply(ctx) {
 
   function SubscriptionsSettings() {
     return h(ui.Stack, { gap: "section" },
-      h(ui.Header, { title: "Local AI Subscriptions", subtitle: "Connect a subscription to run agents on this computer." }),
+      h(ui.Header, { title: "Black 4 Local Subscriptions", subtitle: "Connect a subscription to run agents on this computer." }),
       ...active.map(({ providerName, SignInRow }) => h(ui.Stack, { key: providerName, gap: 2 },
         h(ui.SectionTitle, { title: providerName === "Codex" ? "ChatGPT (Codex)" : providerName }),
         h(ui.Group, null, h(SignInRow, { disabled: false })))));
   }
-  ctx.settingsCards?.register({ id: "subscriptions", title: "Local AI Subscriptions", component: SubscriptionsSettings });
+  ctx.settingsCards?.register({ id: "subscriptions", title: "Black 4 Local Subscriptions", component: SubscriptionsSettings });
 }

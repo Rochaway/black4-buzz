@@ -1,8 +1,8 @@
 {
   "id": "black4.gemini-subscription",
-  "name": "Gemini Sub Plugin",
+  "name": "Retired: Gemini Sub Plugin",
   "apiVersion": 1,
-  "description": "Gemini subscription agents on Google's Antigravity, with personal sign-in, models, thinking, coding and Buzz tools. Runs on your computer.",
+  "description": "Retired: use Black 4 Local Subscriptions instead. Kept only so agents already made with this plugin keep working; it no longer gets updates.",
   "updates": {
     "defaultEnabled": true
   },

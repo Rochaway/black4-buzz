@@ -1,5 +1,5 @@
-import test from 'node:test';import assert from 'node:assert/strict';import {apply} from '../../plugins/codex-subscription/plugin.js';
-import manifest from '../../plugins/codex-subscription/manifest.json' with {type:'json'};
+import test from 'node:test';import assert from 'node:assert/strict';import {apply} from '../bundles/codex-subscription/plugin.js';
+import manifest from '../bundles/codex-subscription/manifest.json' with {type:'json'};
 const MODELS={models:[{slug:'gpt-a',display_name:'GPT-A',visibility:'list',supported_reasoning_levels:[{effort:'low'},{effort:'high'}]},{slug:'hidden',visibility:'hide',supported_reasoning_levels:[]}]};
 /** A Codex that answers `login status`, `debug models` and `exec` turns as JSON lines, recording each launch. */
 function codex({fail=false,signedIn=true}={}){

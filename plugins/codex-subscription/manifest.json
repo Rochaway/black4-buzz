@@ -1,8 +1,8 @@
 {
   "id": "black4.codex-subscription",
-  "name": "Codex Sub Plugin",
+  "name": "Retired: Codex Sub Plugin",
   "apiVersion": 1,
-  "description": "Codex agents on your ChatGPT subscription, with personal sign-in, models, reasoning effort, coding and Buzz tools. Runs on your computer, Windows included.",
+  "description": "Retired: use Black 4 Local Subscriptions instead. Kept only so agents already made with this plugin keep working; it no longer gets updates.",
   "updates": {
     "defaultEnabled": true
   },

@@ -1,8 +1,8 @@
 {
   "id": "black4.grok-subscription",
-  "name": "Grok Sub Plugin",
+  "name": "Retired: Grok Sub Plugin",
   "apiVersion": 1,
-  "description": "Grok subscription agents with personal sign-in, models, reasoning effort, coding and Buzz tools. Runs on your computer.",
+  "description": "Retired: use Black 4 Local Subscriptions instead. Kept only so agents already made with this plugin keep working; it no longer gets updates.",
   "updates": {
     "defaultEnabled": true
   },

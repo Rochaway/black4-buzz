@@ -17,7 +17,9 @@ const BUILT = new Set(["subscriptions", "claude-subscription", "grok-subscriptio
 function sources() {
   const out = [];
   for (const dir of readdirSync(new URL("../plugins", import.meta.url))) {
-    if (!BUILT.has(dir)) out.push(`plugins/${dir}/plugin.js`);
+    // A retired folder is frozen: nobody edits it, so it is not a source.
+    const retired = JSON.parse(read(`plugins/${dir}/manifest.json`)).name.startsWith("Retired: ");
+    if (!BUILT.has(dir) && !retired) out.push(`plugins/${dir}/plugin.js`);
   }
   for (const name of readdirSync(new URL("../subscriptions/src", import.meta.url))) out.push(`subscriptions/src/${name}`);
   return out;
@@ -91,4 +93,11 @@ test("kit: no plugin draws UI of its own; every screen uses the kit", () => {
 test("kit: Black 4 hardware, after the kit, draws nothing of its own", () => {
   const text = read("plugins/black4/plugin.js");
   assert.equal((text.slice(text.indexOf(END)).match(HOMEMADE) ?? []).length, 0);
+});
+
+test("Buzz offers three Black 4 plugins; every other folder is labelled retired", () => {
+  const manifests = readdirSync(new URL("../plugins", import.meta.url)).map((dir) => [dir, JSON.parse(read(`plugins/${dir}/manifest.json`))]);
+  const live = manifests.filter(([, m]) => !m.name.startsWith("Retired: ")).map(([dir, m]) => [dir, m.name]).sort();
+  assert.deepEqual(live, [["black4", "Black 4 Core"], ["staff", "Black 4 Staff"], ["subscriptions", "Black 4 Local Subscriptions"]]);
+  for (const [dir, m] of manifests) if (m.name.startsWith("Retired: ")) assert.match(m.description, /^Retired: /, dir);
 });
