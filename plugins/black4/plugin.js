@@ -4417,29 +4417,62 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         onClick: (event) => { if (!disabled) onClick?.(event); } },
       h("span", { className: "buzz-button-label" }, icon(ICON[glyph] ?? ICON.check, large ? 18 : 16)));
 
+  // ---- Semantic tint palette (light + dark adaptive via color-mix) ------------
+  const TINT = {
+    cyan: "#2aa3c8",
+    amber: "#e5a91a",
+    violet: "#8b7ae8",
+    teal: "#16b8a6",
+    magenta: "#d94690",
+  };
+  const tintDot = (tone) => (TINT[tone] ? { background: TINT[tone] } : { background: "var(--text-secondary)" });
+  const tintSurface = (tone) => (TINT[tone] ? {
+    background: `color-mix(in srgb, ${TINT[tone]} 14%, var(--surface-panel))`,
+    color: `color-mix(in srgb, ${TINT[tone]} ${tone === "amber" ? "64%" : "72%"}, var(--text-standard))`,
+    border: `1px solid color-mix(in srgb, ${TINT[tone]} 26%, transparent)`,
+  } : {
+    background: "var(--surface-inset)",
+    color: "var(--text-secondary)",
+    border: "1px solid var(--border-standard)",
+  });
+
   /** PanelHeader.tsx: a page's or drill-in's bar: `navigation` (a back
-   * IconButton) first, the title, then `actions`. `glyph`: a dock page's own
-   * title, drawn as Buzz's pages draw theirs (PanelHeaderLabel: inset, with
-   * its icon), so it doesn't sit in the panel's corner. */
-  const PanelHeader = ({ title, navigation, actions, glyph }) =>
-    h("header", { "data-buzz-ui": "", className: "panel-header", "data-variant": "default" },
+   * IconButton) first, the title (or custom `lead`), optional `meta` pill,
+   * then `actions`. `glyph`: a dock page's own title, drawn as Buzz's pages
+   * draw theirs (PanelHeaderLabel: inset, with its icon). `transparent` sits
+   * cleanly over a Page's aurora wash. */
+  const PanelHeader = ({ title, lead, meta, navigation, actions, glyph, transparent = false }) =>
+    h("header", { "data-buzz-ui": "", className: "panel-header", "data-variant": "default",
+        style: transparent ? { background: "transparent", borderBottom: "none" } : undefined },
       navigation ?? null,
-      h("div", { className: "panel-header-title" }, glyph
-        ? h("div", { className: "panel-header-label" },
-            ICON[glyph] ? h("span", { className: "panel-header-label-icon", "aria-hidden": true }, icon(ICON[glyph], 16)) : null,
-            h("h2", null, title))
-        : h("h2", { className: "text-label text-primary" }, title)),
+      h("div", { className: "panel-header-title", style: lead || meta ? { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0 } : undefined },
+        ...(lead != null ? each(lead) : [glyph
+          ? h("div", { className: "panel-header-label" },
+              ICON[glyph] ? h("span", { className: "panel-header-label-icon", "aria-hidden": true }, icon(ICON[glyph], 16)) : null,
+              h("h2", null, title))
+          : h("h2", { className: "text-label text-primary" }, title)]),
+        meta ?? null),
       actions ? h("div", { className: "panel-header-actions" }, ...each(actions)) : null);
 
   /** A dock page's surface (Panel.tsx, laid out as Shared notes' page):
    * `header` (a PanelHeader) above a scrolling body. `fill`: the body has no
-   * inset (an embedded browser fills it). */
-  const Page = ({ label, header, fill = false, onFocus, onBlur, children }) =>
+   * inset (an embedded browser or board fills it). `aurora`: subtle Buzz
+   * pastel wash behind the header and toolbar, fading into the panel surface. */
+  const Page = ({ label, header, fill = false, aurora = false, onFocus, onBlur, children }) =>
     h("section", { className: "panel", "data-buzz-surface": "", "data-shape": "panel", "aria-label": label, onFocus, onBlur },
-      h("div", { "data-buzz-ui": "", style: { display: "flex", flexDirection: "column", height: "100%", minHeight: 0, containerType: "inline-size" } },
-        header ?? null,
-        h("div", { style: fill ? { display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }
-            : { overflow: "auto", padding: "var(--space-4)", display: "flex", flexDirection: "column", gap: "var(--space-4)", minHeight: 0, flex: 1 } },
+      h("div", { "data-buzz-ui": "", style: { position: aurora ? "relative" : undefined, isolation: aurora ? "isolate" : undefined, display: "flex", flexDirection: "column", height: "100%", minHeight: 0, containerType: "inline-size" } },
+        aurora ? h("div", { "aria-hidden": true, style: {
+          position: "absolute", top: 0, left: 0, right: 0, height: "8.75rem", pointerEvents: "none", zIndex: 0,
+          background: [
+            "radial-gradient(48% 120% at 14% 0%, rgba(56, 189, 248, 0.20) 0%, rgba(56, 189, 248, 0) 72%)",
+            "radial-gradient(46% 120% at 50% 0%, rgba(139, 122, 232, 0.16) 0%, rgba(139, 122, 232, 0) 70%)",
+            "radial-gradient(44% 120% at 84% 0%, rgba(232, 121, 176, 0.16) 0%, rgba(232, 121, 176, 0) 70%)",
+            "linear-gradient(180deg, rgba(139, 122, 232, 0.05) 0%, rgba(255, 255, 255, 0) 100%)",
+          ].join(", "),
+        } }) : null,
+        aurora && header ? h("div", { style: { position: "relative", zIndex: 2, flex: "0 0 auto" } }, header) : (header ?? null),
+        h("div", { style: fill ? { position: aurora ? "relative" : undefined, zIndex: aurora ? 1 : undefined, display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }
+            : { position: aurora ? "relative" : undefined, zIndex: aurora ? 1 : undefined, overflow: "auto", padding: "var(--space-4)", display: "flex", flexDirection: "column", gap: "var(--space-4)", minHeight: 0, flex: 1 } },
           ...each(children))));
 
   /** A drill-in inside a panel (PanelSubview): its bar stays put while the body scrolls. */
@@ -4455,21 +4488,92 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   /** A child that fills the rest of a `fill` page (an embedded browser). */
   const Fill = ({ children }) => h("div", { style: { flex: 1, minHeight: 0, display: "flex" } }, ...each(children));
-  /** A bar above a page's body (Activity's toolbar). `trailing` sits right-aligned. */
-  const Toolbar = ({ trailing, children }) =>
-    h("div", { "data-buzz-ui": "", style: { display: "flex", flex: "0 0 auto", minHeight: "var(--size-panel-header)", flexWrap: "wrap", alignItems: "center",
+  /** A bar above a page's body (Activity's toolbar). `trailing` sits right-aligned.
+   * `flush` lets Buzz underline tabs rest cleanly on the bottom hairline border. */
+  const Toolbar = ({ trailing, flush = false, transparent = false, children }) =>
+    h("div", { "data-buzz-ui": "", style: { display: "flex", flex: "0 0 auto", minHeight: flush ? "2.75rem" : "var(--size-panel-header)", flexWrap: "wrap", alignItems: "center",
       justifyContent: trailing ? "space-between" : undefined,
-      gap: "var(--space-2)", padding: "var(--space-2) calc(var(--space-1) + var(--space-2))", borderBottom: "1px solid var(--border-standard)" } },
+      gap: "var(--space-2)",
+      padding: flush ? "0 var(--space-5)" : "var(--space-2) calc(var(--space-1) + var(--space-2))",
+      background: transparent ? "transparent" : undefined,
+      borderBottom: "1px solid var(--border-standard)" } },
       trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } }, ...each(children)) : each(children),
-      trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } }, ...each(trailing)) : null);
+      trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0, paddingBlock: flush ? "var(--space-1)" : undefined } }, ...each(trailing)) : null);
 
   /** Badge.tsx: non-interactive metadata pill (neutral | success). */
   const Badge = ({ children, tone }) =>
     h("span", { "data-buzz-ui": "", className: "buzz-badge", "data-size": "xs", "data-tone": one(VARIANTS.Badge.tone, tone) }, children);
 
+  /** Tinted Buzz-native capsule pill (stage badge, demand pill, status pill, or
+   * interactive upvote/publish pill). Adapts cleanly to light and dark themes. */
+  const TonePill = ({ tone = "neutral", dot = false, size = "sm", active = false, srSuffix, onClick, disabled = false, loading = false, title, "aria-label": ariaLabel, children }) => {
+    const solid = active && TINT[tone];
+    const surface = solid
+      ? { background: TINT[tone], color: "#ffffff", border: `1px solid ${TINT[tone]}` }
+      : tintSurface(tone);
+    const md = size === "md";
+    const shared = {
+      title, "aria-label": ariaLabel,
+      className: "text-caption whitespace-nowrap tabular-nums",
+      style: {
+        display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "0.375rem",
+        height: md ? "2rem" : onClick ? "1.625rem" : "1.4375rem",
+        padding: md ? "0 0.875rem" : onClick ? "0 0.6875rem" : "0 0.5625rem",
+        borderRadius: "var(--radius-pill)", fontWeight: 500, lineHeight: 1,
+        fontSize: md ? "0.8125rem" : undefined,
+        cursor: onClick ? (disabled || loading ? "default" : "pointer") : "default",
+        opacity: disabled ? 0.55 : 1,
+        ...surface,
+      },
+    };
+    const body = [
+      dot ? h("span", { key: "dot", "aria-hidden": true, style: { width: "6px", height: "6px", borderRadius: "var(--radius-pill)", flex: "none", ...(solid ? { background: "#ffffff" } : tintDot(tone)) } }) : null,
+      h("span", { key: "label" }, children),
+      srSuffix ? h("span", { key: "sr", className: "sr-only" }, srSuffix) : null,
+      loading ? h(Spinner, { key: "spin" }) : null,
+    ];
+    if (onClick) return h("button", { type: "button", ...shared, disabled: disabled || loading, "aria-pressed": active || undefined, onClick }, ...body);
+    return h("span", shared, ...body);
+  };
+
+  /** Quiet capsule filter pills for secondary toolbar filtering. */
+  const FilterPills = ({ label, value, items = [], onChange }) =>
+    h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, className: "flex flex-wrap items-center gap-1" },
+      ...items.map((item) => {
+        const active = item.value === value;
+        return h("button", {
+          key: item.value, type: "button", "aria-pressed": active,
+          onClick: () => onChange?.(item.value),
+          className: "text-caption whitespace-nowrap",
+          style: {
+            height: "1.75rem", padding: "0 0.6875rem", borderRadius: "var(--radius-pill)", fontWeight: 500, cursor: "pointer",
+            background: active ? "var(--surface-inset)" : "transparent",
+            color: active ? "var(--text-standard)" : "var(--text-secondary)",
+            border: active ? "1px solid var(--border-standard)" : "1px solid transparent",
+          },
+        }, item.label);
+      }));
+
+  /** Quiet inset content card with an optional muted header label and trailing count. */
+  const ContextBox = ({ label, trailing, inset = true, padded = true, children }) =>
+    h("section", { "data-buzz-ui": "", style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", minWidth: 0 } },
+      label || trailing ? h("div", { className: "flex items-center justify-between gap-2" },
+        label ? h("span", { className: "text-caption text-subtle", style: { fontWeight: 500 } }, label) : h("span", null),
+        trailing != null ? h("span", { className: "text-caption text-subtle tabular-nums" }, String(trailing)) : null) : null,
+      h("div", {
+        style: {
+          minWidth: 0, overflow: "hidden",
+          borderRadius: "var(--radius-container)",
+          border: "1px solid var(--border-standard)",
+          background: inset ? "var(--surface-inset)" : "var(--surface-panel)",
+          padding: padded ? "var(--space-3) var(--space-4)" : 0,
+          color: "var(--text-standard)",
+        },
+      }, ...each(children)));
+
   /** SearchField.tsx (default InputGroup variant): search icon, native search
-   * input, and clear IconButton when non-empty. */
-  const SearchField = ({ value, onChange, label = "Search", placeholder = "Search", disabled = false, width, inputRef }) => {
+   * input, optional shortcut keycap hint when empty, and clear IconButton when non-empty. */
+  const SearchField = ({ value, onChange, label = "Search", placeholder = "Search", disabled = false, width, inputRef, shortcut }) => {
     const localRef = React.useRef(null);
     const ref = inputRef ?? localRef;
     return h("div", { "data-buzz-ui": "", "data-surface": "inset", className: "buzz-input-group",
@@ -4479,7 +4583,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         placeholder, value, disabled, autoCorrect: "off", autoCapitalize: "none", spellCheck: false,
         onChange: (event) => onChange(event.target.value) }),
       value ? h("span", { className: "buzz-input-trailing" },
-        h(IconButton, { label: `Clear ${label.toLowerCase()}`, glyph: "x", disabled, onClick: () => { onChange(""); ref.current?.focus?.(); } })) : null);
+        h(IconButton, { label: `Clear ${label.toLowerCase()}`, glyph: "x", disabled, onClick: () => { onChange(""); ref.current?.focus?.(); } }))
+        : shortcut ? h("span", { className: "buzz-input-trailing", "aria-hidden": true }, h(Kbd, null, shortcut)) : null);
   };
 
   /** EmptyState.tsx. `frame` "none" drops the card border. */
@@ -4535,6 +4640,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           return h("span", { key: item.value, className: "buzz-tabs-item" },
             h("button", { type: "button", role: "tab", className: "buzz-tabs-tab", title: item.label, "aria-selected": selected, tabIndex: selected ? 0 : -1,
                 "data-selected": selected ? "" : undefined, "data-orientation": "horizontal", "data-tab-value": item.value, onClick: () => onChange(item.value) },
+              item.tone ? h("span", { "aria-hidden": true, style: { width: "7px", height: "7px", borderRadius: "var(--radius-pill)", flex: "none", ...tintDot(item.tone) } }) : null,
               h("span", null, item.label),
               item.count > 0 ? h(CountBadge, { count: item.count, label: `${item.count} ${item.label}` }) : null,
               !item.count && item.dot ? h(Dot, { label: `${item.label} updated` }) : null));
@@ -4764,7 +4870,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     h("div", { "data-buzz-ui": "", role: "group", "aria-label": "Decision", style: { flex: "0 0 auto", display: "flex", flexDirection: stacked ? "column" : "row", flexWrap: "wrap",
         alignItems: stacked ? "stretch" : "center", justifyContent: "space-between", gap: "var(--space-2) var(--space-3)",
         padding: "var(--space-3) var(--space-panel-inset)", borderTop: "1px solid var(--border-standard)", background: "var(--surface-panel)" } },
-      status ? h("div", { "aria-live": "polite", style: { minWidth: 0, flex: stacked ? undefined : "1 1 12rem", maxBlockSize: "min(16rem, 34vh)", overflowY: "auto" } }, status) : null,
+      status ? h("div", { "aria-live": "polite", style: { minWidth: 0, flex: stacked ? undefined : "1 1 8rem", maxBlockSize: "min(16rem, 34vh)", overflowY: "auto" } }, status) : null,
       ...(children == null ? [] : [stacked ? h("div", { key: "actions", className: "grid gap-2" }, ...each(children))
         : h("div", { key: "actions", className: "flex flex-wrap items-center gap-2" }, ...each(children))]));
 
@@ -4818,11 +4924,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
             h(Checkbox, { checked: !!picked, onCheckedChange: onPick, label: pickLabel ?? (typeof title === "string" ? `Select ${title}` : "Select") })) : null)));
 
   /** A titled list of rows (Activity's list): `label` and a quiet `count`. */
-  const ListGroup = ({ label, count, children }) =>
-    h("section", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-1)", minWidth: 0 } },
+  const ListGroup = ({ label, count, spaced = false, children }) =>
+    h("section", { "data-buzz-ui": "", style: { display: "grid", gap: spaced ? "var(--space-2)" : "var(--space-1)", minWidth: 0 } },
       label ? h("h3", { className: "text-label-sm text-subtle", style: { margin: 0, padding: "0 var(--space-control-inset)", display: "flex", gap: "var(--space-2)" } },
         h("span", null, label), count ? h("span", { className: "tabular-nums" }, String(count)) : null) : null,
-      h("ul", { role: "list", style: { margin: 0, padding: 0, display: "grid", gap: "1px" } }, ...each(children)));
+      h("ul", { role: "list", style: { margin: 0, padding: 0, display: "grid", gap: spaced ? "0.625rem" : "1px" } }, ...each(children)));
 
   /** Activity's workspace: the list pane beside the preview (Inbox.module.css
    * `.workspace`, `.listPane`, `.scroll`). Too narrow for both, the preview
@@ -5223,8 +5329,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       style: { gridTemplateColumns: `repeat(auto-fit, minmax(min(100%, ${min}), 1fr))` } },
       h(CopiedStyles), ...each(children));
 
-  /** Board workspace: scrolling Kanban columns on the left with an optional
-   * right-hand Buzz detail inspector (collapsing cleanly on narrow windows). */
+  /** Board workspace: airy Kanban board or list table on the left with an optional
+   * right-hand Buzz card inspector (collapsing cleanly on narrow windows). */
   const BoardWorkspace = ({ label, board, detail, showing = false }) => {
     const box = React.useRef(null);
     const [narrow, setNarrow] = React.useState(false);
@@ -5239,61 +5345,80 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     const renderedDetail = typeof detail === "function" ? detail(narrow) : detail;
     return h("div", { ref: box, "data-buzz-ui": "", style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },
       narrow && showing ? null : h("div", { role: "region", "aria-label": label,
-          style: { ...pane, flex: 1, overflow: "auto", padding: "var(--space-4)" } }, board),
-      renderedDetail ? h("div", { style: { ...pane, flex: narrow ? 1 : "0 0 min(28rem, 42%)",
+          style: { ...pane, flex: 1, overflow: "auto", padding: "var(--space-5) var(--space-6)" } }, board),
+      renderedDetail ? h("div", { style: { ...pane, flex: narrow ? 1 : "0 0 min(25rem, 38%)",
           borderLeft: narrow ? undefined : "1px solid var(--border-standard)", background: "var(--surface-panel)" } }, renderedDetail) : null);
   };
 
-  /** Four-column Kanban track: each column keeps a readable width and stretches
-   * cleanly on wide windows. */
-  const BoardColumns = ({ label, children }) =>
+  /** Multi-column Kanban track: 4 columns by default (or 3 for customer active stages),
+   * keeping readable card width without crowding beside the card inspector. */
+  const BoardColumns = ({ label, columns = 4, children }) =>
     h("div", { "data-buzz-ui": "", role: "region", "aria-label": label,
-        style: { display: "grid", gridTemplateColumns: "repeat(4, minmax(15.5rem, 1fr))", gap: "var(--space-3)",
+        style: { display: "grid", gridTemplateColumns: columns === 3 ? "repeat(3, minmax(15rem, 1fr))" : "repeat(4, minmax(14.25rem, 1fr))", gap: "var(--space-4)",
           alignItems: "start", minHeight: "100%", width: "100%" } },
       ...each(children));
 
-  /** One Kanban column on Buzz's inset surface, with a glyph, title, CountBadge,
-   * optional quick-add action, and drag-drop target state. */
-  const BoardColumn = ({ label, glyph, count = 0, action, empty = "No cards", dropActive = false, onDragOver, onDragLeave, onDrop, children }) => {
+  /** One open-ground Kanban column: color-coded stage dot, title, quiet tabular count,
+   * optional quick-add button, and clean drop highlight when dragging. */
+  const BoardColumn = ({ label, tone, glyph, count = 0, action, empty = "No cards", dropActive = false, onDragOver, onDragLeave, onDrop, children }) => {
     const items = each(children).filter(Boolean);
     return h("section", { "data-buzz-ui": "", "aria-label": `${label} (${count})`,
         onDragOver, onDragLeave, onDrop,
-        style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", minWidth: 0,
-          padding: "var(--space-2)", borderRadius: "var(--radius-container)",
-          border: dropActive ? "1px solid var(--border-prominent)" : "1px solid var(--border-standard)",
-          background: "var(--surface-inset)" } },
+        style: { display: "flex", flexDirection: "column", gap: "0.625rem", minWidth: 0,
+          padding: dropActive ? "var(--space-2)" : 0,
+          margin: dropActive ? "calc(-1 * var(--space-2))" : 0,
+          borderRadius: "var(--radius-container)",
+          border: dropActive ? "1px dashed var(--border-prominent)" : "1px solid transparent",
+          background: dropActive ? "color-mix(in srgb, var(--border-prominent) 6%, var(--surface-panel))" : "transparent" } },
       h("header", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)",
-          padding: "var(--space-1) var(--space-1) var(--space-1) var(--space-2)" } },
+          padding: "2px var(--space-1) var(--space-1)" } },
         h("div", { className: "flex items-center gap-2", style: { minWidth: 0 } },
-          glyph && ICON[glyph] ? h("span", { className: "text-subtle", style: { display: "flex", flex: "none" }, "aria-hidden": true }, icon(ICON[glyph], 14)) : null,
-          h("h3", { className: "m-0 text-label-sm text-standard" }, label),
-          h("span", { "data-buzz-ui": "", className: "buzz-count-badge", "aria-label": `${count} cards` }, String(count))),
+          tone
+            ? h("span", { "aria-hidden": true, style: { width: "8px", height: "8px", borderRadius: "var(--radius-pill)", flex: "none", ...tintDot(tone) } })
+            : glyph && ICON[glyph] ? h("span", { className: "text-subtle", style: { display: "flex", flex: "none" }, "aria-hidden": true }, icon(ICON[glyph], 14)) : null,
+          h("h3", { className: "m-0 text-label-sm text-standard", style: { fontWeight: 600 } }, label),
+          h("span", { className: "text-caption text-subtle tabular-nums", "aria-label": `${count} cards` }, String(count))),
         action ?? null),
       items.length
-        ? h("ul", { role: "list", style: { margin: 0, padding: 0, listStyle: "none", display: "grid", gap: "var(--space-2)" } }, ...items)
-        : h("p", { className: "m-0 text-caption text-subtle", style: { padding: "var(--space-3) var(--space-2)", textAlign: "center" } }, empty));
+        ? h("ul", { role: "list", style: { margin: 0, padding: 0, listStyle: "none", display: "flex", flexDirection: "column", gap: "0.625rem" } }, ...items)
+        : h("p", { className: "m-0 text-caption text-subtle", style: { padding: "var(--space-5) var(--space-3)", textAlign: "center",
+            border: "1px dashed var(--border-standard)", borderRadius: "var(--radius-container)" } }, empty));
   };
 
-  /** One Kanban card on Buzz's panel surface inside a NavigationCard so hover,
-   * selection and keyboard focus follow Buzz's stylesheet. Supports drag-and-drop
-   * reordering and a sibling trailing control without nesting buttons. */
-  const BoardCard = ({ title, summary, meta, trailing, selected = false, onOpen, draggable = false, dropBefore = false, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop }) =>
-    h("li", { style: { minWidth: 0, listStyle: "none", borderTop: dropBefore ? "2px solid var(--border-prominent)" : undefined, paddingTop: dropBefore ? "var(--space-1)" : undefined },
+  /** One Buzz-native Kanban or triage card: crisp hairline border, bold ink border when
+   * selected, dashed violet treatment for `variant="private"`, optional `eyebrow`,
+   * 3-line summary, pill `meta`, and non-nested `trailing` action. */
+  const BoardCard = ({ title, eyebrow, summary, meta, trailing, selected = false, variant = "default", onOpen, draggable = false, dropBefore = false, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop }) => {
+    const isPrivate = variant === "private";
+    const cardBorder = selected
+      ? "1.5px solid var(--text-standard)"
+      : isPrivate
+        ? `1px dashed color-mix(in srgb, ${TINT.violet} 48%, var(--border-standard))`
+        : "1px solid var(--border-standard)";
+    const cardBg = isPrivate
+      ? `color-mix(in srgb, ${TINT.violet} 4%, var(--surface-panel))`
+      : "var(--surface-panel)";
+    const titleColor = isPrivate ? `color-mix(in srgb, ${TINT.violet} 74%, var(--text-standard))` : undefined;
+    return h("li", { style: { minWidth: 0, listStyle: "none", borderTop: dropBefore ? "2px solid var(--border-prominent)" : undefined, paddingTop: dropBefore ? "var(--space-1)" : undefined },
         draggable: draggable || undefined, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop },
       h("div", { "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
-          style: { background: "var(--surface-panel)", borderRadius: "var(--radius-control)",
-            border: selected ? "1px solid var(--border-prominent)" : "1px solid var(--border-standard)",
-            boxShadow: selected ? "var(--shadow-sm)" : undefined } },
+          style: { background: cardBg, borderRadius: "var(--radius-container)", border: cardBorder,
+            boxShadow: selected ? "var(--shadow-sm)" : undefined, overflow: "hidden" } },
         h("div", { className: "navigation-card-row" },
           h("button", { type: "button", "data-variant": "row", "data-multiline": "", "data-buzz-ui": "", className: "navigation-item",
-              "data-selected": selected ? "" : undefined, "aria-current": selected ? "true" : undefined, onClick: onOpen },
+              "data-selected": selected ? "" : undefined, "aria-current": selected ? "true" : undefined, onClick: onOpen,
+              style: { padding: "0.875rem 0.9375rem" } },
             h("span", { className: "navigation-item-label" },
-              h("span", { style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: 0, whiteSpace: "normal", paddingBlock: "var(--space-2)" } },
-                h("strong", { className: "text-label-sm text-standard", style: { minWidth: 0, overflowWrap: "anywhere" } }, title),
+              h("span", { style: { display: "flex", flexDirection: "column", gap: "0.4375rem", minWidth: 0, whiteSpace: "normal" } },
+                eyebrow ? h("span", { className: "flex items-center justify-between gap-2", style: { minWidth: 0 } }, ...each(eyebrow)) : null,
+                h("strong", { className: "text-label-sm text-standard", style: { minWidth: 0, overflowWrap: "anywhere", fontWeight: 500, lineHeight: 1.38, color: titleColor, display: isPrivate ? "inline-flex" : undefined, alignItems: isPrivate ? "center" : undefined, gap: isPrivate ? "0.375rem" : undefined } },
+                  isPrivate ? icon(ICON.alert, 13, { style: { flex: "none" } }) : null,
+                  title),
                 summary ? h("span", { className: "text-body-sm text-subtle",
-                  style: { overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, summary) : null,
-                meta ? h("span", { className: "flex flex-wrap items-center gap-2", style: { marginBlockStart: "var(--space-1)" } }, ...each(meta)) : null))),
-          trailing ? h("span", { style: { flex: "none", display: "flex", alignItems: "flex-start", gap: "var(--space-1)", paddingBlock: "var(--space-2)", paddingInlineEnd: "var(--space-2)" } }, ...each(trailing)) : null)));
+                  style: { overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical", lineHeight: 1.42 } }, summary) : null,
+                meta ? h("span", { className: "flex flex-wrap items-center gap-1", style: { marginBlockStart: "0.1875rem", gap: "0.375rem" } }, ...each(meta)) : null))),
+          trailing ? h("span", { style: { flex: "none", display: "flex", alignItems: "flex-start", gap: "var(--space-1)", paddingBlockStart: "0.625rem", paddingInlineEnd: "0.625rem" } }, ...each(trailing)) : null)));
+  };
 
   /** The card grid (role grid). */
   const AgentGrid = ({ label, busy = false, rows = false, children }) =>
@@ -5872,7 +5997,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   return { VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
-    BoardWorkspace, BoardColumns, BoardColumn, BoardCard,
+    BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
     AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, glyphImage, COPIED, COPIED_FROM, AVATARS };

@@ -317,29 +317,62 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         onClick: (event) => { if (!disabled) onClick?.(event); } },
       h("span", { className: "buzz-button-label" }, icon(ICON[glyph] ?? ICON.check, large ? 18 : 16)));
 
+  // ---- Semantic tint palette (light + dark adaptive via color-mix) ------------
+  const TINT = {
+    cyan: "#2aa3c8",
+    amber: "#e5a91a",
+    violet: "#8b7ae8",
+    teal: "#16b8a6",
+    magenta: "#d94690",
+  };
+  const tintDot = (tone) => (TINT[tone] ? { background: TINT[tone] } : { background: "var(--text-secondary)" });
+  const tintSurface = (tone) => (TINT[tone] ? {
+    background: `color-mix(in srgb, ${TINT[tone]} 14%, var(--surface-panel))`,
+    color: `color-mix(in srgb, ${TINT[tone]} ${tone === "amber" ? "64%" : "72%"}, var(--text-standard))`,
+    border: `1px solid color-mix(in srgb, ${TINT[tone]} 26%, transparent)`,
+  } : {
+    background: "var(--surface-inset)",
+    color: "var(--text-secondary)",
+    border: "1px solid var(--border-standard)",
+  });
+
   /** PanelHeader.tsx: a page's or drill-in's bar: `navigation` (a back
-   * IconButton) first, the title, then `actions`. `glyph`: a dock page's own
-   * title, drawn as Buzz's pages draw theirs (PanelHeaderLabel: inset, with
-   * its icon), so it doesn't sit in the panel's corner. */
-  const PanelHeader = ({ title, navigation, actions, glyph }) =>
-    h("header", { "data-buzz-ui": "", className: "panel-header", "data-variant": "default" },
+   * IconButton) first, the title (or custom `lead`), optional `meta` pill,
+   * then `actions`. `glyph`: a dock page's own title, drawn as Buzz's pages
+   * draw theirs (PanelHeaderLabel: inset, with its icon). `transparent` sits
+   * cleanly over a Page's aurora wash. */
+  const PanelHeader = ({ title, lead, meta, navigation, actions, glyph, transparent = false }) =>
+    h("header", { "data-buzz-ui": "", className: "panel-header", "data-variant": "default",
+        style: transparent ? { background: "transparent", borderBottom: "none" } : undefined },
       navigation ?? null,
-      h("div", { className: "panel-header-title" }, glyph
-        ? h("div", { className: "panel-header-label" },
-            ICON[glyph] ? h("span", { className: "panel-header-label-icon", "aria-hidden": true }, icon(ICON[glyph], 16)) : null,
-            h("h2", null, title))
-        : h("h2", { className: "text-label text-primary" }, title)),
+      h("div", { className: "panel-header-title", style: lead || meta ? { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0 } : undefined },
+        ...(lead != null ? each(lead) : [glyph
+          ? h("div", { className: "panel-header-label" },
+              ICON[glyph] ? h("span", { className: "panel-header-label-icon", "aria-hidden": true }, icon(ICON[glyph], 16)) : null,
+              h("h2", null, title))
+          : h("h2", { className: "text-label text-primary" }, title)]),
+        meta ?? null),
       actions ? h("div", { className: "panel-header-actions" }, ...each(actions)) : null);
 
   /** A dock page's surface (Panel.tsx, laid out as Shared notes' page):
    * `header` (a PanelHeader) above a scrolling body. `fill`: the body has no
-   * inset (an embedded browser fills it). */
-  const Page = ({ label, header, fill = false, onFocus, onBlur, children }) =>
+   * inset (an embedded browser or board fills it). `aurora`: subtle Buzz
+   * pastel wash behind the header and toolbar, fading into the panel surface. */
+  const Page = ({ label, header, fill = false, aurora = false, onFocus, onBlur, children }) =>
     h("section", { className: "panel", "data-buzz-surface": "", "data-shape": "panel", "aria-label": label, onFocus, onBlur },
-      h("div", { "data-buzz-ui": "", style: { display: "flex", flexDirection: "column", height: "100%", minHeight: 0, containerType: "inline-size" } },
-        header ?? null,
-        h("div", { style: fill ? { display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }
-            : { overflow: "auto", padding: "var(--space-4)", display: "flex", flexDirection: "column", gap: "var(--space-4)", minHeight: 0, flex: 1 } },
+      h("div", { "data-buzz-ui": "", style: { position: aurora ? "relative" : undefined, isolation: aurora ? "isolate" : undefined, display: "flex", flexDirection: "column", height: "100%", minHeight: 0, containerType: "inline-size" } },
+        aurora ? h("div", { "aria-hidden": true, style: {
+          position: "absolute", top: 0, left: 0, right: 0, height: "8.75rem", pointerEvents: "none", zIndex: 0,
+          background: [
+            "radial-gradient(48% 120% at 14% 0%, rgba(56, 189, 248, 0.20) 0%, rgba(56, 189, 248, 0) 72%)",
+            "radial-gradient(46% 120% at 50% 0%, rgba(139, 122, 232, 0.16) 0%, rgba(139, 122, 232, 0) 70%)",
+            "radial-gradient(44% 120% at 84% 0%, rgba(232, 121, 176, 0.16) 0%, rgba(232, 121, 176, 0) 70%)",
+            "linear-gradient(180deg, rgba(139, 122, 232, 0.05) 0%, rgba(255, 255, 255, 0) 100%)",
+          ].join(", "),
+        } }) : null,
+        aurora && header ? h("div", { style: { position: "relative", zIndex: 2, flex: "0 0 auto" } }, header) : (header ?? null),
+        h("div", { style: fill ? { position: aurora ? "relative" : undefined, zIndex: aurora ? 1 : undefined, display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }
+            : { position: aurora ? "relative" : undefined, zIndex: aurora ? 1 : undefined, overflow: "auto", padding: "var(--space-4)", display: "flex", flexDirection: "column", gap: "var(--space-4)", minHeight: 0, flex: 1 } },
           ...each(children))));
 
   /** A drill-in inside a panel (PanelSubview): its bar stays put while the body scrolls. */
@@ -355,21 +388,92 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   /** A child that fills the rest of a `fill` page (an embedded browser). */
   const Fill = ({ children }) => h("div", { style: { flex: 1, minHeight: 0, display: "flex" } }, ...each(children));
-  /** A bar above a page's body (Activity's toolbar). `trailing` sits right-aligned. */
-  const Toolbar = ({ trailing, children }) =>
-    h("div", { "data-buzz-ui": "", style: { display: "flex", flex: "0 0 auto", minHeight: "var(--size-panel-header)", flexWrap: "wrap", alignItems: "center",
+  /** A bar above a page's body (Activity's toolbar). `trailing` sits right-aligned.
+   * `flush` lets Buzz underline tabs rest cleanly on the bottom hairline border. */
+  const Toolbar = ({ trailing, flush = false, transparent = false, children }) =>
+    h("div", { "data-buzz-ui": "", style: { display: "flex", flex: "0 0 auto", minHeight: flush ? "2.75rem" : "var(--size-panel-header)", flexWrap: "wrap", alignItems: "center",
       justifyContent: trailing ? "space-between" : undefined,
-      gap: "var(--space-2)", padding: "var(--space-2) calc(var(--space-1) + var(--space-2))", borderBottom: "1px solid var(--border-standard)" } },
+      gap: "var(--space-2)",
+      padding: flush ? "0 var(--space-5)" : "var(--space-2) calc(var(--space-1) + var(--space-2))",
+      background: transparent ? "transparent" : undefined,
+      borderBottom: "1px solid var(--border-standard)" } },
       trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } }, ...each(children)) : each(children),
-      trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } }, ...each(trailing)) : null);
+      trailing ? h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0, paddingBlock: flush ? "var(--space-1)" : undefined } }, ...each(trailing)) : null);
 
   /** Badge.tsx: non-interactive metadata pill (neutral | success). */
   const Badge = ({ children, tone }) =>
     h("span", { "data-buzz-ui": "", className: "buzz-badge", "data-size": "xs", "data-tone": one(VARIANTS.Badge.tone, tone) }, children);
 
+  /** Tinted Buzz-native capsule pill (stage badge, demand pill, status pill, or
+   * interactive upvote/publish pill). Adapts cleanly to light and dark themes. */
+  const TonePill = ({ tone = "neutral", dot = false, size = "sm", active = false, srSuffix, onClick, disabled = false, loading = false, title, "aria-label": ariaLabel, children }) => {
+    const solid = active && TINT[tone];
+    const surface = solid
+      ? { background: TINT[tone], color: "#ffffff", border: `1px solid ${TINT[tone]}` }
+      : tintSurface(tone);
+    const md = size === "md";
+    const shared = {
+      title, "aria-label": ariaLabel,
+      className: "text-caption whitespace-nowrap tabular-nums",
+      style: {
+        display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "0.375rem",
+        height: md ? "2rem" : onClick ? "1.625rem" : "1.4375rem",
+        padding: md ? "0 0.875rem" : onClick ? "0 0.6875rem" : "0 0.5625rem",
+        borderRadius: "var(--radius-pill)", fontWeight: 500, lineHeight: 1,
+        fontSize: md ? "0.8125rem" : undefined,
+        cursor: onClick ? (disabled || loading ? "default" : "pointer") : "default",
+        opacity: disabled ? 0.55 : 1,
+        ...surface,
+      },
+    };
+    const body = [
+      dot ? h("span", { key: "dot", "aria-hidden": true, style: { width: "6px", height: "6px", borderRadius: "var(--radius-pill)", flex: "none", ...(solid ? { background: "#ffffff" } : tintDot(tone)) } }) : null,
+      h("span", { key: "label" }, children),
+      srSuffix ? h("span", { key: "sr", className: "sr-only" }, srSuffix) : null,
+      loading ? h(Spinner, { key: "spin" }) : null,
+    ];
+    if (onClick) return h("button", { type: "button", ...shared, disabled: disabled || loading, "aria-pressed": active || undefined, onClick }, ...body);
+    return h("span", shared, ...body);
+  };
+
+  /** Quiet capsule filter pills for secondary toolbar filtering. */
+  const FilterPills = ({ label, value, items = [], onChange }) =>
+    h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, className: "flex flex-wrap items-center gap-1" },
+      ...items.map((item) => {
+        const active = item.value === value;
+        return h("button", {
+          key: item.value, type: "button", "aria-pressed": active,
+          onClick: () => onChange?.(item.value),
+          className: "text-caption whitespace-nowrap",
+          style: {
+            height: "1.75rem", padding: "0 0.6875rem", borderRadius: "var(--radius-pill)", fontWeight: 500, cursor: "pointer",
+            background: active ? "var(--surface-inset)" : "transparent",
+            color: active ? "var(--text-standard)" : "var(--text-secondary)",
+            border: active ? "1px solid var(--border-standard)" : "1px solid transparent",
+          },
+        }, item.label);
+      }));
+
+  /** Quiet inset content card with an optional muted header label and trailing count. */
+  const ContextBox = ({ label, trailing, inset = true, padded = true, children }) =>
+    h("section", { "data-buzz-ui": "", style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", minWidth: 0 } },
+      label || trailing ? h("div", { className: "flex items-center justify-between gap-2" },
+        label ? h("span", { className: "text-caption text-subtle", style: { fontWeight: 500 } }, label) : h("span", null),
+        trailing != null ? h("span", { className: "text-caption text-subtle tabular-nums" }, String(trailing)) : null) : null,
+      h("div", {
+        style: {
+          minWidth: 0, overflow: "hidden",
+          borderRadius: "var(--radius-container)",
+          border: "1px solid var(--border-standard)",
+          background: inset ? "var(--surface-inset)" : "var(--surface-panel)",
+          padding: padded ? "var(--space-3) var(--space-4)" : 0,
+          color: "var(--text-standard)",
+        },
+      }, ...each(children)));
+
   /** SearchField.tsx (default InputGroup variant): search icon, native search
-   * input, and clear IconButton when non-empty. */
-  const SearchField = ({ value, onChange, label = "Search", placeholder = "Search", disabled = false, width, inputRef }) => {
+   * input, optional shortcut keycap hint when empty, and clear IconButton when non-empty. */
+  const SearchField = ({ value, onChange, label = "Search", placeholder = "Search", disabled = false, width, inputRef, shortcut }) => {
     const localRef = React.useRef(null);
     const ref = inputRef ?? localRef;
     return h("div", { "data-buzz-ui": "", "data-surface": "inset", className: "buzz-input-group",
@@ -379,7 +483,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         placeholder, value, disabled, autoCorrect: "off", autoCapitalize: "none", spellCheck: false,
         onChange: (event) => onChange(event.target.value) }),
       value ? h("span", { className: "buzz-input-trailing" },
-        h(IconButton, { label: `Clear ${label.toLowerCase()}`, glyph: "x", disabled, onClick: () => { onChange(""); ref.current?.focus?.(); } })) : null);
+        h(IconButton, { label: `Clear ${label.toLowerCase()}`, glyph: "x", disabled, onClick: () => { onChange(""); ref.current?.focus?.(); } }))
+        : shortcut ? h("span", { className: "buzz-input-trailing", "aria-hidden": true }, h(Kbd, null, shortcut)) : null);
   };
 
   /** EmptyState.tsx. `frame` "none" drops the card border. */
@@ -435,6 +540,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           return h("span", { key: item.value, className: "buzz-tabs-item" },
             h("button", { type: "button", role: "tab", className: "buzz-tabs-tab", title: item.label, "aria-selected": selected, tabIndex: selected ? 0 : -1,
                 "data-selected": selected ? "" : undefined, "data-orientation": "horizontal", "data-tab-value": item.value, onClick: () => onChange(item.value) },
+              item.tone ? h("span", { "aria-hidden": true, style: { width: "7px", height: "7px", borderRadius: "var(--radius-pill)", flex: "none", ...tintDot(item.tone) } }) : null,
               h("span", null, item.label),
               item.count > 0 ? h(CountBadge, { count: item.count, label: `${item.count} ${item.label}` }) : null,
               !item.count && item.dot ? h(Dot, { label: `${item.label} updated` }) : null));
@@ -664,7 +770,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     h("div", { "data-buzz-ui": "", role: "group", "aria-label": "Decision", style: { flex: "0 0 auto", display: "flex", flexDirection: stacked ? "column" : "row", flexWrap: "wrap",
         alignItems: stacked ? "stretch" : "center", justifyContent: "space-between", gap: "var(--space-2) var(--space-3)",
         padding: "var(--space-3) var(--space-panel-inset)", borderTop: "1px solid var(--border-standard)", background: "var(--surface-panel)" } },
-      status ? h("div", { "aria-live": "polite", style: { minWidth: 0, flex: stacked ? undefined : "1 1 12rem", maxBlockSize: "min(16rem, 34vh)", overflowY: "auto" } }, status) : null,
+      status ? h("div", { "aria-live": "polite", style: { minWidth: 0, flex: stacked ? undefined : "1 1 8rem", maxBlockSize: "min(16rem, 34vh)", overflowY: "auto" } }, status) : null,
       ...(children == null ? [] : [stacked ? h("div", { key: "actions", className: "grid gap-2" }, ...each(children))
         : h("div", { key: "actions", className: "flex flex-wrap items-center gap-2" }, ...each(children))]));
 
@@ -718,11 +824,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
             h(Checkbox, { checked: !!picked, onCheckedChange: onPick, label: pickLabel ?? (typeof title === "string" ? `Select ${title}` : "Select") })) : null)));
 
   /** A titled list of rows (Activity's list): `label` and a quiet `count`. */
-  const ListGroup = ({ label, count, children }) =>
-    h("section", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-1)", minWidth: 0 } },
+  const ListGroup = ({ label, count, spaced = false, children }) =>
+    h("section", { "data-buzz-ui": "", style: { display: "grid", gap: spaced ? "var(--space-2)" : "var(--space-1)", minWidth: 0 } },
       label ? h("h3", { className: "text-label-sm text-subtle", style: { margin: 0, padding: "0 var(--space-control-inset)", display: "flex", gap: "var(--space-2)" } },
         h("span", null, label), count ? h("span", { className: "tabular-nums" }, String(count)) : null) : null,
-      h("ul", { role: "list", style: { margin: 0, padding: 0, display: "grid", gap: "1px" } }, ...each(children)));
+      h("ul", { role: "list", style: { margin: 0, padding: 0, display: "grid", gap: spaced ? "0.625rem" : "1px" } }, ...each(children)));
 
   /** Activity's workspace: the list pane beside the preview (Inbox.module.css
    * `.workspace`, `.listPane`, `.scroll`). Too narrow for both, the preview
@@ -1123,8 +1229,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       style: { gridTemplateColumns: `repeat(auto-fit, minmax(min(100%, ${min}), 1fr))` } },
       h(CopiedStyles), ...each(children));
 
-  /** Board workspace: scrolling Kanban columns on the left with an optional
-   * right-hand Buzz detail inspector (collapsing cleanly on narrow windows). */
+  /** Board workspace: airy Kanban board or list table on the left with an optional
+   * right-hand Buzz card inspector (collapsing cleanly on narrow windows). */
   const BoardWorkspace = ({ label, board, detail, showing = false }) => {
     const box = React.useRef(null);
     const [narrow, setNarrow] = React.useState(false);
@@ -1139,61 +1245,80 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     const renderedDetail = typeof detail === "function" ? detail(narrow) : detail;
     return h("div", { ref: box, "data-buzz-ui": "", style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },
       narrow && showing ? null : h("div", { role: "region", "aria-label": label,
-          style: { ...pane, flex: 1, overflow: "auto", padding: "var(--space-4)" } }, board),
-      renderedDetail ? h("div", { style: { ...pane, flex: narrow ? 1 : "0 0 min(28rem, 42%)",
+          style: { ...pane, flex: 1, overflow: "auto", padding: "var(--space-5) var(--space-6)" } }, board),
+      renderedDetail ? h("div", { style: { ...pane, flex: narrow ? 1 : "0 0 min(25rem, 38%)",
           borderLeft: narrow ? undefined : "1px solid var(--border-standard)", background: "var(--surface-panel)" } }, renderedDetail) : null);
   };
 
-  /** Four-column Kanban track: each column keeps a readable width and stretches
-   * cleanly on wide windows. */
-  const BoardColumns = ({ label, children }) =>
+  /** Multi-column Kanban track: 4 columns by default (or 3 for customer active stages),
+   * keeping readable card width without crowding beside the card inspector. */
+  const BoardColumns = ({ label, columns = 4, children }) =>
     h("div", { "data-buzz-ui": "", role: "region", "aria-label": label,
-        style: { display: "grid", gridTemplateColumns: "repeat(4, minmax(15.5rem, 1fr))", gap: "var(--space-3)",
+        style: { display: "grid", gridTemplateColumns: columns === 3 ? "repeat(3, minmax(15rem, 1fr))" : "repeat(4, minmax(14.25rem, 1fr))", gap: "var(--space-4)",
           alignItems: "start", minHeight: "100%", width: "100%" } },
       ...each(children));
 
-  /** One Kanban column on Buzz's inset surface, with a glyph, title, CountBadge,
-   * optional quick-add action, and drag-drop target state. */
-  const BoardColumn = ({ label, glyph, count = 0, action, empty = "No cards", dropActive = false, onDragOver, onDragLeave, onDrop, children }) => {
+  /** One open-ground Kanban column: color-coded stage dot, title, quiet tabular count,
+   * optional quick-add button, and clean drop highlight when dragging. */
+  const BoardColumn = ({ label, tone, glyph, count = 0, action, empty = "No cards", dropActive = false, onDragOver, onDragLeave, onDrop, children }) => {
     const items = each(children).filter(Boolean);
     return h("section", { "data-buzz-ui": "", "aria-label": `${label} (${count})`,
         onDragOver, onDragLeave, onDrop,
-        style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", minWidth: 0,
-          padding: "var(--space-2)", borderRadius: "var(--radius-container)",
-          border: dropActive ? "1px solid var(--border-prominent)" : "1px solid var(--border-standard)",
-          background: "var(--surface-inset)" } },
+        style: { display: "flex", flexDirection: "column", gap: "0.625rem", minWidth: 0,
+          padding: dropActive ? "var(--space-2)" : 0,
+          margin: dropActive ? "calc(-1 * var(--space-2))" : 0,
+          borderRadius: "var(--radius-container)",
+          border: dropActive ? "1px dashed var(--border-prominent)" : "1px solid transparent",
+          background: dropActive ? "color-mix(in srgb, var(--border-prominent) 6%, var(--surface-panel))" : "transparent" } },
       h("header", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)",
-          padding: "var(--space-1) var(--space-1) var(--space-1) var(--space-2)" } },
+          padding: "2px var(--space-1) var(--space-1)" } },
         h("div", { className: "flex items-center gap-2", style: { minWidth: 0 } },
-          glyph && ICON[glyph] ? h("span", { className: "text-subtle", style: { display: "flex", flex: "none" }, "aria-hidden": true }, icon(ICON[glyph], 14)) : null,
-          h("h3", { className: "m-0 text-label-sm text-standard" }, label),
-          h("span", { "data-buzz-ui": "", className: "buzz-count-badge", "aria-label": `${count} cards` }, String(count))),
+          tone
+            ? h("span", { "aria-hidden": true, style: { width: "8px", height: "8px", borderRadius: "var(--radius-pill)", flex: "none", ...tintDot(tone) } })
+            : glyph && ICON[glyph] ? h("span", { className: "text-subtle", style: { display: "flex", flex: "none" }, "aria-hidden": true }, icon(ICON[glyph], 14)) : null,
+          h("h3", { className: "m-0 text-label-sm text-standard", style: { fontWeight: 600 } }, label),
+          h("span", { className: "text-caption text-subtle tabular-nums", "aria-label": `${count} cards` }, String(count))),
         action ?? null),
       items.length
-        ? h("ul", { role: "list", style: { margin: 0, padding: 0, listStyle: "none", display: "grid", gap: "var(--space-2)" } }, ...items)
-        : h("p", { className: "m-0 text-caption text-subtle", style: { padding: "var(--space-3) var(--space-2)", textAlign: "center" } }, empty));
+        ? h("ul", { role: "list", style: { margin: 0, padding: 0, listStyle: "none", display: "flex", flexDirection: "column", gap: "0.625rem" } }, ...items)
+        : h("p", { className: "m-0 text-caption text-subtle", style: { padding: "var(--space-5) var(--space-3)", textAlign: "center",
+            border: "1px dashed var(--border-standard)", borderRadius: "var(--radius-container)" } }, empty));
   };
 
-  /** One Kanban card on Buzz's panel surface inside a NavigationCard so hover,
-   * selection and keyboard focus follow Buzz's stylesheet. Supports drag-and-drop
-   * reordering and a sibling trailing control without nesting buttons. */
-  const BoardCard = ({ title, summary, meta, trailing, selected = false, onOpen, draggable = false, dropBefore = false, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop }) =>
-    h("li", { style: { minWidth: 0, listStyle: "none", borderTop: dropBefore ? "2px solid var(--border-prominent)" : undefined, paddingTop: dropBefore ? "var(--space-1)" : undefined },
+  /** One Buzz-native Kanban or triage card: crisp hairline border, bold ink border when
+   * selected, dashed violet treatment for `variant="private"`, optional `eyebrow`,
+   * 3-line summary, pill `meta`, and non-nested `trailing` action. */
+  const BoardCard = ({ title, eyebrow, summary, meta, trailing, selected = false, variant = "default", onOpen, draggable = false, dropBefore = false, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop }) => {
+    const isPrivate = variant === "private";
+    const cardBorder = selected
+      ? "1.5px solid var(--text-standard)"
+      : isPrivate
+        ? `1px dashed color-mix(in srgb, ${TINT.violet} 48%, var(--border-standard))`
+        : "1px solid var(--border-standard)";
+    const cardBg = isPrivate
+      ? `color-mix(in srgb, ${TINT.violet} 4%, var(--surface-panel))`
+      : "var(--surface-panel)";
+    const titleColor = isPrivate ? `color-mix(in srgb, ${TINT.violet} 74%, var(--text-standard))` : undefined;
+    return h("li", { style: { minWidth: 0, listStyle: "none", borderTop: dropBefore ? "2px solid var(--border-prominent)" : undefined, paddingTop: dropBefore ? "var(--space-1)" : undefined },
         draggable: draggable || undefined, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop },
       h("div", { "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
-          style: { background: "var(--surface-panel)", borderRadius: "var(--radius-control)",
-            border: selected ? "1px solid var(--border-prominent)" : "1px solid var(--border-standard)",
-            boxShadow: selected ? "var(--shadow-sm)" : undefined } },
+          style: { background: cardBg, borderRadius: "var(--radius-container)", border: cardBorder,
+            boxShadow: selected ? "var(--shadow-sm)" : undefined, overflow: "hidden" } },
         h("div", { className: "navigation-card-row" },
           h("button", { type: "button", "data-variant": "row", "data-multiline": "", "data-buzz-ui": "", className: "navigation-item",
-              "data-selected": selected ? "" : undefined, "aria-current": selected ? "true" : undefined, onClick: onOpen },
+              "data-selected": selected ? "" : undefined, "aria-current": selected ? "true" : undefined, onClick: onOpen,
+              style: { padding: "0.875rem 0.9375rem" } },
             h("span", { className: "navigation-item-label" },
-              h("span", { style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: 0, whiteSpace: "normal", paddingBlock: "var(--space-2)" } },
-                h("strong", { className: "text-label-sm text-standard", style: { minWidth: 0, overflowWrap: "anywhere" } }, title),
+              h("span", { style: { display: "flex", flexDirection: "column", gap: "0.4375rem", minWidth: 0, whiteSpace: "normal" } },
+                eyebrow ? h("span", { className: "flex items-center justify-between gap-2", style: { minWidth: 0 } }, ...each(eyebrow)) : null,
+                h("strong", { className: "text-label-sm text-standard", style: { minWidth: 0, overflowWrap: "anywhere", fontWeight: 500, lineHeight: 1.38, color: titleColor, display: isPrivate ? "inline-flex" : undefined, alignItems: isPrivate ? "center" : undefined, gap: isPrivate ? "0.375rem" : undefined } },
+                  isPrivate ? icon(ICON.alert, 13, { style: { flex: "none" } }) : null,
+                  title),
                 summary ? h("span", { className: "text-body-sm text-subtle",
-                  style: { overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, summary) : null,
-                meta ? h("span", { className: "flex flex-wrap items-center gap-2", style: { marginBlockStart: "var(--space-1)" } }, ...each(meta)) : null))),
-          trailing ? h("span", { style: { flex: "none", display: "flex", alignItems: "flex-start", gap: "var(--space-1)", paddingBlock: "var(--space-2)", paddingInlineEnd: "var(--space-2)" } }, ...each(trailing)) : null)));
+                  style: { overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical", lineHeight: 1.42 } }, summary) : null,
+                meta ? h("span", { className: "flex flex-wrap items-center gap-1", style: { marginBlockStart: "0.1875rem", gap: "0.375rem" } }, ...each(meta)) : null))),
+          trailing ? h("span", { style: { flex: "none", display: "flex", alignItems: "flex-start", gap: "var(--space-1)", paddingBlockStart: "0.625rem", paddingInlineEnd: "0.625rem" } }, ...each(trailing)) : null)));
+  };
 
   /** The card grid (role grid). */
   const AgentGrid = ({ label, busy = false, rows = false, children }) =>
@@ -1772,7 +1897,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   return { VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
-    BoardWorkspace, BoardColumns, BoardColumn, BoardCard,
+    BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
     AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, glyphImage, COPIED, COPIED_FROM, AVATARS };
@@ -5609,10 +5734,10 @@ const PANEL = "black4-roadmap";
 const BLACK4_ORIGIN = "https://black4.communities.buzz.xyz";
 const BLACK4_ROADMAP = "3fb2f992-82af-471b-9326-8c3500648b3e";
 const COLUMNS = [
-  { id: "now", label: "Now", glyph: "circleDot" },
-  { id: "next", label: "Next", glyph: "arrowRight" },
-  { id: "later", label: "Later", glyph: "clock" },
-  { id: "done", label: "Done", glyph: "circleCheck" },
+  { id: "now", label: "Now", glyph: "circleDot", tone: "cyan" },
+  { id: "next", label: "Next", glyph: "arrowRight", tone: "amber" },
+  { id: "later", label: "Later", glyph: "clock", tone: "violet" },
+  { id: "done", label: "Done", glyph: "circleCheck", tone: "teal" },
 ];
 const FEEDBACK_KINDS = [
   { id: "bug", label: "Bug" },
@@ -5646,8 +5771,10 @@ const POST_KINDS = [9, 40002];
 const PRIVATE_TITLE = "Idea from a private chat";
 const errorText = (error) => error instanceof Error ? error.message : String(error);
 const columnName = (id) => COLUMNS.find((column) => column.id === id)?.label;
+const columnTone = (id) => COLUMNS.find((column) => column.id === id)?.tone ?? "neutral";
 const kindLabel = (id) => FEEDBACK_KINDS.find((item) => item.id === id)?.label ?? "Feature";
 const impactLabel = (id) => FEEDBACK_IMPACTS.find((item) => item.id === id)?.label ?? "Annoying";
+const impactTone = (id) => (id === "blocking" ? "magenta" : id === "annoying" ? "amber" : "neutral");
 const tag = (event, key) => event.tags.find(([name]) => name === key)?.[1];
 const messageChannel = (event) => {
   const tags = event.tags.filter(([name]) => name === "h");
@@ -6591,22 +6718,24 @@ function apply(ctx) {
 
   function cardMeta(card, session, demandCount = 0) {
     const items = [];
-    if (demandCount > 0) items.push(h(ui.Chip, { key: "demand", glyph: "people", label: `${demandCount} ${demandCount === 1 ? "customer" : "customers"}` }));
-    if (card.work) items.push(h(ui.Badge, { key: "work", tone: "success" }, "Work chat"));
-    if (card.source) items.push(h(ui.Chip, { key: "source", glyph: "link", label: channelLabel(session, card.source.channel) || "Source" }));
-    else if (card.privateSource) items.push(h(ui.Badge, { key: "private" }, "Private"));
-    if (card.shippedAt) items.push(h(ui.Badge, { key: "shipped", tone: "success" }, `Shipped ${formatShortDate(card.shippedAt)}`));
+    if (card.shippedAt) items.push(h(ui.TonePill, { key: "shipped", tone: "teal" }, `Shipped ${formatShortDate(card.shippedAt)}`));
+    if (demandCount > 0) items.push(h(ui.TonePill, {
+      key: "demand", tone: "cyan", srSuffix: demandCount === 1 ? "customer" : "customers",
+    }, `+${demandCount}`));
+    if (card.work) items.push(h(ui.TonePill, { key: "work", tone: "teal" }, "Work chat"));
+    if (card.source) items.push(h(ui.TonePill, { key: "source", tone: "neutral" }, channelLabel(session, card.source.channel) || "Source"));
+    else if (card.privateSource) items.push(h(ui.TonePill, { key: "private", tone: "violet" }, "Private capture"));
     return items.length ? items : undefined;
   }
 
   function cardRowMeta(card, session, demandCount = 0) {
     const parts = [];
-    if (demandCount > 0) parts.push(`${demandCount} ${demandCount === 1 ? "customer" : "customers"}`);
+    if (demandCount > 0) parts.push(`+${demandCount} ${demandCount === 1 ? "customer" : "customers"}`);
     else if (card.upvotes > 0) parts.push(`+${card.upvotes}`);
     if (card.shippedAt) parts.push(`Shipped ${formatShortDate(card.shippedAt)}`);
     if (card.work) parts.push("Work chat");
     else if (card.source) parts.push(channelLabel(session, card.source.channel) || "Source");
-    else if (card.privateSource) parts.push("Private");
+    else if (card.privateSource) parts.push("Private capture");
     return parts.length ? parts.join(" · ") : undefined;
   }
 
@@ -6624,7 +6753,7 @@ function apply(ctx) {
 
   function CardInspector({
     card, target, roadmapName, canWrite, step, onBack, onClose, refresh, onFeedback,
-    demandCount = 0, onVote, voting = false,
+    demandCount = 0, publishedState = null, linkedReports = [], onVote, voting = false,
   }) {
     const [section, setSection] = useState("overview");
     const [editing, setEditing] = useState(false);
@@ -6672,21 +6801,24 @@ function apply(ctx) {
     const sourceName = source && target ? channelLabel(target.session, source.channel) : "";
     const needsTitle = !!target && card.privateSource && card.title === PRIVATE_TITLE;
     const canEmbedThread = !!(target?.session && card.work && HostThread);
+    const totalRequests = demandCount || card.upvotes || 0;
 
     const header = h(ui.PanelHeader, {
       title: editing ? "Edit card" : columnName(card.column),
+      lead: editing ? undefined : [
+        h(ui.TonePill, { key: "stage", tone: columnTone(card.column), dot: true }, columnName(card.column)),
+        step ? h(ui.IconButton, { key: "prev", label: "Previous card", glyph: "up", disabled: !step.previous, onClick: step.previous }) : null,
+        step ? h(ui.IconButton, { key: "next", label: "Next card", glyph: "down", disabled: !step.next, onClick: step.next }) : null,
+      ].filter(Boolean),
       navigation: onBack ? h(ui.IconButton, { label: "Back to roadmap", glyph: "back", large: true, onClick: onBack }) : null,
       actions: [
-        !editing && step ? ui.Caption(`${step.position} of ${step.total}`) : null,
-        !editing && step ? h(ui.IconButton, { key: "prev", label: "Previous card", glyph: "up", disabled: !step.previous, onClick: step.previous }) : null,
-        !editing && step ? h(ui.IconButton, { key: "next", label: "Next card", glyph: "down", disabled: !step.next, onClick: step.next }) : null,
-        canWrite && !editing ? h(ui.Button, { key: "edit", size: "sm", variant: "outline", disabled: busy, onClick: () => { setSection("overview"); setEditing(true); } }, "Edit") : null,
+        canWrite && !editing ? h(ui.Button, { key: "edit", size: "sm", variant: "subtle", disabled: busy, onClick: () => { setSection("overview"); setEditing(true); } }, "Edit") : null,
         onClose ? h(ui.IconButton, { key: "close", label: "Close card", glyph: "x", onClick: onClose }) : null,
       ].filter(Boolean),
     });
 
     const subbar = !editing && canEmbedThread
-      ? h(ui.Toolbar, null, h(ui.Tabs, {
+      ? h(ui.Toolbar, { flush: true }, h(ui.Tabs, {
           label: "Card view", value: section,
           items: [{ value: "overview", label: "Overview" }, { value: "work", label: "Work chat" }],
           onChange: setSection,
@@ -6723,7 +6855,7 @@ function apply(ctx) {
               }),
           h(ui.Tabs, {
             variant: "segmented", label: "Roadmap column", value: editColumn,
-            items: COLUMNS.map(({ id, label }) => ({ value: id, label })),
+            items: COLUMNS.map(({ id, label, tone }) => ({ value: id, label, tone })),
             onChange: setEditColumn,
           }),
           error && ui.ErrorLine(error)));
@@ -6739,10 +6871,10 @@ function apply(ctx) {
             ? ui.Line(error, { role: "alert", danger: true })
             : busy
               ? ui.Status("Updating card")
-              : ui.Caption(card.work ? `Active in ${roadmapName || "#roadmap"}` : needsTitle ? "Add a shareable title first" : "Ready to start work"),
+              : ui.Caption(needsTitle ? "Add a shareable title first" : "J/K navigate · 1–4 move · C new"),
         },
         h(ui.Button, {
-          key: "work", variant: "prominent", loading: busy, disabled: (!canWrite || needsTitle) && !card.work,
+          key: "work", variant: "prominent", size: "sm", loading: busy, disabled: (!canWrite || needsTitle) && !card.work,
           onClick: () => perform(async () => {
             const destination = canWrite ? await target.startWork(card) : card.work;
             await refresh();
@@ -6757,11 +6889,11 @@ function apply(ctx) {
                 : "Published Black 4 roadmap",
             ),
           },
-          onVote && h(ui.Button, {
-            key: "vote", variant: card.upvoted ? "subtle" : "outline", loading: voting,
+          onVote && h(ui.TonePill, {
+            key: "vote", tone: "cyan", size: "md", active: !!card.upvoted, loading: voting,
             onClick: () => onVote(card),
           }, card.upvoted ? `Following · ${card.upvotes ?? 1}` : `+1 · Follow${card.upvotes ? ` (${card.upvotes})` : ""}`),
-          onFeedback && h(ui.Button, { key: "feedback", variant: "prominent", onClick: () => onFeedback(card) }, "Add context"))
+          onFeedback && h(ui.Button, { key: "feedback", size: "sm", variant: "prominent", onClick: () => onFeedback(card) }, "Add context"))
         : null;
 
     if (section === "work" && canEmbedThread) {
@@ -6777,52 +6909,65 @@ function apply(ctx) {
         })));
     }
 
+    const demandPills = [
+      totalRequests > 0 && h(ui.TonePill, { key: "req", tone: "cyan" }, `+${totalRequests} ${totalRequests === 1 ? "customer request" : "customer requests"}`),
+      linkedReports.length > 0 && h(ui.TonePill, { key: "rep", tone: "magenta" }, `${linkedReports.length} linked ${linkedReports.length === 1 ? "report" : "reports"}`),
+      publishedState === "published" && h(ui.TonePill, { key: "pub", tone: "teal" }, "Published to customers"),
+      publishedState === "draft" && h(ui.TonePill, { key: "draft", tone: "amber" }, "Draft · Not published"),
+      card.shippedAt && h(ui.TonePill, { key: "ship", tone: "teal" }, `Shipped ${formatShortDate(card.shippedAt)}`),
+    ].filter(Boolean);
+
     const overviewBody = h(ui.PanelBody, null,
       h(ui.Stack, { gap: 4 },
         ui.Title(card.title),
-        canWrite && target
-          ? h(ui.Tabs, {
-              variant: "segmented", label: "Roadmap column", value: card.column,
-              items: COLUMNS.map(({ id, label }) => ({ value: id, label })),
-              onChange: (column) => perform(async () => {
-                if (card.column === column) return;
-                await target.store.update(card.id, (current) => current.column === column ? current : { ...current, column });
-                await refresh();
-              }),
-            })
-          : h(ui.ChipRow, null,
-              h(ui.Badge, { tone: card.column === "done" ? "success" : "neutral" }, columnName(card.column)),
-              card.shippedAt && h(ui.Badge, { tone: "success" }, `Shipped ${formatShortDate(card.shippedAt)}`),
-              card.upvotes > 0 && h(ui.Chip, { glyph: "people", label: `${card.upvotes} ${card.upvotes === 1 ? "supporter" : "supporters"}` })),
+        canWrite && target && h(ui.Tabs, {
+          variant: "segmented", label: "Roadmap column", value: card.column,
+          items: COLUMNS.map(({ id, label, tone }) => ({ value: id, label, tone })),
+          onChange: (column) => perform(async () => {
+            if (card.column === column) return;
+            await target.store.update(card.id, (current) => current.column === column ? current : { ...current, column });
+            await refresh();
+          }),
+        }),
+        demandPills.length > 0 && h(ui.ChipRow, null, ...demandPills),
         needsTitle && h(ui.Notice, { title: "Private capture" },
-          ui.Note("Edit the card with a title you can share before starting a work chat.")),
-        card.details
-          ? h(CardMarkdown, { content: card.details, session: target?.session })
-          : ui.Note(canWrite ? "No context added yet. Select Edit to add details or links." : "No additional context."),
-        (target || source || demandCount > 0) && h(ui.Group, null,
-          demandCount > 0 && h(ui.Row, {
-            title: "Customer demand",
-            description: `${demandCount} ${demandCount === 1 ? "customer" : "customers"} upvoted or reported this item`,
-          }),
-          source && h(ui.Row, {
-            title: privateLink ? "Private source" : "Source conversation",
-            description: privateLink ? "Stored only on this device" : (sourceName || "Buzz conversation"),
-            trailing: h(ui.Button, {
-              size: "sm", variant: "outline", disabled: busy,
-              onClick: () => perform(() => target.open(source)),
-            }, "Open"),
-          }),
-          target && h(ui.Row, {
-            title: "Work chat",
-            description: card.work ? `Active thread in ${roadmapName || "#roadmap"}` : "No work thread started yet",
-          }))));
+          ui.Note("Edit the card with a customer-safe title before publishing or starting a work chat.")),
+        h(ui.ContextBox, { label: "Context" },
+          card.details
+            ? h(CardMarkdown, { content: card.details, session: target?.session })
+            : ui.Note(canWrite ? "No context added yet. Select Edit to add details or links." : "No additional context.")),
+        (source || target) && h(ui.ContextBox, { label: "Linked conversation", inset: false, padded: false },
+          h(ui.Group, null,
+            source && h(ui.Row, {
+              title: privateLink ? "Private source" : (sourceName || "Source conversation"),
+              description: privateLink ? "Stored only on this device" : "Original discussion thread in Buzz",
+              trailing: h(ui.Button, {
+                size: "sm", variant: "subtle", disabled: busy,
+                onClick: () => perform(() => target.open(source)),
+              }, "Open thread →"),
+            }),
+            target && h(ui.Row, {
+              title: "Work chat",
+              description: card.work ? `Active thread in ${roadmapName || "#roadmap"}` : "No work thread started yet",
+              trailing: card.work && canEmbedThread
+                ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setSection("work") }, "View chat")
+                : null,
+            }))),
+        linkedReports.length > 0 && h(ui.ContextBox, {
+          label: "Linked customer feedback", trailing: linkedReports.length, inset: false, padded: false,
+        }, h(ui.Group, null, ...linkedReports.map((item) => h(ui.Row, {
+          key: item.id,
+          title: item.title,
+          description: previewText(item.details),
+          trailing: h(ui.TonePill, { tone: impactTone(item.impact) }, `${kindLabel(item.kind)} · ${impactLabel(item.impact)}`),
+        }))))));
 
     return h(ui.Subview, { header, footer: workFooter }, subbar, overviewBody);
   }
 
   function CardsWorkspace({
     label, cards, session, canWrite, layout, query, columnFilter, onColumnFilter,
-    selected, onSelect, onAddInColumn, onMoveCard, onVote, votingId, demandByRawId, detail,
+    selected, onSelect, onAddInColumn, onMoveCard, onVote, votingId, demandByRawId, publishedIds, detail,
   }) {
     const [dragId, setDragId] = useState(null);
     const [dropCol, setDropCol] = useState(null);
@@ -6832,45 +6977,77 @@ function apply(ctx) {
     for (const card of matched) counts[card.column] = (counts[card.column] ?? 0) + 1;
 
     if (layout === "list") {
-      const visibleColumns = columnFilter === "all" ? COLUMNS : COLUMNS.filter(({ id }) => id === columnFilter);
-      const listHeader = h(ui.Tabs, {
+      const visible = columnFilter === "all" ? matched : matched.filter((card) => card.column === columnFilter);
+      const stageTabs = h(ui.Tabs, {
         label: "Filter by stage", value: columnFilter,
         items: [
           { value: "all", label: `All · ${matched.length}` },
-          ...COLUMNS.map((col) => ({ value: col.id, label: `${col.label} · ${counts[col.id]}` })),
+          ...COLUMNS.map((col) => ({ value: col.id, label: `${col.label} · ${counts[col.id]}`, tone: col.tone })),
         ],
         onChange: onColumnFilter,
       });
-      const groups = visibleColumns
-        .map((col) => ({ ...col, items: matched.filter((card) => card.column === col.id) }))
-        .filter((group) => group.items.length > 0);
-      const list = groups.length
-        ? h(ui.Stack, { gap: 4 }, ...groups.map((group) =>
-            h(ui.ListGroup, { key: group.id, label: group.label, count: group.items.length },
-              ...group.items.map((card) => h(ui.SelectRow, {
-                key: card.id,
-                title: card.title,
-                subtitle: previewText(card.details) || (card.privateSource ? "Private capture — edit to add shareable context" : undefined),
-                meta: cardRowMeta(card, session, demandByRawId?.get(card.id) ?? 0),
-                selected: selected === card.id,
-                onOpen: () => onSelect(card.id),
-              })))))
-        : h(ui.EmptyState, {
-            glyph: "route",
-            title: query ? "No matching cards" : "No cards in this stage",
-            description: query ? "Try another keyword or clear the search filter." : "Add a card or pick another stage.",
-            frame: "none",
-          });
-      const fallbackDetail = h(ui.EmptyState, {
-        glyph: "route",
-        title: matched.length ? "Choose a card" : "No cards yet",
-        description: matched.length ? "Select any roadmap item to read its full context and work chat." : undefined,
-        frame: "none",
-      });
-      return h(ui.Split, {
-        label, listHeader, list, showing: !!detail,
-        detail: (narrow) => (typeof detail === "function" ? detail(narrow) : detail) ?? fallbackDetail,
-      });
+      const tableCols = [
+        {
+          key: "title", label: "Card", wrap: true,
+          render: (card) => {
+            const summary = previewText(card.details);
+            const clipped = summary.length > 110 ? `${summary.slice(0, 108).trimEnd()}…` : summary;
+            return ui.Lines(
+              ui.Strong(card.title),
+              clipped
+                ? ui.Caption(clipped)
+                : card.privateSource ? ui.Caption("Private capture — edit to add a shareable title") : null,
+            );
+          },
+        },
+        {
+          key: "column", label: "Stage", width: "6.25rem",
+          render: (card) => h(ui.TonePill, { tone: columnTone(card.column), dot: true }, columnName(card.column)),
+        },
+        {
+          key: "demand", label: "Demand", width: "5.25rem", numeric: true,
+          render: (card) => {
+            const count = demandByRawId?.get(card.id) ?? card.upvotes ?? 0;
+            if (count <= 0) return ui.Caption("—");
+            return h(ui.TonePill, { tone: "cyan", srSuffix: count === 1 ? "customer" : "customers" }, `+${count}`);
+          },
+        },
+        {
+          key: "chat", label: "Chat", width: "9.5rem",
+          render: (card) => {
+            if (card.source) return h(ui.TonePill, { tone: "neutral" }, channelLabel(session, card.source.channel) || "Source");
+            if (card.work) return h(ui.TonePill, { tone: "teal" }, "Work chat");
+            if (card.privateSource) return h(ui.TonePill, { tone: "violet" }, "Private");
+            return ui.Caption("—");
+          },
+        },
+        {
+          key: "status", label: "Status", width: "6.75rem",
+          render: (card) => {
+            if (card.shippedAt) return h(ui.TonePill, { tone: "teal" }, `Shipped ${formatShortDate(card.shippedAt)}`);
+            if (publishedIds) return publishedIds.has(card.id)
+              ? h(ui.TonePill, { tone: "teal" }, "Published")
+              : ui.Caption("Draft");
+            return ui.Caption(card.column === "done" ? "Done" : "Active");
+          },
+        },
+      ];
+      const listContent = h(ui.Stack, { gap: 4 },
+        stageTabs,
+        visible.length
+          ? h(ui.ContextBox, { inset: false, padded: false },
+              h(ui.DataTable, {
+                label, columns: tableCols, rows: visible, selectedId: selected,
+                onSelect: (card) => onSelect(card.id),
+                onActivate: (card) => onSelect(card.id),
+              }))
+          : h(ui.EmptyState, {
+              glyph: "route",
+              title: query ? "No matching cards" : "No cards in this stage",
+              description: query ? "Try another keyword or clear the search filter." : "Add a card or pick another stage.",
+              frame: "none",
+            }));
+      return h(ui.BoardWorkspace, { label, board: listContent, detail, showing: !!detail });
     }
 
     const canDrag = !!(canWrite && onMoveCard);
@@ -6886,6 +7063,7 @@ function apply(ctx) {
           return h(ui.BoardColumn, {
             key: column.id,
             label: column.label,
+            tone: column.tone,
             glyph: column.glyph,
             count: items.length,
             dropActive: canDrag && dropCol === column.id && !dropBeforeId,
@@ -6912,6 +7090,7 @@ function apply(ctx) {
               : null,
           }, items.map((card, index) => {
             const demandCount = demandByRawId?.get(card.id) ?? 0;
+            const isPrivateUntitled = !!(card.privateSource && card.title === PRIVATE_TITLE);
             let trailing = null;
             if (canDrag) {
               const menuItems = [
@@ -6927,18 +7106,19 @@ function apply(ctx) {
               ];
               trailing = h(ui.Menu, { label: `Actions for ${card.title}`, variant: "ghost", items: menuItems });
             } else if (onVote) {
-              trailing = h(ui.Button, {
-                size: "sm",
-                variant: card.upvoted ? "prominent" : "outline",
+              trailing = h(ui.TonePill, {
+                tone: "cyan",
+                active: !!card.upvoted,
                 loading: votingId === card.id,
                 "aria-label": card.upvoted ? `Remove vote from ${card.title}` : `Upvote ${card.title}`,
                 onClick: () => onVote(card),
-              }, `+1${card.upvotes ? ` · ${card.upvotes}` : ""}`);
+              }, card.upvotes ? `▲ +${card.upvotes}` : "+1");
             }
             return h(ui.BoardCard, {
               key: card.id,
               title: card.title,
-              summary: previewText(card.details),
+              variant: isPrivateUntitled ? "private" : "default",
+              summary: previewText(card.details) || (isPrivateUntitled ? "Captured from private thread · Needs customer-safe title before publish." : ""),
               meta: cardMeta(card, session, demandCount),
               trailing,
               selected: selected === card.id,
@@ -7068,48 +7248,49 @@ function apply(ctx) {
       frame: "none",
     });
     else list = h(ui.Stack, { gap: 4 },
-      h(ui.ListGroup, { label: "Customer reports", count: data.totalUntriaged ?? reports.length },
-        ...reports.map((item) => {
-          const tags = [
-            item.kind ? kindLabel(item.kind) : null,
-            item.impact ? impactLabel(item.impact) : null,
-            item.linkedCardId ? "Attached" : null,
-            item.reporter,
-          ].filter(Boolean).join(" · ");
-          return h(ui.SelectRow, {
-            key: item.id,
-            title: item.title,
-            subtitle: previewText(item.details),
-            meta: tags,
-            selected: item.id === activeId,
-            onOpen: () => setSelected(item.id),
-          });
-        })),
+      h(ui.ListGroup, { label: "Customer reports", count: data.totalUntriaged ?? reports.length, spaced: true },
+        ...reports.map((item) => h(ui.BoardCard, {
+          key: item.id,
+          eyebrow: [
+            h(ui.TonePill, { key: "tag", tone: impactTone(item.impact) }, `${kindLabel(item.kind)} · ${impactLabel(item.impact)}`),
+            item.receivedAt ? ui.Caption(formatShortDate(item.receivedAt)) : null,
+          ].filter(Boolean),
+          title: item.title,
+          summary: previewText(item.details),
+          meta: [
+            item.reporter && h(ui.TonePill, { key: "who", tone: "neutral" }, item.reporter),
+            item.linkedCardId && h(ui.TonePill, { key: "att", tone: "teal" }, "Attached"),
+          ].filter(Boolean),
+          selected: item.id === activeId,
+          onOpen: () => setSelected(item.id),
+        }))),
       data.more && ui.Note("More reports will appear as you triage these."));
 
     const detail = (narrow) => report
       ? h(ui.Subview, {
           header: h(ui.PanelHeader, {
             title: "Customer report",
+            lead: h(ui.TonePill, { tone: impactTone(report.impact), dot: true }, `${kindLabel(report.kind)} · ${impactLabel(report.impact)}`),
             navigation: narrow && selected ? h(ui.IconButton, { label: "Back to reports", glyph: "back", large: true, onClick: () => setSelected(null) }) : null,
             actions: [h(ui.IconButton, { key: "refresh", label: "Refresh feedback", glyph: "refresh", onClick: refresh })],
           }),
           footer: h(ui.DecisionBar, {
             status: error ? ui.Line(error, { role: "alert", danger: true }) : ui.Caption(`Reported by ${report.reporter}`),
           },
-          h(ui.Button, { key: "add", variant: "prominent", disabled: dismissing, onClick: () => setAdding(true) }, "Add to roadmap"),
-          engagement && h(ui.Button, { key: "link", variant: "outline", disabled: dismissing, onClick: () => setLinking(true) }, "Link to existing card"),
-          report.state === "new" && h(ui.Button, { key: "dismiss", variant: "outline", loading: dismissing, onClick: dismiss }, "Dismiss")),
+          h(ui.Button, { key: "add", size: "sm", variant: "prominent", disabled: dismissing, onClick: () => setAdding(true) }, "Add to roadmap"),
+          engagement && h(ui.Button, { key: "link", size: "sm", variant: "outline", disabled: dismissing, onClick: () => setLinking(true) }, "Link to existing card"),
+          report.state === "new" && h(ui.Button, { key: "dismiss", size: "sm", variant: "subtle", loading: dismissing, onClick: dismiss }, "Dismiss")),
         },
         h(ui.PanelBody, null,
           h(ui.Stack, { gap: 4 },
             ui.Title(report.title),
             h(ui.ChipRow, null,
-              h(ui.Chip, { glyph: "people", label: report.reporter }),
-              report.kind && h(ui.Badge, null, kindLabel(report.kind)),
-              report.impact && h(ui.Badge, { tone: report.impact === "blocking" ? "neutral" : "neutral" }, impactLabel(report.impact)),
-              report.linkedCardId && h(ui.Badge, { tone: "success" }, "Customer attached to card")),
-            h(CardMarkdown, { content: report.details, session: target?.session }))))
+              h(ui.TonePill, { tone: impactTone(report.impact) }, `${kindLabel(report.kind)} · ${impactLabel(report.impact)}`),
+              h(ui.TonePill, { tone: "neutral" }, report.reporter),
+              report.receivedAt && h(ui.TonePill, { tone: "neutral" }, formatShortDate(report.receivedAt)),
+              report.linkedCardId && h(ui.TonePill, { tone: "teal" }, "Customer attached to card")),
+            h(ui.ContextBox, { label: "Report details" },
+              h(CardMarkdown, { content: report.details, session: target?.session })))))
       : h(ui.EmptyState, { glyph: "inbox", title: reports.length ? "Choose a report" : "Inbox clear", frame: "none" });
 
     return h(React.Fragment, null,
@@ -7180,6 +7361,13 @@ function apply(ctx) {
       return "Sent";
     };
 
+    const stateTone = (item) => {
+      if (item.state === "shipped") return "teal";
+      if (item.state === "on_roadmap" && item.card) return columnTone(item.card.column);
+      if (item.state === "on_roadmap") return "cyan";
+      return "neutral";
+    };
+
     let list;
     if (error && !data) list = h(ui.Failure, { message: error, retry: refresh });
     else if (!data) list = h(ui.Skeleton, { layout: "list" });
@@ -7189,12 +7377,19 @@ function apply(ctx) {
       action: onNewFeedback && h(ui.Button, { variant: "prominent", onClick: onNewFeedback }, "Send to Black 4"),
       frame: "none",
     });
-    else list = h(ui.ListGroup, { label: "Your reports", count: reports.length },
-      ...reports.map((item) => h(ui.SelectRow, {
+    else list = h(ui.ListGroup, { label: "Your reports", count: reports.length, spaced: true },
+      ...reports.map((item) => h(ui.BoardCard, {
         key: item.id,
+        eyebrow: [
+          h(ui.TonePill, { key: "st", tone: stateTone(item), dot: true }, stateLabel(item)),
+          item.receivedAt ? ui.Caption(formatShortDate(item.receivedAt)) : null,
+        ].filter(Boolean),
         title: item.title,
-        subtitle: previewText(item.details),
-        meta: stateLabel(item),
+        summary: previewText(item.details),
+        meta: [
+          item.kind && h(ui.TonePill, { key: "k", tone: "neutral" }, kindLabel(item.kind)),
+          item.impact && h(ui.TonePill, { key: "i", tone: impactTone(item.impact) }, impactLabel(item.impact)),
+        ].filter(Boolean),
         selected: item.id === activeId,
         onOpen: () => setSelected(item.id),
       })));
@@ -7203,30 +7398,33 @@ function apply(ctx) {
       ? h(ui.Subview, {
           header: h(ui.PanelHeader, {
             title: stateLabel(report),
+            lead: h(ui.TonePill, { tone: stateTone(report), dot: true }, stateLabel(report)),
             navigation: narrow && selected ? h(ui.IconButton, { label: "Back to reports", glyph: "back", large: true, onClick: () => setSelected(null) }) : null,
             actions: [h(ui.IconButton, { key: "refresh", label: "Refresh my reports", glyph: "refresh", onClick: refresh })],
           }),
           footer: report.card && onOpenCard
             ? h(ui.DecisionBar, {
                 status: ui.Caption(report.card.shippedAt ? `Shipped ${formatShortDate(report.card.shippedAt)}` : `Stage: ${columnName(report.card.column)}`),
-              }, h(ui.Button, { variant: "prominent", onClick: () => onOpenCard(report.card.id) }, "Open on roadmap"))
+              }, h(ui.Button, { size: "sm", variant: "prominent", onClick: () => onOpenCard(report.card.id) }, "Open on roadmap"))
             : null,
         },
         h(ui.PanelBody, null,
           h(ui.Stack, { gap: 4 },
             ui.Title(report.title),
             h(ui.ChipRow, null,
-              h(ui.Badge, { tone: report.state === "shipped" ? "success" : "neutral" }, stateLabel(report)),
-              h(ui.Badge, null, kindLabel(report.kind)),
-              h(ui.Badge, null, impactLabel(report.impact)),
-              report.receivedAt && h(ui.Chip, { glyph: "clock", label: formatShortDate(report.receivedAt) })),
-            h(CardMarkdown, { content: report.details }),
-            report.card && h(ui.Group, null,
-              h(ui.Row, {
-                title: report.card.title,
-                description: `Tracked in ${columnName(report.card.column)}${report.card.shippedAt ? ` · Shipped ${formatShortDate(report.card.shippedAt)}` : ""}`,
-                trailing: onOpenCard && h(ui.Button, { size: "sm", variant: "outline", onClick: () => onOpenCard(report.card.id) }, "View card"),
-              })))))
+              h(ui.TonePill, { tone: stateTone(report), dot: true }, stateLabel(report)),
+              h(ui.TonePill, { tone: "neutral" }, kindLabel(report.kind)),
+              h(ui.TonePill, { tone: impactTone(report.impact) }, impactLabel(report.impact)),
+              report.receivedAt && h(ui.TonePill, { tone: "neutral" }, formatShortDate(report.receivedAt))),
+            h(ui.ContextBox, { label: "Submitted details" },
+              h(CardMarkdown, { content: report.details })),
+            report.card && h(ui.ContextBox, { label: "Linked roadmap item", inset: false, padded: false },
+              h(ui.Group, null,
+                h(ui.Row, {
+                  title: report.card.title,
+                  description: `Tracked in ${columnName(report.card.column)}${report.card.shippedAt ? ` · Shipped ${formatShortDate(report.card.shippedAt)}` : ""}`,
+                  trailing: onOpenCard && h(ui.Button, { size: "sm", variant: "subtle", onClick: () => onOpenCard(report.card.id) }, "View card →"),
+                }))))))
       : h(ui.EmptyState, { glyph: "inbox", title: reports.length ? "Choose a report" : "No reports yet", frame: "none" });
 
     return h(ui.Split, { label: "My reports", list, detail, showing: !!selected });
@@ -7237,15 +7435,15 @@ function apply(ctx) {
       .filter((card) => card.column === "done")
       .sort((a, b) => (b.shippedAt ?? "").localeCompare(a.shippedAt ?? ""));
     const list = done.length
-      ? h(ui.ListGroup, { label: "Recently shipped", count: done.length },
-          ...done.map((card) => h(ui.SelectRow, {
+      ? h(ui.ListGroup, { label: "Recently shipped", count: done.length, spaced: true },
+          ...done.map((card) => h(ui.BoardCard, {
             key: card.id,
+            eyebrow: [
+              h(ui.TonePill, { key: "ship", tone: "teal" }, card.shippedAt ? `Shipped ${formatShortDate(card.shippedAt)}` : "Shipped"),
+              card.upvotes > 0 ? h(ui.TonePill, { key: "up", tone: "cyan" }, `+${card.upvotes}`) : null,
+            ].filter(Boolean),
             title: card.title,
-            subtitle: previewText(card.details),
-            meta: [
-              card.shippedAt ? formatShortDate(card.shippedAt) : "Shipped",
-              card.upvotes > 0 ? `+${card.upvotes}` : null,
-            ].filter(Boolean).join(" · "),
+            summary: previewText(card.details),
             selected: selected === card.id,
             onOpen: () => onSelect(card.id),
           })))
@@ -7354,7 +7552,10 @@ function apply(ctx) {
     ];
 
     const header = h(ui.PanelHeader, {
-      title: "Black 4 Roadmap", glyph: "route",
+      title: "Black 4 Roadmap", glyph: "route", transparent: true,
+      meta: data?.publication
+        ? h(ui.TonePill, { tone: "teal", dot: true }, `${cards.length} ${cards.length === 1 ? "item" : "items"}`)
+        : null,
       actions: [
         identity && data?.publication && !showingMyReports && h(ui.Tabs, {
           key: "layout", variant: "segmented", label: "View layout", value: layout,
@@ -7367,9 +7568,10 @@ function apply(ctx) {
 
     const toolbar = (navTabs || (identity && data?.publication && !showingMyReports))
       ? h(ui.Toolbar, {
+          flush: true, transparent: true,
           trailing: identity && data?.publication && !showingMyReports ? [
             query && ui.Caption(`${matched.length} of ${cards.length}`),
-            h(ui.SearchField, { key: "search", inputRef: searchRef, label: "Search Black 4 Roadmap", placeholder: "Search roadmap…", value: query, onChange: setQuery }),
+            h(ui.SearchField, { key: "search", inputRef: searchRef, label: "Search Black 4 Roadmap", placeholder: "Search roadmap…", value: query, onChange: setQuery, shortcut: "/" }),
           ].filter(Boolean) : undefined,
         },
         navTabs ? h(ui.Tabs, { label: "Roadmap view", value: tab, items: navTabs, onChange: onTab }) : null)
@@ -7426,7 +7628,7 @@ function apply(ctx) {
     });
 
     return h(ui.Page, {
-      label: "Black 4 Roadmap", fill: true, header,
+      label: "Black 4 Roadmap", fill: true, aurora: true, header,
       onFocus: () => { boardFocused = true; },
       onBlur: (event) => { if (!event.currentTarget.contains(event.relatedTarget)) boardFocused = false; },
     },
@@ -7499,7 +7701,7 @@ function apply(ctx) {
         h(ui.TextField, { label: "Context", optional: true, rows: 4, maxLength: 1600, value: details, onChange: setDetails }),
         h(ui.Tabs, {
           variant: "segmented", label: "Roadmap column", value: column,
-          items: COLUMNS.map(({ id, label }) => ({ value: id, label })),
+          items: COLUMNS.map(({ id, label, tone }) => ({ value: id, label, tone })),
           onChange: setColumn,
         }),
         error && ui.Line(error, { role: "alert", danger: true }),
@@ -7568,7 +7770,10 @@ function apply(ctx) {
     const [addingColumn, setAddingColumn] = useState(null);
     const [publishing, setPublishing] = useState(false);
     const [publishedMeta, setPublishedMeta] = useState(null);
+    const [feedbackReports, setFeedbackReports] = useState([]);
     const [demandByRawId, setDemandByRawId] = useState(() => new Map());
+    const [publishedRawIds, setPublishedRawIds] = useState(null);
+    const [reportsByRawId, setReportsByRawId] = useState(() => new Map());
     const searchRef = React.useRef(null);
     const generation = React.useRef(0);
     let roadmap, channelError;
@@ -7600,7 +7805,10 @@ function apply(ctx) {
           bridge.call(identity, "read_product_feedback").catch(() => null),
         ]);
         if (published) setPublishedMeta(published);
-        if (inbox) setFeedbackBadgeCount(identity.generation, inbox.totalUntriaged ?? inbox.reports?.length ?? 0);
+        if (inbox) {
+          setFeedbackReports(inbox.reports ?? []);
+          setFeedbackBadgeCount(identity.generation, inbox.totalUntriaged ?? inbox.reports?.length ?? 0);
+        }
       } catch {}
     }, [canTriage, bridge, identity]);
 
@@ -7627,25 +7835,42 @@ function apply(ctx) {
 
     const cards = data?.channelId === channelId ? data.cards : undefined;
 
-    // Map published card demand counts back to local #roadmap cards via SHA-256(rawId).
+    // Map published card demand counts, publication status, and linked reports back to local #roadmap cards via SHA-256(rawId).
     useEffect(() => {
       if (!cards?.length || !publishedMeta?.cards?.length) {
         setDemandByRawId(new Map());
+        setPublishedRawIds(publishedMeta ? new Set() : null);
+        setReportsByRawId(new Map());
         return;
       }
       let cancelled = false;
       const byPublic = new Map(publishedMeta.cards.map((item) => [item.id, item.upvotes ?? 0]));
+      const byLinked = new Map();
+      for (const report of feedbackReports) {
+        if (!report.linkedCardId) continue;
+        const bucket = byLinked.get(report.linkedCardId) ?? [];
+        bucket.push(report);
+        byLinked.set(report.linkedCardId, bucket);
+      }
       Promise.all(cards.map(async (card) => [card.id, await hashPublicCardId(card.id)])).then((pairs) => {
         if (cancelled) return;
         const map = new Map();
+        const pubSet = new Set();
+        const linkedMap = new Map();
         for (const [rawId, pubId] of pairs) {
-          const count = pubId ? (byPublic.get(pubId) ?? 0) : 0;
+          if (!pubId) continue;
+          if (byPublic.has(pubId)) pubSet.add(rawId);
+          const count = byPublic.get(pubId) ?? 0;
           if (count > 0) map.set(rawId, count);
+          const linkedList = byLinked.get(pubId);
+          if (linkedList?.length) linkedMap.set(rawId, linkedList);
         }
         setDemandByRawId(map);
+        setPublishedRawIds(pubSet);
+        setReportsByRawId(linkedMap);
       }).catch(() => {});
       return () => { cancelled = true; };
-    }, [cards, publishedMeta]);
+    }, [cards, publishedMeta, feedbackReports]);
 
     const filteredCards = React.useMemo ? cards : cards;
     const applyQuickFilter = (listCards) => {
@@ -7705,6 +7930,8 @@ function apply(ctx) {
           h(CardInspector, {
             key: current.id, card: current, target, roadmapName, canWrite, step, refresh,
             demandCount: demandByRawId.get(current.id) ?? 0,
+            publishedState: publishedRawIds ? (publishedRawIds.has(current.id) ? "published" : "draft") : null,
+            linkedReports: reportsByRawId.get(current.id) ?? [],
             onBack: () => setSelected(undefined),
           }));
       }
@@ -7722,7 +7949,7 @@ function apply(ctx) {
           label: "Filter by stage", value: columnFilter,
           items: [
             { value: "all", label: "All" },
-            ...COLUMNS.map((col) => ({ value: col.id, label: col.label })),
+            ...COLUMNS.map((col) => ({ value: col.id, label: col.label, tone: col.tone })),
           ],
           onChange: setColumnFilter,
         })) : null;
@@ -7759,32 +7986,37 @@ function apply(ctx) {
         }));
     }
 
+    const publishTone = hasUnpublished ? "amber" : publishedMeta?.publication ? "teal" : "neutral";
+    const publishText = hasUnpublished ? "Publish · Unsaved" : publishedMeta?.publication ? "Published" : "Publish";
+
     const header = h(ui.PanelHeader, {
-      title: "Roadmap", glyph: "route",
+      title: "Roadmap", glyph: "route", transparent: true,
+      meta: cards ? h(ui.TonePill, { tone: "teal", dot: true }, `${roadmapName} · ${cards.length} ${cards.length === 1 ? "card" : "cards"}`) : null,
       actions: [
         !showingFeedback && cards && h(ui.Tabs, {
           key: "layout", variant: "segmented", label: "View layout", value: layout,
           items: [{ value: "board", label: "Board" }, { value: "list", label: "List" }],
           onChange: setLayout,
         }),
-        !showingFeedback && canTriage && h(ui.Button, {
-          key: "publish", size: "sm", variant: hasUnpublished ? "subtle" : "outline",
+        !showingFeedback && canTriage && h(ui.TonePill, {
+          key: "publish", tone: publishTone, dot: true, size: "md",
           onClick: () => setPublishing(true),
-        }, hasUnpublished ? "Publish · Unsaved" : "Publish"),
+        }, publishText),
         !showingFeedback && channelId && h(ui.IconButton, { key: "refresh", label: "Refresh roadmap", glyph: "refresh", onClick: () => { void refresh(); void refreshStaffMeta(true); } }),
-        !showingFeedback && canWrite && h(ui.Button, { key: "add", size: "sm", variant: "prominent", onClick: () => setAddingColumn("later") }, "New card"),
+        !showingFeedback && canWrite && h(ui.Button, { key: "add", size: "sm", variant: "prominent", onClick: () => setAddingColumn("later") }, "+ New card"),
       ].filter(Boolean),
     });
 
     const toolbar = (navTabs || (!showingFeedback && cards))
       ? h(ui.Toolbar, {
+          flush: true, transparent: true,
           trailing: !showingFeedback && cards ? [
-            h(ui.Tabs, {
-              key: "filter", variant: "segmented", label: "Quick filter", value: quickFilter,
+            h(ui.FilterPills, {
+              key: "filter", label: "Quick filter", value: quickFilter,
               items: STAFF_FILTERS, onChange: setQuickFilter,
             }),
             (query || quickFilter !== "all") && ui.Caption(`${matched.length} of ${cards.length}`),
-            h(ui.SearchField, { key: "search", inputRef: searchRef, label: "Search roadmap", placeholder: "Search roadmap…", value: query, onChange: setQuery }),
+            h(ui.SearchField, { key: "search", inputRef: searchRef, label: "Search roadmap", placeholder: "Search roadmap…", value: query, onChange: setQuery, shortcut: "/" }),
           ].filter(Boolean) : undefined,
         },
         navTabs ? h(ui.Tabs, { label: "Roadmap view", value: tab, items: navTabs, onChange: onTab })
@@ -7821,6 +8053,7 @@ function apply(ctx) {
         onAddInColumn: canWrite ? (colId) => setAddingColumn(colId) : undefined,
         onMoveCard: canWrite ? handleMoveCard : undefined,
         demandByRawId,
+        publishedIds: publishedRawIds,
         detail: current ? (narrow) => h(CardInspector, {
           key: current.id,
           card: current,
@@ -7829,6 +8062,8 @@ function apply(ctx) {
           canWrite,
           step,
           demandCount: demandByRawId.get(current.id) ?? 0,
+          publishedState: publishedRawIds ? (publishedRawIds.has(current.id) ? "published" : "draft") : null,
+          linkedReports: reportsByRawId.get(current.id) ?? [],
           refresh,
           onBack: narrow ? () => setSelected(undefined) : undefined,
           onClose: !narrow && layout === "board" ? () => setSelected(undefined) : undefined,
@@ -7837,7 +8072,7 @@ function apply(ctx) {
     }
 
     return h(ui.Page, {
-      label: "Roadmap", fill: true, header,
+      label: "Roadmap", fill: true, aurora: true, header,
       onFocus: () => { boardFocused = true; },
       onBlur: (event) => { if (!event.currentTarget.contains(event.relatedTarget)) boardFocused = false; },
     },

@@ -766,3 +766,104 @@ test("Roadmap defers Send to Black 4 message action and agent instructions when 
   assert.equal(feedbackInstr.when({ relay: origin }), true);
   stop?.();
 });
+
+test("Buzz-native Roadmap renders aurora status pill, quick filter pills, private capture styling, and inspector demand/linked-report details", async (t) => {
+  const { settle } = await import("./fakes.mjs");
+  const { createHash } = await import("node:crypto");
+  const f = fixture();
+  const ui = createMiniReact();
+  t.after(() => { ui.cleanup(); f._stopUi?.(); });
+  const staffOrigin = "wss://black4.communities.buzz.xyz";
+  const b4Roadmap = { ...roadmap, id: "3fb2f992-82af-471b-9326-8c3500648b3e" };
+  f.channels.clear();
+  f.channels.set(b4Roadmap.id, b4Roadmap);
+  f.channels.set(product.id, product);
+  f.session.channels.subscribeList = () => () => {};
+  const card = await f.store.add({
+    title: "One-click MCP onboarding",
+    details: "Drop new owners straight into a working Black 4 MCP connection.",
+    column: "now",
+    source: { channel: product.id, id: hex("3") },
+  });
+  await f.store.add({ title: "Idea from a private chat", details: "", column: "later", command: hex("4"), privateSource: true });
+  const pubId = createHash("sha256").update("black4-product-roadmap-card:v1\0").update(card.id).digest("hex");
+  const staffIdentity = Object.freeze({ generation: 9, staff: true });
+  const bridge = {
+    snapshot: () => staffIdentity,
+    subscribe: () => () => {},
+    supports: () => true,
+    SignInPrompt: () => ui.React.createElement("div", null, "Sign in"),
+    async call(_id, name) {
+      if (name === "read_product_roadmap") return {
+        publication: { revision: f.relay.head.id, publishedAt: "2026-12-05T10:00:00.000Z" },
+        cards: [{ id: pubId, title: card.title, details: card.details, column: "now", upvotes: 14, upvoted: false, shippedAt: null }],
+      };
+      if (name === "read_product_feedback") return {
+        totalUntriaged: 1,
+        more: false,
+        reports: [{
+          id: "33333333-3333-4333-8333-333333333333", receivedAt: "2026-12-04T08:00:00.000Z",
+          title: "Analysts stuck editing MCP JSON", details: "Single button after verification would save hours.",
+          reporter: "ops@acme.test", state: "new", kind: "feature", impact: "blocking", linkedCardId: pubId,
+        }],
+      };
+      return {};
+    },
+  };
+  const registeredPages = [];
+  const ctx = {
+    react: ui.React,
+    effect(setup) { f._stopUi = setup(); },
+    reflect: { get: (name) => name === "black4Roadmap" ? bridge : undefined },
+    relay: { snapshot: () => ({ origin: staffOrigin, viewer, scope: `${staffOrigin}:${viewer}`, session: f.session, status: "ready" }), subscribe: () => () => {} },
+    pages: { register: (entry) => registeredPages.push(entry) },
+    panels: { register() {} },
+    conversation: {
+      registerMessageAction() {},
+      registerAccessory() {},
+      ui: { Markdown: (props) => ui.React.createElement("div", null, props.content) },
+    },
+    navigation: { open: async () => ({ status: "opened" }) },
+    agents: { addTool() {}, addInstructions() {}, snapshot: () => ({ running: [] }) },
+  };
+  apply(ctx);
+  const Board = registeredPages[0].component;
+  const draw = () => ui.expand(ui.React.createElement(Board, {}));
+  draw();
+  await settle();
+  draw();
+  await settle();
+  let tree = draw();
+  for (let i = 0; i < 50 && !/14 customers/.test(ui.text(tree)); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    tree = draw();
+  }
+
+  // Header status pill, synced Published pill, and Private capture badge.
+  assert.match(ui.text(tree), /#roadmap · 2 cards/);
+  assert.match(ui.text(tree), /Published/);
+  assert.match(ui.text(tree), /Private capture/);
+
+  // Filter pill "Needs title" isolates the private untitled capture.
+  const needsTitleBtn = ui.findAll(tree, (n) => n.type === "button" && ui.text(n).trim() === "Needs title")[0];
+  assert.ok(needsTitleBtn, "Needs title filter pill should render");
+  needsTitleBtn.props.onClick();
+  tree = draw();
+  assert.match(ui.text(tree), /Idea from a private chat/);
+  assert.doesNotMatch(ui.text(tree), /One-click MCP onboarding/);
+
+  // Reset to All and open the published card inspector to verify demand strip + linked feedback.
+  const allBtn = ui.findAll(tree, (n) => n.type === "button" && ui.text(n).trim() === "All")[0];
+  allBtn.props.onClick();
+  tree = draw();
+  const cardBtn = ui.findAll(tree, (n) => n.type === "button" && ui.text(n).includes("One-click MCP onboarding"))[0];
+  cardBtn.props.onClick();
+  tree = draw();
+  assert.match(ui.text(tree), /\+14 customer requests/);
+  assert.match(ui.text(tree), /1 linked report/);
+  assert.match(ui.text(tree), /Published to customers/);
+  assert.match(ui.text(tree), /Linked customer feedback/);
+  assert.match(ui.text(tree), /Analysts stuck editing MCP JSON/);
+  assert.match(ui.text(tree), /Open thread →/);
+  assert.match(ui.text(tree), /J\/K navigate/);
+});
