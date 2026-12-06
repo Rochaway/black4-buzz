@@ -73,7 +73,7 @@ function reviewsPart(ctx, bridge) {
     const email = link.account?.email ?? "";
     return [
       wide && email ? h(React.Fragment, { key: "account" }, ui.Value(email)) : null,
-      h(ui.Button, { key: "sign-out", size: "sm", variant: "outline", title: email ? `Sign out of Black 4 (${email})` : "Sign out of Black 4", onClick: () => bridge.signOut() }, "Sign out"),
+      h(ui.Button, { key: "sign-out", size: "sm", variant: "outline", shape: "capsule", title: email ? `Sign out of Black 4 (${email})` : "Sign out of Black 4", onClick: () => bridge.signOut() }, "Sign out"),
     ].filter(Boolean);
   }
 
@@ -232,9 +232,9 @@ function reviewsPart(ctx, bridge) {
           h(ui.Button, { key: "cancel", variant: "outline", onClick: () => setBulkReject(null) }, "Cancel")));
     } else if (live.size) {
       bulkBar = h(ui.DecisionBar, { status: ui.Strong(`${live.size} selected`) },
-        h(ui.Button, { key: "approve", variant: "prominent", loading: bulk?.preparing === "approved", onClick: () => void decideAll("approved") }, `Approve ${live.size}`),
-        h(ui.Button, { key: "reject", variant: "outline", onClick: () => setBulkReject("") }, `Reject ${live.size}`),
-        h(ui.Button, { key: "clear", variant: "ghost", onClick: () => { setPicked(new Set()); setBulkReject(null); } }, "Clear"));
+        h(ui.Button, { key: "approve", variant: "prominent", shape: "capsule", loading: bulk?.preparing === "approved", onClick: () => void decideAll("approved") }, `Approve ${live.size}`),
+        h(ui.Button, { key: "reject", variant: "outline", shape: "capsule", onClick: () => setBulkReject("") }, `Reject ${live.size}`),
+        h(ui.Button, { key: "clear", variant: "ghost", shape: "capsule", onClick: () => { setPicked(new Set()); setBulkReject(null); } }, "Clear"));
     }
     let list;
     if (link.status !== "connected") list = h(NotConnected, { link });
@@ -250,13 +250,22 @@ function reviewsPart(ctx, bridge) {
       ? h(ReviewItem, { key: "item", entry: current.entry, step, onCommand, bar: bulkBar })
       : link.status === "connected" && queue ? (bulkBar ? h(ui.Subview, { header: null, footer: bulkBar }, h(ui.PanelBody, null, empty)) : empty) : null;
     const feedbackAvailable = Boolean(bridge.feedback?.available?.() && link.status === "connected");
-    return h(ui.Page, { label: "Reviews", fill: true, header: h(ui.PanelHeader, { title: "Reviews", glyph: "decisions", actions: [
-      ...(feedbackAvailable ? [h(ui.Button, { key: "feedback", size: "sm", variant: "subtle", onClick: () => setFeedbackOpen(true) }, "Send to Black 4")] : []),
+    const waitingCount = current.assignee === REVIEW_ASSIGNEE_ALL && work.exact ? (work.queue?.total ?? order.length) : order.length;
+    const headerBadge = link.status === "connected" && queue
+      ? (waitingCount > 0
+        ? h(ui.Chip, { label: `${waitingCount} waiting`, tone: "blue" })
+        : h(ui.Badge, { tone: "success" }, "All caught up"))
+      : null;
+    const listFooter = link.status === "connected" && order.length
+      ? ui.Caption("J / K step · A approve · C changes")
+      : null;
+    return h(ui.Page, { label: "Reviews", fill: true, aurora: true, header: h(ui.PanelHeader, { title: "Reviews", glyph: "decisions", transparent: true, meta: headerBadge, actions: [
+      ...(feedbackAvailable ? [h(ui.Button, { key: "feedback", size: "sm", variant: "subtle", shape: "capsule", onClick: () => setFeedbackOpen(true) }, "Send to Black 4")] : []),
       ...accountActions(link, true),
       h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() }),
     ] }),
       onFocus: focusIn, onBlur: focusOut },
-      h(ui.Split, { key: "split", label: "Decisions waiting", list, listHeader, detail }),
+      h(ui.Split, { key: "split", label: "Decisions waiting", list, listHeader, listFooter, detail }),
       feedbackOpen && bridge.feedback?.Dialog ? h(bridge.feedback.Dialog, { key: "feedback-dialog", close: () => setFeedbackOpen(false) }) : null);
   }
 
@@ -294,7 +303,8 @@ function reviewsPart(ctx, bridge) {
       else list = h(QueueList, { queue: work.queue ?? queue, onOpen: setEntry, filter, onFilter: setFilter, goal: work.goal, goals: work.choices, onGoal: (goal) => chooseGoal(filter, goal), assignee, onAssignee: setAssignee });
       // The whole queue's total, else the server's total for what is shown.
       const waiting = assignee === REVIEW_ASSIGNEE_ALL && work.exact ? work.queue?.total : work.order.length;
-      body = h(ui.Subview, { header: h(ui.PanelHeader, { title: waiting ? `${waiting} waiting` : "Reviews",
+      body = h(ui.Subview, { header: h(ui.PanelHeader, { title: "Reviews",
+        meta: waiting ? h(ui.Chip, { label: `${waiting} waiting`, tone: "blue" }) : null,
         actions: [...accountActions(link, false), h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() })] }) }, h(ui.PanelBody, null, list));
     }
     surface = { next: step.next, previous: step.previous };

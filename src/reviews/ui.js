@@ -159,7 +159,7 @@ function reviewScreens(React, store, bridge) {
     const own = reviewGoalsOf(item.goals ?? review.goals);
     const goals = own.length ? own : reviewListed(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key)?.goals ?? [];
     const assignee = reviewAssigneeOf(review, item);
-    return h(Disclosure, { title: "Details" },
+    return h(Disclosure, { title: "Details", glyph: "gear" },
       h(Stack, { gap: 4 },
         h(Group, null,
           row("Recommendation", card.recommend?.answer ? `${capital(String(card.recommend.answer))}${card.recommend.why ? `: ${card.recommend.why}` : ""}` : ""),
@@ -199,7 +199,7 @@ function reviewScreens(React, store, bridge) {
       const left = Math.max(1, Math.ceil((receipt.deadline - Date.now()) / 1000));
       const words = { approved: "Approving", changes_requested: "Asking for changes", rejected: "Rejecting" }[receipt.verdict];
       return h(DecisionBar, { status: Status(`${words} in ${left} s`) },
-        h(Button, { key: "undo", variant: "outline", autoFocus: true, onClick: () => store.undo(id) }, "Undo"));
+        h(Button, { key: "undo", variant: "outline", shape: "capsule", autoFocus: true, onClick: () => store.undo(id) }, "Undo"));
     }
     if (receipt?.state === "sending") return h(DecisionBar, { status: Status("Saving…") });
     if (receipt?.state === "unknown") {
@@ -224,8 +224,8 @@ function reviewScreens(React, store, bridge) {
     const shelfError = shelf?.state === "failed" ? Line(shelf.message, { danger: true, role: "alert" }) : null;
     const shelfButton = canShelve
       ? (review.shelved
-        ? h(Button, { key: "unshelve", variant: "outline", loading: shelf?.state === "saving" && shelf.action === "unshelve", onClick: () => void store.shelve(review, { unshelve: true }) }, "Unshelve")
-        : h(Button, { key: "shelve", variant: "ghost", loading: shelf?.state === "saving" && shelf.action === "shelve", onClick: () => void store.shelve(review, { unshelve: false }) }, "Shelve"))
+        ? h(Button, { key: "unshelve", variant: "outline", shape: "capsule", loading: shelf?.state === "saving" && shelf.action === "unshelve", onClick: () => void store.shelve(review, { unshelve: true }) }, "Unshelve")
+        : h(Button, { key: "shelve", variant: "ghost", shape: "capsule", loading: shelf?.state === "saving" && shelf.action === "shelve", onClick: () => void store.shelve(review, { unshelve: false }) }, "Shelve"))
       : null;
     if (decision || !item.decidable) {
       return h(DecisionBar, { status: h(Stack, { gap: 2 }, Strong(reviewState(item, receipt).text), shelfLine, shelfError) },
@@ -255,9 +255,9 @@ function reviewScreens(React, store, bridge) {
         item.action ? ui.Permits(item.action) : null,
         shelfLine,
         shelfError) },
-      h(Button, { key: "approve", variant: "prominent", autoFocus, "aria-keyshortcuts": "A", onClick: () => store.propose({ review, item, verdict: "approved" }) }, "Approve"),
-      h(Button, { key: "changes", variant: "outline", "aria-keyshortcuts": "C", onClick: () => setCompose("changes_requested") }, "Ask for changes"),
-      h(Button, { key: "reject", variant: "ghost", onClick: () => setCompose("rejected") }, "Reject"),
+      h(Button, { key: "approve", variant: "prominent", shape: "capsule", autoFocus, "aria-keyshortcuts": "A", onClick: () => store.propose({ review, item, verdict: "approved" }) }, "Approve"),
+      h(Button, { key: "changes", variant: "outline", shape: "capsule", "aria-keyshortcuts": "C", onClick: () => setCompose("changes_requested") }, "Ask for changes"),
+      h(Button, { key: "reject", variant: "ghost", shape: "capsule", onClick: () => setCompose("rejected") }, "Reject"),
       shelfButton);
   }
 
@@ -337,10 +337,10 @@ function reviewScreens(React, store, bridge) {
     const header = (title) => h(PanelHeader, { title,
       navigation: onBack ? h(IconButton, { label: "Back to the queue", glyph: "back", large: true, onClick: onBack }) : null,
       actions: [
-        assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel }) : null,
+        assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel, tone: itemAssignee?.assignedToMe ? "blue" : undefined }) : null,
         destination ? h(Chip, { key: "writes", label: destination.name, picture: destination.logo ?? undefined,
           title: destination.state === "known" ? `Approving changes ${destination.system}` : destination.name }) : null,
-        step && step.position ? Caption(`${step.position} of ${step.total}`) : null,
+        step && step.position ? h(Badge, { key: "pos", tone: "neutral" }, `${step.position} of ${step.total}`) : null,
         step ? h(IconButton, { key: "prev", label: "Previous decision (K)", glyph: "up", large: true, disabled: !step.previous, onClick: () => step.previous?.() }) : null,
         step ? h(IconButton, { key: "next", label: "Next decision (J)", glyph: "down", large: true, disabled: !step.next, onClick: () => step.next?.() }) : null,
         h(IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => setRevision((n) => n + 1) }),
@@ -368,9 +368,19 @@ function reviewScreens(React, store, bridge) {
     const older = item.workFirst === false && card.show && card.show.type !== "media";
     const preview = older ? null : store.preview(review.businessId, review.assetId, item.key);
     const fit = !!(preview && bridge.browser);
+    const ownGoals = reviewGoalsOf(item.goals ?? review.goals);
+    const goalChips = ownGoals.length ? ownGoals : reviewListed(store.queue).find((candidate) => candidate.assetId === review.assetId && candidate.key === item.key)?.goals ?? [];
+    const contextChips = [
+      ...goalChips.map((goal) => h(Chip, { key: `goal-${goal.id ?? goal.title}`, label: `Goal: ${goal.title}`, tone: "purple" })),
+    ];
     // Keyed by version too: a new version is a new card, with nothing carried over.
     const body = h(ui.Article, { key: `${id}@${item.version}`, label: headline, fit,
-      heading: h(Stack, { gap: 2 }, h(Byline, { review, item }), reviewReplaces(review) ? Caption(reviewReplaces(review)) : null, among, Question(headline)),
+      heading: h(Stack, { gap: 2 },
+        h(Byline, { review, item }),
+        reviewReplaces(review) ? Caption(reviewReplaces(review)) : null,
+        among,
+        Question(headline),
+        contextChips.length ? h(ChipRow, null, ...contextChips) : null),
       details: h(Details, { review, item }) },
       h(Work, { review, item, link: preview }));
     return wrap(review.businessName, body, bar ?? h(Decide, { review, item, compose, setCompose, onReload: () => setRevision((n) => n + 1) }), fit);
@@ -570,7 +580,7 @@ function reviewScreens(React, store, bridge) {
     const { filterName, goalName, assigneePicker, customerPicker, goalPicker } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, assignee, onAssignee, attention });
     return h(Stack, { gap: 4 },
       filters && (assigneePicker || customerPicker || goalPicker) ? h(Actions, null, assigneePicker, customerPicker, goalPicker) : null,
-      attention.length ? h(ListGroup, { label: "Approved, not finished", count: attention.length },
+      attention.length ? h(ListGroup, { label: "Approved, not finished", count: attention.length, tone: "attention" },
         ...attention.map((entry) => h(SelectRow, { key: `a${entry.decisionId}`, title: entry.title, subtitle: entry.why, meta: entry.age, quiet: true,
           selected: selectedId === reviewItemId(entry.businessId, entry.assetId, entry.key),
           onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) }))) : null,
@@ -582,8 +592,12 @@ function reviewScreens(React, store, bridge) {
           const profile = maker.pubkey ? bridge.profile?.(maker.pubkey) : null;
           const kind = store.pictureKind(entry.businessId, entry.assetId, entry.key);
           const assigned = reviewAssigneeLabel(entry);
-          const defaultSubtitle = [assigned, bylineWords(null, entry), stake].filter(Boolean).join(" · ");
-          return h(SelectRow, { key: entry.id, title: question, subtitle: notes?.get(entry.id) || receiptWords(receipt) || defaultSubtitle, meta: entry.age,
+          const rowChips = [
+            assigned ? { label: assigned, glyph: "people", tone: entry.assignedToMe ? "blue" : undefined } : null,
+            stake ? { label: stake, glyph: STAKE_GLYPH[entry.stakeKind] ?? undefined, tone: entry.stakeKind === "risk" ? "amber" : undefined } : null,
+          ].filter(Boolean);
+          return h(SelectRow, { key: entry.id, title: question, subtitle: notes?.get(entry.id) || receiptWords(receipt) || bylineWords(null, entry), meta: entry.age,
+            chips: rowChips,
             avatar: h(Avatar, { name: profile?.name || maker.name, picture: profile?.picture, size: "small", shape: maker.agent ? "squircle" : "circle" }),
             thumbnail: store.queuePicture(entry) ?? (kind ? store.picture(entry.businessId, entry.assetId, entry.key, kind) : null),
             selected: selectedId === entry.id,
