@@ -88,7 +88,7 @@ const AGENT_GUIDE_QUESTIONS = Object.freeze([
 const AGENT_GUIDE_DETAILS = Object.freeze([
   "Every Black 4 request an agent makes is signed with its Buzz key and its owner's NIP-OA attestation. No passwords or API keys are handed to the model.",
   "Settings → Black 4 → Agent access links your Buzz identity to your Black 4 account so your agents can use Black 4. You can remove the link at any time.",
-  "Platform Control decides which businesses, connections and skills an account can reach. A Buzz plugin never widens that.",
+  "Platform Control decides which businesses, connections and skills an account can reach. Black 4 in Buzz never widens that.",
   "Audience settings: Only me (owner-only), Staff (staff), One business (business), Anyone in channel (anyone). Direct messages always stay with the agent's owner.",
 ]);
 
