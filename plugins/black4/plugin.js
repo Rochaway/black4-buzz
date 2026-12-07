@@ -906,9 +906,8 @@ export function apply(ctx) {
   };
   const listeners = new Set();
   const update = (patch) => {
-    // Any status other than connected makes the count unknown: no stale badge
-    // survives a disconnect, a failed refresh or a reconnect to another account.
-    if (patch.status && patch.status !== "connected") patch = { ...patch, waiting: null, agentLink: { status: "idle" }, renewal: patch.renewal ?? null };
+    // The waiting count, community invite and agent link belong to this connection.
+    if (patch.status && patch.status !== "connected") patch = { ...patch, waiting: null, buzzSetup: null, agentLink: { status: "idle" }, renewal: patch.renewal ?? null };
     state = { ...state, ...patch };
     for (const listener of listeners) listener();
   };
@@ -1971,8 +1970,7 @@ export function apply(ctx) {
     applyHostScope();
     try { await session.signOut(); } finally { signingOut = false; }
     hardware.withdraw();
-    // The setup was this person's: the next sign-in reads its own, or none.
-    update({ status: "signed-out", tools: 0, detail: "", account: null, hardware: "hidden", buzzSetup: null });
+    update({ status: "signed-out", tools: 0, detail: "", account: null, hardware: "hidden" });
   };
 
   // A refresh the sign-in server refused ends the session: say so in place.

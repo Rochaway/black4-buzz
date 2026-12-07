@@ -859,6 +859,31 @@ test("Finish setup: Sign out forgets the setup, so the next sign-in never shows 
   assert.doesNotMatch(ui.wholeText(), /Finish setup for Fictional Co|Join Fictional Co/, "no setup from before the sign-out");
 });
 
+test("Finish setup: reconnect shows the invite only after a fresh setup read succeeds", async (t) => {
+  const black4 = server({ listed: SETUP_LISTED });
+  black4.buzzSetup = fictionalSetup();
+  const ui = await harness(t, black4, { origin: "wss://elsewhere.communities.buzz.xyz/" });
+  await until(() => Boolean(find(ui.whole(), "Join Fictional Co")), { what: "the current setup" });
+
+  const original = black4.answer;
+  black4.buzzSetup = { ...fictionalSetup("bzs_2"), communityName: "Fictional Studio" };
+  const nextAccount = (message) => message.params?.name === "whoami"
+    ? { result: ok({ kind: "customer", email: "next@example.test" }) } : original(message);
+  let readFailed = false;
+  black4.answer = (message) => {
+    if (message.params?.name !== "get_buzz_setup") return nextAccount(message);
+    readFailed = true;
+    return { error: { code: -32000, message: "fetch failed" } };
+  };
+  await ui.clickAnywhere("Reconnect");
+  await until(() => readFailed, { what: "the new connection's setup read" });
+  assert.doesNotMatch(ui.wholeText(), /Finish setup for Fictional Co|Join Fictional Co/);
+
+  black4.answer = nextAccount;
+  await ui.clickAnywhere("Reconnect");
+  await until(() => Boolean(find(ui.whole(), "Join Fictional Studio")), { what: "the freshly returned setup" });
+});
+
 test("Settings → Black 4: once signed in, Your first agent offers each local harness and Create makes the agent on a ready one", async (t) => {
   const made = [];
   const ready = (key, readiness) => ({ key, defaults: () => ({ config: { model: "m", instructions: "" } }), provider: { snapshot: () => ({ readiness, attentionLabel: readiness === "attention" ? "Install Claude integration" : undefined }) } });
