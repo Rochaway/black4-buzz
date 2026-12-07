@@ -1633,6 +1633,147 @@ test("Black 4 Cloud: apply(ctx) calls GET /v1/agent-hosts via bound ctx.host.req
   assert.equal(registeredTypes.has("hardware"), false);
 });
 
+test("Black 4 Cloud: apply(ctx) deduplicates hosts and auto-refreshes newly added cloud hosts without restarting Buzz", async (t) => {
+  const prevStorage = globalThis.localStorage;
+  const store = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+  t.after(() => { globalThis.localStorage = prevStorage; });
+
+  const plugin = await freshPlugin();
+  const authkit = fakeAuthKit({ polls: ["ok"], interval: 0.02 });
+  await plugin.signInStore.save(authkit.issue().refresh_token);
+  const mcp = fakeMcp(authkit, {
+    answer: (message) => message.method === "tools/list"
+      ? { result: { tools: [{ name: "whoami", inputSchema: { type: "object" } }, { name: "review_queue", inputSchema: { type: "object" } }] } }
+      : message.params?.name === "whoami"
+        ? { result: { content: [{ type: "text", text: JSON.stringify({ data: { kind: "staff", email: "staff@example.test" } }) }] } }
+        : { result: { content: [{ type: "text", text: "{}" }] } },
+  });
+  const door = fakeDoor(mcp, () => ({ ok: true, agents: [] }));
+  const net = https({ authkit, mcp, door });
+  const northwind = {
+    hostId: "northwind",
+    label: "Northwind Cloud",
+    kind: "cloud",
+    transport: "vpc_proxy",
+    businessId: "biz-northwind",
+    businessName: "Northwind Co",
+    communityHost: "northwind.communities.buzz.xyz",
+    canManage: true,
+  };
+  const meadowlark = {
+    hostId: "meadowlark",
+    label: "Meadowlark Cloud",
+    kind: "cloud",
+    transport: "vpc_proxy",
+    businessId: "biz-meadowlark",
+    businessName: "Meadowlark Co",
+    communityHost: "meadowlark.communities.buzz.xyz",
+    canManage: true,
+  };
+  const contoso = {
+    hostId: "contoso",
+    label: "Contoso Cloud",
+    kind: "cloud",
+    transport: "vpc_proxy",
+    businessId: "biz-contoso",
+    businessName: "Contoso Co",
+    communityHost: "contoso.communities.buzz.xyz",
+    canManage: true,
+  };
+  // Poll 1: duplicate northwind + meadowlark -> both must register without crashing.
+  // Poll 2: transient 503 -> must keep existing hosts instead of dropping them.
+  // Poll 3: contoso added -> must register automatically without restarting Buzz.
+  const replies = [
+    { status: 200, body: JSON.stringify({ hosts: [northwind, { ...northwind }, meadowlark] }) },
+    { status: 503, body: JSON.stringify({ error: "temporary_outage" }) },
+    { status: 200, body: JSON.stringify({ hosts: [northwind, meadowlark, contoso] }) },
+  ];
+  let agentHostsCalls = 0;
+
+  const registeredTypes = new Map();
+  let hardwareMounts = 0;
+  const cleanups = [];
+  const fakeReact = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    Component: class {},
+    Fragment: Symbol("Fragment"),
+    useState: (v) => [typeof v === "function" ? v() : v, () => {}],
+    useEffect: () => {},
+    useLayoutEffect: () => {},
+    useRef: (v) => ({ current: v }),
+    useId: () => "id",
+  };
+  const ctx = {
+    react: fakeReact,
+    host: {
+      request: async (input) => {
+        if (input.method === "GET" && input.url === "https://api.black4.ai/v1/agent-hosts") {
+          const next = replies[Math.min(agentHostsCalls, replies.length - 1)];
+          agentHostsCalls += 1;
+          return { status: next.status, headers: { "content-type": "application/json" }, body: next.body };
+        }
+        if (input.method === "POST" && /^https:\/\/api\.black4\.ai\/v1\/agent-hosts\/[^/]+\/agentctl$/.test(input.url)) {
+          return { status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify({ ok: true, agents: [] }) };
+        }
+        return net.request(input);
+      },
+    },
+    agents: {
+      snapshot: () => ({ running: [] }),
+      addTool: () => () => {},
+      register: (entry) => {
+        if (registeredTypes.has(entry.id)) throw new Error(`duplicate agent type ${entry.id}`);
+        registeredTypes.set(entry.id, entry);
+      },
+    },
+    settingsCards: { register: () => {} },
+    pages: { register: () => {} },
+    panels: { register: () => {} },
+    conversation: { registerLink() {}, registerLinkPreview() {} },
+    effect: (fn) => { const off = fn(); if (off) cleanups.push(off); },
+    plugin: ({ name, apply }) => {
+      if (name === "black4-hardware") hardwareMounts += 1;
+      const childIds = [];
+      const child = {
+        ...ctx,
+        agents: {
+          ...ctx.agents,
+          register: (entry) => {
+            if (registeredTypes.has(entry.id)) throw new Error(`duplicate agent type ${entry.id}`);
+            registeredTypes.set(entry.id, entry);
+            childIds.push(entry.id);
+          },
+        },
+      };
+      apply(child);
+      return { dispose: () => { for (const id of childIds) registeredTypes.delete(id); } };
+    },
+  };
+  plugin.apply(ctx, { hostPollMs: 40 });
+  t.after(() => { for (const off of cleanups.reverse()) off(); });
+
+  await until(() => registeredTypes.has("cloud-northwind") && registeredTypes.has("cloud-meadowlark"), {
+    timeoutMs: 4000,
+    what: "deduplicated initial cloud hosts",
+  });
+  await until(() => agentHostsCalls >= 2, { timeoutMs: 4000, what: "transient error poll" });
+  assert.equal(registeredTypes.has("cloud-northwind"), true);
+  assert.equal(registeredTypes.has("cloud-meadowlark"), true);
+
+  await until(() => registeredTypes.has("cloud-contoso"), {
+    timeoutMs: 4000,
+    what: "auto-refreshed contoso cloud host",
+  });
+  await until(() => agentHostsCalls >= 4, { timeoutMs: 4000, what: "unchanged subsequent poll" });
+  assert.equal(registeredTypes.get("cloud-contoso").title, "Contoso Cloud");
+  assert.equal(hardwareMounts, 2, "hardwareSlot only remounts when the host list actually changes");
+});
+
 test("hardwareSlot waits for async dispose before re-registering overlapping host keys", async () => {
   const activeKeys = new Set();
   const errors = [];

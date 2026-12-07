@@ -44,6 +44,7 @@ const START_TIMEOUT_MS = 10 * 60 * 1000; // a first browser sign-in can take a w
 const RETRY_DELAYS_MS = [5000, 15000, 60000, 300000];
 const QUEUE_POLL_MS = 60 * 1000; // the Reviews badge refreshes this often while connected
 const QUEUE_TIMEOUT_MS = 30 * 1000;
+const HOST_POLL_MS = 2 * 60 * 1000; // newly provisioned cloud hosts appear automatically without restarting Buzz
 const LINK_TIMEOUT_MS = 30 * 1000;
 const LINK_UNAVAILABLE = "This Black 4 server can't link agents yet.";
 const PASS_TOOL = "sign_hardware_request";
@@ -919,7 +920,7 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
 }
 // ---- end updates ----
 
-export function apply(ctx) {
+export function apply(ctx, { hostPollMs = HOST_POLL_MS } = {}) {
   const React = ctx.react;
 
   // ---- state shared with the Settings card -------------------------------
@@ -1665,15 +1666,38 @@ export function apply(ctx) {
     if (lastHostStatus !== "connected") applyHostScope();
   });
   let hostSyncGen = 0;
+  let hostTimer = null;
+  const stopHostPolling = () => {
+    clearTimeout(hostTimer);
+    hostTimer = null;
+  };
+  const sameHostList = (a, b) => a.length === b.length && JSON.stringify(a) === JSON.stringify(b);
+  const scheduleHostPoll = () => {
+    clearTimeout(hostTimer);
+    if (stopped || state.status !== "connected" || !["staff", "customer"].includes(state.account?.kind)) return;
+    if (!(hostPollMs > 0)) return;
+    hostTimer = setTimeout(() => {
+      hostTimer = null;
+      syncHardware();
+    }, hostPollMs);
+    hostTimer?.unref?.();
+  };
   const syncHardware = () => {
     const account = state.account;
     const mine = ++hostSyncGen;
+    stopHostPolling();
     applyHostScope();
     if (state.status !== "connected" || !["staff", "customer"].includes(account?.kind)) return;
     void fetchAgentHosts({ request: typeof ctx.host?.request === "function" ? hostRequest : undefined, session }).then((discovered) => {
       if (stopped || mine !== hostSyncGen || state.status !== "connected" || state.account !== account) return;
+      scheduleHostPoll();
+      // On a transient fetch failure after an initial load, keep the current
+      // host list rather than dropping active cloud hosts until the next poll.
+      if (discovered === null && hostAccount === account) return;
+      const next = dedupeAgentHosts(discovered ?? []);
+      if (hostAccount === account && sameHostList(next, discoveredHosts)) return;
       hostAccount = account;
-      discoveredHosts = discovered ?? [];
+      discoveredHosts = next;
       applyHostScope();
     });
   };
@@ -1684,6 +1708,7 @@ export function apply(ctx) {
       if (next !== origin) {
         origin = next;
         applyHostScope();
+        if (state.status === "connected" && ["staff", "customer"].includes(state.account?.kind)) syncHardware();
       }
     });
   });
@@ -1691,6 +1716,7 @@ export function apply(ctx) {
   // ---- lifecycle ----------------------------------------------------------
   const scheduleRetry = (why) => {
     stopQueuePolling();
+    stopHostPolling();
     if (stopped) return;
     const delay = RETRY_DELAYS_MS[Math.min(retry, RETRY_DELAYS_MS.length - 1)];
     retry += 1;
@@ -1773,6 +1799,7 @@ export function apply(ctx) {
       else if (error?.code === "no_access") {
         clearTools();
         stopQueuePolling();
+        stopHostPolling();
         retry = 0;
         update({ status: "no-access", tools: 0, detail: "" });
         clearTimeout(retryTimer);
@@ -1788,6 +1815,7 @@ export function apply(ctx) {
   const reconnect = () => {
     clearTimeout(retryTimer);
     stopQueuePolling();
+    stopHostPolling();
     retry = 0;
     generation += 1;
     starting = false;
@@ -1847,6 +1875,7 @@ export function apply(ctx) {
     starting = false;
     clearTimeout(retryTimer);
     stopQueuePolling();
+    stopHostPolling();
     clearTools();
     update({ status: "idle", tools: 0, detail: plain(message, 300), renewal: { reason: "idle", status: "needed" } });
   };
@@ -2019,6 +2048,7 @@ export function apply(ctx) {
     starting = false;
     clearTimeout(retryTimer);
     stopQueuePolling();
+    stopHostPolling();
     clearTools();
     signingOut = true;
     hostAccount = null;
@@ -2036,6 +2066,7 @@ export function apply(ctx) {
     if (view.status === "signed-out" && (state.status === "connected" || state.status === "idle") && !signingOut) {
       generation += 1;
       stopQueuePolling();
+      stopHostPolling();
       clearTools();
         update({ status: "signed-out", tools: 0, detail: view.detail ?? "" });
       applyHostScope();
@@ -2052,6 +2083,7 @@ export function apply(ctx) {
       starting = false;
       clearTimeout(retryTimer);
       stopQueuePolling();
+      stopHostPolling();
       session.cancel();
       clearTools();
       hardware.withdraw();
@@ -3378,6 +3410,19 @@ const STATUS_TIMEOUT_MS = 12 * 1000;
 const STATUS_TTL_MS = 20 * 1000;
 const UNREACHABLE_TTL_MS = 4 * 1000;
 
+/** Deduplicates normalized agent hosts by id, keeping the first entry for each id. */
+export function dedupeAgentHosts(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const host of list) {
+    if (!host?.id || seen.has(host.id)) continue;
+    seen.add(host.id);
+    out.push(host);
+  }
+  return out;
+}
+
 /** Fetches authorized cloud & hardware hosts from Platform Control (`GET /v1/agent-hosts`).
  * Returns an array of normalized hosts, or `null` when the server does not
  * implement the endpoint yet or cannot be reached. */
@@ -3400,7 +3445,7 @@ export async function fetchAgentHosts({ request, session, apiOrigin = API_ORIGIN
     const body = jsonOf(response.body ?? "");
     const list = Array.isArray(body?.hosts) ? body.hosts : Array.isArray(body) ? body : null;
     if (!list) return null;
-    return list.map(normalizeAgentHost).filter(Boolean);
+    return dedupeAgentHosts(list.map(normalizeAgentHost).filter(Boolean));
   };
   return ask(false);
 }
@@ -11477,8 +11522,10 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
   // Register each manageable customer cloud host as its own unmistakable type
   // under "Installed in the Community" (e.g. "Northwind Cloud"), so teams can
   // never confuse their shared cloud host with local harnesses.
+  const registeredCloudIds = new Set();
   for (const host of cloudHosts) {
-    if (host.canManage === false) continue;
+    if (host.canManage === false || !host.id || registeredCloudIds.has(host.id)) continue;
+    registeredCloudIds.add(host.id);
     const CloudConfiguration = (props) => h(Configuration, { ...props, fixedHost: host });
     ctx.agents.register({
       id: `cloud-${host.id}`,
