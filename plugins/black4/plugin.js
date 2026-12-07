@@ -1426,11 +1426,20 @@ export function apply(ctx) {
       }
       update({ buzzSetup: { ...setup, status: "finished", error: "" } });
     } catch (error) {
-      if (state.buzzSetup?.id === setup?.id) update({ buzzSetup: { ...setup, status: "pending", error: error?.message ?? String(error) } });
+      if (state.buzzSetup?.id !== setup?.id) return;
+      // Finished already (from another Buzz of theirs, or a try that did land): done, not an error to retry.
+      if (error?.serverCode === "setup_finished") return update({ buzzSetup: { ...setup, status: "finished", error: "" } });
+      update({ buzzSetup: { ...setup, status: "pending", error: error?.message ?? String(error) } });
     } finally { finishing = null; }
   })();
-  // Joining switches Buzz to the community: finish then.
-  try { ctx.relay?.subscribe?.(() => { if (state.buzzSetup?.status === "pending" && inCommunity(relayOrigin(), state.buzzSetup.communityId)) void finishBuzzSetup(); }); } catch {}
+  // Joining switches Buzz to the community: finish then. A finish Black 4
+  // refused (expired, superseded) waits for Finish setup on the card or the
+  // next check, not the next relay event, so nothing asks again and again.
+  if (ctx.relay?.subscribe) ctx.effect(() => ctx.relay.subscribe(() => {
+    const setup = state.buzzSetup;
+    if (stopped || setup?.status !== "pending" || setup.error || !inCommunity(relayOrigin(), setup.communityId)) return;
+    void finishBuzzSetup();
+  }));
 
   /** Checks this Buzz's key. `{ link: true }` (right after Sign in) also
    * links it when it is not linked yet. */
@@ -1954,7 +1963,8 @@ export function apply(ctx) {
     applyHostScope();
     try { await session.signOut(); } finally { signingOut = false; }
     hardware.withdraw();
-    update({ status: "signed-out", tools: 0, detail: "", account: null, hardware: "hidden" });
+    // The setup was this person's: the next sign-in reads its own, or none.
+    update({ status: "signed-out", tools: 0, detail: "", account: null, hardware: "hidden", buzzSetup: null });
   };
 
   // A refresh the sign-in server refused ends the session: say so in place.

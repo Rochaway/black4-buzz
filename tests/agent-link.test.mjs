@@ -172,6 +172,10 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
     },
     switchViewer: async (key) => { relay.viewer = key; for (const listener of relayListeners) listener(); await settle(); },
     switchCommunity: async (origin) => { relay.origin = origin; for (const listener of relayListeners) listener(); await settle(); },
+    /** Stops the plugins, as Buzz does on reload or disable: every effect's cleanup runs. */
+    dispose: () => { for (const off of cleanups.splice(0).reverse()) off(); },
+    /** How many listeners Buzz's relay service still holds for the plugins. */
+    relayListeners: () => relayListeners.size,
   };
 }
 
@@ -780,6 +784,62 @@ test("Finish setup: an expired invite opens nothing and says what to do", async 
   assert.deepEqual(opened, []);
   assert.match(ui.wholeText(), /The invite expired\. Ask an Admin to refresh it/);
   assert.equal(find(ui.whole(), "Join Fictional Co"), null);
+});
+
+test("Finish setup: the relay listener that finishes a join ends with the plugin, so a reload leaks nothing", async (t) => {
+  const black4 = server({ listed: SETUP_LISTED });
+  black4.buzzSetup = fictionalSetup();
+  const ui = await harness(t, black4, { origin: "wss://elsewhere.communities.buzz.xyz/" });
+  await until(() => /Finish setup for Fictional Co/.test(ui.wholeText()), { what: "the Finish setup screen" });
+  assert.ok(ui.relayListeners() > 0, "the plugins listen to the relay while they run");
+  ui.dispose();
+  assert.equal(ui.relayListeners(), 0, "every relay subscription ends with the plugins");
+  await ui.switchCommunity("wss://fictional.communities.buzz.xyz/");
+  assert.deepEqual(black4.finished, [], "a stopped plugin finishes nothing");
+});
+
+test("Finish setup: a finish Black 4 refused waits for Finish setup, not the next relay event; one already finished counts as done", async (t) => {
+  const black4 = server({ listed: SETUP_LISTED });
+  black4.buzzSetup = fictionalSetup();
+  const original = black4.answer;
+  let refuse = ["setup_expired", "This Buzz setup expired. Click Join in Buzz on Home again."];
+  black4.answer = (message) => {
+    if (message.params?.name !== "finish_buzz_setup" || !refuse) return original(message);
+    black4.finished.push({ refused: refuse[0] });
+    return { result: refusal(...refuse) };
+  };
+  const ui = await harness(t, black4, { origin: "wss://fictional.communities.buzz.xyz/" });
+  await until(() => /This Buzz setup expired/.test(ui.wholeText()), { what: "the refused finish" });
+  assert.equal(black4.finished.length, 1);
+  // Relay events keep coming (reconnects, status changes): none of them asks Black 4 again.
+  for (let i = 0; i < 3; i++) await ui.switchCommunity("wss://fictional.communities.buzz.xyz/");
+  await settle();
+  assert.equal(black4.finished.length, 1, "a relay event does not retry a finish Black 4 refused");
+  assert.ok(find(ui.whole(), "Finish setup"), "Finish setup stays as the retry");
+  await ui.clickAnywhere("Finish setup");
+  await until(() => black4.finished.length === 2, { what: "the retry on request" });
+  // Finished already (from another Buzz of theirs): that is done, not an error to retry.
+  refuse = ["setup_finished", "This Buzz setup was already finished."];
+  await ui.clickAnywhere("Finish setup");
+  await until(() => /You're set up in Fictional Co/.test(ui.wholeText()), { what: "the finished setup" });
+  assert.doesNotMatch(ui.wholeText(), /already finished/);
+  assert.equal(find(ui.whole(), "Finish setup"), null, "nothing left to retry");
+});
+
+test("Finish setup: Sign out forgets the setup, so the next sign-in never shows another person's", async (t) => {
+  const black4 = server({ listed: SETUP_LISTED });
+  black4.buzzSetup = fictionalSetup();
+  const ui = await harness(t, black4, { origin: "wss://elsewhere.communities.buzz.xyz/" });
+  await until(() => /Finish setup for Fictional Co/.test(ui.wholeText()), { what: "the Finish setup screen" });
+  await ui.clickAnywhere("Sign out");
+  await until(() => !/Status Connected/.test(ui.wholeText()), { what: "the sign-out" });
+  assert.doesNotMatch(ui.wholeText(), /Finish setup for Fictional Co/, "nothing of the setup while signed out");
+  // The next sign-in's setup read fails (network): nothing from before may stand in for it.
+  const original = black4.answer;
+  black4.answer = (message) => (message.params?.name === "get_buzz_setup" ? { error: { code: -32000, message: "fetch failed" } } : original(message));
+  await ui.signIn();
+  await settle();
+  assert.doesNotMatch(ui.wholeText(), /Finish setup for Fictional Co|Join Fictional Co/, "no setup from before the sign-out");
 });
 
 test("Settings → Black 4: once signed in, Your first agent offers each local harness and Create makes the agent on a ready one", async (t) => {
