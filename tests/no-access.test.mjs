@@ -55,7 +55,10 @@ test("no access: each answer reads as one plain next step, in Platform Control's
 });
 
 test("finish setup: a saved invite becomes Buzz's join link, and the community check compares hosts", async () => {
-  const { joinLinkOf, inCommunity } = await import("../plugins/black4/plugin.js");
+  const { joinLinkOf, joinPageOf, inCommunity } = await import("../plugins/black4/plugin.js");
+  assert.equal(joinPageOf("https://fictional.communities.buzz.xyz/invite/abc"), "https://fictional.communities.buzz.xyz/invite/abc");
+  assert.equal(joinPageOf("buzz://join?relay=wss%3A%2F%2Fx.example%2F&code=c"), "https://x.example/invite/c");
+  for (const bad of ["http://x.example/invite/abc", "https://x.example/other/abc", "buzz://join?relay=ws%3A%2F%2Fx.example%2F&code=c", "", null]) assert.equal(joinPageOf(bad), null, String(bad));
   assert.equal(joinLinkOf("https://fictional.communities.buzz.xyz/invite/abc"), "buzz://join?relay=wss%3A%2F%2Ffictional.communities.buzz.xyz%2F&code=abc");
   assert.equal(joinLinkOf("buzz://join?relay=wss%3A%2F%2Fx.example%2F&code=c"), "buzz://join?relay=wss%3A%2F%2Fx.example%2F&code=c");
   for (const bad of ["http://x.example/invite/abc", "https://x.example/other/abc", "https://x.example/invite/abc?x=1", "", null]) assert.equal(joinLinkOf(bad), null, String(bad));

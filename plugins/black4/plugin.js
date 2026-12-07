@@ -1381,7 +1381,11 @@ export function apply(ctx) {
   };
   // ---- finish setup (see joinLinkOf) ----------------------------------------
   let setupPrompted = null; // the setup id Settings was opened for, once per Buzz run
-  let joinOpened = null; // the setup id Buzz's join dialog was opened for, once per Buzz run
+  // The setup id whose invite page was opened by itself, kept on this computer so a
+  // Buzz restart never opens the browser again for the same setup.
+  const JOIN_OPENED_KEY = "black4.joinOpened";
+  let joinOpened = null; // this run's copy, for a webview whose storage is blocked
+  const joinOpenedFor = () => { try { return globalThis.localStorage?.getItem(JOIN_OPENED_KEY) ?? joinOpened; } catch { return joinOpened; } };
   const relayOrigin = () => { try { return ctx.relay?.snapshot?.()?.origin ?? ""; } catch { return ""; } };
   const checkBuzzSetup = async () => {
     if (state.status !== "connected" || !listedNames.has("get_buzz_setup")) return update({ buzzSetup: null });
@@ -1399,15 +1403,19 @@ export function apply(ctx) {
     }
     openJoin(setup);
   };
-  /** Opens Buzz's own join dialog with the setup's invite inside, as Join on
-   * the card does, once per setup: a cancelled or refused join leaves the
-   * Join button, and nothing asks again until a new setup is made. */
+  /** Opens the community's invite page in the browser, as Join on the card
+   * does, once per setup on this computer. Stock Buzz takes a buzz://join link
+   * only from the system (a plugin's click on one goes nowhere), so the
+   * relay's own invite page hands it over: its Open in Buzz button, with any
+   * join policy the community asks for. A cancelled or refused join leaves the
+   * Join button; nothing opens by itself again until a new setup is made. */
   const openJoin = (setup) => {
-    if (joinOpened === setup.id) return;
-    const joinLink = joinLinkOf(setup.inviteUrl);
-    if (!joinLink) return;
+    if (joinOpenedFor() === setup.id) return;
+    const page = joinPageOf(setup.inviteUrl);
+    if (!page) return;
     joinOpened = setup.id;
-    openInBrowser(joinLink);
+    try { globalThis.localStorage?.setItem(JOIN_OPENED_KEY, setup.id); } catch {}
+    openInBrowser(page);
   };
   let finishing = null;
   const finishBuzzSetup = () => finishing ??= (async () => {
@@ -1426,11 +1434,20 @@ export function apply(ctx) {
       }
       update({ buzzSetup: { ...setup, status: "finished", error: "" } });
     } catch (error) {
-      if (state.buzzSetup?.id === setup?.id) update({ buzzSetup: { ...setup, status: "pending", error: error?.message ?? String(error) } });
+      if (state.buzzSetup?.id !== setup?.id) return;
+      // Finished already (from another Buzz of theirs, or a try that did land): done, not an error to retry.
+      if (error?.serverCode === "setup_finished") return update({ buzzSetup: { ...setup, status: "finished", error: "" } });
+      update({ buzzSetup: { ...setup, status: "pending", error: error?.message ?? String(error) } });
     } finally { finishing = null; }
   })();
-  // Joining switches Buzz to the community: finish then.
-  try { ctx.relay?.subscribe?.(() => { if (state.buzzSetup?.status === "pending" && inCommunity(relayOrigin(), state.buzzSetup.communityId)) void finishBuzzSetup(); }); } catch {}
+  // Joining switches Buzz to the community: finish then. A finish Black 4
+  // refused (expired, superseded) waits for Finish setup on the card or the
+  // next check, not the next relay event, so nothing asks again and again.
+  if (ctx.relay?.subscribe) ctx.effect(() => ctx.relay.subscribe(() => {
+    const setup = state.buzzSetup;
+    if (stopped || setup?.status !== "pending" || setup.error || !inCommunity(relayOrigin(), setup.communityId)) return;
+    void finishBuzzSetup();
+  }));
 
   /** Checks this Buzz's key. `{ link: true }` (right after Sign in) also
    * links it when it is not linked yet. */
@@ -1954,7 +1971,8 @@ export function apply(ctx) {
     applyHostScope();
     try { await session.signOut(); } finally { signingOut = false; }
     hardware.withdraw();
-    update({ status: "signed-out", tools: 0, detail: "", account: null, hardware: "hidden" });
+    // The setup was this person's: the next sign-in reads its own, or none.
+    update({ status: "signed-out", tools: 0, detail: "", account: null, hardware: "hidden", buzzSetup: null });
   };
 
   // A refresh the sign-in server refused ends the session: say so in place.
@@ -2442,7 +2460,7 @@ export function apply(ctx) {
   // then sections of cards.
   function FinishSetup({ setup }) {
     const name = setup.communityName ?? setup.businessName ?? "your team";
-    const joinLink = joinLinkOf(setup.inviteUrl);
+    const joinPage = joinPageOf(setup.inviteUrl);
     const here = inCommunity(relayOrigin(), setup.communityId);
     if (setup.status === "finished") {
       return h(ui.Column, null, h(ui.SectionTitle, { title: `You're set up in ${name}` }),
@@ -2453,13 +2471,13 @@ export function apply(ctx) {
       h(ui.Group, null,
         h(ui.Row, { title: here ? `You're in ${name}` : `Join ${name}`,
           description: here ? "Setup finishes by itself: this Buzz is linked to your Black 4 account for it. If it stalls, choose Finish setup."
-            : joinLink ? `Buzz asks you to confirm joining. If you closed that, choose Join ${name}. Once you're in, setup finishes by itself.`
+            : joinPage ? `Your browser opens ${name}'s invite: choose Open in Buzz, then confirm in Buzz. If you closed it, choose Join ${name}. Once you're in, setup finishes by itself.`
             : "The invite expired. Ask an Admin to refresh it in Black 4 → Settings → Buzz." })),
       setup.error ? ui.ErrorLine(setup.error) : null,
       h(ui.Actions, null,
         here
           ? h(ui.Button, { variant: "prominent", disabled: setup.status === "finishing", onClick: () => void finishBuzzSetup() }, setup.status === "finishing" ? "Finishing…" : "Finish setup")
-          : joinLink ? h(ui.Button, { variant: "prominent", onClick: () => openInBrowser(joinLink) }, `Join ${name}`) : null));
+          : joinPage ? h(ui.Button, { variant: "prominent", onClick: () => openInBrowser(joinPage) }, `Join ${name}`) : null));
   }
 
   function NoAccess() {
@@ -2780,10 +2798,11 @@ export const accessAsked = (answer) => (answer?.requests ?? answer?.businesses ?
 // One download for everyone (Sol Studio's bundled Buzz); the personal part is
 // in Black 4. Joining a business's Buzz community from Black 4's Home records a
 // short-lived setup for that person (get_buzz_setup, app-only). Once this plugin is
-// signed in, Settings → Black 4 shows Finish setup for <community> and Buzz's
-// own join dialog opens by itself with the invite inside, once per setup, so
-// nobody copies a link or hunts for a button (Joey, 2026-12-06: day 1 must be
-// extremely easy); Join on the card opens it again. The setup finishes
+// signed in, Settings → Black 4 shows Finish setup for <community> and the
+// community's invite page opens in the browser by itself, once per setup on
+// this computer, so nobody copies a link or hunts for a button (Joey,
+// 2026-12-06: day 1 must be extremely easy); its Open in Buzz button brings up
+// Buzz's join dialog, and Join on the card opens the page again. The setup finishes
 // (finish_buzz_setup) by itself once this Buzz identity, linked to the person,
 // is in that community; Finish setup on the card is the retry (Joey and Sol
 // Studio, 2026-12-01).
@@ -2797,6 +2816,23 @@ export function joinLinkOf(inviteUrl) {
     const code = /^\/invite\/([^/]+)\/?$/.exec(url.pathname)?.[1];
     if (url.protocol !== "https:" || !code || url.search || url.hash || url.username) return null;
     return `buzz://join?${new URLSearchParams({ relay: `wss://${url.host}/`, code: decodeURIComponent(code) })}`;
+  } catch {
+    return null;
+  }
+}
+
+/** The relay's own invite page for a saved invite (https://<host>/invite/<code>,
+ * also from a buzz://join link): what a plugin can open. Its Open in Buzz
+ * button hands Buzz the join through the system, with any join policy. */
+export function joinPageOf(inviteUrl) {
+  const link = joinLinkOf(inviteUrl);
+  if (!link) return null;
+  try {
+    const params = new URL(link).searchParams;
+    const relay = new URL(params.get("relay") ?? "");
+    const code = params.get("code");
+    if (relay.protocol !== "wss:" || !code || relay.pathname !== "/" || relay.search || relay.username) return null;
+    return `https://${relay.host}/invite/${encodeURIComponent(code)}`;
   } catch {
     return null;
   }
