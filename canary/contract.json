@@ -300,6 +300,7 @@
           "order",
           "matches",
           "component",
+          "toolbar",
           "channelPlacement",
           "channelLauncher"
         ],

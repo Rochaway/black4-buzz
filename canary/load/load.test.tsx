@@ -180,6 +180,7 @@ test("every component the plugins register renders", () => {
       render(where("badge"), value.badge, {});
     } else if (kind === "panel") {
       render(where("component"), value.component, { target: "https://app.black4.ai/reviews" });
+      render(where("toolbar"), value.toolbar, {});
       render(where("channel launcher"), value.channelLauncher, { available: () => true, toggle: () => {}, pressed: false });
     }
   }

@@ -147,6 +147,47 @@ export const AUTHKIT = Object.freeze({
 // The same Black 4 MCP every agent uses, listing every tool: Buzz gets no
 // connection of its own (Joey, 2026-11-16).
 export const MCP_URL = "https://api.black4.ai/mcp";
+/** The Black 4 web app origin: where the one-click Buzz launcher opens. */
+export const BLACK4_APP_URL = "https://app.black4.ai";
+
+/** Resolves the one-click Black 4 browser destination for the current user and
+ * open Buzz community. Returns `{ url, businessId, businessName, tooltip }`. */
+export function black4AppTarget({ businesses, communityHost: host = "", account = null, buzzSetup = null } = {}) {
+  const active = (Array.isArray(businesses) ? businesses : [])
+    .filter((row) => row && typeof row.businessId === "string" && row.businessId.trim() && row.status !== "retired");
+  const normalizedHost = String(host ?? "").trim().toLowerCase();
+  const nameOfRow = (row) => (typeof row?.name === "string" && row.name.trim() ? row.name.trim() : null);
+  const businessTarget = (id, name) => {
+    const cleanId = id.trim();
+    const cleanName = typeof name === "string" && name.trim() ? name.trim() : null;
+    return {
+      url: `${BLACK4_APP_URL}/businesses/${encodeURIComponent(cleanId)}`,
+      businessId: cleanId,
+      businessName: cleanName,
+      tooltip: cleanName ? `Open ${cleanName} in Black 4` : "Open Black 4 in browser",
+    };
+  };
+
+  if (account?.kind === "customer") {
+    if (active.length === 1) return businessTarget(active[0].businessId, nameOfRow(active[0]));
+    if (active.length > 1) {
+      // Multi-workspace customers land on /businesses so Black 4 opens their
+      // active workspace cleanly without hitting the cross-workspace guard.
+      return { url: `${BLACK4_APP_URL}/businesses`, businessId: null, businessName: null, tooltip: "Open Black 4 in browser" };
+    }
+  } else if (active.length) {
+    if (normalizedHost) {
+      const matched = active.filter((row) => communityHost(row.buzzCommunity?.communityId ?? row.buzzCommunity?.host) === normalizedHost);
+      if (matched.length === 1) return businessTarget(matched[0].businessId, nameOfRow(matched[0]));
+    }
+    if (active.length === 1) return businessTarget(active[0].businessId, nameOfRow(active[0]));
+  }
+
+  if (typeof buzzSetup?.businessId === "string" && buzzSetup.businessId.trim()) {
+    return businessTarget(buzzSetup.businessId, buzzSetup.businessName);
+  }
+  return { url: BLACK4_APP_URL, businessId: null, businessName: null, tooltip: "Open Black 4 in browser" };
+}
 /** The MCP's answer to a sign-in that belongs to no Black 4 business. */
 export const NO_ACCESS_CODE = "no_black4_access";
 /** Where a person without access asks the business that owns their Buzz community for it. */
@@ -2216,6 +2257,43 @@ export function apply(ctx) {
       editing ? h(FeedbackDialog, { key: generation, close: () => setEditing(false), initial: notice.draft }) : null);
   }
 
+  // ---- One-click Black 4 web app launcher in Buzz's top bar ----------------
+  // Always one click away beside the community picker and profile menu; opens
+  // the user's business in the system browser without leaving the open chat.
+  const useAppLaunchTarget = () => {
+    const current = useBridgeState();
+    const [origin, setOrigin] = React.useState(relayOrigin);
+    React.useEffect(() => {
+      setOrigin(relayOrigin());
+      if (typeof ctx.relay?.subscribe !== "function") return undefined;
+      return ctx.relay.subscribe(() => setOrigin(relayOrigin()));
+    }, []);
+    return black4AppTarget({
+      businesses: current.businesses,
+      communityHost: communityHost(origin),
+      account: current.account,
+      buzzSetup: current.buzzSetup,
+    });
+  };
+  function Black4AppLauncher() {
+    const target = useAppLaunchTarget();
+    return h(ui.Button, {
+      variant: "outline",
+      size: "sm",
+      shape: "capsule",
+      href: target.url,
+      title: target.tooltip,
+      "aria-label": target.tooltip,
+    }, h(ui.Picture, { src: BLACK4_MARK, size: 16 }), "Black 4", h(ui.Glyph, { name: "external", size: 14 }));
+  }
+  ctx.panels?.register?.({
+    id: "black4-app",
+    title: "Black 4",
+    matches: () => false,
+    toolbar: Black4AppLauncher,
+    component: () => null,
+  });
+
   // ---- Reviews: its own scope, so a fault there never stops the MCP --------
   // The bridge is all Reviews gets: the connection, raw reads and the one
   // decision tool (their `_meta` stays inside Reviews), the queue the badge
@@ -2711,13 +2789,21 @@ export function apply(ctx) {
   function Black4Settings() {
     const current = useBridgeState();
     const welcome = useWelcomeView();
+    const appTarget = useAppLaunchTarget();
     const [feedbackOpen, setFeedbackOpen] = React.useState(false);
     const out = ["signed-out", "signing-in", "idle"].includes(current.status);
     const connected = current.status === "connected";
     const feedbackReady = connected && canSendFeedback();
     const canNavigate = typeof navigation()?.open === "function";
     return h("section", { "aria-labelledby": "b4-settings-title" },
-      h(ui.Header, { id: "b4-settings-title", title: "Black 4", subtitle: "Brings your company's Reviews, approvals and business data into Buzz. Your agents here use them as you." }),
+      h(ui.Header, {
+        id: "b4-settings-title",
+        title: "Black 4",
+        subtitle: "Brings your company's Reviews, approvals and business data into Buzz. Your agents here use them as you.",
+        actions: connected
+          ? h(ui.Button, { size: "sm", variant: "outline", shape: "capsule", href: appTarget.url, title: appTarget.tooltip }, "Open Black 4", h(ui.Glyph, { name: "external", size: 14 }))
+          : undefined,
+      }),
       h(ui.Stack, { gap: "section" },
         current.updateNeeded ? h(UpdateRow, null) : null,
         connected && current.buzzSetup ? h(FinishSetup, { setup: current.buzzSetup }) : null,
