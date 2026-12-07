@@ -2779,7 +2779,7 @@ export const accessAsked = (answer) => (answer?.requests ?? answer?.businesses ?
 // ---- finish setup ------------------------------------------------------------
 // One download for everyone (Sol Studio's bundled Buzz); the personal part is
 // in Black 4. Joining a business's Buzz community from Black 4's Home records a
-// one-hour setup for that person (get_buzz_setup, app-only). Once this plugin is
+// short-lived setup for that person (get_buzz_setup, app-only). Once this plugin is
 // signed in, Settings → Black 4 shows Finish setup for <community> and Buzz's
 // own join dialog opens by itself with the invite inside, once per setup, so
 // nobody copies a link or hunts for a button (Joey, 2026-12-06: day 1 must be
