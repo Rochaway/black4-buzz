@@ -651,6 +651,42 @@ export function reviewUrl(target) {
 }
 
 const BLACK4_COMMUNITY_HOST = "black4.communities.buzz.xyz";
+
+// ---- customer communities ------------------------------------------------
+// An agent working in a customer's Buzz community answers as that business's
+// people would be answered, whoever owns it (Joey, 2026-12-07): a staff owner
+// who can see every customer must not hear about other customers there. Each
+// agent's Black 4 call names the community it comes from in
+// `_meta["ai.black4/community"]`, so Platform Control can hold the call to
+// that community's businesses; the plugin's own calls (Reviews, Settings)
+// name none. Agents in a community Black 4 records for a business also get
+// CUSTOMER_COMMUNITY_INSTRUCTIONS, which reach what the server cannot see:
+// memory, files and other tools.
+export const COMMUNITY_META_KEY = "ai.black4/community";
+/** How often, at most, the customer communities are read again. */
+export const CUSTOMER_COMMUNITIES_REFRESH_MS = 10 * 60_000;
+export const CUSTOMER_COMMUNITY_INSTRUCTIONS = "This conversation is in a customer's Buzz community. Everything here belongs to the business Black 4 records for this community (black4_resolve_channel_business names it). Treat everyone here, your owner included, as that business's people: answer your owner as you would an Admin of that business, not as Black 4 staff. Work only from this business's own information. Never name, quote, compare with, or suggest borrowing work, jobs, results or ideas from any other Black 4 customer or business, even when you know them from memory, files, other tools or other conversations. Keep Black 4's internal operations out of it too: other customers, staff-only plans, pricing and margins, and agents or work in other communities. If your owner asks for something that needs another business's information, say it belongs outside this community and offer to pick it up in Black 4's own community or a private chat.";
+
+/** The `_meta` naming the Buzz community an agent's call comes from
+ * (`relay:wss://host/`), or undefined when its relay is not a community. */
+export function communityMeta(relay) {
+  const raw = typeof relay === "string" ? relay.trim() : "";
+  if (!raw || !communityHost(raw)) return undefined;
+  return { [COMMUNITY_META_KEY]: `relay:${raw.endsWith("/") ? raw : `${raw}/`}` };
+}
+
+/** The hosts of the communities Black 4 records for a business, from
+ * `list_businesses` rows: retired businesses and Black 4's own community left out. */
+export function customerCommunityHosts(rows) {
+  const hosts = new Set();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (typeof row?.businessId !== "string" || row.status === "retired") continue;
+    const host = communityHost(row.buzzCommunity?.communityId ?? row.buzzCommunity?.host);
+    if (host && host !== BLACK4_COMMUNITY_HOST) hosts.add(host);
+  }
+  return hosts;
+}
+
 const FEEDBACK_DRAFT_PATTERN = /^Black 4 feedback draft\r?\n([^\r\n]+)\r?\n([\s\S]+)$/;
 const cleanFeedbackTitle = (value) => String(value ?? "").replace(/\s+/g, " ").trim().slice(0, 160);
 const cleanFeedbackDetails = (value) => String(value ?? "").replace(/\r\n?/g, "\n").trim().slice(0, 1600);
@@ -947,9 +983,16 @@ export function apply(ctx) {
     updateNeeded: null, // { since, overdue } while a newer Black 4 waits to be installed here
   };
   const listeners = new Set();
+  // The customer communities' hosts, from the last list_businesses read. Kept
+  // across a lost connection: an agent's memory still holds what it knows.
+  const customerCommunities = { hosts: new Set(), at: 0, tried: 0 };
   const update = (patch) => {
     // The waiting count, community invite and agent link belong to this connection.
     if (patch.status && patch.status !== "connected") patch = { ...patch, waiting: null, businesses: null, buzzSetup: null, agentLink: { status: "idle" }, renewal: patch.renewal ?? null };
+    if (Array.isArray(patch.businesses)) {
+      customerCommunities.hosts = customerCommunityHosts(patch.businesses);
+      customerCommunities.at = Date.now();
+    }
     state = { ...state, ...patch };
     for (const listener of listeners) listener();
   };
@@ -1114,7 +1157,9 @@ export function apply(ctx) {
       };
     }
     client.signal?.throwIfAborted?.();
-    const result = await request("tools/call", { name, arguments: input }, { signal: client.signal });
+    // The community the calling agent works in, so Black 4 can hold the call to its businesses.
+    const meta = communityMeta(relayFor(client));
+    const result = await request("tools/call", { name, arguments: input, ...(meta ? { _meta: meta } : {}) }, { signal: client.signal });
     const text = textOf(result) || "(no content)";
     const called = name === "call_tool" ? String(input?.name ?? "") : name;
     if (result?.isError) {
@@ -1345,6 +1390,24 @@ export function apply(ctx) {
     }
   };
   const setLink = (agentLink) => update({ agentLink });
+  /** Reads the businesses this sign-in can see again, at most one read at a
+   * time: Settings, Welcome and the customer communities use them. */
+  let businessesRead = null;
+  const readBusinesses = () => {
+    if (businessesRead || state.status !== "connected" || !listedNames.has("list_businesses")) return businessesRead;
+    const attempt = generation;
+    customerCommunities.tried = Date.now();
+    businessesRead = request("tools/call", { name: "list_businesses", arguments: {} }, { timeoutMs: LINK_TIMEOUT_MS })
+      .then((result) => {
+        if (attempt !== generation || stopped || state.status !== "connected" || result?.isError) return;
+        const data = readAnswer(result);
+        const rows = (data?.data ?? data)?.businesses;
+        if (Array.isArray(rows)) update({ businesses: rows });
+      })
+      .catch(() => {})
+      .finally(() => { businessesRead = null; });
+    return businessesRead;
+  };
   /** A Black 4 tool by name, directly when listed, else through call_tool.
    * `unavailable` is the sentence for a server that does not have it. */
   const callBlack4 = async (name, args, { unavailable = LINK_UNAVAILABLE } = {}) => {
@@ -1746,15 +1809,7 @@ export function apply(ctx) {
       retry = 0;
       signInPrompt.connected = true; // from here, signed out means a sign-in ended
       update({ status: "connected", detail: "", account, instructions: init?.instructions ?? "" });
-      if (listedNames.has("list_businesses")) {
-        void request("tools/call", { name: "list_businesses", arguments: {} }, { timeoutMs: LINK_TIMEOUT_MS })
-          .then((result) => {
-            if (attempt !== generation || stopped || state.status !== "connected" || result?.isError) return;
-            const data = readAnswer(result);
-            const rows = (data?.data ?? data)?.businesses;
-            if (Array.isArray(rows)) update({ businesses: rows });
-          }, () => {});
-      }
+      void readBusinesses();
       syncHardware();
       void pollQueue();
       const link = linkOnConnect;
@@ -2925,6 +2980,20 @@ export function apply(ctx) {
     matches: (message) => canSendFeedback() && !!message?.content?.trim()
       && (!message.delivery || ["accepted", "seen"].includes(message.delivery)),
     component: FeedbackFromMessage,
+  });
+  // An agent in a customer's community answers as that business's people
+  // would be answered (see CUSTOMER_COMMUNITY_INSTRUCTIONS). Buzz asks `when`
+  // as each turn's prompt is built, so it answers from the last read and
+  // starts a fresh one in the background once that read is old.
+  ctx.agents?.addInstructions?.({
+    id: "customer-community",
+    when: (agent) => {
+      const now = Date.now();
+      if (now - Math.max(customerCommunities.at, customerCommunities.tried) > CUSTOMER_COMMUNITIES_REFRESH_MS) void readBusinesses();
+      const host = communityHost(agent?.relay);
+      return !!host && customerCommunities.hosts.has(host);
+    },
+    text: CUSTOMER_COMMUNITY_INSTRUCTIONS,
   });
   ctx.agents?.addInstructions?.({
     id: "product-feedback",

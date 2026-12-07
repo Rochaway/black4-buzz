@@ -9,6 +9,9 @@ const tools = ["whoami", "resolve_channel_business", "open_review"].map((name) =
   name, description: name, inputSchema: { type: "object", required: ["channelId"] },
 }));
 
+/** What every call of the harness's agent names: the community it works in. */
+const AGENT_COMMUNITY = { "ai.black4/community": "relay:wss://example.test/" };
+
 /** A deferred answer: `hold()` returns a promise the test releases later. */
 function gate() {
   const held = [];
@@ -343,10 +346,10 @@ test("large catalogs register only direct entry tools plus black4_find_tools and
   // call_tool invokes deferred tools (with or without prefix) and preserves guardrails + defaults
   const res = await h.registered.get("black4_call_tool").call({ key: "agent" }, {}, { name: "black4_search_shopify_products", arguments: { query: "tree" } });
   assert.equal(res, "readable result");
-  assert.deepEqual(h.mcp.calls.at(-1).params, { name: "search_shopify_products", arguments: { query: "tree" } });
+  assert.deepEqual(h.mcp.calls.at(-1).params, { name: "search_shopify_products", arguments: { query: "tree" } , _meta: AGENT_COMMUNITY });
 
   await h.registered.get("black4_call_tool").call({ key: "agent" }, { channel: "ch-1", root: "thread-1" }, { name: "start_review", arguments: { title: "Check" } });
-  assert.deepEqual(h.mcp.calls.at(-1).params, { name: "start_review", arguments: { title: "Check", threadId: "thread-1" } });
+  assert.deepEqual(h.mcp.calls.at(-1).params, { name: "start_review", arguments: { title: "Check", threadId: "thread-1" } , _meta: AGENT_COMMUNITY });
 
   await assert.rejects(
     h.registered.get("black4_call_tool").call({ key: "agent" }, {}, { name: "sign_hardware_request", arguments: {} }),
@@ -387,7 +390,7 @@ test("black4_find_tools also asks the server's find_tools for tools outside the 
   const found = JSON.parse(await h.registered.get("black4_find_tools").call({ key: "agent" }, {}, { query: "photos" }));
   assert.deepEqual(found.tools.map((tool) => tool.name), ["search_assets"], "the server's match counts with no keyword hit; hardware stays out");
   assert.equal(found.tools[0].readOnly, true);
-  assert.deepEqual(h.mcp.calls.at(-1).params, { name: "find_tools", arguments: { query: "photos", limit: 15 } });
+  assert.deepEqual(h.mcp.calls.at(-1).params, { name: "find_tools", arguments: { query: "photos", limit: 15 } , _meta: AGENT_COMMUNITY });
 
   const both = JSON.parse(await h.registered.get("black4_find_tools").call({ key: "agent" }, {}, { query: "skill assets" }));
   assert.deepEqual(both.tools.map((tool) => tool.name).sort(), ["get_skill_file", "search_assets"]);
@@ -398,7 +401,7 @@ test("black4_find_tools also asks the server's find_tools for tools outside the 
 
   const res = await h.registered.get("black4_call_tool").call({ key: "agent" }, {}, { name: "search_assets", arguments: { query: "tree" } });
   assert.equal(res, "readable result");
-  assert.deepEqual(h.mcp.calls.at(-1).params, { name: "call_tool", arguments: { name: "search_assets", arguments: { query: "tree" } } });
+  assert.deepEqual(h.mcp.calls.at(-1).params, { name: "call_tool", arguments: { name: "search_assets", arguments: { query: "tree" } } , _meta: AGENT_COMMUNITY });
 });
 
 test("tool disposers clear registered tools on reconnect/account switch, idle, and sign-out", async (t) => {

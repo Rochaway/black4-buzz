@@ -219,7 +219,8 @@
       "provides": {
         "agents.addInstructions(0)": [
           "id",
-          "text"
+          "text",
+          "when"
         ],
         "agents.addTool(0)": [
           "name",

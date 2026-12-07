@@ -2,7 +2,7 @@
 
 Status: current  
 Owner: Black 4 platform  
-Updated: 2026-12-06
+Updated: 2026-12-07
 
 Black 4 runs its AI workforce in [Buzz](https://github.com/block/buzz-app).
 Buzz stays stock, so it can be updated at any time; everything Black 4 adds is
@@ -745,6 +745,25 @@ When the MCP lists `resolve_channel_business`, the plugin fills in the calling
 agent's exact channel and community. A channel name never selects a business,
 and nothing here prescribes how agents use channels. The MCP enforces authority
 under the signed-in person's account, as it does in every other harness.
+
+### Agents in a customer's community
+
+An agent working in a customer's Buzz community answers as that business's
+people would be answered, even when its owner is staff who can see every
+customer (Joey, 2026-12-07):
+
+- Every Black 4 call an agent makes names the community it comes from, in
+  `params._meta["ai.black4/community"]` (`relay:wss://host/`), so Platform
+  Control can hold the call to the businesses it records for that community.
+  The plugin's own calls (Reviews, Settings, Welcome) name none. A Platform
+  Control that does not read it yet ignores it.
+- Agents in a community that `list_businesses` records for an active business
+  (never Black 4's own community) get the `customer-community` instructions on
+  every turn: answer the owner as an Admin of that business, and never bring in
+  other customers or Black 4's internal operations, whether from memory, files,
+  other tools or other conversations. The communities are read when the plugin
+  connects and again at most every 10 minutes; the last read stands through a
+  lost connection.
 
 Agent results contain textual MCP content only. Private `_meta`, including
 human decision tokens and preview grants, never goes into an agent result.
