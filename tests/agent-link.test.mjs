@@ -703,18 +703,83 @@ test("a Buzz member with no Black 4 access sees why, can ask for it, and the plu
   assert.ok(find(ui.whole(), "Use a different account"));
 });
 
-test("Finish setup: after sign-in, a setup made in Black 4 offers Join with the invite inside, and finishes once Buzz is in that community", async (t) => {
-  const black4 = server({ listed: ["whoami", "find_tools", "call_tool", "get_buzz_setup", "finish_buzz_setup"] });
-  black4.buzzSetup = { id: "bzs_1", businessId: "business-fictional", businessName: "Fictional Business", communityId: "relay:wss://fictional.communities.buzz.xyz/",
-    communityName: "Fictional Co", inviteUrl: "https://fictional.communities.buzz.xyz/invite/abc", expiresAt: new Date(Date.now() + 3_600_000).toISOString() };
+/** Links the plugin opens in the browser (a hidden _blank anchor's click), as Buzz would route a buzz:// link back to itself. */
+const browserLinks = (t) => {
+  const opened = [];
+  const body = { appendChild: (node) => { node.parent = body; } };
+  const previous = globalThis.document;
+  globalThis.document = { body, createElement: (tag) => ({ tag, style: {}, click() { if (this.parent === body) opened.push(this.href); }, remove() { this.parent = null; } }) };
+  t.after(() => { globalThis.document = previous; });
+  return opened;
+};
+const SETUP_LISTED = ["whoami", "find_tools", "call_tool", "get_buzz_setup", "finish_buzz_setup"];
+const fictionalSetup = (id = "bzs_1") => ({ id, businessId: "business-fictional", businessName: "Fictional Business", communityId: "relay:wss://fictional.communities.buzz.xyz/",
+  communityName: "Fictional Co", inviteUrl: "https://fictional.communities.buzz.xyz/invite/abc", expiresAt: new Date(Date.now() + 3_600_000).toISOString() });
+const JOIN_LINK = "buzz://join?relay=wss%3A%2F%2Ffictional.communities.buzz.xyz%2F&code=abc";
+
+test("Finish setup: after sign-in, a setup made in Black 4 opens Buzz's join with the invite inside once, keeps Join on the card, and finishes once Buzz is in that community", async (t) => {
+  const opened = browserLinks(t);
+  const black4 = server({ listed: SETUP_LISTED });
+  black4.buzzSetup = fictionalSetup();
   const ui = await harness(t, black4, { origin: "wss://elsewhere.communities.buzz.xyz/" });
   await until(() => /Finish setup for Fictional Co/.test(ui.wholeText()), { what: "the Finish setup screen" });
+  await until(() => opened.length > 0, { what: "the join opened by itself" });
+  assert.deepEqual(opened, [JOIN_LINK], "the join opened by itself, once, with the invite inside");
   assert.match(ui.wholeText(), /Buzz asks you to confirm joining/);
   assert.ok(find(ui.whole(), "Join Fictional Co"), "one Join button, no link to copy");
   assert.deepEqual(black4.finished, [], "nothing finishes outside the community");
+  // The person cancelled Buzz's join: a reconnect checks the same setup again and does not ask again; the button stays.
+  await ui.clickAnywhere("Reconnect");
+  await until(() => /Finish setup for Fictional Co/.test(ui.wholeText()), { what: "the Finish setup screen after reconnect" });
+  await settle();
+  assert.deepEqual(opened, [JOIN_LINK], "the same setup never opens the join twice");
+  assert.ok(find(ui.whole(), "Join Fictional Co"), "Join stays on the card after a cancelled join");
+  assert.deepEqual(black4.finished, []);
+  // Join on the card still opens it, on request.
+  await ui.clickAnywhere("Join Fictional Co");
+  assert.deepEqual(opened, [JOIN_LINK, JOIN_LINK]);
+  // A new setup (a fresh invite from Black 4) opens once more.
+  black4.buzzSetup = fictionalSetup("bzs_2");
+  await ui.clickAnywhere("Reconnect");
+  await until(() => opened.length === 3, { what: "the new setup's join" });
+  await ui.clickAnywhere("Reconnect");
+  await until(() => /Finish setup for Fictional Co/.test(ui.wholeText()), { what: "the Finish setup screen" });
+  await settle();
+  assert.equal(opened.length, 3, "once per setup, not per check");
+  // Joining switches Buzz to the community: setup finishes by itself.
   await ui.switchCommunity("wss://fictional.communities.buzz.xyz/");
   await until(() => /You're set up in Fictional Co/.test(ui.wholeText()), { what: "the finished setup" });
+  assert.deepEqual(black4.finished, [{ setupId: "bzs_2", ownerKey: VIEWER }]);
+  assert.equal(opened.length, 3, "nothing opens once setup is finished");
+});
+
+test("Finish setup: already in the community, setup finishes by itself after sign-in, with no click and no join dialog", async (t) => {
+  const opened = browserLinks(t);
+  const black4 = server({ listed: SETUP_LISTED });
+  black4.buzzSetup = fictionalSetup();
+  const ui = await harness(t, black4, { origin: "wss://fictional.communities.buzz.xyz/" });
+  await until(() => /You're set up in Fictional Co/.test(ui.wholeText()), { what: "the finished setup" });
   assert.deepEqual(black4.finished, [{ setupId: "bzs_1", ownerKey: VIEWER }]);
+  assert.deepEqual(opened, [], "no join to open: Buzz is already there");
+  assert.match(ui.wholeText(), /This Buzz is in Fictional Co and linked to your Black 4 account/);
+  assert.equal(find(ui.whole(), "Finish setup"), null, "nothing left to click");
+  // A reconnect finds the setup spent on the server: nothing finishes twice.
+  black4.buzzSetup = null;
+  await ui.clickAnywhere("Reconnect");
+  await until(() => /Status Connected/.test(ui.wholeText()), { what: "the reconnect" });
+  assert.equal(black4.finished.length, 1);
+});
+
+test("Finish setup: an expired invite opens nothing and says what to do", async (t) => {
+  const opened = browserLinks(t);
+  const black4 = server({ listed: SETUP_LISTED });
+  black4.buzzSetup = { ...fictionalSetup(), inviteUrl: null };
+  const ui = await harness(t, black4, { origin: "wss://elsewhere.communities.buzz.xyz/" });
+  await until(() => /Finish setup for Fictional Co/.test(ui.wholeText()), { what: "the Finish setup screen" });
+  await settle();
+  assert.deepEqual(opened, []);
+  assert.match(ui.wholeText(), /The invite expired\. Ask an Admin to refresh it/);
+  assert.equal(find(ui.whole(), "Join Fictional Co"), null);
 });
 
 test("Settings → Black 4: once signed in, Your first agent offers each local harness and Create makes the agent on a ready one", async (t) => {

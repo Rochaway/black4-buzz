@@ -1381,6 +1381,7 @@ export function apply(ctx) {
   };
   // ---- finish setup (see joinLinkOf) ----------------------------------------
   let setupPrompted = null; // the setup id Settings was opened for, once per Buzz run
+  let joinOpened = null; // the setup id Buzz's join dialog was opened for, once per Buzz run
   const relayOrigin = () => { try { return ctx.relay?.snapshot?.()?.origin ?? ""; } catch { return ""; } };
   const checkBuzzSetup = async () => {
     if (state.status !== "connected" || !listedNames.has("get_buzz_setup")) return update({ buzzSetup: null });
@@ -1389,12 +1390,24 @@ export function apply(ctx) {
     if (state.status !== "connected") return;
     update({ buzzSetup: setup ? { ...setup, status: state.buzzSetup?.id === setup.id ? state.buzzSetup.status ?? "pending" : "pending" } : null });
     if (!setup) return;
+    // Already in the community: setup finishes by itself, no click.
     if (inCommunity(relayOrigin(), setup.communityId)) return void finishBuzzSetup();
     // Bring the one next step forward once: Settings → Black 4 shows Finish setup.
     if (setupPrompted !== setup.id) {
       setupPrompted = setup.id;
       try { void navigation()?.open?.({ version: 1, kind: "settings", section: settingsSection }); } catch {}
     }
+    openJoin(setup);
+  };
+  /** Opens Buzz's own join dialog with the setup's invite inside, as Join on
+   * the card does, once per setup: a cancelled or refused join leaves the
+   * Join button, and nothing asks again until a new setup is made. */
+  const openJoin = (setup) => {
+    if (joinOpened === setup.id) return;
+    const joinLink = joinLinkOf(setup.inviteUrl);
+    if (!joinLink) return;
+    joinOpened = setup.id;
+    openInBrowser(joinLink);
   };
   let finishing = null;
   const finishBuzzSetup = () => finishing ??= (async () => {
@@ -2408,7 +2421,7 @@ export function apply(ctx) {
     return h(ui.Column, { gap: compact ? 2 : 4 },
       current.detail ? ui.Line(current.detail, { id: described }) : null,
       h(ui.Button, { variant: "prominent", size, autoFocus: focus || undefined, "aria-describedby": described,
-        title: "Gives every agent in Buzz the Black 4 tools, as you", onClick: () => void signIn() }, "Sign in to Black 4"));
+        title: "Brings your company's Reviews, approvals and business data into Buzz", onClick: () => void signIn() }, "Sign in to Black 4"));
   }
   /** The hardware views' prompt: also shows a hardware renewal. */
   function ApprovalPrompt(props) { return h(SignInPrompt, { ...props, renewal: true }); }
@@ -2439,8 +2452,8 @@ export function apply(ctx) {
       h(ui.SectionTitle, { title: `Finish setup for ${name}` }),
       h(ui.Group, null,
         h(ui.Row, { title: here ? `You're in ${name}` : `Join ${name}`,
-          description: here ? "One step left: finish, and this Buzz is linked to your Black 4 account for it."
-            : joinLink ? "Buzz asks you to confirm joining. Once you're in, setup finishes by itself."
+          description: here ? "Setup finishes by itself: this Buzz is linked to your Black 4 account for it. If it stalls, choose Finish setup."
+            : joinLink ? `Buzz asks you to confirm joining. If you closed that, choose Join ${name}. Once you're in, setup finishes by itself.`
             : "The invite expired. Ask an Admin to refresh it in Black 4 → Settings → Buzz." })),
       setup.error ? ui.ErrorLine(setup.error) : null,
       h(ui.Actions, null,
@@ -2556,7 +2569,7 @@ export function apply(ctx) {
         const installed = entry.installStatus === "installed";
         const description = installed
           ? `Turn on ${entry.pluginName} in Settings → Plugins.`
-          : route === "plugins" && entry.pluginId !== STAFF_PLUGIN.pluginId ? `${entry.description} Install it from Black 4's recommended plugins.`
+          : route === "plugins" && entry.pluginId !== STAFF_PLUGIN.pluginId ? `${entry.description} Add it in Settings → Plugins, where Black 4 recommends it as ${entry.pluginName}.`
           : entry.description;
         const action = installed || typeof installer?.requestInstall !== "function"
           ? h(ui.Button, { size: "sm", variant: "outline", onClick: openPlugins }, "Open Plugins")
@@ -2583,7 +2596,7 @@ export function apply(ctx) {
     const connected = current.status === "connected";
     const feedbackReady = connected && canSendFeedback();
     return h("section", { "aria-labelledby": "b4-settings-title" },
-      h(ui.Header, { id: "b4-settings-title", title: "Black 4", subtitle: "Gives every agent in Buzz the Black 4 tools, as you." }),
+      h(ui.Header, { id: "b4-settings-title", title: "Black 4", subtitle: "Brings your company's Reviews, approvals and business data into Buzz. Your agents here use them as you." }),
       h(ui.Stack, { gap: "section" },
         current.updateNeeded ? h(UpdateRow, null) : null,
         connected && current.buzzSetup ? h(FinishSetup, { setup: current.buzzSetup }) : null,
@@ -2766,11 +2779,14 @@ export const accessAsked = (answer) => (answer?.requests ?? answer?.businesses ?
 // ---- finish setup ------------------------------------------------------------
 // One download for everyone (Sol Studio's bundled Buzz); the personal part is
 // in Black 4. Joining a business's Buzz community from Black 4's Home records a
-// one-hour setup for that person (get_buzz_setup, app-only). Once this plugin is
-// signed in, Settings → Black 4 shows Finish setup for <community>: Join opens
-// Buzz's own join dialog with the invite inside, so nobody copies a link, and
-// the setup finishes (finish_buzz_setup) once this Buzz identity, linked to the
-// person, is in that community (Joey and Sol Studio, 2026-12-01).
+// short-lived setup for that person (get_buzz_setup, app-only). Once this plugin is
+// signed in, Settings → Black 4 shows Finish setup for <community> and Buzz's
+// own join dialog opens by itself with the invite inside, once per setup, so
+// nobody copies a link or hunts for a button (Joey, 2026-12-06: day 1 must be
+// extremely easy); Join on the card opens it again. The setup finishes
+// (finish_buzz_setup) by itself once this Buzz identity, linked to the person,
+// is in that community; Finish setup on the card is the retry (Joey and Sol
+// Studio, 2026-12-01).
 
 /** Buzz's join deep link for a saved invite: https://<host>/invite/<code> or a buzz://join link. */
 export function joinLinkOf(inviteUrl) {
@@ -2819,9 +2835,9 @@ export const SUBSCRIPTION_PLUGINS_REF = "stable";
 export const SUBSCRIPTION_HARNESSES = [{
   key: "ai.black4.subscriptions",
   pluginId: "ai.black4.subscriptions",
-  label: "Local AI Subscriptions",
-  pluginName: "Local AI Subscriptions",
-  description: "Use your own Claude, ChatGPT, Gemini or Grok subscription to run agents on this computer. Available providers depend on your operating system.",
+  label: "Your AI subscription",
+  pluginName: "Local AI Subscriptions", // its name in Buzz's Settings → Plugins
+  description: "Run agents on this computer with the Claude, ChatGPT, Gemini or Grok plan you already pay for: no API keys, no extra usage bills. They work while this computer is on and Buzz is open.",
   source: { repository: SUBSCRIPTION_PLUGINS_REPO, reference: SUBSCRIPTION_PLUGINS_REF, path: "plugins/subscriptions" },
 }];
 const STAFF_PLUGIN = {
@@ -8414,7 +8430,7 @@ const AGENT_GUIDE_QUESTIONS = Object.freeze([
 const AGENT_GUIDE_DETAILS = Object.freeze([
   "Every Black 4 request an agent makes is signed with its Buzz key and its owner's NIP-OA attestation. No passwords or API keys are handed to the model.",
   "Settings → Black 4 → Agent access links your Buzz identity to your Black 4 account so your agents can use Black 4. You can remove the link at any time.",
-  "Platform Control decides which businesses, connections and skills an account can reach. A Buzz plugin never widens that.",
+  "Platform Control decides which businesses, connections and skills an account can reach. Black 4 in Buzz never widens that.",
   "Audience settings: Only me (owner-only), Staff (staff), One business (business), Anyone in channel (anyone). Direct messages always stay with the agent's owner.",
 ]);
 
