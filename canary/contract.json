@@ -741,6 +741,14 @@
         "host.readFile",
         "host.readFile(1).cwd",
         "reflect.get",
+        "navigation.open",
+        "navigation.open(0).version",
+        "navigation.open(0).kind",
+        "navigation.open(0).section",
+        "navigation.open=>.status",
+        "pluginOwner",
+        "pluginOwner.id",
+        "pluginOwner.revision",
         "settingsCards.register"
       ],
       "provides": {
