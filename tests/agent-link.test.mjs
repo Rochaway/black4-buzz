@@ -719,9 +719,10 @@ const browserLinks = (t) => {
 const SETUP_LISTED = ["whoami", "find_tools", "call_tool", "get_buzz_setup", "finish_buzz_setup"];
 const fictionalSetup = (id = "bzs_1") => ({ id, businessId: "business-fictional", businessName: "Fictional Business", communityId: "relay:wss://fictional.communities.buzz.xyz/",
   communityName: "Fictional Co", inviteUrl: "https://fictional.communities.buzz.xyz/invite/abc", expiresAt: new Date(Date.now() + 3_600_000).toISOString() });
-const JOIN_LINK = "buzz://join?relay=wss%3A%2F%2Ffictional.communities.buzz.xyz%2F&code=abc";
+// The relay's own invite page: stock Buzz takes buzz://join only from the system, so its Open in Buzz hands the join over.
+const JOIN_LINK = "https://fictional.communities.buzz.xyz/invite/abc";
 
-test("Finish setup: after sign-in, a setup made in Black 4 opens Buzz's join with the invite inside once, keeps Join on the card, and finishes once Buzz is in that community", async (t) => {
+test("Finish setup: after sign-in, a setup made in Black 4 opens the community's invite page once, keeps Join on the card, and finishes once Buzz is in that community", async (t) => {
   const opened = browserLinks(t);
   const black4 = server({ listed: SETUP_LISTED });
   black4.buzzSetup = fictionalSetup();
@@ -729,7 +730,7 @@ test("Finish setup: after sign-in, a setup made in Black 4 opens Buzz's join wit
   await until(() => /Finish setup for Fictional Co/.test(ui.wholeText()), { what: "the Finish setup screen" });
   await until(() => opened.length > 0, { what: "the join opened by itself" });
   assert.deepEqual(opened, [JOIN_LINK], "the join opened by itself, once, with the invite inside");
-  assert.match(ui.wholeText(), /Buzz asks you to confirm joining/);
+  assert.match(ui.wholeText(), /Your browser opens Fictional Co's invite: choose Open in Buzz/);
   assert.ok(find(ui.whole(), "Join Fictional Co"), "one Join button, no link to copy");
   assert.deepEqual(black4.finished, [], "nothing finishes outside the community");
   // The person cancelled Buzz's join: a reconnect checks the same setup again and does not ask again; the button stays.
@@ -755,6 +756,22 @@ test("Finish setup: after sign-in, a setup made in Black 4 opens Buzz's join wit
   await until(() => /You're set up in Fictional Co/.test(ui.wholeText()), { what: "the finished setup" });
   assert.deepEqual(black4.finished, [{ setupId: "bzs_2", ownerKey: VIEWER }]);
   assert.equal(opened.length, 3, "nothing opens once setup is finished");
+});
+
+test("Finish setup: a Buzz restart never opens the same setup's invite page again", async (t) => {
+  const store = new Map();
+  const previous = globalThis.localStorage;
+  globalThis.localStorage = { getItem: (key) => store.get(key) ?? null, setItem: (key, value) => store.set(key, String(value)), removeItem: (key) => store.delete(key) };
+  t.after(() => { globalThis.localStorage = previous; });
+  store.set("black4.joinOpened", "bzs_1"); // opened in an earlier Buzz run
+  const opened = browserLinks(t);
+  const black4 = server({ listed: SETUP_LISTED });
+  black4.buzzSetup = fictionalSetup();
+  const ui = await harness(t, black4, { origin: "wss://elsewhere.communities.buzz.xyz/" });
+  await until(() => /Finish setup for Fictional Co/.test(ui.wholeText()), { what: "the Finish setup screen" });
+  await settle();
+  assert.deepEqual(opened, [], "already opened for this setup on this computer");
+  assert.ok(find(ui.whole(), "Join Fictional Co"), "Join stays on the card");
 });
 
 test("Finish setup: already in the community, setup finishes by itself after sign-in, with no click and no join dialog", async (t) => {
