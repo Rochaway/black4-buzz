@@ -12,6 +12,7 @@ export const MODULES = [
   { name: "reviews", files: ["src/reviews/logos.js", "src/reviews/data.js", "src/reviews/ui.js", "src/reviews/part.js"] },
   { name: "updates", files: ["src/updates/watch.js"] },
   { name: "guide", files: ["src/guide/agent-guide.js"] },
+  { name: "welcome", files: ["src/welcome/welcome.js"] },
   { name: "fleet", files: [...sharedFleet, "src/fleet/team-directory.js"] },
 ];
 export const TARGET = "plugins/black4/plugin.js";

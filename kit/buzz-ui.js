@@ -617,16 +617,20 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("span", { className: "buzz-value-chip-text", title: title ?? (typeof label === "string" ? label : undefined) }, label));
   /** An explainer card in Diffs' card frame: a glyph on the inset tile, an
    * eyebrow, a title and its body (a step in a flow, a question's answer). */
-  const InfoCard = ({ glyph, eyebrow, title, lead, number, tone, children }) => {
+  const InfoCard = ({ glyph, eyebrow, title, lead, number, tone, accent, badge, children }) => {
     // `number` ("01") sits top right, across from the glyph's tile; `tone`
-    // tints the tile with one of Buzz's categorical pairs; `lead` is the
+    // tints the tile with one of Buzz's categorical pairs; `accent` adds a
+    // left highlight rule; `badge` sits beside `title`; `lead` is the
     // emphasised line under the title.
     const tile = glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", placeItems: "center", width: "var(--size-control)", height: "var(--size-control)",
       borderRadius: "var(--radius-control)", background: CATEGORICAL[tone]?.background ?? "var(--surface-inset)", color: CATEGORICAL[tone]?.mark ?? "var(--text-standard)" } }, icon(ICON[glyph], 18)) : null;
-    return h("article", { "data-buzz-ui": "", style: { ...card, display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-4)" } },
+    const accentBorder = accent && CATEGORICAL[accent] ? { borderInlineStart: `3px solid ${CATEGORICAL[accent].mark}` } : undefined;
+    return h("article", { "data-buzz-ui": "", style: { ...card, ...accentBorder, display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-4)" } },
       number ? h("span", { className: "flex items-start justify-between gap-2" }, tile ?? h("span"), h("span", { className: "text-caption text-subtle tabular-nums" }, number)) : tile,
       eyebrow ? h("span", { className: "text-caption text-subtle" }, eyebrow) : null,
-      title ? h("h3", { className: "m-0 text-label text-standard" }, title) : null,
+      title ? (badge
+        ? h("div", { className: "flex flex-wrap items-center gap-2" }, h("h3", { className: "m-0 text-label text-standard" }, title), badge)
+        : h("h3", { className: "m-0 text-label text-standard" }, title)) : null,
       lead ? h("p", { className: "m-0 text-label-sm text-standard" }, lead) : null,
       ...each(children));
   };
