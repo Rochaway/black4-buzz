@@ -2875,6 +2875,8 @@ class AgentHealth(Base):
         d = self.make_agent()
         self.log(d, self.usage(9000, 199000, session="old"), self.usage(300, 180000, session="thread"), self.usage(10, 15000, session="beat"))
         self.assertEqual(self.health(d)["context"]["session"], "thread", "a quiet heartbeat doesn't hide a full thread; a session idle for hours doesn't count")
+        self.log(d, self.usage(400, 180000, session="thread"), self.usage(390, 0, session="thread"), self.usage(10, 15000, session="beat"))
+        self.assertEqual(self.health(d)["context"]["used"], 180000, "a 0 blip doesn't hide a full session")
         self.log(d, self.usage(300, 180000, session="thread"), self.start(200), self.usage(10, 15000, session="beat"))
         self.assertEqual(self.health(d)["context"]["session"], "beat", "sessions end with the process")
 
@@ -2921,12 +2923,13 @@ class AgentHealth(Base):
 
     def test_errored_and_lost_prompts_close(self):
         d = self.make_agent()
-        self.log(d, self.prompt(900, 1),
+        self.log(d, self.prompt(905, 7), self.prompt(900, 1),
                  self.wire(890, "←", '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"HTTP 429 Too Many Requests"}}'),
                  f"{self.stamp(889)} ERROR pool::prompt: session_prompt error: 429 Too Many Requests",
+                 self.result(880, 7, total=None),
                  self.prompt(500, 2), f"{self.stamp(400)}  WARN pool::prompt: hard timeout after 3600s")
         h = self.health(d, running=True)
-        self.assertEqual((h["openTurns"], h["stops"], h["tokens"]), (0, {"error": 1, "lost": 1}, None),
+        self.assertEqual((h["openTurns"], h["stops"], h["tokens"]), (0, {"error": 1, "end_turn": 1, "lost": 1}, None),
                          "no totalTokens anywhere is unknown, not 0")
         self.assertEqual((h["errors"], h["rateLimited"]), (2, 1), "one refusal, logged twice, is one rate limit")
 

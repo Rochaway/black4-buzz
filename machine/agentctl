@@ -3517,7 +3517,7 @@ def health_of(d, s, now=None):
     compactions = sessions = restarts = errors = rate_limited = relay_lost = relay_denied = 0
     tokens = None
     hour = {"compactions": 0, "rateLimited": 0, "restarts": 0}  # the last hour's, for a loop happening now
-    prompts, durations, stops, last_turn, wire, last_rate = {}, [], {}, None, False, None
+    prompts, durations, stops, last_turn, wire, last_rate, error_closed = {}, [], {}, None, False, None, None
 
     def rate(at):
         nonlocal rate_limited, last_rate
@@ -3548,8 +3548,8 @@ def health_of(d, s, now=None):
             used, size, sid = H_USED.search(rest), H_SIZE.search(rest), H_SESSION.search(rest)
             if not (used and sid): continue
             used, sid = int(used.group(1)), sid.group(1).decode()
-            latest[sid] = (used, int(size.group(1)) if size else None, at)
             if used <= 0: continue          # a blip on cancel or start says nothing
+            latest[sid] = (used, int(size.group(1)) if size else None, at)
             # A compaction: a big fall from the highest point since the session's
             # last low. A fall that just goes on (150k, 40k, 15k) is one, not two.
             low, top = fall.get(sid, (used, used))
@@ -3584,11 +3584,15 @@ def health_of(d, s, now=None):
                 if isinstance(total, int) and not isinstance(total, bool): tokens = (tokens or 0) + total
                 last_turn = at
             else:
-                if mine: stops["error"] = stops.get("error", 0) + 1
+                if mine:
+                    stops["error"] = stops.get("error", 0) + 1
+                    error_closed = at   # buzz-acp logs the same failure next
                 errors += 1
                 if H_RATE.search(json.dumps(error).encode()): rate(at)
             continue
-        if TURN_LOST.search(rest) and prompts:
+        if TURN_LOST.search(rest) and b"session_prompt error" in rest and error_closed is not None and at - error_closed < RATE_SAME:
+            error_closed = None   # the prompt its error response already closed, not another one in flight
+        elif TURN_LOST.search(rest) and prompts:
             # The oldest prompt in flight is the one given up on. One its error
             # response already closed is not lost twice.
             prompts.pop(next(iter(prompts)))
