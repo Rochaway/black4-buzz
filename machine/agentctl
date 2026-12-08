@@ -90,7 +90,7 @@ Black 4 MCP: when setup.sh has installed the connector (mcp/black4), every agent
 gets it as buzz-acp's MCP server. It signs each request with the agent's own key
 and owner attestation, so there is nothing to sign in to and no per-agent setting.
 """
-import calendar, contextlib, fcntl, hashlib, json, os, re, secrets, shutil, signal, socket, subprocess, sys, time
+import calendar, contextlib, fcntl, hashlib, json, os, re, secrets, shutil, signal, socket, statistics, subprocess, sys, time
 from pathlib import Path
 
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -3461,6 +3461,216 @@ def turns_in_flight(d):
     return open_turns
 
 
+# ---------------------------------------------------------------- how an agent is doing
+# What the Fleet shows about each agent's health, read from buzz-acp's own log
+# (agent.raw.log and the agent.raw.log.1 it was last cut over to): how full its
+# context is, how often it starts fresh (new sessions, compactions, restarts),
+# how many turns it ran and how long they took, how its turns ended, and what
+# went wrong (errors, rate limits, a lost relay). The log is capped, so every
+# count covers `since` (the older of a day ago and the log's first line), and
+# a harness that never reports a number leaves it None (unknown), never 0.
+
+HEALTH_WINDOW = 24 * 3600
+HEALTH_LINE = re.compile(rb"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\S*\s+(\w+)\s+(.*)$")
+H_START = re.compile(rb"^(?:buzz_acp:\s*)?buzz-acp starting:")  # tracing writes its target first
+H_CHUNK = re.compile(rb'"sessionUpdate":\s*"(?:agent_message_chunk|agent_thought_chunk|user_message_chunk)"')
+H_USAGE = re.compile(rb'"sessionUpdate":\s*"usage_update"')
+H_SESSION = re.compile(rb'"sessionId":\s*"([^"]+)"')
+H_USED = re.compile(rb'"used":\s*(\d+)')
+H_SIZE = re.compile(rb'"size":\s*(\d+)')
+H_SEND = "acp::wire: \u2192 ".encode()
+H_RECEIVE = "acp::wire: \u2190 ".encode()
+H_NEW_SESSION = re.compile(rb"^pool::session: created ")
+H_RATE = re.compile(rb"(?i)rate.?limit|(?:http|status|code|error)\D{0,6}429\b|\b429\s+too\s+many|too many requests|overloaded"
+                    rb"|usage limit|hit your limit|quota exceeded|resource.?exhausted|exhausted your capacity")
+H_RELAY_LOST = re.compile(rb"relay connection lost|relay event stream ended")
+H_RELAY_DENIED = re.compile(rb"authorization denied")
+RATE_SAME = 5               # seconds: one refusal logs a wire error and an ERROR line; count it once
+COMPACTION_DROP = 30_000    # a session's context falling by this many tokens
+COMPACTION_KEEP = 0.65      # to under this share of its peak is a compaction
+CONTEXT_ACTIVE = 2 * 3600   # a session counts for `context` while it updated this recently
+
+
+def wire_message(rest, arrow):
+    """The JSON-RPC message of a wire line going `arrow` (H_SEND or H_RECEIVE), or None."""
+    if not rest.startswith(arrow): return None
+    try: message = json.loads(rest[len(arrow):])
+    except ValueError: return None
+    return message if isinstance(message, dict) else None
+
+
+def health_of(d, s, now=None):
+    """The `health` block of an agent's list row, or None when it has no log."""
+    now = time.time() if now is None else now
+    parts = []
+    for name in ("agent.raw.log.1", "agent.raw.log"):
+        try:
+            with open(d / name, "rb") as f: parts.append(f.read())
+        except OSError:
+            pass
+    if not parts: return None
+    text = b"\n".join(parts)  # the cut-over copy can end mid-line
+    cutoff, hour_ago = now - HEALTH_WINDOW, now - 3600
+    stamps = {}
+    since = None
+    latest, fall = {}, {}       # session -> its newest (used, window, at); its (low, highest since the low)
+    compactions = sessions = restarts = errors = rate_limited = relay_lost = relay_denied = 0
+    tokens = None
+    hour = {"compactions": 0, "rateLimited": 0, "restarts": 0}  # the last hour's, for a loop happening now
+    prompts, durations, stops, last_turn, wire, last_rate, error_closed = {}, [], {}, None, False, None, None
+
+    def rate(at):
+        nonlocal rate_limited, last_rate
+        if last_rate is not None and at - last_rate < RATE_SAME: return
+        last_rate = at
+        rate_limited += 1
+        if at >= hour_ago: hour["rateLimited"] += 1
+
+    for raw in text.splitlines():
+        if b"\x1b" in raw: raw = ANSI.sub(b"", raw)
+        m = HEALTH_LINE.match(raw)
+        if not m: continue
+        key = m.group(1)
+        at = stamps.get(key)
+        if at is None: at = stamps[key] = log_stamp(key.decode())
+        if at is None: continue
+        if since is None: since = at
+        level, rest = m.group(2), m.group(3)
+        if rest.startswith(WIRE):
+            wire = True
+            if H_CHUNK.search(rest): continue   # most of the log, and nothing here counts it
+        if H_START.match(rest):
+            prompts, latest, fall = {}, {}, {}  # numbered afresh, sessions gone with the process
+            if at >= cutoff: restarts += 1
+            if at >= hour_ago: hour["restarts"] += 1
+            continue
+        if H_USAGE.search(rest):
+            used, size, sid = H_USED.search(rest), H_SIZE.search(rest), H_SESSION.search(rest)
+            if not (used and sid): continue
+            used, sid = int(used.group(1)), sid.group(1).decode()
+            if used <= 0: continue          # a blip on cancel or start says nothing
+            latest[sid] = (used, int(size.group(1)) if size else None, at)
+            # A compaction: a big fall from the highest point since the session's
+            # last low. A fall that just goes on (150k, 40k, 15k) is one, not two.
+            low, top = fall.get(sid, (used, used))
+            if top - used >= COMPACTION_DROP and used < top * COMPACTION_KEEP:
+                if at >= cutoff: compactions += 1
+                if at >= hour_ago: hour["compactions"] += 1
+                low = top = used
+            elif used < low: low = top = used
+            fall[sid] = (low, max(top, used))
+            continue
+        sent = wire_message(rest, H_SEND)
+        if sent is not None:
+            if sent.get("method") == "session/prompt" and sent.get("id") is not None:
+                prompts[sent["id"]] = at if at >= cutoff else None  # opened before the window: not timed
+            continue
+        # A response has no method; notifications and requests name theirs first.
+        got = wire_message(rest, H_RECEIVE) if rest.startswith(H_RECEIVE) and b'"method"' not in rest[:len(H_RECEIVE) + 60] else None
+        if got is not None and "method" not in got and "id" in got:
+            # Only a prompt's answer has a stopReason, so one whose prompt came
+            # before the log began still counts (untimed).
+            result, error = got.get("result"), got.get("error")
+            ended = isinstance(result, dict) and isinstance(result.get("stopReason"), str)
+            if not (ended or error is not None): continue
+            mine = got["id"] in prompts
+            started = prompts.pop(got["id"], None)
+            if at < cutoff: continue
+            if ended:
+                if started is not None: durations.append(at - started)
+                reason = result["stopReason"][:40]
+                stops[reason] = stops.get(reason, 0) + 1
+                total = (result.get("usage") or {}).get("totalTokens") if isinstance(result.get("usage"), dict) else None
+                if isinstance(total, int) and not isinstance(total, bool): tokens = (tokens or 0) + total
+                last_turn = at
+            else:
+                if mine:
+                    stops["error"] = stops.get("error", 0) + 1
+                    error_closed = at   # buzz-acp logs the same failure next
+                errors += 1
+                if H_RATE.search(json.dumps(error).encode()): rate(at)
+            continue
+        if TURN_LOST.search(rest) and b"session_prompt error" in rest and error_closed is not None and at - error_closed < RATE_SAME:
+            error_closed = None   # the prompt its error response already closed, not another one in flight
+        elif TURN_LOST.search(rest) and prompts:
+            # The oldest prompt in flight is the one given up on. One its error
+            # response already closed is not lost twice.
+            prompts.pop(next(iter(prompts)))
+            if at >= cutoff: stops["lost"] = stops.get("lost", 0) + 1
+        if at < cutoff: continue
+        if H_NEW_SESSION.match(rest): sessions += 1
+        if level == b"ERROR":
+            errors += 1
+            if H_RATE.search(rest): rate(at)
+        elif level == b"WARN" and H_RATE.search(rest): rate(at)
+        if level in (b"WARN", b"ERROR"):
+            if H_RELAY_LOST.search(rest): relay_lost += 1
+            if H_RELAY_DENIED.search(rest): relay_denied += 1
+    if since is None: return None
+    since = max(since, cutoff)
+    hours = max((now - since) / 3600, 1 / 60)
+    turns = sum(stops.values()) if wire else None  # no wire lines: turns unknown
+    open_turns = (sum(1 for v in prompts.values() if v is not None) if running(d) else 0) if wire else None
+    compact_at = s.get("compactAt") if isinstance(s.get("compactAt"), int) and not isinstance(s.get("compactAt"), bool) else None
+    if compact_at and not compact_support(s.get("harness") or "claude", s.get("model"))["supported"]:
+        compact_at = None   # a harness with no such setting compacts against its window
+    context = None
+    for sid, (used, window, at) in latest.items():   # the fullest session still at work, not the newest tick
+        if at < now - CONTEXT_ACTIVE: continue
+        limit = min(x for x in (compact_at, window) if x) if (compact_at or window) else None
+        percent = round(100 * used / limit, 1) if limit else None
+        if context is None or (percent or 0) > (context["percent"] or 0):
+            context = {"used": used, "window": window, "compactAt": compact_at, "percent": percent, "session": sid[:8], "at": iso_utc(at)}
+    return {"since": iso_utc(since), "context": context, "sessions": sessions, "compactions": compactions, "restarts": restarts,
+            "turns": turns, "turnsPerHour": round(turns / hours, 1) if turns is not None else None, "openTurns": open_turns,
+            "medianTurnSeconds": round(statistics.median(durations), 1) if durations else None,
+            "maxTurnSeconds": round(max(durations), 1) if durations else None,
+            "stops": stops if wire else None, "tokens": tokens, "lastTurnAt": iso_utc(last_turn) if last_turn else None,
+            "errors": errors, "rateLimited": rate_limited, "relayLost": relay_lost, "relayDenied": relay_denied, "lastHour": hour}
+
+
+HEALTH_FRESH = 60  # seconds a health block is reused: the Fleet asks every few seconds
+
+
+def cached_health(d, s, now=None):
+    """health_of, kept in health.json for about a minute, so a Fleet that asks
+    every few seconds reads each agent's log about once a minute. Each agent
+    keeps it a little longer or shorter than the next, so a machine's agents
+    don't all read their logs on the same list. A changed compactAt is a
+    different answer, so it is part of the key."""
+    now = time.time() if now is None else now
+    key = s.get("compactAt") if isinstance(s.get("compactAt"), int) and not isinstance(s.get("compactAt"), bool) else None
+    fresh = HEALTH_FRESH + int(hashlib.sha256(d.name.encode()).hexdigest()[:4], 16) % 30
+    kept = read_json(d / "health.json")
+    if isinstance(kept, dict) and kept.get("compactAt") == key and isinstance(kept.get("at"), (int, float)) \
+            and 0 <= now - kept["at"] < fresh:
+        return kept.get("health")
+    health = health_of(d, s, now)
+    try: write_private(d / "health.json", json.dumps({"at": now, "compactAt": key, "health": health}))
+    except OSError: pass
+    return health
+
+
+def share_seats(rows):
+    """Each row's seat (whose sign-in it runs on, and which harness slot of it)
+    with how many agents on this machine use that same seat, and how many of
+    them are running: agents on one subscription share its limits. Rows from
+    both runners count (the platform runner mirrors its creator's sign-in). An
+    agent with no creator has no sign-in of its own to share: unknown."""
+    seated = [r for r in rows if isinstance(r.get("seat"), dict)]
+    for row in seated:
+        if row["seat"].get("owner") is None:
+            row["seat"] = {**row["seat"], "agents": None, "running": None}
+            continue
+        key = (row["seat"]["owner"], row["seat"].get("slot"))
+        same = [r for r in seated if (r["seat"].get("owner"), r["seat"].get("slot")) == key]
+        row["seat"] = {**row["seat"], "agents": len(same), "running": sum(1 for r in same if r.get("running"))}
+
+
+def iso_utc(at):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+
+
 def turn_ended(d, since):
     """Whether nothing is in flight and, for a self-change (`since` the byte of
     agent.log where the asking turn was running), at least one turn has ended
@@ -5053,8 +5263,11 @@ def handle(req):
                          "keepsStopping": keeps_stopping(d), "createdBy": s.get("createdBy"), "heartbeat": heartbeat_minutes(s),
                          "picture": s.get("picture"), "owner": owner_of(s), "yours": bool(CALLER) and s.get("createdBy") == CALLER,
                          "access": access_of(s), "signin": signin_view(d, s), "community": s.get("community"),
-                         "definition": definition_view(d, s), **model_fields(s, cache.setdefault(ACCOUNT, {}), d)})
-        return {"ok": True, "agents": rows + platform_rows("list"), "release": release_view()}
+                         "definition": definition_view(d, s), **model_fields(s, cache.setdefault(ACCOUNT, {}), d),
+                         "health": cached_health(d, s), "seat": {"owner": s.get("createdBy"), "slot": slot_of(s.get("harness") or "claude", pays_of(s))}})
+        rows += platform_rows("list")
+        share_seats(rows)
+        return {"ok": True, "agents": rows, "release": release_view()}
 
     d = folder(req.get("pubkey"))
     if op in CHANGES and d.exists(): may_change(read_settings(d), op)

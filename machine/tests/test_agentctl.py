@@ -2805,6 +2805,196 @@ class Health(DeviceBase):
         self.assertFalse(json.loads(out.stdout)["ok"])
 
 
+class AgentHealth(Base):
+    """The `health` block of each list row, from buzz-acp's own log, and the seat
+    (whose sign-in, which slot) it shares with the machine's other agents."""
+    NOW = 1_800_000_000
+
+    def stamp(self, ago):
+        return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(self.NOW - ago)) + ".123456Z"
+
+    def start(self, ago):
+        return f"{self.stamp(ago)}  INFO buzz_acp: buzz-acp starting: relay=wss://r pubkey=x agent_cmd=y"
+
+    def wire(self, ago, arrow, body):
+        return f"{self.stamp(ago)} DEBUG acp::wire: {arrow} {body}"
+
+    def usage(self, ago, used, size=200000, session="s1"):
+        return self.wire(ago, "←", json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": session, "update": {"sessionUpdate": "usage_update", "used": used, "size": size}}}, separators=(",", ":")))
+
+    def chunk(self, ago, text):
+        return self.wire(ago, "←", json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}}, separators=(",", ":")))
+
+    def prompt(self, ago, rid):
+        return self.wire(ago, "→", f'{{"id":{rid},"jsonrpc":"2.0","method":"session/prompt","params":{{"sessionId":"s1"}}}}')
+
+    def result(self, ago, rid, reason="end_turn", total=1000, order="claude"):
+        usage = f'"usage":{{"inputTokens":1,"totalTokens":{total}}}' if total is not None else '"usage":{"inputTokens":1}'
+        body = {"claude": f'{{"jsonrpc":"2.0","id":{rid},"result":{{"stopReason":"{reason}",{usage}}}}}',
+                "antigravity": f'{{"jsonrpc":"2.0","result":{{"stopReason":"{reason}",{usage}}},"id":{rid}}}',     # id last
+                "other": f'{{"id":{rid},"jsonrpc":"2.0","result":{{{usage},"stopReason":"{reason}"}}}}'}[order]  # id first, reason last
+        return self.wire(ago, "←", body)
+
+    def log(self, d, *lines, name="agent.raw.log", colour=False):
+        text = "\n".join(lines) + "\n"
+        if colour: text = text.replace(" DEBUG ", " \x1b[34mDEBUG\x1b[0m ")
+        (d / name).write_text(text)
+
+    def health(self, d, running=False, **settings):
+        with mock.patch.object(self.a, "running", lambda _d: running):
+            return self.a.health_of(d, {**self.a.read_settings(d), **settings}, now=self.NOW)
+
+    def test_no_log_is_unknown_not_zero(self):
+        d = self.make_agent()
+        self.assertIsNone(self.health(d))
+
+    def test_context_turns_and_stops_from_the_wire_log(self):
+        d = self.make_agent()
+        self.log(d,
+                 self.start(3000),
+                 f"{self.stamp(2990)}  INFO pool::session: created heartbeat session s1 for agent 0",
+                 self.prompt(2900, 1), self.usage(2890, 30000), self.chunk(2880, "thinking"), self.result(2800, 1, total=5000),
+                 self.prompt(1200, 2), self.usage(1100, 60000), self.result(900, 2, reason="cancelled", total=7000, order="antigravity"),
+                 self.prompt(700, 3), self.result(600, 3, total=1, order="other"),
+                 self.prompt(60, 4), self.usage(30, 90000),
+                 colour=True)
+        h = self.health(d, running=True, compactAt=150000)
+        self.assertEqual(h["context"], {"used": 90000, "window": 200000, "session": "s1", "compactAt": 150000,
+                                        "percent": 60.0, "at": self.a.iso_utc(self.NOW - 30)})
+        self.assertEqual((h["turns"], h["openTurns"], h["stops"]), (3, 1, {"end_turn": 2, "cancelled": 1}),
+                         "a result is found whatever order the harness writes its keys in")
+        self.assertEqual((h["medianTurnSeconds"], h["maxTurnSeconds"]), (100.0, 300.0))
+        self.assertEqual((h["sessions"], h["restarts"], h["compactions"], h["tokens"]), (1, 1, 0, 12001))
+        self.assertEqual(h["lastTurnAt"], self.a.iso_utc(self.NOW - 600))
+        self.assertEqual(h["since"], self.a.iso_utc(self.NOW - 3000))
+        self.assertEqual(self.health(d, running=False)["openTurns"], 0, "a stopped agent has no turn in flight")
+
+    def test_the_fullest_working_session_is_the_context_not_the_newest_tick(self):
+        d = self.make_agent()
+        self.log(d, self.usage(9000, 199000, session="old"), self.usage(300, 180000, session="thread"), self.usage(10, 15000, session="beat"))
+        self.assertEqual(self.health(d)["context"]["session"], "thread", "a quiet heartbeat doesn't hide a full thread; a session idle for hours doesn't count")
+        self.log(d, self.usage(400, 180000, session="thread"), self.usage(390, 0, session="thread"), self.usage(10, 15000, session="beat"))
+        self.assertEqual(self.health(d)["context"]["used"], 180000, "a 0 blip doesn't hide a full session")
+        self.log(d, self.usage(300, 180000, session="thread"), self.start(200), self.usage(10, 15000, session="beat"))
+        self.assertEqual(self.health(d)["context"]["session"], "beat", "sessions end with the process")
+
+    def test_without_compact_at_the_percent_is_of_the_window(self):
+        d = self.make_agent()
+        self.log(d, self.usage(10, 50000, size=1000000))
+        self.assertEqual(self.health(d, compactAt=None)["context"]["percent"], 5.0)
+        h = self.health(d, compactAt=25000, harness="builderlab")
+        self.assertEqual((h["context"]["percent"], h["context"]["compactAt"]), (5.0, None),
+                         "a harness with no compaction setting is measured against its window")
+
+    def test_a_compaction_is_a_big_fall_in_one_session(self):
+        d = self.make_agent()
+        self.log(d, self.usage(900, 118000), self.usage(890, 5700), self.usage(880, 31000),   # Claude's compaction: a blip, then the summary
+                 self.usage(700, 120000), self.usage(690, 65000),                              # a high-baseline compaction
+                 self.usage(600, 40000), self.usage(590, 15000),                               # still falling: not another
+                 self.usage(500, 100000), self.usage(490, 0),                                  # a 0 blip is no compaction
+                 self.usage(400, 15000, session="s2"), self.usage(300, 1000, session="s2"))    # a small session dipping
+        h = self.health(d)
+        self.assertEqual((h["compactions"], h["lastHour"]["compactions"]), (2, 2))
+
+    def test_only_the_last_day_counts_and_the_cut_over_log_is_read_first(self):
+        d = self.make_agent()
+        day = 24 * 3600
+        self.log(d, self.prompt(day + 600, 1), self.result(day + 500, 1), self.start(day + 400),
+                 self.prompt(day + 100, 1) + "\n" + self.stamp(day + 50)[:10], name="agent.raw.log.1")  # cut over mid-line
+        self.log(d, self.result(50, 1), self.prompt(40, 2), self.result(10, 2), self.result(5, 9))
+        h = self.health(d)
+        self.assertEqual(h["turns"], 3, "the turn that ended over a day ago is not counted; one whose prompt the log missed is")
+        self.assertEqual((h["restarts"], h["lastHour"]), (0, {"compactions": 0, "rateLimited": 0, "restarts": 0}))
+        self.assertEqual((h["medianTurnSeconds"], h["maxTurnSeconds"]), (30.0, 30.0),
+                         "the turn opened before the window ends inside it but is not timed")
+        self.assertEqual(h["since"], self.a.iso_utc(self.NOW - day))
+
+    def test_restarts_reset_requests_and_a_crash_loop_still_shows(self):
+        d = self.make_agent()
+        self.log(d, self.prompt(900, 1), self.prompt(850, 2), self.start(800), self.prompt(700, 1), self.result(600, 1))
+        h = self.health(d, running=True)
+        self.assertEqual((h["maxTurnSeconds"], h["openTurns"], h["restarts"]), (100.0, 0, 1),
+                         "prompts a stopped buzz-acp never answered are not still open")
+        self.log(d, self.start(300), self.start(200), self.start(100))
+        h = self.health(d)
+        self.assertEqual((h["restarts"], h["lastHour"]["restarts"]), (3, 3), "a log of nothing but starts is a restart loop, not no log")
+
+    def test_errored_and_lost_prompts_close(self):
+        d = self.make_agent()
+        self.log(d, self.prompt(905, 7), self.prompt(900, 1),
+                 self.wire(890, "←", '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"HTTP 429 Too Many Requests"}}'),
+                 f"{self.stamp(889)} ERROR pool::prompt: session_prompt error: 429 Too Many Requests",
+                 self.result(880, 7, total=None),
+                 self.prompt(500, 2), f"{self.stamp(400)}  WARN pool::prompt: hard timeout after 3600s")
+        h = self.health(d, running=True)
+        self.assertEqual((h["openTurns"], h["stops"], h["tokens"]), (0, {"error": 1, "end_turn": 1, "lost": 1}, None),
+                         "no totalTokens anywhere is unknown, not 0")
+        self.assertEqual((h["errors"], h["rateLimited"]), (2, 1), "one refusal, logged twice, is one rate limit")
+
+    def test_errors_rate_limits_and_relay_trouble(self):
+        d = self.make_agent()
+        self.log(d,
+                 f"{self.stamp(500)} ERROR session{{session_id=x}}: turn failed: upstream overloaded",
+                 f"{self.stamp(400)} ERROR session{{session_id=x}}: memory maintenance failed after 429 ms",
+                 f"{self.stamp(300)}  WARN pool: You've hit your limit; resets 5pm",
+                 f"{self.stamp(250)}  WARN pool: RESOURCE_EXHAUSTED: You have exhausted your capacity",
+                 f"{self.stamp(200)}  WARN buzz_acp::relay: relay connection lost — reconnecting…",
+                 f"{self.stamp(150)} ERROR buzz_acp::relay: relay event stream ended",
+                 f"{self.stamp(100)}  WARN buzz_acp::relay: relay NOTICE: restricted: authorization denied",
+                 self.chunk(50, "we hit a rate limit (HTTP 429) yesterday"))
+        h = self.health(d)
+        self.assertEqual((h["errors"], h["rateLimited"], h["relayLost"], h["relayDenied"]), (3, 3, 2, 1),
+                         "an agent writing about rate limits is not rate limited, nor is 429 ms")
+        self.assertEqual(h["lastHour"]["rateLimited"], 3)
+
+    def test_a_log_with_no_wire_lines_leaves_turns_unknown(self):
+        d = self.make_agent()
+        self.log(d, f"{self.stamp(100)}  WARN buzz_acp::relay: relay connection lost")
+        h = self.health(d)
+        self.assertIsNone(h["context"])
+        self.assertEqual((h["turns"], h["turnsPerHour"], h["openTurns"], h["stops"], h["tokens"]), (None, None, None, None, None))
+
+    def test_seats_count_both_runners_and_no_creator_shares_nothing(self):
+        rows = [{"seat": {"owner": "sam", "slot": "claude"}, "running": True}, {"seat": {"owner": "sam", "slot": "claude"}, "running": False},
+                {"seat": {"owner": "sam", "slot": "grok"}, "running": True}, {"seat": {"owner": None, "slot": "claude"}, "running": True},
+                {"seat": {"owner": None, "slot": "claude"}, "running": True}, {"pubkey": "old runner, no seat"}]
+        self.a.share_seats(rows)
+        self.assertEqual([r.get("seat", {}).get("agents") for r in rows], [2, 2, 1, None, None, None])
+        self.assertEqual(rows[0]["seat"]["running"], 1)
+        self.a.CALLER = "sam"
+        self.addCleanup(setattr, self.a, "CALLER", None)
+        self.make_agent()
+        with mock.patch.object(self.a, "platform_rows", lambda op: [{"pubkey": "p" * 64, "running": True, "runner": "platform",
+                                                                     "seat": {"owner": "sam", "slot": "claude", "agents": 1, "running": 1}}]):
+            listed = self.req(op="list")["agents"]
+        self.assertEqual([(r["seat"]["agents"], r["seat"]["running"]) for r in listed], [(2, 1), (2, 1)],
+                         "the platform runner mirrors its creator's sign-in: its rows are seated with the rest")
+
+    def test_list_carries_health_kept_about_a_minute_and_each_seats_sharing(self):
+        self.a.CALLER = "sam"
+        self.addCleanup(setattr, self.a, "CALLER", None)
+        a, b = self.make_agent(), self.make_agent()
+        self.log(a, self.usage(10, 1000))
+        clock = [float(self.NOW)]
+        patcher = mock.patch.object(self.a.time, "time", lambda: clock[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        rows = {r["pubkey"]: r for r in self.req(op="list")["agents"]}
+        self.assertEqual(rows[a.name]["health"]["context"]["used"], 1000)
+        self.assertIsNone(rows[b.name]["health"])
+        self.assertEqual(rows[a.name]["seat"], {"owner": "sam", "slot": "claude", "agents": 2, "running": 0})
+        self.log(a, self.usage(5, 2000))
+        clock[0] += 59
+        rows = {r["pubkey"]: r for r in self.req(op="list")["agents"]}
+        self.assertEqual(rows[a.name]["health"]["context"]["used"], 1000, "kept a minute")
+        clock[0] += 31
+        rows = {r["pubkey"]: r for r in self.req(op="list")["agents"]}
+        self.assertEqual(rows[a.name]["health"]["context"]["used"], 2000, "read again within a minute and a half")
+        self.assertEqual(stat.S_IMODE((a / "health.json").stat().st_mode), 0o600)
+
+
 class Restarts(Base):
     """A crashing agent: the supervisor backs off and status says it keeps stopping."""
     def test_a_crash_loop_backs_off_and_status_says_it_keeps_stopping(self):
