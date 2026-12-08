@@ -47,11 +47,15 @@ function reviewNews(queue, seen) {
   return { waiting, blocked };
 }
 
-function reviewsPart(ctx, bridge) {
+function reviewsPart(ctx, bridge, services = {}) {
   const React = ctx.react;
   const h = React.createElement;
   const ui = buzzUi(React);
   const store = reviewData(bridge.call, bridge.timing ?? {});
+  // A decision saved here wakes the agent that posted the review (its own thread).
+  const service = (name) => () => { try { return ctx[name]; } catch { return undefined; } };
+  const waker = reviewWaker({ agents: services.agents ?? service("agents"), relay: services.relay ?? service("relay"), report: bridge.reportWake, ...(bridge.wakeTiming ?? {}) });
+  const offDecided = store.onDecided((saved) => waker.decided(saved));
   /** A service Buzz may not have: undefined when it is missing. */
   const optional = (name) => { try { return ctx.reflect?.get?.(name) ?? undefined; } catch { return undefined; } };
   const pluginId = ctx.pluginOwner?.id ?? "ai.black4";
@@ -350,6 +354,10 @@ function reviewsPart(ctx, bridge) {
   function ReviewMessageCard({ message, open }) {
     const link = useConnection();
     const urls = reviewLinksIn(message?.content);
+    // Where each review was posted, so deciding it wakes the agent that posted it.
+    React.useEffect(() => {
+      for (const url of urls) waker.note(reviewLocator(url)?.assetId, message);
+    }, [message?.id, message?.content, message?.authorId, message?.channelId, message?.threadRootId]);
     if (!urls.length) return null;
     const label = urls.length === 1 ? "Black 4 decision" : `${urls.length} Black 4 decisions`;
     if (link.status !== "connected") return h(ui.MessageCard, { label }, h(NotConnected, { link, compact: true }));
@@ -480,8 +488,11 @@ function reviewsPart(ctx, bridge) {
 
   return {
     store,
+    waker,
     dispose() {
       for (const dispose of disposers.splice(0)) { try { dispose(); } catch {} }
+      offDecided();
+      waker.dispose();
       store.dispose();
       viewListeners.clear();
     },
@@ -499,7 +510,9 @@ function reviewsSlot(ctx, bridge) {
   let scope = null;
   let part = null;
   const start = (child) => {
-    try { part = reviewsPart(child, bridge); } catch (error) { bridge.report?.(error); }
+    // The plugin's own agents and relay (the child scope injects neither), as member mentions use them.
+    const services = { agents: () => { try { return ctx.agents; } catch { return undefined; } }, relay: () => { try { return ctx.relay; } catch { return undefined; } } };
+    try { part = reviewsPart(child, bridge, services); } catch (error) { bridge.report?.(error); }
   };
   try {
     if (typeof ctx.plugin === "function") {

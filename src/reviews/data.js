@@ -454,6 +454,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const images = new Map(); // image key -> completed read (including missing images)
   const pictures = new Map(); // `${id}/${which}` -> data URL, once read
   const listeners = new Set();
+  const decisionListeners = new Set(); // hear each decision this copy saved
   let queue = null;
   // The queue as the server answers it for one business and/or one goal:
   // `${businessId}|${goal}` -> { queue, error, flight }. The whole queue stays `queue`.
@@ -851,6 +852,12 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     queue = without(queue);
     for (const known of scoped.values()) known.queue = without(known.queue);
   };
+  /** Tells each decision listener a decision this copy sent is saved. */
+  const announce = (receipt, decision) => {
+    const saved = { businessId: receipt.businessId, businessName: receipt.businessName, assetId: receipt.assetId, key: receipt.key,
+      verdict: receipt.verdict, feedback: receipt.feedback, title: receipt.title, decision };
+    for (const listener of [...decisionListeners]) { try { listener(saved); } catch {} }
+  };
   /** Reads the review again and settles a receipt from the item's own decision. */
   const settle = async (id, fallback) => {
     const receipt = receipts.get(id);
@@ -865,7 +872,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       const mine = item.decision.verdict === receipt.verdict;
       setReceipt(id, { ...receipt, state: mine ? "saved" : "conflict", decision: item.decision,
         message: mine ? "" : "Someone else decided this item first." });
-      if (mine) decided(receipt, item.decision);
+      if (mine) { decided(receipt, item.decision); announce(receipt, item.decision); }
       return;
     }
     if (item && item.version !== receipt.version) {
@@ -955,6 +962,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     }
     decided(receipt, decision);
     setReceipt(id, { ...receipt, state: "saved", decision, message: "" });
+    announce(receipt, decision);
   };
 
   // At most REVIEW_PARALLEL decisions in flight (bulk approvals): the server
@@ -1010,6 +1018,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
 
   return {
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    /** Hears each decision this copy saved: `{ businessId, businessName, assetId, key, verdict, feedback, title, decision }`. */
+    onDecided(listener) { decisionListeners.add(listener); return () => decisionListeners.delete(listener); },
     get revision() { return revision; },
     get queue() { return queue; },
     noteQueue, readQueue, readScoped, scopedQueue, scopedError, open, cachedReview, peek, canDecide, image,
@@ -1061,6 +1071,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       voidTokens.clear();
       shelfStates.clear();
       listeners.clear();
+      decisionListeners.clear();
     },
   };
 }
