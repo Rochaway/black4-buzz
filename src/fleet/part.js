@@ -211,6 +211,14 @@ async function fleetDeployHost(ctx, { hosts, askMachine, viewerKey, joins, desir
       await fleetAwaitSelected(ctx, communityId, { wait, ...(switchMs ? { ms: switchMs } : {}) });
     }
     const dest = (agent.can?.deploy?.destinations ?? []).find((d) => d.communityId === communityId);
+    // A copy answers whom its original answers. Only a customer-facing original (it answers a business) answers the
+    // destination's business; a staff agent stays a staff agent in a customer's community (agentctl refuses a
+    // full-access agent that answers a business).
+    const audience = agent.respondTo ?? (agent.deployments ?? []).map((d) => d.respondTo).find(Boolean) ?? null;
+    const customerFacing = audience === "business" || agent.access === "platform";
+    const answers = customerFacing
+      ? (dest?.businessId ? { respondTo: "business", businessId: dest.businessId } : {})
+      : audience ? { respondTo: audience } : {};
     const created = await ctx.agents.create({
       type: fleetHostTypeKey(ctx, targetHost),
       name: agent.name,
@@ -220,7 +228,7 @@ async function fleetDeployHost(ctx, { hosts, askMachine, viewerKey, joins, desir
         harness: agent.harness || "claude",
         ...(agent.model ? { model: agent.model } : {}),
         ...(instructions ? { instructions } : {}),
-        ...(dest?.businessId ? { respondTo: "business", businessId: dest.businessId } : {}),
+        ...answers,
         definition: { id: definitionId, revision },
       },
     });

@@ -200,6 +200,9 @@ function fleetHostAgent(row) {
     ...(communities.length ? { communities } : {}),
     ...(definition ? { definition } : {}),
     ...(typeof businessId === "string" && businessId ? { businessId } : {}),
+    // Who it answers and how much it may do: a copy made from it keeps both.
+    ...(typeof row.respondTo === "string" && row.respondTo ? { respondTo: row.respondTo } : {}),
+    ...(row.access === "platform" || row.access === "full" ? { access: row.access } : {}),
   };
 }
 const fleetHostRow = (host) => ({ id: host.id, label: host.label ?? host.id, kind: host.kind === "hardware" ? "hardware" : "cloud",

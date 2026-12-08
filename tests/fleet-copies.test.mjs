@@ -2,7 +2,7 @@
 // communities" adds the agent only to communities joined after it was switched on, when the person opens them.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildFleet, fleetView, fleetMergeCopies, fleetEverywhere, fleetAutoAdd } from "../plugins/staff/plugin.js";
+import { buildFleet, fleetView, fleetMergeCopies, fleetEverywhere, fleetAutoAdd, fleetDeployHost, fleetHostAgent, fleetJoins } from "../plugins/staff/plugin.js";
 
 const A = "wss://alpha.communities.example.org", B = "wss://bravo.communities.example.org", C = "wss://charlie.communities.example.org";
 const ORIGINAL = "c".repeat(64), COPY = "d".repeat(64), OTHER = "e".repeat(64);
@@ -130,4 +130,35 @@ test("switching it off forgets the agent", () => {
   everywhere.set(DEF, false);
   assert.equal(everywhere.get(DEF), null);
   assert.deepEqual(everywhere.all(), []);
+});
+
+async function addTo(communityId, { respondTo, access, business = "biz-charlie" } = {}) {
+  const fleetInput = input();
+  const original = fleetInput.hosts[0].agents[0];
+  Object.assign(original, fleetHostAgent({ pubkey: ORIGINAL, name: "Enricher", running: true, relays: [A], definition: { id: DEF, revision: 2 },
+    ...(respondTo ? { respondTo } : {}), ...(access ? { access } : {}), ...(respondTo === "business" ? { audience: { businessId: "biz-alpha" } } : {}) }));
+  fleetInput.communities.find((c) => c.id === C).business = { id: business, name: "Charlie Farms" };
+  const agent = buildFleet(fleetInput).agents.find((a) => a.pubkey === ORIGINAL);
+  const created = [];
+  let selected = A;
+  const ctx = {
+    reflect: { get: (name) => name === "communityReader" ? { snapshot: () => ({ selected, viewer: "1".repeat(64) }) }
+      : name === "navigation" ? { open: async (target) => { selected = target.scope.communityOrigin; return { status: "opened" }; } } : null },
+    agents: { types: () => [{ key: "ai.black4/hardware" }], create: async (args) => { created.push(args); return { pubkey: COPY }; } },
+  };
+  const askMachine = async (host, req) => req.op === "instructions.get" ? { ok: true, instructions: "Enrich leads." } : { ok: true };
+  await fleetDeployHost(ctx, { hosts: [{ id: "mac", label: "Shop Mac", kind: "hardware" }], askMachine, viewerKey: () => "1".repeat(64), joins: fleetJoins() }, agent, communityId);
+  return created[0].config;
+}
+
+test("a staff agent added to a customer's community stays a staff agent there", async () => {
+  const config = await addTo(C, { respondTo: "staff", access: "full" });
+  assert.equal(config.respondTo, "staff");
+  assert.equal(config.businessId, undefined, "a full-access agent never answers a business");
+});
+
+test("a customer-facing agent answers the business of the community it is added to", async () => {
+  const config = await addTo(C, { respondTo: "business", access: "platform" });
+  assert.equal(config.respondTo, "business");
+  assert.equal(config.businessId, "biz-charlie");
 });

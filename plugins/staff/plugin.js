@@ -2868,6 +2868,8 @@ function buildFleet(input) {
       agent.harness ??= a.harness ?? null;
       agent.model ??= a.model ?? null;
       if (a.definition?.id && !agent.definition) agent.definition = { ...a.definition };
+      agent.respondTo ??= a.respondTo ?? null;
+      agent.access ??= a.access ?? null;
       const hostInfo = { id: h.id, label: h.label, kind: h.kind, healthy: h.healthy ?? null, checkedAt: h.checkedAt ?? null, ...(h.needsApproval ? { needsApproval: true } : {}) };
       if (!agent.primaryHost || (agent.primaryHost.healthy === false && hostInfo.healthy !== false)) agent.primaryHost = hostInfo;
       if (Array.isArray(a.communities) && a.communities.length) {
@@ -3063,6 +3065,8 @@ function finishAgent(agent, now, communities) {
     harness: agent.harness,
     model: agent.model,
     ...(agent.definition ? { definition: agent.definition } : {}),
+    ...(agent.respondTo ? { respondTo: agent.respondTo } : {}),
+    ...(agent.access ? { access: agent.access } : {}),
     ...(agent.primaryHost ? { host: agent.primaryHost } : {}),
     runs: runs.length === 1 ? runs[0] : runs.length ? "mixed" : agent.runtime ?? "unknown",
     health,
@@ -3372,6 +3376,9 @@ function fleetHostAgent(row) {
     ...(communities.length ? { communities } : {}),
     ...(definition ? { definition } : {}),
     ...(typeof businessId === "string" && businessId ? { businessId } : {}),
+    // Who it answers and how much it may do: a copy made from it keeps both.
+    ...(typeof row.respondTo === "string" && row.respondTo ? { respondTo: row.respondTo } : {}),
+    ...(row.access === "platform" || row.access === "full" ? { access: row.access } : {}),
   };
 }
 const fleetHostRow = (host) => ({ id: host.id, label: host.label ?? host.id, kind: host.kind === "hardware" ? "hardware" : "cloud",
@@ -5343,6 +5350,14 @@ async function fleetDeployHost(ctx, { hosts, askMachine, viewerKey, joins, desir
       await fleetAwaitSelected(ctx, communityId, { wait, ...(switchMs ? { ms: switchMs } : {}) });
     }
     const dest = (agent.can?.deploy?.destinations ?? []).find((d) => d.communityId === communityId);
+    // A copy answers whom its original answers. Only a customer-facing original (it answers a business) answers the
+    // destination's business; a staff agent stays a staff agent in a customer's community (agentctl refuses a
+    // full-access agent that answers a business).
+    const audience = agent.respondTo ?? (agent.deployments ?? []).map((d) => d.respondTo).find(Boolean) ?? null;
+    const customerFacing = audience === "business" || agent.access === "platform";
+    const answers = customerFacing
+      ? (dest?.businessId ? { respondTo: "business", businessId: dest.businessId } : {})
+      : audience ? { respondTo: audience } : {};
     const created = await ctx.agents.create({
       type: fleetHostTypeKey(ctx, targetHost),
       name: agent.name,
@@ -5352,7 +5367,7 @@ async function fleetDeployHost(ctx, { hosts, askMachine, viewerKey, joins, desir
         harness: agent.harness || "claude",
         ...(agent.model ? { model: agent.model } : {}),
         ...(instructions ? { instructions } : {}),
-        ...(dest?.businessId ? { respondTo: "business", businessId: dest.businessId } : {}),
+        ...answers,
         definition: { id: definitionId, revision },
       },
     });
