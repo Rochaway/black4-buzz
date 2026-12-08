@@ -257,6 +257,74 @@ async function fleetDeployHost(ctx, { hosts, askMachine, viewerKey, joins, desir
   }
 }
 
+/** "Also join new communities", per viewer and definition, on this device: `{ [definitionId]: { since, known: [communityId] } }`.
+ * `known` is every community the viewer had when they turned it on: those are left to an explicit Add, so switching it on
+ * never puts an agent into an existing community (a customer's, say) by surprise. */
+function fleetEverywhere(viewer, storage = () => globalThis.localStorage) {
+  const key = () => { const who = typeof viewer === "function" ? viewer() : viewer; return who ? `black4.fleet.everywhere.v1:${who}` : null; };
+  const listeners = new Set();
+  const emit = () => { for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const readAll = () => {
+    const k = key(); if (!k) return {};
+    try { const raw = JSON.parse(storage()?.getItem(k) ?? "{}"); return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}; } catch { return {}; }
+  };
+  const writeAll = (all) => {
+    const k = key(); if (!k) return;
+    try { if (Object.keys(all).length) storage()?.setItem(k, JSON.stringify(all)); else storage()?.removeItem(k); } catch {}
+    emit();
+  };
+  return {
+    get: (definitionId) => { const entry = definitionId ? readAll()[definitionId] : null; return entry && Array.isArray(entry.known) ? entry : null; },
+    all: () => Object.entries(readAll()).filter(([, e]) => e && Array.isArray(e.known)).map(([definitionId, e]) => ({ definitionId, ...e })),
+    set: (definitionId, on, knownIds = []) => {
+      if (!definitionId) return;
+      const all = readAll();
+      if (on) all[definitionId] = { since: Date.now(), known: [...new Set(knownIds)] };
+      else delete all[definitionId];
+      writeAll(all);
+    },
+    /** Marks a community handled for this definition (added, or tried and failed): it is never tried twice on its own. */
+    know: (definitionId, communityId) => {
+      const all = readAll();
+      const entry = all[definitionId];
+      if (!entry || !Array.isArray(entry.known) || entry.known.includes(communityId)) return;
+      entry.known.push(communityId);
+      writeAll(all);
+    },
+    subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+  };
+}
+
+/** When the viewer opens a community they joined after switching "Also join new communities" on for an agent, adds the
+ * agent there: Buzz creates agents only in the selected community, so this never switches communities itself.
+ * Only when every Black 4 host answered (a copy on a silent host would otherwise look missing) and Buzz has the
+ * community live. Each community is tried once; a failure is reported and left to the Add button. */
+async function fleetAutoAdd(ctx, { everywhere, deploy, selected = () => fleetSelected(ctx), report } = {}, snapshot) {
+  if (!everywhere || typeof deploy !== "function" || !snapshot?.agents?.length) return [];
+  const here = selected();
+  if (!here) return [];
+  const community = (snapshot.communities ?? []).find((c) => c.id === here);
+  if (!community || community.session !== "live") return [];
+  if ((snapshot.hosts ?? []).some((h) => h.healthy !== true)) return [];
+  const done = [];
+  for (const entry of everywhere.all()) {
+    if (entry.known.includes(here)) continue;
+    // The original isn't stamped with its definition until its first copy is made: its pubkey names it until then.
+    const copies = snapshot.agents.filter((a) => (a.definition?.id ?? `def-${a.pubkey.slice(0, 12)}`) === entry.definitionId);
+    if (!copies.length) continue;
+    if (copies.some((a) => (a.deployments ?? []).some((d) => d.communityId === here))) { everywhere.know(entry.definitionId, here); continue; }
+    const lead = copies.find((a) => entry.definitionId === `def-${a.pubkey.slice(0, 12)}`) ?? copies[0];
+    if (lead.can?.deploy?.via !== "host" || !(lead.can.deploy.destinations ?? []).some((d) => d.communityId === here)) continue;
+    everywhere.know(entry.definitionId, here);
+    try {
+      done.push(await deploy(lead, here));
+    } catch (error) {
+      report?.(lead, here, error);
+    }
+  }
+  return done;
+}
+
 /** Reads a machine or cloud agent's current instructions from its Black 4 host. */
 async function fleetReadHostInstructions({ hosts, askMachine } = {}, agent) {
   if (typeof askMachine !== "function") throw new Error("This Buzz can't reach Black 4 hosts from the plugin");
@@ -543,7 +611,7 @@ function fleetEffectiveReceipts(receipts, desiredEdits, snapshot, pubkey, agent)
 }
 
 /** The collector as the screens read it: the last real fleet, never a sample. */
-function fleetStore(collector, joins, receipts, desiredEdits, onSnapshot) {
+function fleetStore(collector, joins, receipts, desiredEdits, onSnapshot, everywhere) {
   return {
     snapshot: () => ({ snapshot: collector.snapshot(), loading: !collector.snapshot(), error: null }),
     subscribe: (fn) => {
@@ -554,7 +622,8 @@ function fleetStore(collector, joins, receipts, desiredEdits, onSnapshot) {
       const offJoins = joins?.subscribe?.(fn);
       const offReceipts = receipts?.subscribe?.(fn);
       const offDesired = desiredEdits?.subscribe?.(fn);
-      return () => { off(); offJoins?.(); offReceipts?.(); offDesired?.(); };
+      const offEverywhere = everywhere?.subscribe?.(fn);
+      return () => { off(); offJoins?.(); offReceipts?.(); offDesired?.(); offEverywhere?.(); };
     },
     refresh: (options) => collector.refresh(options),
     approve: () => collector.approve?.() ?? Promise.resolve(false),
@@ -586,13 +655,29 @@ function fleetPart(child, bridge = {}) {
   const receipts = bridge.receipts ?? fleetReceipts();
   const viewer = () => fleetViewer(ctx, bridge.viewerKey);
   const desiredEdits = bridge.desiredEdits ?? fleetDesiredEdits(viewer);
+  const everywhere = bridge.everywhere ?? fleetEverywhere(viewer);
+  const autoNotes = new Map(); // definitionId -> { communityId, text, tone }
+  const deployHost = (agent, communityId, targetHostId) => fleetDeployHost(ctx, { ...bridge, joins, desiredEdits }, agent, communityId, targetHostId);
   const reconcileInFlight = new Set();
   const store = fleetStore(collector, joins, receipts, desiredEdits, (nextSnap) => {
     void fleetReconcilePendingEdits({
       hosts: bridge.hosts, askMachine: bridge.askMachine, receipts, desiredEdits,
       snapshot: nextSnap, inFlight: reconcileInFlight, onReconciled: () => collector.refresh({ remote: true }),
     });
-  });
+    void fleetAutoAdd(ctx, {
+      everywhere,
+      deploy: async (agent, communityId) => {
+        const result = await deployHost(agent, communityId);
+        autoNotes.set(result.definitionId, { communityId, tone: "ok", text: "Added on its own when you opened it" });
+        collector.refresh({ remote: true });
+        return result;
+      },
+      report: (agent, communityId, error) => {
+        autoNotes.set(fleetDefinitionId(agent), { communityId, tone: "danger", text: `Couldn't add it on its own: ${error?.message ?? error}` });
+        bridge.report?.(error);
+      },
+    }, nextSnap);
+  }, everywhere);
   // What the page had open, so leaving for Buzz and coming back lands on the same agent.
   const memory = bridge.memory ?? { selectedPubkey: null, focusCommunity: null };
   const screens = fleetScreens(React, store, {
@@ -606,8 +691,16 @@ function fleetPart(child, bridge = {}) {
     receiptFor: (pubkey, communityId, agent) => fleetEffectiveReceipts(receipts, desiredEdits, collector.snapshot(), pubkey, agent)
       .find((r) => r.communityId === communityId) ?? null,
     deployAgent: (agent, communityId, targetHostId) => agent.can?.deploy?.via === "host"
-      ? fleetDeployHost(ctx, { ...bridge, joins, desiredEdits }, agent, communityId, targetHostId)
+      ? deployHost(agent, communityId, targetHostId)
       : fleetDeploy(ctx, { ...bridge, joins }, agent, communityId),
+    // "Also join new communities": only for agents a Black 4 host makes copies of.
+    everywhere: (agent) => {
+      const definitionId = fleetDefinitionId(agent);
+      const entry = everywhere.get(definitionId);
+      return entry ? { on: true, note: autoNotes.get(definitionId) ?? null } : { on: false, note: autoNotes.get(definitionId) ?? null };
+    },
+    setEverywhere: (agent, on) => everywhere.set(fleetDefinitionId(agent), on, (collector.snapshot()?.communities ?? []).map((c) => c.id)),
+    selectedCommunity: () => fleetSelected(ctx),
     joinState: (pubkey, communityId) => joins.get(viewer(), pubkey, communityId),
     checkJoin: (pubkey, communityId) => {
       const member = fleetMember(ctx, pubkey, communityId);
@@ -705,4 +798,4 @@ function fleetSlot(ctx, bridge = {}) {
   };
 }
 
-export { fleetJoins, fleetReceipts, fleetDesiredEdits, fleetRevisionReceipts, fleetEffectiveReceipts, fleetReconcilePendingEdits, fleetPins, fleetDeploy, fleetDeployHost, fleetReadHostInstructions, fleetSaveHostEdit, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, FLEET_PAGE, FLEET_TITLE };
+export { fleetJoins, fleetReceipts, fleetDesiredEdits, fleetEverywhere, fleetAutoAdd, fleetRevisionReceipts, fleetEffectiveReceipts, fleetReconcilePendingEdits, fleetPins, fleetDeploy, fleetDeployHost, fleetReadHostInstructions, fleetSaveHostEdit, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, FLEET_PAGE, FLEET_TITLE };
