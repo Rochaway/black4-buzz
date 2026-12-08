@@ -18,14 +18,14 @@ const tool = (data, meta) => ({ structuredContent: { data }, content: [{ type: "
 
 /** A fictional review: a bakery's menu change with two items, decidable in the card. */
 function bakery() {
-  const item = (key) => ({ key, version: 1, title: `Change ${key}`, workType: "storefront_content", status: "awaiting_decision", decidable: true, decision: null,
+  const item = (key) => ({ key, version: 1, threadId: ROOT, producer: { agentKey: AGENT, verified: { agentKey: true } }, title: `Change ${key}`, workType: "storefront_content", status: "awaiting_decision", decidable: true, decision: null,
     card: { question: `Change the ${key}?` } });
   return { kind: "black4_review", businessId: "business-crumb", businessName: "Crumb & Co", assetId: "rv_bakery", title: "Menu", version: 1,
     items: [item("hero"), item("price")], decideIn: "card" };
 }
 
 /** The store and the waker over a scripted MCP, fake agents and a manual clock. */
-function rig({ running = [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: `wss://crumb.communities.example` }], wakeThrows = false } = {}) {
+function rig({ running = [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: `wss://crumb.communities.example` }], wakeThrows = false, rootChannel = "chan-ads", reviewOf = bakery, beforeRootRead } = {}) {
   let clock = 1_000_000;
   const timers = new Map();
   let serial = 0;
@@ -34,7 +34,7 @@ function rig({ running = [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: `wss
   const clearTimer = (id) => timers.delete(id);
   const call = async (name, args) => {
     if (name === "open_review") {
-      const value = bakery();
+      const value = reviewOf();
       const tokens = Object.fromEntries(value.items.map((item) => [item.key, { token: token(++minted), version: 1, expiresAt: new Date(clock + 15 * 60 * 1000).toISOString() }]));
       return tool(value, { decisionTokens: tokens, previews: {}, beforePreviews: {} });
     }
@@ -45,7 +45,8 @@ function rig({ running = [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: `wss
   const store = reviewData(call, { now: () => clock, setTimer, clearTimer });
   const wakes = [];
   const agents = { snapshot: () => ({ running }), wake: (key, wake) => { if (wakeThrows) throw new Error("queue full"); wakes.push({ key, ...wake }); } };
-  const relay = { snapshot: () => ({ status: "ready", viewer: OWNER, origin: ORIGIN }) };
+  const session = { readRemote: async () => { beforeRootRead?.(); return [{ id: ROOT, tags: [["h", rootChannel]] }]; } };
+  const relay = { snapshot: () => ({ status: "ready", session, viewer: OWNER, origin: ORIGIN }) };
   const waker = reviewWaker({ agents: () => agents, relay: () => relay, setTimer, clearTimer });
   store.onDecided((saved) => waker.decided(saved));
   const advance = async (ms) => {
@@ -172,11 +173,63 @@ test("the wake's words: the reviewer's name, each item, and only the steps its v
 test("the same decision heard twice (a recheck after an unsure answer) wakes once", async () => {
   const { waker, wakes, advance } = rig();
   waker.note("rv_bakery", posted());
-  const saved = { businessId: "business-crumb", businessName: "Crumb & Co", assetId: "rv_bakery", key: "hero", verdict: "approved", title: "Change the hero?",
+  const saved = { wakeOrigin: { agent: AGENT, root: ROOT }, businessId: "business-crumb", businessName: "Crumb & Co", assetId: "rv_bakery", key: "hero", verdict: "approved", title: "Change the hero?",
     decision: { id: "d-hero", reviewer: "Pat" } };
   waker.decided(saved);
   await advance(1500);
   waker.decided(saved);
   await advance(1500);
   assert.equal(wakes.length, 1);
+});
+
+test("a second thread showing the link leaves delivery in the recorded thread", async () => {
+  const { waker, wakes, decide, finish } = rig();
+  waker.note("rv_bakery", posted());
+  waker.note("rv_bakery", { ...posted(), threadRootId: MESSAGE, channelId: "chan-design" });
+  await decide("hero");
+  await finish();
+  assert.deepEqual(wakes.map(({ channel, root }) => [channel, root]), [["chan-ads", ROOT]]);
+});
+
+test("a saved decision needs the recorded thread in its current channel", async () => {
+  const { waker, wakes, store, decide, finish } = rig({ rootChannel: "chan-design" });
+  waker.note("rv_bakery", posted());
+  await decide("hero");
+  await finish();
+  assert.equal(wakes.length, 0);
+  assert.equal(store.receipts()[0].state, "saved");
+});
+
+test("absent or different author and thread records send no notification", async () => {
+  const { waker, wakes, advance } = rig();
+  waker.note("rv_bakery", posted());
+  for (const wakeOrigin of [null, { agent: OTHER, root: ROOT }, { agent: AGENT, root: MESSAGE }]) {
+    waker.decided({ wakeOrigin, assetId: "rv_bakery", verdict: "approved" });
+    await advance(1500);
+  }
+  assert.equal(wakes.length, 0);
+});
+
+test("an older card or a customer card without an origin still saves the decision", async () => {
+  for (const missing of ["verified", "threadId"]) {
+    const review = bakery();
+    const item = review.items[0];
+    if (missing === "verified") item.producer.verified.agentKey = false;
+    else delete item.threadId;
+    const { store, waker, wakes, decide, finish } = rig({ reviewOf: () => review });
+    waker.note("rv_bakery", posted());
+    await decide("hero");
+    await finish();
+    assert.equal(store.receipts()[0].state, "saved");
+    assert.equal(wakes.length, 0);
+  }
+});
+
+test("an agent that stops during the thread lookup receives nothing", async () => {
+  const running = [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: ORIGIN }];
+  const { waker, wakes, decide, finish } = rig({ running, beforeRootRead: () => running.pop() });
+  waker.note("rv_bakery", posted());
+  await decide("hero");
+  await finish();
+  assert.equal(wakes.length, 0);
 });

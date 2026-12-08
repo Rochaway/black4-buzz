@@ -28,8 +28,9 @@ function reviewWakePlace(message) {
 function reviewWakeAgent(running, pubkey, viewer, origin) {
   const host = (url) => communityHost(url);
   const here = host(origin);
+  if (!viewer || !here) return null;
   const match = (running ?? []).find((agent) => agent?.pubkey === pubkey && typeof agent.key === "string" && agent.key
-    && (!viewer || agent.owner === viewer) && (!agent.relay || !here || host(agent.relay) === here));
+    && agent.owner === viewer && host(agent.relay) === here);
   return match?.key ?? null;
 }
 
@@ -60,21 +61,30 @@ function reviewWakeText(decisions) {
  * wakes the agent that posted it there. `agents` and `relay`: the plugin's own
  * services (getters, so a missing one is only no wake); `report` hears a refused wake. */
 function reviewWaker({ agents, relay, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id), batchMs = REVIEW_WAKE_BATCH_MS, report } = {}) {
-  const places = new Map(); // assetId -> { agent, channel, root, key }
-  const batches = new Map(); // `${key} ${channel} ${root}` -> { place, decisions, timer }
+  const places = new Map();
+  const placeId = (assetId, agent, root) => JSON.stringify([assetId, agent, root]);
+  let disposed = false;
+  const batches = new Map(); // one burst per viewer, community, agent and thread
   const woken = new Set(); // decisions already handed over
   const viewing = () => {
     try {
       const connection = relay?.()?.snapshot?.();
-      return { viewer: connection?.viewer ?? null, origin: connection?.origin ?? "", running: agents?.()?.snapshot?.()?.running ?? [] };
+      return { viewer: connection?.viewer ?? null, origin: connection?.origin ?? "", session: connection?.session, running: agents?.()?.snapshot?.()?.running ?? [] };
     } catch { return { viewer: null, origin: "", running: [] }; }
   };
-  const flush = (id) => {
+  const current = (view, batch) => view.session && view.session === batch.session
+    && view.viewer === batch.viewer && view.origin === batch.origin
+    && reviewWakeAgent(view.running, batch.place.agent, view.viewer, view.origin) === batch.place.key;
+  const flush = async (id) => {
     const batch = batches.get(id);
     batches.delete(id);
-    if (!batch) return;
+    if (!batch || disposed || !current(viewing(), batch)) return;
     try {
-      agents?.()?.wake?.(batch.place.key, { channel: batch.place.channel, root: batch.place.root, text: reviewWakeText(batch.decisions) });
+      const { root, channel } = batch.place;
+      const events = await batch.session.readRemote([{ ids: [root], "#h": [channel], limit: 1 }]);
+      const found = events.some(event => event.id === root && event.tags?.find(tag => tag[0] === "h")?.[1] === channel);
+      if (!found || disposed || !current(viewing(), batch)) return;
+      await agents?.()?.wake?.(batch.place.key, { channel: batch.place.channel, root: batch.place.root, text: reviewWakeText(batch.decisions) });
     } catch (error) {
       // Not running here any more, or its queue is full: the decision stands either way.
       report?.(Object.assign(new Error(`Could not wake ${batch.place.key.slice(0, 8)} for a review decision: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
@@ -82,7 +92,7 @@ function reviewWaker({ agents, relay, setTimer = (fn, ms) => setTimeout(fn, ms),
   };
   return {
     /** A chat message carries review `assetId`: remembered when its author is
-     * one of the viewer's agents running here. The newest such message wins. */
+     * one of the viewer's agents running here. Distinct threads keep distinct locations. */
     note(assetId, message) {
       if (typeof assetId !== "string" || !assetId) return;
       const place = reviewWakePlace(message);
@@ -90,31 +100,35 @@ function reviewWaker({ agents, relay, setTimer = (fn, ms) => setTimeout(fn, ms),
       const { viewer, origin, running } = viewing();
       const key = reviewWakeAgent(running, place.agent, viewer, origin);
       if (!key) return;
-      places.delete(assetId);
-      places.set(assetId, { ...place, key });
+      const id = placeId(assetId, place.agent, place.root);
+      places.delete(id);
+      places.set(id, { ...place, key });
       while (places.size > REVIEW_WAKE_PLACES) places.delete(places.keys().next().value);
     },
     /** A decision this copy saved (the store's `onDecided`). */
     decided(saved) {
-      const place = places.get(saved?.assetId);
+      const source = saved?.wakeOrigin;
+      if (!source || !REVIEW_WAKE_HEX.test(source.agent) || !REVIEW_WAKE_HEX.test(source.root)) return;
+      const place = places.get(placeId(saved.assetId, source.agent, source.root));
       if (!place || !REVIEW_WAKE_VERBS[saved.verdict]) return;
       const once = saved.decision?.id ?? `${saved.businessId}/${saved.assetId}/${saved.key}/${saved.verdict}`;
       if (woken.has(once)) return;
       woken.add(once);
       // The agent may have stopped since the card showed: ask again now.
-      const { viewer, origin, running } = viewing();
+      const { viewer, origin, running, session } = viewing();
       const key = reviewWakeAgent(running, place.agent, viewer, origin);
-      if (!key) return;
-      const id = `${key} ${place.channel} ${place.root}`;
+      if (!key || !session) return;
+      const id = JSON.stringify([viewer, origin, key, place.channel, place.root]);
       let batch = batches.get(id);
       if (!batch) {
-        batch = { place: { ...place, key }, decisions: [], timer: null };
+        batch = { viewer, origin, session, place: { ...place, key }, decisions: [], timer: null };
         batches.set(id, batch);
         batch.timer = setTimer(() => flush(id), batchMs);
       }
       batch.decisions.push(saved);
     },
     dispose() {
+      disposed = true;
       for (const batch of batches.values()) clearTimer(batch.timer);
       batches.clear();
       places.clear();
