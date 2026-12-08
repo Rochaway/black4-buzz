@@ -990,7 +990,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   // ---- Agents: Buzz's Agents page (src/bundled/agents), drawn with Buzz's own
   // rules copied under the kit's names (see kit/copy.mjs) ----
   // ---- copied from Buzz by kit/copy.mjs; the canary checks it; never edit it here ----
-  const COPIED_FROM = "v1.0.12-preview.5-2-g54aa56bbb";
+  const COPIED_FROM = "v1.0.12-preview.5-98-g8be3bc7c5";
   const COPIED = [
    {
     "file": "src/bundled/agents/AgentCard.module.css",
@@ -1012,7 +1012,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
      ".portrait > :is(img, video) {\n  width: 100%;\n  height: 100%;\n  object-fit: contain;\n}",
      ".name {\n  \n  margin-block: calc(-1 * var(--space-2)) var(--space-2);\n  max-width: 100%;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}",
      ".identity .name {\n  margin-block: 0;\n}",
-     ".agentCard .portrait:has(> [class~=\"buzz-avatar-status\"]) {\n  width: clamp(3rem, 12cqw, 6rem);\n  height: clamp(3rem, 12cqw, 6rem);\n}",
+     ".agentCard\n.portrait:has(\n  >  [class~=\"buzz-avatar-status\"]\n) {\n  width: clamp(3rem, 12cqw, 6rem);\n  height: clamp(3rem, 12cqw, 6rem);\n}",
      ".agentCard .portrait > [class~=\"buzz-avatar-status\"] {\n  width: 100%;\n  height: 100%;\n}",
      ".detail {\n  display: flex;\n  align-items: center;\n  gap: var(--space-1);\n  max-width: 100%;\n  color: var(--text-secondary);\n  font-size: var(--text-body-sm-size, 0.8125rem);\n}",
      ".agentCard .detail {\n  min-height: var(--space-6);\n}",

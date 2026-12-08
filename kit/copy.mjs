@@ -33,8 +33,13 @@ export const TAKEN = {
 };
 export const CATALOG = "src/features/agents/avatar-packs/catalog.json";
 
-/** A stylesheet without comments or @reference/@import lines. */
-export const bare = (css) => css.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^@(reference|import)[^;]*;/gm, "");
+/**
+ * A stylesheet without comments or @reference/@import lines, with CSS-module
+ * `:global(.x)` written as `[class~="x"]`: both match the same element in
+ * Buzz, and only the second works in a plugin's plain stylesheet.
+ */
+export const bare = (css) => css.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^@(reference|import)[^;]*;/gm, "")
+  .replace(/:global\(\s*\.([\w-]+)\s*\)/g, '[class~="$1"]');
 /** Whitespace made one space, for comparing rules. */
 export const flat = (css) => css.replace(/\s+/g, " ").replace(/\s*([{};:,()])\s*/g, "$1").trim();
 
@@ -55,13 +60,13 @@ export function blocks(css) {
 
 /** The rules taken from one Buzz stylesheet (an @media block keeps only the taken rules inside it). */
 export function take(css, selectors) {
-  const wanted = new Set(selectors);
+  const wanted = new Set(selectors.map(flat));
   const rules = [];
   for (const block of blocks(bare(css))) {
     if (/^@(media|container)/.test(block.head)) {
-      const inner = blocks(block.body).filter((rule) => wanted.has(rule.head)).map((rule) => rule.text);
+      const inner = blocks(block.body).filter((rule) => wanted.has(flat(rule.head))).map((rule) => rule.text);
       if (inner.length) rules.push(`${block.head} {\n${inner.join("\n")}\n}`);
-    } else if (wanted.has(block.head)) rules.push(block.text);
+    } else if (wanted.has(flat(block.head))) rules.push(block.text);
   }
   return rules;
 }
@@ -72,8 +77,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const label = execFileSync("git", ["-C", buzz, "describe", "--tags", "--always"], { encoding: "utf8" }).trim();
   const copied = Object.entries(TAKEN).map(([file, { prefix, rules: selectors }]) => {
     const rules = take(readFileSync(join(buzz, file), "utf8"), selectors);
-    const found = new Set(rules.flatMap((rule) => blocks(rule.startsWith("@") ? blocks(rule)[0].body : rule).map((block) => block.head)));
-    const lost = selectors.filter((selector) => !found.has(selector));
+    const found = new Set(rules.flatMap((rule) => blocks(rule.startsWith("@") ? blocks(rule)[0].body : rule).map((block) => flat(block.head))));
+    const lost = selectors.filter((selector) => !found.has(flat(selector)));
     if (lost.length) { console.error(`${file} no longer has ${lost.join(", ")}`); process.exit(1); }
     return { file, prefix, rules };
   });
