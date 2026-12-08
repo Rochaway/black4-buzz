@@ -2870,6 +2870,7 @@ class AgentHealth(Base):
                  self.usage(200, 9000), self.usage(150, 15000, session="s2"), self.usage(100, 1000))
         h = self.health(d)
         self.assertEqual(h["compactions"], 2, "s1 compacted twice; s2 starting small is no compaction, nor a small session dipping")
+        self.assertEqual(h["lastHour"]["compactions"], 2)
         self.assertEqual(h["context"]["session"], "s1")
 
     def test_only_the_last_day_counts_and_the_cut_over_log_is_read_first(self):
@@ -2881,7 +2882,7 @@ class AgentHealth(Base):
         self.log(d, self.result(50, 1), self.prompt(40, 2), self.result(10, 2))
         h = self.health(d)
         self.assertEqual(h["turns"], 2, "the turn that ended over a day ago is not counted")
-        self.assertEqual(h["restarts"], 0)
+        self.assertEqual((h["restarts"], h["lastHour"]), (0, {"compactions": 0, "rateLimited": 0, "restarts": 0}))
         self.assertEqual((h["medianTurnSeconds"], h["maxTurnSeconds"]), (30.0, 30.0),
                          "the turn opened before the window ends inside it but is not timed")
         self.assertEqual(h["since"], self.a.iso_utc(self.NOW - day))
@@ -2908,6 +2909,7 @@ class AgentHealth(Base):
         h = self.health(d)
         self.assertEqual((h["errors"], h["rateLimited"], h["relayLost"], h["relayDenied"]), (3, 3, 1, 1),
                          "an agent writing about rate limits is not rate limited")
+        self.assertEqual(h["lastHour"], {"compactions": 0, "rateLimited": 3, "restarts": 0})
 
     def test_a_log_with_no_wire_lines_leaves_turns_unknown(self):
         d = self.make_agent()

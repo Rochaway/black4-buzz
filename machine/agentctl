@@ -3505,6 +3505,7 @@ def health_of(d, s, now=None):
     context = None              # the newest usage_update: used, window, session, at
     peak = {}                   # session -> the most it has held, for compactions
     compactions = sessions = restarts = errors = rate_limited = relay_lost = relay_denied = tokens = 0
+    hour = {"compactions": 0, "rateLimited": 0, "restarts": 0}  # the last hour's, for a loop happening now
     prompts, durations, stops, last_turn, wire = {}, [], {}, None, False
     for raw in ANSI.sub(b"", text).splitlines():
         m = HEALTH_LINE.match(raw)
@@ -3515,6 +3516,7 @@ def health_of(d, s, now=None):
         if rest.startswith(TURN_START):
             prompts = {}         # buzz-acp numbers its requests afresh each start
             if at >= cutoff: restarts += 1
+            if at >= now - 3600: hour["restarts"] += 1
             continue
         if since is None or at < since: since = at
         if rest.startswith(WIRE): wire = True
@@ -3525,6 +3527,7 @@ def health_of(d, s, now=None):
             top = peak.get(sid, 0)
             if top >= COMPACTION_FLOOR and used < top * COMPACTION_DROP:
                 if at >= cutoff: compactions += 1
+                if at >= now - 3600: hour["compactions"] += 1
                 top = 0
             peak[sid] = max(top, used)
             context = {"used": used, "window": int(size.group(1)) if size else None, "session": sid[:8], "at": at}
@@ -3550,10 +3553,14 @@ def health_of(d, s, now=None):
             continue
         if H_NEW_SESSION.match(rest): sessions += 1
         elif TURN_LOST.search(rest): stops["lost"] = stops.get("lost", 0) + 1
-        if H_RPC_ERROR.match(rest) or level in (b"ERROR",):
+        limited = False
+        if H_RPC_ERROR.match(rest) or level == b"ERROR":
             errors += 1
-            if H_RATE.search(rest): rate_limited += 1
-        elif level == b"WARN" and H_RATE.search(rest): rate_limited += 1
+            limited = bool(H_RATE.search(rest))
+        elif level == b"WARN": limited = bool(H_RATE.search(rest))
+        if limited:
+            rate_limited += 1
+            if at >= now - 3600: hour["rateLimited"] += 1
         if level == b"WARN":
             if H_RELAY_LOST.search(rest): relay_lost += 1
             if H_RELAY_DENIED.search(rest): relay_denied += 1
@@ -3574,7 +3581,7 @@ def health_of(d, s, now=None):
             "medianTurnSeconds": round(durations[len(durations) // 2], 1) if durations else None,
             "maxTurnSeconds": round(durations[-1], 1) if durations else None,
             "stops": stops if wire else None, "tokens": tokens if turns else None, "lastTurnAt": iso_utc(last_turn) if last_turn else None,
-            "errors": errors, "rateLimited": rate_limited, "relayLost": relay_lost, "relayDenied": relay_denied}
+            "errors": errors, "rateLimited": rate_limited, "relayLost": relay_lost, "relayDenied": relay_denied, "lastHour": hour}
 
 
 HEALTH_FRESH = 60  # seconds a health block is reused: the Fleet asks every few seconds
