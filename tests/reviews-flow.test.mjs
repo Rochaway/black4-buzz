@@ -23,14 +23,50 @@ async function app(t, options = {}) {
   const effects = [];
   const h = (type, props, ...children) => { const kids = children.flat(); return { type, props: { ...(props ?? {}), children: kids }, children: kids }; };
   // Effects run as each render happens; their cleanups at the end.
-  const React = { createElement: h, Fragment: "fragment", Component: class { constructor(props) { this.props = props; } }, useState: (v) => [typeof v === "function" ? v() : v, () => {}], useRef: (v) => ({ current: v }), useId: () => "id",
-    useLayoutEffect: () => {}, useEffect: (fn) => { const off = fn(); if (typeof off === "function") effects.push(off); } };
+  const hookStore = new Map();
+  let activeSlot = null;
+  let hookIndex = 0;
+  const React = {
+    createElement: h, Fragment: "fragment", Component: class { constructor(props) { this.props = props; } },
+    useState: (v) => {
+      if (!options.stateful || !activeSlot) return [typeof v === "function" ? v() : v, () => {}];
+      const slot = activeSlot;
+      const idx = hookIndex++;
+      if (!slot.has(idx)) slot.set(idx, typeof v === "function" ? v() : v);
+      return [slot.get(idx), (next) => { slot.set(idx, typeof next === "function" ? next(slot.get(idx)) : next); }];
+    },
+    useRef: (v) => {
+      if (!options.stateful || !activeSlot) return { current: v };
+      const idx = hookIndex++;
+      if (!activeSlot.has(idx)) activeSlot.set(idx, { current: v });
+      return activeSlot.get(idx);
+    },
+    useId: () => "id",
+    useLayoutEffect: () => {},
+    useEffect: (fn, deps) => {
+      if (options.stateful && activeSlot) {
+        const idx = hookIndex++;
+        const prev = activeSlot.get(idx);
+        const same = prev && Array.isArray(deps) && Array.isArray(prev.deps)
+          && deps.length === prev.deps.length && deps.every((d, i) => Object.is(d, prev.deps[i]));
+        if (same) return;
+        if (typeof prev?.off === "function") prev.off();
+        const off = fn();
+        activeSlot.set(idx, { deps, off });
+        if (typeof off === "function") effects.push(off);
+        return;
+      }
+      const off = fn();
+      if (typeof off === "function") effects.push(off);
+    },
+  };
   apply({
     react: React,
     agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.set(tool.name, tool); return () => tools.delete(tool.name); }, register() {} },
     settingsCards: { register() {} }, pages: { register: (value) => { if (value.id === "reviews") registered.page = value; } }, panels: { register: (value) => { registered.panel = value; } },
     conversation: { registerLink() {}, registerAccessory: (value) => { if (value.id === "review-decisions") registered.accessory = value; } },
     browser: options.browser ?? { available: false },
+    ...(options.navigation ? { reflect: { get: (name) => (name === "navigation" ? options.navigation : undefined) } } : {}),
     ...(options.relay ? { relay: options.relay } : {}),
     effect: (fn) => { const off = fn(); if (off) cleanups.push(off); },
     host: { request: net.request },
@@ -38,11 +74,21 @@ async function app(t, options = {}) {
   // Real timers back first, so stopping the plugin clears its real poll.
   t.after(() => { t.mock.timers.reset(); for (const off of effects.splice(0)) { try { off(); } catch {} } for (const off of cleanups.reverse()) off(); });
   await settle();
-  const expand = (node) => {
+  const expand = (node, path = "root") => {
     if (!node || typeof node !== "object") return node;
-    if (typeof node.type === "function" && node.type.prototype?.render) { const instance = new node.type(node.props); instance.state ??= {}; return expand(instance.render()); }
-    if (typeof node.type === "function") return expand(node.type(node.props));
-    return { ...node, children: (node.children ?? []).map(expand) };
+    if (typeof node.type === "function" && node.type.prototype?.render) { const instance = new node.type(node.props); instance.state ??= {}; return expand(instance.render(), `${path}/C`); }
+    if (typeof node.type === "function") {
+      const key = `${path}/${node.type.name || "fn"}:${node.props?.key ?? ""}`;
+      if (!hookStore.has(key)) hookStore.set(key, new Map());
+      const prevSlot = activeSlot;
+      const prevIdx = hookIndex;
+      activeSlot = hookStore.get(key);
+      hookIndex = 0;
+      let rendered;
+      try { rendered = node.type(node.props); } finally { activeSlot = prevSlot; hookIndex = prevIdx; }
+      return expand(rendered, key);
+    }
+    return { ...node, children: (node.children ?? []).map((child, idx) => expand(child, `${path}/${idx}`)) };
   };
   const find = (node, test) => {
     if (!node || typeof node !== "object") return null;
@@ -186,7 +232,7 @@ test("the Goal filter: drawn only when the server counts goals; a goal is asked 
   assert.match(a.label(a.page()), /Change the price\?/, "No goal: the other one, opened at once");
 });
 
-test("the message card: full-sized Buzz-native decision card per review link, with inline Approve, Undo, Expand, and live state", async (t) => {
+test("the message card: 1-2 pending review links start expanded with inline Approve, Undo, Collapse, Full view, and deduplicated status", async (t) => {
   const SPRING = { path: "goals/spring-orders.md", title: "More spring orders" };
   const a = await app(t, {
     reviews: {
@@ -217,15 +263,16 @@ test("the message card: full-sized Buzz-native decision card per review link, wi
   assert.ok(a.find(card, (node) => node.type === "img" && /^data:image\//.test(String(node.props?.src ?? ""))), "inline hero capture image");
   assert.equal(a.find(card, (node) => node.type === "browser-view"), null, "never mounts native browser overlay inside scrolling chat");
   assert.doesNotMatch(JSON.stringify(card), /b4rd_|grant-secret/, "no decision token or grant URL on screen");
-  assert.ok(a.button(card, "Expand"), "Expand button opens full side panel");
-  a.button(card, "Expand").props.onClick();
-  assert.deepEqual(opened, [LINK], "Expand opens the review URL");
+  assert.ok(a.button(card, "Collapse"), "expanded card offers inline Collapse");
+  assert.ok(a.button(card, "Full view"), "Full view button opens full review");
+  a.button(card, "Full view").props.onClick();
+  assert.deepEqual(opened, [LINK], "Full view falls back to side panel when navigation is absent");
   assert.ok(a.button(card, "Approve"), "inline Approve button");
   assert.ok(a.button(card, "Ask for changes"), "inline Ask for changes button");
   assert.ok(a.button(card, "Reject"), "inline Reject button");
   assert.equal(a.expand(a.registered.accessory.component({ message: { content: "no links here" }, open: () => true })), null);
 
-  // Inline Approve + Undo + live post-approval status right inside chat.
+  // Inline Approve + Undo + live post-approval status right inside chat (shown once, not duplicated in footer).
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
   a.button(card, "Approve").props.onClick();
   card = renderCard();
@@ -237,8 +284,108 @@ test("the message card: full-sized Buzz-native decision card per review link, wi
   card = renderCard();
   a.button(card, "Approve").props.onClick();
   t.mock.timers.tick(8100); await settle(); await settle();
+  const afterApprove = a.label(renderCard());
   assert.equal(decided(a).length, 1, "inline Approve sends once with token");
-  assert.match(a.label(renderCard()), /Approved by Sam Rivera · waiting to run/, "live post-approval status inline");
+  assert.equal(afterApprove.match(/Approved by Sam Rivera · waiting to run/g)?.length, 1, "live post-approval status shown once in header, not duplicated in footer");
+});
+
+test("the message card: 3+ links and already-decided reviews start collapsed, expand/collapse inline, and Full view opens the Reviews dock page", async (t) => {
+  const navCalls = [];
+  let navResult = { status: "opened" };
+  const a = await app(t, {
+    stateful: true,
+    navigation: { open: (target) => { navCalls.push(target); return Promise.resolve(navResult); } },
+  });
+  // Add a third pending item to the review so one message can carry 3 distinct review links.
+  const [hero] = a.reviews.review.items;
+  Object.assign(hero, { change: { method: "PUT", endpoint: "/admin/api/2025-01/pages/7.json", connector: "shopify", connection: "crumb-shop", lines: [], more: 0 } });
+  const footer = {
+    ...hero,
+    key: "footer",
+    title: "Change footer",
+    card: { ...hero.card, question: "Change the footer?" },
+    change: null,
+    reviewUrl: "https://app.black4.ai/r/rv_bakery?v=1&item=footer",
+  };
+  a.reviews.review.items.push(footer);
+  const openedFallback = [];
+  const threeLinks = {
+    content: `Three reviews: ${LINK} https://app.black4.ai/r/rv_bakery?v=1&item=price https://app.black4.ai/r/rv_bakery?v=1&item=footer`,
+  };
+  const renderThree = () => a.expand(a.registered.accessory.component({ message: threeLinks, open: (url) => { openedFallback.push(url); return true; } }));
+  renderThree();
+  await settle();
+  await settle();
+  let view = renderThree();
+
+  // All 3 cards start collapsed as compact strips: no inline Approve buttons yet.
+  assert.equal(a.button(view, "Approve"), null, "3+ cards start collapsed without inline Approve bar");
+  assert.equal(a.button(view, "Collapse"), null, "no Collapse button while collapsed");
+  assert.ok(a.button(view, "Expand"), "collapsed card shows Expand");
+  assert.ok(a.button(view, "Full view"), "collapsed card shows Full view");
+  assert.match(a.label(view), /Change the hero\?/, "first question visible in collapsed strip");
+  assert.match(a.label(view), /Crumb & Co · copy-bot · Mira · Updates Shopify/, "quiet context line in collapsed strip");
+  assert.match(a.label(view), /Waiting for you/, "status badge in collapsed strip");
+
+  // Full view navigates to the Reviews dock page directly for this review (without opening the side panel).
+  a.button(view, "Full view").props.onClick();
+  await settle();
+  assert.equal(navCalls.length, 1, "Full view calls navigation.open");
+  assert.deepEqual(navCalls[0], {
+    version: 1,
+    kind: "page",
+    pluginId: "ai.black4",
+    pageId: "reviews",
+    route: { version: 1, params: { business: "business-crumb", asset: "rv_bakery", item: "hero" } },
+  });
+  assert.deepEqual(openedFallback, [], "side panel fallback not called when Reviews dock page opened");
+
+  // If navigation.open declines, Full view falls back to the side panel.
+  navResult = { status: "failed", reason: "unavailable" };
+  a.button(view, "Full view").props.onClick();
+  await settle();
+  assert.deepEqual(openedFallback, [LINK], "falls back to side panel if navigation.open declines");
+  navResult = { status: "opened" };
+
+  // Clicking Expand expands only that card inline into the full DecisionCard.
+  a.button(view, "Expand").props.onClick();
+  view = renderThree();
+  assert.ok(a.find(view, (node) => node.type === "h2" && a.label(node) === "Change the hero?"), "expanded inline into DecisionCard");
+  assert.ok(a.button(view, "Approve"), "inline Approve visible once expanded");
+  assert.ok(a.button(view, "Collapse"), "Collapse button visible once expanded");
+  assert.ok(a.button(view, "Expand"), "sibling cards remain collapsed");
+
+  // Clicking Collapse returns it to the compact strip.
+  a.button(view, "Collapse").props.onClick();
+  view = renderThree();
+  assert.equal(a.button(view, "Approve"), null, "back to collapsed strip after Collapse");
+
+  // Clicking the collapsed row body itself also expands it inline.
+  const rowButton = a.find(view, (node) => node.type === "button" && node.props?.["aria-label"] === "Expand Change the hero?");
+  assert.ok(rowButton, "collapsed row body is clickable to expand");
+  rowButton.props.onClick();
+  view = renderThree();
+  assert.ok(a.button(view, "Approve"), "row click expands inline");
+
+  // A single already-decided review in chat history starts collapsed even when alone in a message.
+  const b = await app(t, { stateful: true });
+  Object.assign(b.reviews.review.items[0], {
+    decidable: false,
+    status: "decided",
+    decision: { id: "dec_old", verdict: "approved", reviewer: "Sam Rivera", executionStatus: "completed", feedback: null },
+  });
+  const renderOneDecided = () => b.expand(b.registered.accessory.component({ message: { content: LINK }, open: () => true }));
+  renderOneDecided();
+  await settle();
+  await settle();
+  let decidedView = renderOneDecided();
+  assert.equal(b.button(decidedView, "Collapse"), null, "already-decided card starts collapsed");
+  assert.ok(b.button(decidedView, "Expand"), "already-decided card can be expanded inline");
+  assert.match(b.label(decidedView), /Approved by Sam Rivera · done/, "decided status badge shown on collapsed strip");
+  b.button(decidedView, "Expand").props.onClick();
+  decidedView = renderOneDecided();
+  assert.ok(b.button(decidedView, "Collapse"), "already-decided card expands inline on click");
+  assert.equal(b.label(decidedView).match(/Approved by Sam Rivera · done/g)?.length, 1, "decided status shown once in expanded header, not duplicated in footer");
 });
 
 test("the queue the badge polls carries each review's capture into the queue rows, from _meta", async (t) => {

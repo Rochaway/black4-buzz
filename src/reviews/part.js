@@ -9,6 +9,8 @@
  * Buzz has no optional inject. */
 const REVIEWS_INJECT = Object.freeze(["react", "pages", "panels", "conversation"]);
 const REVIEWS_PAGE = "reviews";
+/** Start inline chat review cards collapsed when a message carries this many or more review links. */
+const INLINE_REVIEW_COLLAPSE_THRESHOLD = 3;
 /** The page's route: { business?, asset?, item? } (a sidebar row, a notification). */
 const REVIEWS_ROUTE = Object.freeze({ version: 1, validate: (params) => !!params && typeof params === "object" && !Array.isArray(params)
   && Object.entries(params).every(([key, value]) => ["business", "asset", "item"].includes(key) && typeof value === "string" && value.length <= 200) });
@@ -345,12 +347,49 @@ function reviewsPart(ctx, bridge, services = {}) {
     matches: (url) => Boolean(reviewUrl(url)),
     component: function ReviewLink() { return h(ui.LinkChip, { label: "Black 4 review" }); },
   });
+  /** Opens the full Reviews dock page focused on this review, falling back to
+   * Buzz's side panel when navigation isn't available or declines the open. */
+  const openFullView = (url, fallback, review = null, item = null) => {
+    const locator = reviewLocator(url);
+    const param = (value) => (typeof value === "string" && value.length > 0 && value.length <= 200 ? value : undefined);
+    const business = param(review?.businessId ?? locator?.businessId);
+    const asset = param(review?.assetId ?? locator?.assetId);
+    const itemKey = param(item?.key ?? locator?.itemKey);
+    const nav = optional("navigation");
+    if (typeof nav?.open === "function" && asset) {
+      const params = {
+        ...(business ? { business } : {}),
+        asset,
+        ...(itemKey ? { item: itemKey } : {}),
+      };
+      setView({ filter: business ?? null, entry: { businessId: business, assetId: asset, itemKey } });
+      try {
+        Promise.resolve(nav.open(pageTarget(params))).then(
+          (result) => {
+            if (result && typeof result === "object" && result.status && result.status !== "opened") fallback?.();
+          },
+          () => { fallback?.(); },
+        );
+      } catch {
+        fallback?.();
+      }
+      return;
+    }
+    fallback?.();
+  };
   function ReviewPreview({ url, open }) {
     const link = useConnection();
     if (link.status !== "connected") return h(ui.MessageCard, { label: "Black 4 review" }, h(NotConnected, { link, compact: true }));
-    return h(InlineReviewCard, { url, open });
+    return h(InlineReviewCard, {
+      url,
+      defaultCollapsed: false,
+      open: () => open?.(url),
+      openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
+    });
   }
-  /** Full-sized, Buzz-native decision cards for every review link in a message. */
+  /** Buzz-native decision cards for every review link in a message: 1–2 pending
+   * cards start expanded, 3+ (and already-decided cards) start collapsed with
+   * inline Expand/Collapse and Full view → Reviews dock page. */
   function ReviewMessageCard({ message, open }) {
     const link = useConnection();
     const urls = reviewLinksIn(message?.content);
@@ -361,7 +400,14 @@ function reviewsPart(ctx, bridge, services = {}) {
     if (!urls.length) return null;
     const label = urls.length === 1 ? "Black 4 decision" : `${urls.length} Black 4 decisions`;
     if (link.status !== "connected") return h(ui.MessageCard, { label }, h(NotConnected, { link, compact: true }));
-    return h(ui.Stack, { gap: 2 }, ...urls.map((url) => h(InlineReviewCard, { key: url, url, open: () => open?.(url) })));
+    const defaultCollapsed = urls.length >= INLINE_REVIEW_COLLAPSE_THRESHOLD;
+    return h(ui.Stack, { gap: 2 }, ...urls.map((url) => h(InlineReviewCard, {
+      key: url,
+      url,
+      defaultCollapsed,
+      open: () => open?.(url),
+      openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
+    })));
   }
   if (typeof ctx.conversation.registerAccessory === "function") {
     ctx.conversation.registerAccessory({ id: "review-decisions", title: "Black 4 decisions", order: -10, placement: "message", component: ReviewMessageCard });

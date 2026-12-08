@@ -188,7 +188,7 @@ function reviewScreens(React, store, bridge) {
 
   // ---- deciding --------------------------------------------------------------------
   /** The bar at the bottom: Approve, Ask for changes, Reject; then Undo; then the receipt. */
-  function Decide({ review, item, onReload, autoFocus, compose, setCompose }) {
+  function Decide({ review, item, onReload, autoFocus, compose, setCompose, hideDecidedStatus = false }) {
     useStore();
     const id = reviewItemId(review.businessId, review.assetId, item.key);
     const receipt = store.receipt(id);
@@ -228,6 +228,12 @@ function reviewScreens(React, store, bridge) {
         : h(Button, { key: "shelve", variant: "ghost", shape: "capsule", loading: shelf?.state === "saving" && shelf.action === "shelve", onClick: () => void store.shelve(review, { unshelve: false }) }, "Shelve"))
       : null;
     if (decision || !item.decidable) {
+      if (hideDecidedStatus) {
+        const extraStatus = [decision?.feedback ? Caption(decision.feedback) : null, shelfLine, shelfError].filter(Boolean);
+        const extraAction = review.shelved ? shelfButton : null;
+        if (!extraStatus.length && !extraAction) return null;
+        return h(DecisionBar, { status: extraStatus.length ? h(Stack, { gap: 2 }, ...extraStatus) : null }, extraAction);
+      }
       return h(DecisionBar, { status: h(Stack, { gap: 2 }, Strong(reviewState(item, receipt).text), shelfLine, shelfError) },
         decision?.feedback ? Caption(decision.feedback) : null,
         review.shelved ? shelfButton : null);
@@ -432,8 +438,10 @@ function reviewScreens(React, store, bridge) {
     return h(CANVAS.fallback, { item });
   }
 
-  /** Full-sized, Buzz-native decision card rendered right inside a chat message. */
-  function InlineReviewCard({ url, open }) {
+  /** Buzz-native decision card rendered inside a chat message: compact ~2-line
+   * strip when collapsed (3+ links in one message, or already decided on load),
+   * expanding inline into the full DecisionCard, with Full view → Reviews page. */
+  function InlineReviewCard({ url, open, openFullView, defaultCollapsed = false }) {
     useStore();
     const link = useConnection();
     const locator = reviewLocator(url);
@@ -441,6 +449,9 @@ function reviewScreens(React, store, bridge) {
     const [opened, setOpened] = React.useState(null);
     const [revision, setRevision] = React.useState(0);
     const [compose, setCompose] = React.useState(null);
+    // null follows the automatic default; true/false tracks explicit Expand/Collapse.
+    const [manualExpanded, setManualExpanded] = React.useState(null);
+    React.useEffect(() => { setManualExpanded(null); }, [url]);
     React.useEffect(() => {
       let live = true;
       if (link.status !== "connected" || !locator?.assetId) return () => { live = false; };
@@ -455,37 +466,73 @@ function reviewScreens(React, store, bridge) {
     const item = review ? (review.items.find((candidate) => candidate.key === locator.itemKey) ?? review.items.find((candidate) => candidate.key === review.focusItemKey) ?? review.items[0]) : null;
     const id = review && item ? reviewItemId(review.businessId, review.assetId, item.key) : null;
     React.useEffect(() => setCompose(null), [id, item?.version]);
+    const onFullView = openFullView ? () => openFullView(review, item) : open;
     if (failed && !review) {
       return h(MessageCard, { label: "Black 4 review" },
         h(MessageRow, {
           title: "A Black 4 review",
           subtitle: failed.code === "elsewhere" ? "Not in your queue" : "Couldn't read it",
-          onOpen: open,
-          openLabel: "Open",
+          onOpen: onFullView,
+          openLabel: "Full view",
         }));
     }
     if (!review || !item) {
-      return h(DecisionCard, {
-        label: "Loading Black 4 decision",
-        header: [
-          Strong("Black 4 review"),
-          open ? h(Button, { key: "expand", size: "sm", variant: "outline", onClick: open }, "Expand") : null,
-        ],
-      }, h(Skeleton, { layout: "item" }));
+      return h(MessageCard, { label: "Loading Black 4 decision" },
+        h(MessageRow, {
+          title: "Black 4 review",
+          loading: true,
+          actions: onFullView ? [h(Button, { key: "full-view", size: "sm", variant: "ghost", onClick: onFullView }, "Full view")] : undefined,
+        }));
     }
     const card = item.card ?? {};
     const headline = reviewHeadline({ question: card.question, title: item.title, reviewTitle: review.title });
     const receipt = store.receipt(id);
+    const decision = receipt?.decision ?? item.decision;
     const state = reviewState(item, receipt);
+    const badgeText = !decision && review.shelved ? "Shelved" : state.text;
     const destination = reviewDestination(item);
     const itemAssignee = reviewAssigneeOf(review, item);
     const assigneeLabel = reviewAssigneeLabel({ assignedToMe: itemAssignee.assignedToMe, assigneeName: itemAssignee.name });
+    const isPositiveState = Boolean(decision?.verdict === "approved" && decision?.executionStatus !== "blocked");
+    // Already-decided cards loaded from history start collapsed; cards decided
+    // in-session (with a live receipt) stay expanded so the receipt stays visible.
+    const alreadyDecided = Boolean((item.decision || !item.decidable) && !receipt);
+    const expanded = manualExpanded !== null ? manualExpanded : (!defaultCollapsed && !alreadyDecided);
+
+    if (!expanded) {
+      const { maker } = reviewByline(review, item);
+      const makerProfile = maker.pubkey ? bridge.profile?.(maker.pubkey) : null;
+      const makerName = makerProfile?.name || maker.name;
+      const contextLine = [review.businessName, makerName, destination?.name, assigneeLabel].filter(Boolean).join(" · ");
+      const pictureKind = store.pictureKind(review.businessId, review.assetId, item.key);
+      const queuedEntry = reviewOrder(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key);
+      const thumbnail = (queuedEntry ? store.queuePicture(queuedEntry) : null)
+        ?? (pictureKind ? store.picture(review.businessId, review.assetId, item.key, pictureKind) : null);
+      const avatar = thumbnail
+        ? null
+        : h(Avatar, { name: makerName, picture: makerProfile?.picture, size: "small", shape: maker.agent ? "squircle" : "circle" });
+      const expandInline = () => setManualExpanded(true);
+      return h(MessageCard, { key: `${id}@${item.version}`, label: headline },
+        h(MessageRow, {
+          title: headline,
+          subtitle: contextLine,
+          thumbnail,
+          avatar,
+          onActivate: expandInline,
+          activateLabel: `Expand ${headline}`,
+          actions: [
+            h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText),
+            h(Button, { key: "expand", size: "sm", variant: "outline", "aria-expanded": false, onClick: expandInline }, "Expand"),
+            onFullView ? h(Button, { key: "full-view", size: "sm", variant: "ghost", onClick: onFullView }, "Full view") : null,
+          ].filter(Boolean),
+        }));
+    }
+
     const ownGoals = reviewGoalsOf(item.goals ?? review.goals);
     const goals = ownGoals.length ? ownGoals : reviewListed(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key)?.goals ?? [];
     const at = review.items.indexOf(item);
     const among = review.items.length > 1 ? Caption(`Decision ${at + 1} of ${review.items.length}${review.title ? ` in ${review.title}` : ""}`) : null;
     const replaced = reviewReplaces(review);
-    const isPositiveState = state.tone === "done" || state.tone === "approved";
     const metaChips = [
       card.stake?.text ? h(Chip, { key: "stake", glyph: STAKE_GLYPH[card.stake?.kind] ?? null, label: card.stake.text }) : null,
       ...(card.facts ?? []).slice(0, 4).map((fact, index) => h(Chip, { key: `fact-${index}`, label: fact })),
@@ -501,21 +548,22 @@ function reviewScreens(React, store, bridge) {
         assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel }) : null,
         destination ? h(Chip, { key: "writes", label: destination.name, picture: destination.logo ?? undefined,
           title: destination.state === "known" ? `Approving changes ${destination.system}` : destination.name }) : null,
-        h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, state.text),
-        open ? h(Button, { key: "expand", size: "sm", variant: "outline", onClick: open }, "Expand") : null),
+        h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText),
+        h(Button, { key: "collapse", size: "sm", variant: "ghost", "aria-expanded": true, onClick: () => { setCompose(null); setManualExpanded(false); } }, "Collapse"),
+        onFullView ? h(Button, { key: "full-view", size: "sm", variant: "outline", onClick: onFullView }, "Full view") : null),
     ];
     return h(DecisionCard, {
       key: `${id}@${item.version}`,
       label: headline,
       header,
-      footer: h(Decide, { review, item, compose, setCompose, onReload: () => setRevision((n) => n + 1), autoFocus: false }),
+      footer: h(Decide, { review, item, compose, setCompose, onReload: () => setRevision((n) => n + 1), autoFocus: false, hideDecidedStatus: true }),
     },
       h(Stack, { gap: 2 },
         replaced ? Caption(replaced) : null,
         among,
         Title(headline),
         metaChips.length ? h(ChipRow, null, ...metaChips) : null),
-      h(InlineWork, { review, item, open }),
+      h(InlineWork, { review, item, open: onFullView }),
       h(Details, { review, item }));
   }
 

@@ -96,7 +96,7 @@ export function collect() {
       h(ui.Byline, { avatar: "a", name: "N", app: "A", origin: "O", originGlyph: "clock" }), h(ui.Byline, { name: "N", origin: "O", originGlyph: "message", onOrigin() {} }),
       h(ui.Canvas, { label: "L", toolbar: ["t"] }, h(ui.CanvasImage, { src: "s", alt: "A" })), h(ui.CanvasImage, { alt: "A" }), h(ui.Layers, null, "a", "b"), h(ui.Byline, { name: "N", badge: "Signed", detail: "D", origin: "O" }), h(ui.QuietLine, { glyph: "money" }, "q"), ui.Question("q"), ui.Permits("p"), h(ui.Article, { label: "L" }, "x"),
       h(ui.Tabs, { label: "L", value: "a", variant: "segmented", items: [{ value: "a", label: "A" }], onChange() {} }),
-      h(ui.MessageCard, { label: "L" }, h(ui.MessageRow, { title: "T", subtitle: "S", onOpen() {} }), h(ui.MessageRow, { title: "T", loading: true })),
+      h(ui.MessageCard, { label: "L" }, h(ui.MessageRow, { title: "T", subtitle: "S", onOpen() {} }), h(ui.MessageRow, { title: "T", subtitle: "S", onActivate() {}, actions: ["a"] }), h(ui.MessageRow, { title: "T", loading: true })),
       ui.Title("t"), ui.Heading("h"), ui.Paragraph("p"), ui.Caption("c"), ui.Strong("s"), ui.Lines("a", "b"), ui.Line("l", { role: "status" }), ui.Line("l", { danger: true }), ui.Pre("p"));
     // The agent parts, with a pack avatar, a photo and no picture.
     const pack = ui.AVATARS[0].url;
