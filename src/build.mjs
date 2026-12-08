@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 /** Each module: its marker name and its source files, stamped in order. */
 const sharedFleet = ["src/fleet/team.js", "src/fleet/businesses.js", "src/fleet/roster.js", "src/fleet/navigation.js"];
 export const MODULES = [
-  { name: "reviews", files: ["src/reviews/logos.js", "src/reviews/data.js", "src/reviews/ui.js", "src/reviews/part.js"] },
+  { name: "reviews", files: ["src/reviews/logos.js", "src/reviews/data.js", "src/reviews/ui.js", "src/reviews/wake.js", "src/reviews/part.js"] },
   { name: "updates", files: ["src/updates/watch.js"] },
   { name: "guide", files: ["src/guide/agent-guide.js"] },
   { name: "welcome", files: ["src/welcome/welcome.js"] },
