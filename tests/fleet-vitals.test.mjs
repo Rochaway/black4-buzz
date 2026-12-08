@@ -2,7 +2,7 @@
 // known fields; a context nearly full or a loop happening now reads as a warning; unknown is never shown as 0.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildFleet, fleetHostAgent, fleetVitals, fleetVitalsLine, fleetSlotLabel, fleetVitalsEvidence } from "../plugins/staff/plugin.js";
+import { buildFleet, fleetHostAgent, fleetVitals, fleetVitalsLine, fleetSlotLabel, fleetVitalsEvidence, fleetSeatGroups, fleetAgentCompactions } from "../plugins/staff/plugin.js";
 
 const A = "wss://alpha.communities.example.org";
 const K = "c".repeat(64);
@@ -65,4 +65,44 @@ test("sign-in slots read as people say them", () => {
   assert.equal(fleetSlotLabel("claude-key"), "Claude API key");
   assert.equal(fleetSlotLabel("antigravity"), "Antigravity");
   assert.equal(fleetSlotLabel(undefined), "Unknown sign-in");
+});
+
+test("the line's denominator is the one the percent used, and half-known numbers read cleanly", () => {
+  const h = health({ context: { used: 180000, window: 200000, compactAt: 250000, percent: 90 }, maxTurnSeconds: null, relayDenied: 2, compactions: 0 });
+  const line = fleetVitalsLine({ health: h });
+  assert.match(line, /context 90% \(180k of 200k\)/);
+  assert.match(line, /17 turns \(typical 4s\)/);
+  assert.match(line, /relay refused it 2×/);
+  assert.equal(fleetVitalsLine({ seat: { owner: "a", slot: "claude", agents: 3, running: 1 } }), "Claude sign-in shared by 3 agents here",
+    "a seat alone is not a 24h number");
+});
+
+const vit = (owner, slot, over = {}) => ({ health: health(over), seat: { owner, slot, agents: 1, running: 1 } });
+const dep = (communityId, vitals, extra = {}) => ({ communityId, vitals, state: "idle", ...extra });
+
+test("subscriptions: each group judges only its own seat's copies, counts copies, and the unknown goes last", () => {
+  const limited = { lastHour: { compactions: 0, rateLimited: 2, restarts: 0 } };
+  const agents = [
+    { pubkey: "a", name: "Analyst", deployments: [
+      dep("c1", vit("joey@example.org", "claude"), { agentPubkey: "a1", host: { id: "h1" } }),
+      dep("c2", vit("joey@example.org", "codex", limited), { agentPubkey: "a2", host: { id: "h2" }, state: "working" }),
+      dep("c3", vit("joey@example.org", "claude"), { agentPubkey: "a3", host: { id: "h1" } })] },
+    ...["m1", "m2", "m3", "m4"].map((k) => ({ pubkey: k, name: k, deployments: [dep("c1", undefined)] })),
+    { pubkey: "n", name: "Unowned", deployments: [dep("c1", vit(null, "claude"))] },
+  ];
+  const groups = fleetSeatGroups(agents);
+  assert.deepEqual(groups.map((g) => g.id), ["joey@example.org|claude", "joey@example.org|codex", "unknown-seat"]);
+  const claude = groups[0];
+  assert.equal(claude.tone, "ok", "the Codex copy's rate limits don't bleed into Claude");
+  assert.equal(claude.meta, "2 copies");
+  assert.equal(claude.agents.length, 1);
+  assert.deepEqual([groups[1].tone, groups[1].meta], ["warning", "1 working now · 1 rate limited in the last hour"]);
+  assert.equal(groups[2].agents.length, 5, "no owner is no known sign-in");
+});
+
+test("compactions count each process once, however many communities it serves", () => {
+  const shared = vit("joey@example.org", "claude", { compactions: 4 });
+  const agent = { pubkey: "a", deployments: [dep("c1", shared, { host: { id: "h1" } }), dep("c2", shared, { host: { id: "h1" } }),
+    dep("c3", vit("joey@example.org", "claude", { compactions: 2 }), { agentPubkey: "b", host: { id: "h1" } })] };
+  assert.equal(fleetAgentCompactions(agent), 6);
 });

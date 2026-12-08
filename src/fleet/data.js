@@ -182,7 +182,7 @@ function fleetVitals(row) {
     owner: typeof rawSeat.owner === "string" && rawSeat.owner ? rawSeat.owner : null, slot: rawSeat.slot,
     agents: num(rawSeat.agents), running: num(rawSeat.running),
   } : null;
-  return { ...(health ? { health } : {}), ...(seat ? { seat } : {}) };
+  return health || seat ? { ...(health ? { health } : {}), ...(seat ? { seat } : {}) } : undefined;
 }
 
 function fleetHostAgent(row) {
