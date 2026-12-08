@@ -145,6 +145,8 @@ function buildFleet(input) {
       agent.harness ??= a.harness ?? null;
       agent.model ??= a.model ?? null;
       if (a.definition?.id && !agent.definition) agent.definition = { ...a.definition };
+      agent.respondTo ??= a.respondTo ?? null;
+      agent.access ??= a.access ?? null;
       const hostInfo = { id: h.id, label: h.label, kind: h.kind, healthy: h.healthy ?? null, checkedAt: h.checkedAt ?? null, ...(h.needsApproval ? { needsApproval: true } : {}) };
       if (!agent.primaryHost || (agent.primaryHost.healthy === false && hostInfo.healthy !== false)) agent.primaryHost = hostInfo;
       if (Array.isArray(a.communities) && a.communities.length) {
@@ -340,6 +342,8 @@ function finishAgent(agent, now, communities) {
     harness: agent.harness,
     model: agent.model,
     ...(agent.definition ? { definition: agent.definition } : {}),
+    ...(agent.respondTo ? { respondTo: agent.respondTo } : {}),
+    ...(agent.access ? { access: agent.access } : {}),
     ...(agent.primaryHost ? { host: agent.primaryHost } : {}),
     runs: runs.length === 1 ? runs[0] : runs.length ? "mixed" : agent.runtime ?? "unknown",
     health,
