@@ -159,10 +159,37 @@ function fleetLinks(data) {
   }));
 }
 /** list_businesses as community host -> { id, name }, only where one business holds the community. */
+/** A host's health numbers for one agent (agentctl list `health` and `seat`), kept to known fields: unknown stays null,
+ * never 0. Only counts and sizes leave the machine. */
+function fleetVitals(row) {
+  const raw = row.health && typeof row.health === "object" ? row.health : null;
+  const rawSeat = row.seat && typeof row.seat === "object" ? row.seat : null;
+  if (!raw && !rawSeat) return undefined;
+  const num = (v) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+  const counts = (o, keys) => Object.fromEntries(keys.map((k) => [k, num(o?.[k])]));
+  const c = raw?.context && typeof raw.context === "object" ? raw.context : null;
+  const stops = raw?.stops && typeof raw.stops === "object"
+    ? Object.fromEntries(Object.entries(raw.stops).filter(([k, v]) => /^[a-z_]{1,40}$/.test(k) && num(v) != null)) : null;
+  const health = raw ? {
+    since: fleetMs(raw.since) ? fleetIsoAt(fleetMs(raw.since)) : null,
+    context: c && num(c.used) != null ? { ...counts(c, ["used", "window", "compactAt", "percent"]), at: fleetMs(c.at) ? fleetIsoAt(fleetMs(c.at)) : null } : null,
+    ...counts(raw, ["compactions", "sessions", "restarts", "turns", "turnsPerHour", "openTurns", "medianTurnSeconds", "maxTurnSeconds",
+      "tokens", "errors", "rateLimited", "relayLost", "relayDenied"]),
+    stops,
+    lastHour: raw.lastHour && typeof raw.lastHour === "object" ? counts(raw.lastHour, ["compactions", "rateLimited", "restarts"]) : null,
+  } : null;
+  const seat = rawSeat && typeof rawSeat.slot === "string" && rawSeat.slot ? {
+    owner: typeof rawSeat.owner === "string" && rawSeat.owner ? rawSeat.owner : null, slot: rawSeat.slot,
+    agents: num(rawSeat.agents), running: num(rawSeat.running),
+  } : null;
+  return health || seat ? { ...(health ? { health } : {}), ...(seat ? { seat } : {}) } : undefined;
+}
+
 function fleetHostAgent(row) {
   const signin = row.signin && typeof row.signin === "object" ? row.signin : null;
   const error = row.keepsStopping ? "Keeps stopping" : signin?.required && !signin.renews ? "Needs its sign-in renewed" : typeof row.modelProblem === "string" && row.modelProblem ? row.modelProblem : undefined;
-  const lastTurnAt = fleetMs(row.lastTurnAt ?? row.lastActiveAt ?? row.heartbeatAt ?? (typeof row.heartbeat === "string" ? row.heartbeat : null));
+  const lastTurnAt = fleetMs(row.lastTurnAt ?? row.lastActiveAt ?? row.heartbeatAt ?? row.health?.lastTurnAt ?? (typeof row.heartbeat === "string" ? row.heartbeat : null));
+  const vitals = fleetVitals(row);
   const communities = Array.isArray(row.communities)
     ? row.communities
       .filter((c) => c && typeof c.community === "string" && c.community.trim())
@@ -203,6 +230,7 @@ function fleetHostAgent(row) {
     // Who it answers and how much it may do: a copy made from it keeps both.
     ...(typeof row.respondTo === "string" && row.respondTo ? { respondTo: row.respondTo } : {}),
     ...(row.access === "platform" || row.access === "full" ? { access: row.access } : {}),
+    ...(vitals ? { vitals } : {}),
   };
 }
 const fleetHostRow = (host) => ({ id: host.id, label: host.label ?? host.id, kind: host.kind === "hardware" ? "hardware" : "cloud",
@@ -468,4 +496,4 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = 
   };
 }
 
-export { fleetCollector, fleetLinks, fleetHostAgent, fleetCommunityWaiting, fleetInboxKind, fleetWaitingTarget, FLEET_FAST_MS, FLEET_SLOW_MS };
+export { fleetCollector, fleetLinks, fleetHostAgent, fleetVitals, fleetCommunityWaiting, fleetInboxKind, fleetWaitingTarget, FLEET_FAST_MS, FLEET_SLOW_MS };

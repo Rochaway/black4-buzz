@@ -2744,6 +2744,10 @@ export { fleetOpenTarget, fleetOpen, fleetMatchesAskTarget, fleetCreateAskHandof
 const FLEET_QUIET_MS = 24 * 60 * 60 * 1000;
 /** No sign of life anywhere for this long, and nothing running it: a retired agent, kept off the counts and alerts. */
 const FLEET_RETIRED_MS = 30 * 24 * 60 * 60 * 1000;
+/** A context this full (percent of where it compacts, or of its window) needs a look. */
+const FLEET_CONTEXT_WARN = 85;
+/** This many compactions, rate limits or restarts in the last hour is a loop, not bad luck. */
+const FLEET_LOOP_PER_HOUR = 3;
 /** A turn still running after this long is probably stuck. */
 const FLEET_STUCK_MS = 30 * 60 * 1000;
 /** Typing or a running turn seen this recently counts as working now. */
@@ -2757,6 +2761,21 @@ const fleetTime = (value) => {
   return Number.isFinite(ms) ? ms : null;
 };
 const fleetIso = (ms) => (ms == null ? null : new Date(ms).toISOString());
+/** A host's health numbers that need a person, as warnings: a context nearly full, or a compaction, rate-limit or
+ * restart loop happening now. Unknown numbers say nothing. */
+function fleetVitalsEvidence(vitals, at) {
+  const h = vitals?.health;
+  if (!h) return [];
+  const texts = [];
+  const percent = h.context?.percent;
+  if (typeof percent === "number" && percent >= FLEET_CONTEXT_WARN) texts.push(`Context ${Math.round(percent)}% full`);
+  const loops = [["compactions", "Compacted"], ["rateLimited", "Rate limited"], ["restarts", "Restarted"]];
+  for (const [key, verb] of loops) {
+    const n = h.lastHour?.[key];
+    if (typeof n === "number" && n >= FLEET_LOOP_PER_HOUR) texts.push(`${verb} ${n} times in the last hour`);
+  }
+  return texts.map((text) => ({ health: "warning", source: "host", at: at ?? null, text }));
+}
 const worstHealth = (list) => list.reduce((worst, next) => (FLEET_HEALTH.indexOf(next) < FLEET_HEALTH.indexOf(worst) ? next : worst), "ok");
 
 /**
@@ -2772,7 +2791,8 @@ const worstHealth = (list) => list.reduce((worst, next) => (FLEET_HEALTH.indexOf
  *   links: [{ ownerEmail, ownerKey, linkId, staff: bool, agents: [{agentKey, label?, lastUsedAt, blocked}] }],
  *   seats: [{ agentKey, businessId }],
  *   hosts: [{ id, label, kind: cloud|hardware, communityHost?, businessId?, healthy: bool|null, checkedAt?, error?,
- *             agents?: [{ pubkey, name?, running: bool, lastTurnAt?, error?, harness?, model?, relays?: string[], businessId? }] }],
+ *             agents?: [{ pubkey, name?, running: bool, lastTurnAt?, error?, harness?, model?, relays?: string[], businessId?,
+ *                         vitals?: { health?, seat? } }] }],   // vitals: fleetVitals (agentctl list health and seat)
  *   businessNames?: Map<businessId, name>,   // list_businesses, to name a customer's agents
  *   owners?: Map<agentKey, { staff: bool, businessId? }>,  // owners verified by signature, as Black 4 knows them
  *   waiting?: { items: [{ communityId, communityName, id, channelId, rootId?, threadOnly?, authorId, sender?, kind: dm|mention|thread|other,
@@ -2894,6 +2914,8 @@ function buildFleet(input) {
           else if (c.error) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: c.error });
           else if (a.error) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: a.error });
           else if (c.running === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `Stopped on ${h.label}`, stopped: true });
+          if (a.vitals) d.vitals = a.vitals;
+          if (h.healthy !== false && c.running !== false) d.evidence.push(...fleetVitalsEvidence(a.vitals, h.checkedAt));
         }
       } else {
         const relays = [...(a.relays ?? []), ...(h.communityHost ? [h.communityHost] : [])];
@@ -2907,6 +2929,8 @@ function buildFleet(input) {
           if (h.healthy === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `${h.label} isn't answering${h.error ? `: ${h.error}` : ""}` });
           else if (a.error) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: a.error });
           else if (a.running === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `Stopped on ${h.label}`, stopped: true });
+          if (a.vitals) d.vitals = a.vitals;
+          if (h.healthy !== false && a.running !== false) d.evidence.push(...fleetVitalsEvidence(a.vitals, h.checkedAt));
         }
       }
     }
@@ -3043,6 +3067,7 @@ function finishAgent(agent, now, communities) {
       ...(d.definition ? { definition: d.definition } : {}),
       ...(d.answerChannels?.length ? { answerChannels: d.answerChannels } : {}),
       ...(sync ? { sync } : {}),
+      ...(d.vitals ? { vitals: d.vitals } : {}),
       state, health,
       evidence: evidence.map(({ health: h, source, at, text, where }) => ({ health: h, source, at, text, ...(where ? { where } : {}) })),
       lastSeen: last ? { at: fleetIso(last.ms), source: last.source } : null,
@@ -3179,7 +3204,7 @@ function fleetAttention(agents, hosts, communities) {
   return issues.sort((a, b) => (a.severity === b.severity ? 0 : a.severity === "down" ? -1 : 1));
 }
 
-export { buildFleet, fleetWaiting, FLEET_HEALTH, FLEET_RUNS_LABEL, FLEET_QUIET_MS, FLEET_RETIRED_MS, FLEET_STUCK_MS, FLEET_WORKING_MS };
+export { buildFleet, fleetWaiting, fleetVitalsEvidence, FLEET_CONTEXT_WARN, FLEET_LOOP_PER_HOUR, FLEET_HEALTH, FLEET_RUNS_LABEL, FLEET_QUIET_MS, FLEET_RETIRED_MS, FLEET_STUCK_MS, FLEET_WORKING_MS };
 
 // ---- Command Center: live collectors -------------------------------------------
 // Fills buildFleet's inputs from what this Buzz already holds and what Black 4
@@ -3342,10 +3367,37 @@ function fleetLinks(data) {
   }));
 }
 /** list_businesses as community host -> { id, name }, only where one business holds the community. */
+/** A host's health numbers for one agent (agentctl list `health` and `seat`), kept to known fields: unknown stays null,
+ * never 0. Only counts and sizes leave the machine. */
+function fleetVitals(row) {
+  const raw = row.health && typeof row.health === "object" ? row.health : null;
+  const rawSeat = row.seat && typeof row.seat === "object" ? row.seat : null;
+  if (!raw && !rawSeat) return undefined;
+  const num = (v) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+  const counts = (o, keys) => Object.fromEntries(keys.map((k) => [k, num(o?.[k])]));
+  const c = raw?.context && typeof raw.context === "object" ? raw.context : null;
+  const stops = raw?.stops && typeof raw.stops === "object"
+    ? Object.fromEntries(Object.entries(raw.stops).filter(([k, v]) => /^[a-z_]{1,40}$/.test(k) && num(v) != null)) : null;
+  const health = raw ? {
+    since: fleetMs(raw.since) ? fleetIsoAt(fleetMs(raw.since)) : null,
+    context: c && num(c.used) != null ? { ...counts(c, ["used", "window", "compactAt", "percent"]), at: fleetMs(c.at) ? fleetIsoAt(fleetMs(c.at)) : null } : null,
+    ...counts(raw, ["compactions", "sessions", "restarts", "turns", "turnsPerHour", "openTurns", "medianTurnSeconds", "maxTurnSeconds",
+      "tokens", "errors", "rateLimited", "relayLost", "relayDenied"]),
+    stops,
+    lastHour: raw.lastHour && typeof raw.lastHour === "object" ? counts(raw.lastHour, ["compactions", "rateLimited", "restarts"]) : null,
+  } : null;
+  const seat = rawSeat && typeof rawSeat.slot === "string" && rawSeat.slot ? {
+    owner: typeof rawSeat.owner === "string" && rawSeat.owner ? rawSeat.owner : null, slot: rawSeat.slot,
+    agents: num(rawSeat.agents), running: num(rawSeat.running),
+  } : null;
+  return health || seat ? { ...(health ? { health } : {}), ...(seat ? { seat } : {}) } : undefined;
+}
+
 function fleetHostAgent(row) {
   const signin = row.signin && typeof row.signin === "object" ? row.signin : null;
   const error = row.keepsStopping ? "Keeps stopping" : signin?.required && !signin.renews ? "Needs its sign-in renewed" : typeof row.modelProblem === "string" && row.modelProblem ? row.modelProblem : undefined;
-  const lastTurnAt = fleetMs(row.lastTurnAt ?? row.lastActiveAt ?? row.heartbeatAt ?? (typeof row.heartbeat === "string" ? row.heartbeat : null));
+  const lastTurnAt = fleetMs(row.lastTurnAt ?? row.lastActiveAt ?? row.heartbeatAt ?? row.health?.lastTurnAt ?? (typeof row.heartbeat === "string" ? row.heartbeat : null));
+  const vitals = fleetVitals(row);
   const communities = Array.isArray(row.communities)
     ? row.communities
       .filter((c) => c && typeof c.community === "string" && c.community.trim())
@@ -3386,6 +3438,7 @@ function fleetHostAgent(row) {
     // Who it answers and how much it may do: a copy made from it keeps both.
     ...(typeof row.respondTo === "string" && row.respondTo ? { respondTo: row.respondTo } : {}),
     ...(row.access === "platform" || row.access === "full" ? { access: row.access } : {}),
+    ...(vitals ? { vitals } : {}),
   };
 }
 const fleetHostRow = (host) => ({ id: host.id, label: host.label ?? host.id, kind: host.kind === "hardware" ? "hardware" : "cloud",
@@ -3651,7 +3704,7 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = 
   };
 }
 
-export { fleetCollector, fleetLinks, fleetHostAgent, fleetCommunityWaiting, fleetInboxKind, fleetWaitingTarget, FLEET_FAST_MS, FLEET_SLOW_MS };
+export { fleetCollector, fleetLinks, fleetHostAgent, fleetVitals, fleetCommunityWaiting, fleetInboxKind, fleetWaitingTarget, FLEET_FAST_MS, FLEET_SLOW_MS };
 
 // ---- Fleet Command Center: UI screens --------------------------------------
 // Drawn strictly with the Buzz UI kit (kit/buzz-ui.js). Zero homemade CSS or
@@ -3764,6 +3817,109 @@ function fleetSeverityRank(agent) {
   return 0;
 }
 
+const FLEET_SLOT_LABEL = { claude: "Claude", codex: "Codex", grok: "Grok", qwen: "Qwen", antigravity: "Antigravity", gemini: "Gemini" };
+/** A harness slot as people say it: "claude" is Claude (its subscription), "claude-key" Claude API key. */
+function fleetSlotLabel(slot) {
+  if (typeof slot !== "string" || !slot) return "Unknown sign-in";
+  const key = slot.endsWith("-key");
+  const harness = key ? slot.slice(0, -4) : slot;
+  return `${FLEET_SLOT_LABEL[harness] ?? harness}${key ? " API key" : ""}`;
+}
+function fleetTokens(n) {
+  if (typeof n !== "number") return "—";
+  return n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
+}
+function fleetSeconds(s) {
+  if (typeof s !== "number") return "—";
+  return s < 90 ? `${Math.round(s)}s` : s < 5400 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`;
+}
+/** The fullest context across an agent's deployments, with its deployment's numbers; null when none reports one. */
+function fleetFullest(agent) {
+  return (agent.deployments ?? []).map((d) => d.vitals?.health).filter((h) => typeof h?.context?.percent === "number")
+    .sort((x, y) => y.context.percent - x.context.percent)[0] ?? null;
+}
+/** One deployment's last day in a line: context, refreshes, turns, limits, and who shares its sign-in. Null when the
+ * host sent nothing; a number the harness never reports is left out, never shown as 0. */
+function fleetVitalsLine(vitals) {
+  const h = vitals?.health;
+  const seat = vitals?.seat;
+  const parts = [];
+  if (typeof h?.context?.percent === "number") {
+    // The same denominator agentctl used: where it compacts, or its window when that is smaller.
+    const limit = [h.context.compactAt, h.context.window].filter((n) => typeof n === "number" && n > 0);
+    parts.push(`context ${Math.round(h.context.percent)}% (${fleetTokens(h.context.used)}${limit.length ? ` of ${fleetTokens(Math.min(...limit))}` : ""})`);
+  }
+  if (h?.compactions) parts.push(fleetPlural(h.compactions, "compaction", "compactions"));
+  if (h?.restarts) parts.push(fleetPlural(h.restarts, "restart", "restarts"));
+  if (typeof h?.turns === "number") {
+    const times = [typeof h.medianTurnSeconds === "number" ? `typical ${fleetSeconds(h.medianTurnSeconds)}` : null,
+      typeof h.maxTurnSeconds === "number" ? `longest ${fleetSeconds(h.maxTurnSeconds)}` : null].filter(Boolean);
+    parts.push(`${fleetPlural(h.turns, "turn", "turns")}${times.length ? ` (${times.join(", ")})` : ""}`);
+  }
+  if (h?.rateLimited) parts.push(`rate limited ${h.rateLimited}×`);
+  if (h?.errors) parts.push(fleetPlural(h.errors, "error", "errors"));
+  if (h?.relayLost) parts.push(`relay dropped ${h.relayLost}×`);
+  if (h?.relayDenied) parts.push(`relay refused it ${h.relayDenied}×`);
+  const shared = typeof seat?.agents === "number" && seat.agents > 1 ? `${fleetSlotLabel(seat.slot)} sign-in shared by ${seat.agents} agents here` : null;
+  if (!parts.length) return shared;
+  return `Last 24h: ${parts.join(" · ")}${shared ? ` · ${shared}` : ""}`;
+}
+/** A seat's group id: whose sign-in and which harness slot. No owner is no known sign-in (agentctl's share_seats agrees). */
+const fleetSeatKey = (seat) => (seat?.owner && seat?.slot ? `${seat.owner}|${seat.slot}` : "unknown-seat");
+/**
+ * Agents by the subscription they run on, across every machine: agents on one sign-in share its limits. An agent
+ * whose copies run on several seats is in each; each group judges only the deployments on its own seat. Load counts
+ * copies (one per community deployment of a specialist), not merged rows. The unknown group always goes last.
+ */
+function fleetSeatGroups(agents) {
+  const groups = new Map();
+  for (const agent of agents) {
+    const bySeat = new Map();
+    for (const d of agent.deployments ?? []) {
+      const key = fleetSeatKey(d.vitals?.seat);
+      if (!bySeat.has(key)) bySeat.set(key, []);
+      bySeat.get(key).push(d);
+    }
+    if (!bySeat.size) bySeat.set("unknown-seat", []);
+    for (const [key, deployments] of bySeat) {
+      let g = groups.get(key);
+      if (!g) {
+        const seat = deployments[0]?.vitals?.seat;
+        g = { id: key, label: key === "unknown-seat" ? "Sign-in not reported" : `${fleetSlotLabel(seat.slot)} · ${seat.owner}`,
+          agents: [], copies: new Set(), working: new Set(), limited: new Set() };
+        groups.set(key, g);
+      }
+      g.agents.push(agent);
+      for (const d of deployments) {
+        const copy = `${d.agentPubkey ?? agent.pubkey}@${d.host?.id ?? ""}`;
+        g.copies.add(copy);
+        if (d.state === "working") g.working.add(copy);
+        if ((d.vitals?.health?.lastHour?.rateLimited ?? 0) > 0) g.limited.add(copy);
+      }
+    }
+  }
+  return [...groups.values()].map((g) => {
+    if (g.id === "unknown-seat") return { id: g.id, label: g.label, tone: "unknown", meta: "Runs where Black 4 can't see its sign-in", agents: g.agents };
+    const meta = [g.copies.size > g.agents.length ? `${g.copies.size} copies` : null, g.working.size ? `${g.working.size} working now` : null,
+      g.limited.size ? `${g.limited.size} rate limited in the last hour` : null].filter(Boolean).join(" · ");
+    return { id: g.id, label: g.label, tone: g.limited.size ? "warning" : "ok", meta, agents: g.agents, load: g.copies.size };
+  }).sort((x, y) => (x.id === "unknown-seat") - (y.id === "unknown-seat") || (y.load ?? 0) - (x.load ?? 0) || x.label.localeCompare(y.label));
+}
+/** An agent's compactions in the last day: each process once, however many communities it serves; copies add up. */
+function fleetAgentCompactions(agent) {
+  const seen = new Map();
+  for (const d of agent.deployments ?? []) {
+    const n = d.vitals?.health?.compactions;
+    if (typeof n === "number") seen.set(`${d.agentPubkey ?? agent.pubkey}@${d.host?.id ?? ""}`, n);
+  }
+  return [...seen.values()].reduce((sum, n) => sum + n, 0);
+}
+/** A row's description with its health line under it, when the host sent one. */
+function fleetWithVitals(h, Fragment, text, vitals) {
+  const line = fleetVitalsLine(vitals);
+  if (!line) return text;
+  return text ? h(Fragment, null, text, h("br"), line) : line;
+}
 function fleetShortKey(pubkey) {
   const s = String(pubkey ?? "");
   return s.length > 12 ? `${s.slice(0, 8)}…${s.slice(-4)}` : s || "—";
@@ -4249,6 +4405,7 @@ function fleetScreens(React, store, bridge) {
         else if (sort.key === "runs") diff = fleetRunsOn(a).localeCompare(fleetRunsOn(b));
         else if (sort.key === "communities") diff = (a.deployments?.length ?? 0) - (b.deployments?.length ?? 0);
         else if (sort.key === "lastSeen") diff = (a.lastSeen?.at ?? 0) - (b.lastSeen?.at ?? 0);
+        else if (sort.key === "context") diff = (fleetFullest(a)?.context.percent ?? -1) - (fleetFullest(b)?.context.percent ?? -1);
         else diff = fleetSeverityRank(a) - fleetSeverityRank(b);
         if (diff !== 0) return diff * dir;
         return ((b.lastSeen?.at ?? 0) - (a.lastSeen?.at ?? 0)) || a.name.localeCompare(b.name);
@@ -4335,6 +4492,10 @@ function fleetScreens(React, store, bridge) {
     const toTableRow = (agent) => ({ id: agent.pubkey, agent });
     const tableGroups = React.useMemo(() => {
       if (groupBy === "none") return null;
+      if (groupBy === "seat") return fleetSeatGroups(sortedAgents).map((g) => ({
+        id: g.id, label: g.label, tone: g.tone, meta: g.meta, count: g.agents.length,
+        rows: g.agents.map((agent) => ({ ...toTableRow(agent), key: `${agent.pubkey}@${g.id}` })),
+      }));
       const buckets = new Map();
       const add = (id, label, tone, meta, agent) => {
         let entry = buckets.get(id);
@@ -4370,7 +4531,7 @@ function fleetScreens(React, store, bridge) {
 
     const columns = [
       {
-        key: "name", label: "Agent", sortable: true, width: "27%",
+        key: "name", label: "Agent", sortable: true, width: "21%",
         // The avatar keeps its place beside the name; the team sits on its own line under it, on every row.
         render: ({ agent }) => h(AvatarCell, { avatar: h(Avatar, { name: agent.name, picture: agent.picture, size: "tiny", shape: "squircle" }) },
           Strong(agent.name),
@@ -4386,7 +4547,7 @@ function fleetScreens(React, store, bridge) {
           agent.reasons?.[0] ? Caption(agent.reasons[0]) : null),
       },
       {
-        key: "state", label: "Activity", sortable: true, width: "17%",
+        key: "state", label: "Activity", sortable: true, width: "15%",
         render: ({ agent }) => Lines(
           h(StatusBadge, { tone: fleetStateTone(agent.state) }, fleetStateLabel(agent.state)),
           agent.current?.summary ? Caption(agent.current.summary) : null),
@@ -4399,7 +4560,7 @@ function fleetScreens(React, store, bridge) {
           : h(Badge, null, fleetRunsOn(agent)),
       },
       {
-        key: "communities", label: "Communities", sortable: true, width: "17%",
+        key: "communities", label: "Communities", sortable: true, width: "14%",
         render: ({ agent }) => {
           const list = agent.deployments ?? [];
           if (!list.length) return Caption(agent.black4 ? "Black 4 only" : "None");
@@ -4410,6 +4571,20 @@ function fleetScreens(React, store, bridge) {
             title: `${d.name}: ${d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text ?? "needs a look" : fleetStateLabel(d.state)}`,
           }, d.name)),
             list.length > 2 ? Caption(`+${list.length - 2}`) : null);
+        },
+      },
+      {
+        key: "context", label: "Context", sortable: true, numeric: true, width: "10%",
+        // The fullest context it has anywhere, and how often it started over today. Blank when no host reports it.
+        render: ({ agent }) => {
+          const full = fleetFullest(agent);
+          const compactions = fleetAgentCompactions(agent);
+          // A compaction resets its context; the agent panel says "compactions" in full.
+          const caption = compactions ? Caption(fleetPlural(compactions, "reset", "resets")) : null;
+          if (!full) return compactions ? Lines(Strong("—"), caption) : Caption("—");
+          return Lines(
+            h(StatusBadge, { tone: full.context.percent >= FLEET_CONTEXT_WARN ? "warning" : "ok", title: fleetVitalsLine({ health: full }) ?? "" }, `${Math.round(full.context.percent)}%`),
+            caption);
         },
       },
       {
@@ -4837,12 +5012,12 @@ function fleetScreens(React, store, bridge) {
               return h(Row, {
                 key: `${d.agentPubkey ?? agent.pubkey}@${d.communityId}`,
                 title: d.name,
-                description: [
+                description: fleetWithVitals(h, Fragment, [
                   d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text : d.current?.summary ?? null,
                   receipt?.text ?? d.sync?.text ?? null,
                   d.host ? `${d.host.label}${d.host.healthy === false ? " (not answering)" : ""}` : fleetRunsLabel(d.runs),
                   d.lastSeen ? `seen ${fleetAgo(d.lastSeen.at, now)}` : d.health === "unknown" ? (d.evidence.find((e) => e.health === "unknown")?.text ?? "No observation from this community yet") : null,
-                ].filter(Boolean).join(" · "),
+                ].filter(Boolean).join(" · "), d.vitals),
                 trailing: h(ChipRow, null,
                   h(StatusBadge, { tone: d.health === "ok" ? fleetStateTone(d.state) : fleetHealthTone(d.health) }, d.health === "ok" ? fleetStateLabel(d.state) : fleetHealthLabel(d.health)),
                   h(IconButton, { label: `Open ${agent.name} in ${d.name}`, glyph: "external", onClick: () => jumpTo(deploymentTarget(agent, d)) })),
@@ -4976,6 +5151,7 @@ function fleetScreens(React, store, bridge) {
           { id: "community", label: "Group: Community" },
           { id: "owner", label: "Group: Owner" },
           { id: "host", label: "Group: Runs on" },
+          { id: "seat", label: "Group: Subscription" },
         ],
       }),
       h(Pill, {
@@ -5142,7 +5318,7 @@ function fleetScreens(React, store, bridge) {
   return { CommandCenterPage };
 }
 
-export { fleetView, fleetMergeCopies, fleetScreens, fleetFormatAge, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetTeamCounts, fleetKindLabel, fleetPreviewText, fleetWaitingNote, fleetWaitingCount, fleetWaitingRailCount };
+export { fleetView, fleetMergeCopies, fleetScreens, fleetVitalsLine, fleetSlotLabel, fleetSeatGroups, fleetAgentCompactions, fleetFormatAge, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetTeamCounts, fleetKindLabel, fleetPreviewText, fleetWaitingNote, fleetWaitingCount, fleetWaitingRailCount };
 
 // ---- Command Center: page, live data, navigation, edit and deploy -----------
 // Staff open "Black 4 Agents" in the dock and land here: every agent in every community, live. Data comes only from

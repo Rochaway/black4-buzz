@@ -14,6 +14,10 @@
 const FLEET_QUIET_MS = 24 * 60 * 60 * 1000;
 /** No sign of life anywhere for this long, and nothing running it: a retired agent, kept off the counts and alerts. */
 const FLEET_RETIRED_MS = 30 * 24 * 60 * 60 * 1000;
+/** A context this full (percent of where it compacts, or of its window) needs a look. */
+const FLEET_CONTEXT_WARN = 85;
+/** This many compactions, rate limits or restarts in the last hour is a loop, not bad luck. */
+const FLEET_LOOP_PER_HOUR = 3;
 /** A turn still running after this long is probably stuck. */
 const FLEET_STUCK_MS = 30 * 60 * 1000;
 /** Typing or a running turn seen this recently counts as working now. */
@@ -27,6 +31,21 @@ const fleetTime = (value) => {
   return Number.isFinite(ms) ? ms : null;
 };
 const fleetIso = (ms) => (ms == null ? null : new Date(ms).toISOString());
+/** A host's health numbers that need a person, as warnings: a context nearly full, or a compaction, rate-limit or
+ * restart loop happening now. Unknown numbers say nothing. */
+function fleetVitalsEvidence(vitals, at) {
+  const h = vitals?.health;
+  if (!h) return [];
+  const texts = [];
+  const percent = h.context?.percent;
+  if (typeof percent === "number" && percent >= FLEET_CONTEXT_WARN) texts.push(`Context ${Math.round(percent)}% full`);
+  const loops = [["compactions", "Compacted"], ["rateLimited", "Rate limited"], ["restarts", "Restarted"]];
+  for (const [key, verb] of loops) {
+    const n = h.lastHour?.[key];
+    if (typeof n === "number" && n >= FLEET_LOOP_PER_HOUR) texts.push(`${verb} ${n} times in the last hour`);
+  }
+  return texts.map((text) => ({ health: "warning", source: "host", at: at ?? null, text }));
+}
 const worstHealth = (list) => list.reduce((worst, next) => (FLEET_HEALTH.indexOf(next) < FLEET_HEALTH.indexOf(worst) ? next : worst), "ok");
 
 /**
@@ -42,7 +61,8 @@ const worstHealth = (list) => list.reduce((worst, next) => (FLEET_HEALTH.indexOf
  *   links: [{ ownerEmail, ownerKey, linkId, staff: bool, agents: [{agentKey, label?, lastUsedAt, blocked}] }],
  *   seats: [{ agentKey, businessId }],
  *   hosts: [{ id, label, kind: cloud|hardware, communityHost?, businessId?, healthy: bool|null, checkedAt?, error?,
- *             agents?: [{ pubkey, name?, running: bool, lastTurnAt?, error?, harness?, model?, relays?: string[], businessId? }] }],
+ *             agents?: [{ pubkey, name?, running: bool, lastTurnAt?, error?, harness?, model?, relays?: string[], businessId?,
+ *                         vitals?: { health?, seat? } }] }],   // vitals: fleetVitals (agentctl list health and seat)
  *   businessNames?: Map<businessId, name>,   // list_businesses, to name a customer's agents
  *   owners?: Map<agentKey, { staff: bool, businessId? }>,  // owners verified by signature, as Black 4 knows them
  *   waiting?: { items: [{ communityId, communityName, id, channelId, rootId?, threadOnly?, authorId, sender?, kind: dm|mention|thread|other,
@@ -164,6 +184,8 @@ function buildFleet(input) {
           else if (c.error) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: c.error });
           else if (a.error) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: a.error });
           else if (c.running === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `Stopped on ${h.label}`, stopped: true });
+          if (a.vitals) d.vitals = a.vitals;
+          if (h.healthy !== false && c.running !== false) d.evidence.push(...fleetVitalsEvidence(a.vitals, h.checkedAt));
         }
       } else {
         const relays = [...(a.relays ?? []), ...(h.communityHost ? [h.communityHost] : [])];
@@ -177,6 +199,8 @@ function buildFleet(input) {
           if (h.healthy === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `${h.label} isn't answering${h.error ? `: ${h.error}` : ""}` });
           else if (a.error) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: a.error });
           else if (a.running === false) d.evidence.push({ health: "down", source: "host", at: h.checkedAt ?? null, text: `Stopped on ${h.label}`, stopped: true });
+          if (a.vitals) d.vitals = a.vitals;
+          if (h.healthy !== false && a.running !== false) d.evidence.push(...fleetVitalsEvidence(a.vitals, h.checkedAt));
         }
       }
     }
@@ -313,6 +337,7 @@ function finishAgent(agent, now, communities) {
       ...(d.definition ? { definition: d.definition } : {}),
       ...(d.answerChannels?.length ? { answerChannels: d.answerChannels } : {}),
       ...(sync ? { sync } : {}),
+      ...(d.vitals ? { vitals: d.vitals } : {}),
       state, health,
       evidence: evidence.map(({ health: h, source, at, text, where }) => ({ health: h, source, at, text, ...(where ? { where } : {}) })),
       lastSeen: last ? { at: fleetIso(last.ms), source: last.source } : null,
@@ -449,4 +474,4 @@ function fleetAttention(agents, hosts, communities) {
   return issues.sort((a, b) => (a.severity === b.severity ? 0 : a.severity === "down" ? -1 : 1));
 }
 
-export { buildFleet, fleetWaiting, FLEET_HEALTH, FLEET_RUNS_LABEL, FLEET_QUIET_MS, FLEET_RETIRED_MS, FLEET_STUCK_MS, FLEET_WORKING_MS };
+export { buildFleet, fleetWaiting, fleetVitalsEvidence, FLEET_CONTEXT_WARN, FLEET_LOOP_PER_HOUR, FLEET_HEALTH, FLEET_RUNS_LABEL, FLEET_QUIET_MS, FLEET_RETIRED_MS, FLEET_STUCK_MS, FLEET_WORKING_MS };
