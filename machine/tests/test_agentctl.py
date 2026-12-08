@@ -2805,6 +2805,139 @@ class Health(DeviceBase):
         self.assertFalse(json.loads(out.stdout)["ok"])
 
 
+class AgentHealth(Base):
+    """The `health` block of each list row, from buzz-acp's own log, and the seat
+    (whose sign-in, which slot) it shares with the machine's other agents."""
+    NOW = 1_800_000_000
+
+    def stamp(self, ago):
+        return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(self.NOW - ago)) + ".123456Z"
+
+    def wire(self, ago, arrow, body):
+        return f"{self.stamp(ago)} DEBUG acp::wire: {arrow} {body}"
+
+    def usage(self, ago, used, size=200000, session="s1"):
+        return self.wire(ago, "←", json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": session, "update": {"sessionUpdate": "usage_update", "used": used, "size": size}}}, separators=(",", ":")))
+
+    def prompt(self, ago, rid):
+        return self.wire(ago, "→", f'{{"id":{rid},"jsonrpc":"2.0","method":"session/prompt","params":{{"sessionId":"s1"}}}}')
+
+    def result(self, ago, rid, reason="end_turn", total=1000, tail=False):
+        usage = f'"usage":{{"inputTokens":1,"totalTokens":{total}}}'
+        if tail:  # Antigravity puts the id last
+            return self.wire(ago, "←", f'{{"jsonrpc":"2.0","result":{{"stopReason":"{reason}",{usage}}},"id":{rid}}}')
+        return self.wire(ago, "←", f'{{"jsonrpc":"2.0","id":{rid},"result":{{"stopReason":"{reason}",{usage}}}}}')
+
+    def log(self, d, *lines, name="agent.raw.log", colour=False):
+        text = "\n".join(lines) + "\n"
+        if colour: text = text.replace(" DEBUG ", " \x1b[34mDEBUG\x1b[0m ")
+        (d / name).write_text(text)
+
+    def health(self, d, **settings):
+        return self.a.health_of(d, {**self.a.read_settings(d), **settings}, now=self.NOW)
+
+    def test_no_log_is_unknown_not_zero(self):
+        d = self.make_agent()
+        self.assertIsNone(self.health(d))
+
+    def test_context_turns_and_stops_from_the_wire_log(self):
+        d = self.make_agent()
+        self.log(d,
+                 f"{self.stamp(3000)}  INFO buzz-acp starting: v0.5.30",
+                 f"{self.stamp(2990)}  INFO pool::session: created heartbeat session s1 for agent 0",
+                 self.prompt(2900, 1), self.usage(2890, 30000), self.result(2800, 1, total=5000),
+                 self.prompt(1200, 2), self.usage(1100, 60000), self.result(900, 2, reason="cancelled", total=7000, tail=True),
+                 self.prompt(60, 3), self.usage(30, 90000),
+                 colour=True)
+        h = self.health(d, compactAt=150000)
+        self.assertEqual(h["context"], {"used": 90000, "window": 200000, "session": "s1", "compactAt": 150000,
+                                        "percent": 60.0, "at": self.a.iso_utc(self.NOW - 30)})
+        self.assertEqual((h["turns"], h["openTurns"], h["stops"]), (2, 1, {"end_turn": 1, "cancelled": 1}))
+        self.assertEqual((h["medianTurnSeconds"], h["maxTurnSeconds"]), (300.0, 300.0))
+        self.assertEqual((h["sessions"], h["restarts"], h["compactions"], h["tokens"]), (1, 1, 0, 12000))
+        self.assertEqual(h["lastTurnAt"], self.a.iso_utc(self.NOW - 900))
+        self.assertEqual(h["since"], self.a.iso_utc(self.NOW - 2990))
+
+    def test_without_compact_at_the_percent_is_of_the_window(self):
+        d = self.make_agent()
+        self.log(d, self.usage(10, 50000, size=1000000))
+        self.assertEqual(self.health(d, compactAt=None)["context"]["percent"], 5.0)
+
+    def test_a_session_falling_below_half_is_a_compaction_a_new_session_is_not(self):
+        d = self.make_agent()
+        self.log(d, self.usage(500, 118000), self.usage(400, 6000), self.usage(300, 100000),
+                 self.usage(200, 9000), self.usage(150, 15000, session="s2"), self.usage(100, 1000))
+        h = self.health(d)
+        self.assertEqual(h["compactions"], 2, "s1 compacted twice; s2 starting small is no compaction, nor a small session dipping")
+        self.assertEqual(h["context"]["session"], "s1")
+
+    def test_only_the_last_day_counts_and_the_cut_over_log_is_read_first(self):
+        d = self.make_agent()
+        day = 24 * 3600
+        self.log(d, self.prompt(day + 600, 1), self.result(day + 500, 1),
+                 f"{self.stamp(day + 400)}  INFO buzz-acp starting: v0.5.30",
+                 self.prompt(day + 100, 1), name="agent.raw.log.1")
+        self.log(d, self.result(50, 1), self.prompt(40, 2), self.result(10, 2))
+        h = self.health(d)
+        self.assertEqual(h["turns"], 2, "the turn that ended over a day ago is not counted")
+        self.assertEqual(h["restarts"], 0)
+        self.assertEqual((h["medianTurnSeconds"], h["maxTurnSeconds"]), (30.0, 30.0),
+                         "the turn opened before the window ends inside it but is not timed")
+        self.assertEqual(h["since"], self.a.iso_utc(self.NOW - day))
+
+    def test_request_ids_start_again_after_a_restart(self):
+        d = self.make_agent()
+        self.log(d, self.prompt(900, 1), self.prompt(850, 2),
+                 f"{self.stamp(800)}  INFO buzz-acp starting: v0.5.30",
+                 self.prompt(700, 1), self.result(600, 1))
+        h = self.health(d)
+        self.assertEqual((h["maxTurnSeconds"], h["openTurns"], h["restarts"]), (100.0, 0, 1),
+                         "prompts a stopped buzz-acp never answered are not still open")
+
+    def test_errors_rate_limits_and_relay_trouble(self):
+        d = self.make_agent()
+        self.log(d,
+                 self.wire(500, "←", '{"jsonrpc":"2.0","id":4,"error":{"code":-32603,"message":"429 Too Many Requests: rate_limit_error"}}'),
+                 f"{self.stamp(400)} ERROR session{{session_id=x}}: turn failed: upstream overloaded",
+                 f"{self.stamp(300)} ERROR session{{session_id=x}}: memory maintenance failed",
+                 f"{self.stamp(250)}  WARN pool: Claude usage limit reached; retrying",
+                 f"{self.stamp(200)}  WARN buzz_acp::relay: relay connection lost — reconnecting…",
+                 f"{self.stamp(100)}  WARN buzz_acp::relay: relay NOTICE: restricted: authorization denied",
+                 self.wire(50, "←", '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"text":"we hit a rate limit yesterday"}}}'))
+        h = self.health(d)
+        self.assertEqual((h["errors"], h["rateLimited"], h["relayLost"], h["relayDenied"]), (3, 3, 1, 1),
+                         "an agent writing about rate limits is not rate limited")
+
+    def test_a_log_with_no_wire_lines_leaves_turns_unknown(self):
+        d = self.make_agent()
+        self.log(d, f"{self.stamp(100)}  WARN buzz_acp::relay: relay connection lost")
+        h = self.health(d)
+        self.assertIsNone(h["context"])
+        self.assertEqual((h["turns"], h["turnsPerHour"], h["openTurns"], h["stops"], h["tokens"]), (None, None, None, None, None))
+
+    def test_list_carries_health_kept_a_minute_and_each_seats_sharing(self):
+        a, b = self.make_agent(), self.make_agent()
+        self.log(a, self.usage(10, 1000))
+        clock = [float(self.NOW)]
+        patcher = mock.patch.object(self.a.time, "time", lambda: clock[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        rows = {r["pubkey"]: r for r in self.req(op="list")["agents"]}
+        self.assertEqual(rows[a.name]["health"]["context"]["used"], 1000)
+        self.assertIsNone(rows[b.name]["health"])
+        self.assertEqual(rows[a.name]["seat"], {**rows[b.name]["seat"], "agents": 2, "running": 0})
+        self.assertEqual(rows[a.name]["seat"]["slot"], "claude")
+        self.log(a, self.usage(5, 2000))
+        clock[0] += 30
+        rows = {r["pubkey"]: r for r in self.req(op="list")["agents"]}
+        self.assertEqual(rows[a.name]["health"]["context"]["used"], 1000, "kept a minute")
+        clock[0] += 31
+        rows = {r["pubkey"]: r for r in self.req(op="list")["agents"]}
+        self.assertEqual(rows[a.name]["health"]["context"]["used"], 2000)
+        self.assertEqual(stat.S_IMODE((a / "health.json").stat().st_mode), 0o600)
+
+
 class Restarts(Base):
     """A crashing agent: the supervisor backs off and status says it keeps stopping."""
     def test_a_crash_loop_backs_off_and_status_says_it_keeps_stopping(self):

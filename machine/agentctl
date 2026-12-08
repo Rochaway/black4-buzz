@@ -3461,6 +3461,155 @@ def turns_in_flight(d):
     return open_turns
 
 
+# ---------------------------------------------------------------- how an agent is doing
+# What the Fleet shows about each agent's health, read from buzz-acp's own log
+# (agent.raw.log and the agent.raw.log.1 it was last cut over to): how full its
+# context is, how often it starts fresh (new sessions, compactions, restarts),
+# how many turns it ran and how long they took, how its turns ended, and what
+# went wrong (errors, rate limits, a lost relay). The log is capped, so every
+# count covers `since` (the older of a day ago and the log's first line), and
+# a harness that never reports a number leaves it None (unknown), never 0.
+
+HEALTH_WINDOW = 24 * 3600
+HEALTH_LINE = re.compile(rb"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\S*\s+(\w+)\s+(.*)$")
+H_USAGE = re.compile(rb'"sessionUpdate":\s*"usage_update"')
+H_SESSION = re.compile(rb'"sessionId":\s*"([^"]+)"')
+H_USED = re.compile(rb'"used":\s*(\d+)')
+H_SIZE = re.compile(rb'"size":\s*(\d+)')
+H_PROMPT = re.compile(rb'^acp::wire: \xe2\x86\x92 \{"id":\s*(\d+),.*"method":\s*"session/prompt"')
+H_RESULT = re.compile(rb'^acp::wire: \xe2\x86\x90 .*"result":\s*\{\s*"stopReason":\s*"([^"]+)"')
+H_RESULT_ID = re.compile(rb'^[^{]*\{"jsonrpc":\s*"2\.0",\s*"id":\s*(\d+)|"id":\s*(\d+)\}\s*$')  # first key or last
+H_TOTAL = re.compile(rb'"usage":\s*\{[^{}]*"totalTokens":\s*(\d+)')
+H_NEW_SESSION = re.compile(rb"^pool::session: created ")
+H_RPC_ERROR = re.compile(rb'^acp::wire: \xe2\x86\x90 \{[^{]*"error":\s*\{')
+H_RATE = re.compile(rb"(?i)rate.?limit|\b429\b|overloaded|usage limit|quota exceeded|too many requests")
+H_RELAY_LOST = re.compile(rb"relay connection lost|relay event stream ended")
+H_RELAY_DENIED = re.compile(rb"authorization denied")
+COMPACTION_DROP = 0.5      # a session's context falling below half of what it was
+COMPACTION_FLOOR = 20_000  # from at least this many tokens is a compaction
+
+
+def health_of(d, s, now=None):
+    """The `health` block of an agent's list row, or None when it has no log."""
+    now = time.time() if now is None else now
+    text, found = b"", False
+    for name in ("agent.raw.log.1", "agent.raw.log"):
+        try:
+            with open(d / name, "rb") as f: text += f.read()
+            found = True
+        except OSError:
+            pass
+    if not found: return None
+    cutoff = now - HEALTH_WINDOW
+    since = None
+    context = None              # the newest usage_update: used, window, session, at
+    peak = {}                   # session -> the most it has held, for compactions
+    compactions = sessions = restarts = errors = rate_limited = relay_lost = relay_denied = tokens = 0
+    prompts, durations, stops, last_turn, wire = {}, [], {}, None, False
+    for raw in ANSI.sub(b"", text).splitlines():
+        m = HEALTH_LINE.match(raw)
+        if not m: continue
+        at = log_stamp(m.group(1).decode())
+        if at is None: continue
+        level, rest = m.group(2), m.group(3)
+        if rest.startswith(TURN_START):
+            prompts = {}         # buzz-acp numbers its requests afresh each start
+            if at >= cutoff: restarts += 1
+            continue
+        if since is None or at < since: since = at
+        if rest.startswith(WIRE): wire = True
+        if H_USAGE.search(rest):
+            used, size, sid = H_USED.search(rest), H_SIZE.search(rest), H_SESSION.search(rest)
+            if not (used and sid): continue
+            used, sid = int(used.group(1)), sid.group(1).decode()
+            top = peak.get(sid, 0)
+            if top >= COMPACTION_FLOOR and used < top * COMPACTION_DROP:
+                if at >= cutoff: compactions += 1
+                top = 0
+            peak[sid] = max(top, used)
+            context = {"used": used, "window": int(size.group(1)) if size else None, "session": sid[:8], "at": at}
+            continue
+        if at < cutoff:
+            p = H_PROMPT.match(rest)
+            if p: prompts[p.group(1)] = None   # opened before the window: not timed
+            continue
+        p = H_PROMPT.match(rest)
+        if p:
+            prompts[p.group(1)] = at
+            continue
+        r = H_RESULT.match(rest)
+        if r:
+            rid = H_RESULT_ID.search(rest)
+            started = prompts.pop(rid.group(1) or rid.group(2), None) if rid else None
+            if started is not None: durations.append(at - started)
+            reason = r.group(1).decode()
+            stops[reason] = stops.get(reason, 0) + 1
+            total = H_TOTAL.search(rest)
+            if total: tokens += int(total.group(1))
+            last_turn = at
+            continue
+        if H_NEW_SESSION.match(rest): sessions += 1
+        elif TURN_LOST.search(rest): stops["lost"] = stops.get("lost", 0) + 1
+        if H_RPC_ERROR.match(rest) or level in (b"ERROR",):
+            errors += 1
+            if H_RATE.search(rest): rate_limited += 1
+        elif level == b"WARN" and H_RATE.search(rest): rate_limited += 1
+        if level == b"WARN":
+            if H_RELAY_LOST.search(rest): relay_lost += 1
+            if H_RELAY_DENIED.search(rest): relay_denied += 1
+    if since is None: return None
+    since = max(since, cutoff)
+    hours = max((now - since) / 3600, 1 / 60)
+    turns = sum(stops.values()) if wire else None  # no wire lines: turns unknown
+    durations.sort()
+    open_turns = sum(1 for v in prompts.values() if v is not None)
+    if context is not None:
+        compact_at = s.get("compactAt") if isinstance(s.get("compactAt"), int) and not isinstance(s.get("compactAt"), bool) else None
+        limit = min(x for x in (compact_at, context["window"]) if x) if (compact_at or context["window"]) else None
+        context = {**context, "compactAt": compact_at, "percent": round(100 * context["used"] / limit, 1) if limit else None,
+                   "at": iso_utc(context["at"])}
+    return {"since": iso_utc(since), "context": context, "sessions": sessions, "compactions": compactions, "restarts": restarts,
+            "turns": turns, "turnsPerHour": round(turns / hours, 1) if turns is not None else None,
+            "openTurns": open_turns if wire else None,
+            "medianTurnSeconds": round(durations[len(durations) // 2], 1) if durations else None,
+            "maxTurnSeconds": round(durations[-1], 1) if durations else None,
+            "stops": stops if wire else None, "tokens": tokens if turns else None, "lastTurnAt": iso_utc(last_turn) if last_turn else None,
+            "errors": errors, "rateLimited": rate_limited, "relayLost": relay_lost, "relayDenied": relay_denied}
+
+
+HEALTH_FRESH = 60  # seconds a health block is reused: the Fleet asks every few seconds
+
+
+def cached_health(d, s, now=None):
+    """health_of, kept in health.json for HEALTH_FRESH seconds, so a Fleet that
+    asks every few seconds reads each agent's log about once a minute. A
+    changed compactAt is a different answer, so it is part of the key."""
+    now = time.time() if now is None else now
+    key = s.get("compactAt") if isinstance(s.get("compactAt"), int) else None
+    kept = read_json(d / "health.json")
+    if isinstance(kept, dict) and kept.get("compactAt") == key and isinstance(kept.get("at"), (int, float)) \
+            and 0 <= now - kept["at"] < HEALTH_FRESH:
+        return kept.get("health")
+    health = health_of(d, s, now)
+    try: write_private(d / "health.json", json.dumps({"at": now, "compactAt": key, "health": health}))
+    except OSError: pass
+    return health
+
+
+def share_seats(rows):
+    """Each row's seat (whose sign-in it runs on, and which harness slot of it)
+    with how many agents on this machine use that same seat, and how many of
+    them are running: agents on one subscription share its limits."""
+    keys = [(r["seat"]["owner"], r["seat"]["slot"]) for r in rows]
+    for row, key in zip(rows, keys):
+        same = [r for r, k in zip(rows, keys) if k == key]
+        row["seat"] = {**row["seat"], "agents": len(same), "running": sum(1 for r in same if r["running"])}
+
+
+def iso_utc(at):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+
+
 def turn_ended(d, since):
     """Whether nothing is in flight and, for a self-change (`since` the byte of
     agent.log where the asking turn was running), at least one turn has ended
@@ -5053,7 +5202,9 @@ def handle(req):
                          "keepsStopping": keeps_stopping(d), "createdBy": s.get("createdBy"), "heartbeat": heartbeat_minutes(s),
                          "picture": s.get("picture"), "owner": owner_of(s), "yours": bool(CALLER) and s.get("createdBy") == CALLER,
                          "access": access_of(s), "signin": signin_view(d, s), "community": s.get("community"),
-                         "definition": definition_view(d, s), **model_fields(s, cache.setdefault(ACCOUNT, {}), d)})
+                         "definition": definition_view(d, s), **model_fields(s, cache.setdefault(ACCOUNT, {}), d),
+                         "health": cached_health(d, s), "seat": {"owner": s.get("createdBy"), "slot": slot_of(s.get("harness") or "claude", pays_of(s))}})
+        share_seats(rows)
         return {"ok": True, "agents": rows + platform_rows("list"), "release": release_view()}
 
     d = folder(req.get("pubkey"))
