@@ -1091,6 +1091,13 @@ AGY = {"login": ["acp", "--login", "--disable-telemetry"], "service": "Google",
        "key_settings": {"modelProvider": "gemini"}}
 AGY_URL_RE = re.compile(r"https://accounts\.google\.com/o/oauth2/[^\s\"'<>]+")
 AGY_WINDOW = 1_048_576  # what agy 1.5.18 reports (usage_update size) for the Gemini models
+# agy 1.5.18 ignores AGY_CLI_AUTO_COMPACT_OVERRIDE under `agy acp`: agents set
+# to compact at 150k ran on to 300-400k (Ads Lord, Ads God Neon, 2026-12-08).
+# Until it honours it, health measures Antigravity against its window, and an
+# agent that has not chosen otherwise starts a fresh session every
+# AGY_TURNS_PER_SESSION turns (buzz-acp's rotation), so no session grows
+# without end.
+AGY_TURNS_PER_SESSION = 10
 
 
 def agy_cli():
@@ -2505,6 +2512,8 @@ def control_env(s):
     for name, (var, _, _) in CONTROLS.items():
         value = s.get(name)
         if value not in (None, ""): env[var] = str(value)
+    if s.get("harness") == "antigravity" and s.get("maxTurnsPerSession") in (None, ""):
+        env["BUZZ_ACP_MAX_TURNS_PER_SESSION"] = str(AGY_TURNS_PER_SESSION)  # see AGY_TURNS_PER_SESSION
     if heartbeat_minutes(s): env["BUZZ_ACP_AGENTS"] = str(max(2, int(env.get("BUZZ_ACP_AGENTS") or 1)))
     return env
 
@@ -3612,8 +3621,8 @@ def health_of(d, s, now=None):
     turns = sum(stops.values()) if wire else None  # no wire lines: turns unknown
     open_turns = (sum(1 for v in prompts.values() if v is not None) if running(d) else 0) if wire else None
     compact_at = s.get("compactAt") if isinstance(s.get("compactAt"), int) and not isinstance(s.get("compactAt"), bool) else None
-    if compact_at and not compact_support(s.get("harness") or "claude", s.get("model"))["supported"]:
-        compact_at = None   # a harness with no such setting compacts against its window
+    if compact_at and (s.get("harness") == "antigravity" or not compact_support(s.get("harness") or "claude", s.get("model"))["supported"]):
+        compact_at = None   # a harness with no such setting (or, like agy, one that ignores it) compacts against its window
     context = None
     for sid, (used, window, at) in latest.items():   # the fullest session still at work, not the newest tick
         if at < now - CONTEXT_ACTIVE: continue

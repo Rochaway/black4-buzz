@@ -2304,6 +2304,13 @@ class CompactAt(DeviceBase):
         self.assertEqual(schema["multipleEventHandling"], {"values": ["steer", "queue", "interrupt", "owner-interrupt"], "default": "steer"})
         self.assertEqual(schema["maxTurnDuration"], {"min": 60, "max": 86400, "default": 7200})
 
+    def test_an_antigravity_agent_starts_a_fresh_session_every_few_turns_unless_it_chose(self):
+        self.assertEqual(self.a.control_env({"harness": "antigravity"})["BUZZ_ACP_MAX_TURNS_PER_SESSION"], str(self.a.AGY_TURNS_PER_SESSION))
+        self.assertEqual(self.a.control_env({"harness": "antigravity", "maxTurnsPerSession": 0})["BUZZ_ACP_MAX_TURNS_PER_SESSION"], "0",
+                         "a choice, even buzz-acp's never, stands")
+        self.assertEqual(self.a.control_env({"harness": "antigravity", "maxTurnsPerSession": 25})["BUZZ_ACP_MAX_TURNS_PER_SESSION"], "25")
+        self.assertNotIn("BUZZ_ACP_MAX_TURNS_PER_SESSION", self.a.control_env({"harness": "claude"}), "harnesses that compact keep buzz-acp's default")
+
 
 def install_pinned(a, home):
     """Lays out what setup.sh installs, at the versions in machine/pins.json."""
@@ -2887,6 +2894,9 @@ class AgentHealth(Base):
         h = self.health(d, compactAt=25000, harness="builderlab")
         self.assertEqual((h["context"]["percent"], h["context"]["compactAt"]), (5.0, None),
                          "a harness with no compaction setting is measured against its window")
+        h = self.health(d, compactAt=25000, harness="antigravity")
+        self.assertEqual((h["context"]["percent"], h["context"]["compactAt"]), (5.0, None),
+                         "nor is Antigravity, which ignores its setting under agy acp")
 
     def test_a_compaction_is_a_big_fall_in_one_session(self):
         d = self.make_agent()
