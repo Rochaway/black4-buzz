@@ -86,7 +86,10 @@ export function mintsPass(name, args, depth = 0) {
  * decisions and voids. Platform Control marks them app-only (MCP Apps
  * `_meta.ui.visibility: ["app"]`); these names are refused even if a server
  * ever forgot the mark. People decide; agents never do. */
-export const APP_ONLY_TOOLS = Object.freeze(["decide_review_item", "void_review", "restore_review", "shelve_review", "unshelve_review"]);
+export const APP_ONLY_TOOLS = Object.freeze([
+  "decide_review_item", "void_review", "restore_review", "shelve_review", "unshelve_review",
+  "list_staff_fleet_devices", "report_staff_fleet_device",
+]);
 const DECIDE_REFUSED = "Agents cannot decide, void or restore Black 4 reviews. The person decides each item in Buzz (Reviews) or in Black 4 Reviews.";
 /** Whether a listed tool is for the app only, never the model (MCP Apps
  * visibility without "model"), or is one of APP_ONLY_TOOLS. */
@@ -2369,6 +2372,22 @@ export function apply(ctx) {
           staffOnly();
           if (!["list_businesses", "list_agent_owner_keys"].includes(name)) throw new Error("That tool is unavailable in Command Center.");
           return request("tools/call", { name, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });
+        },
+        deviceReportingKey() {
+          const email = state.account?.email;
+          const viewer = viewerKey();
+          return allowed() && viewer && email && listedNames.has("list_staff_fleet_devices") && listedNames.has("report_staff_fleet_device")
+            ? JSON.stringify([viewer, email.toLowerCase()]) : null;
+        },
+        async deviceReporting(name, args = {}) {
+          staffOnly();
+          if (!["list_staff_fleet_devices", "report_staff_fleet_device"].includes(name) || !listedNames.has(name))
+            throw new Error("Staff device reporting is unavailable.");
+          const started = generation;
+          const result = await request("tools/call", { name, arguments: args }, { timeoutMs: CALL_TIMEOUT_MS });
+          staffOnly();
+          if (started !== generation) throw new Error("Black 4 sign-in changed. Try again.");
+          return readAnswer(result);
         },
         hosts: () => allowed() ? resolvedHosts.slice() : [],
         askMachine(host, req, opts = {}) {

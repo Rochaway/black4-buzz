@@ -91,7 +91,7 @@ test("subscriptions: each group judges only its own seat's copies, counts copies
     { pubkey: "n", name: "Unowned", deployments: [dep("c1", vit(null, "claude"))] },
   ];
   const groups = fleetSeatGroups(agents);
-  assert.deepEqual(groups.map((g) => g.id), ["joey@example.org|claude", "joey@example.org|codex", "unknown-seat"]);
+  assert.deepEqual(groups.map((g) => g.id), ['["h1","joey@example.org","claude"]', '["h2","joey@example.org","codex"]', "unknown-seat"]);
   const claude = groups[0];
   assert.equal(claude.tone, "ok", "the Codex copy's rate limits don't bleed into Claude");
   assert.equal(claude.meta, "2 copies");

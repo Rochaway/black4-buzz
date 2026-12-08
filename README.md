@@ -11,7 +11,7 @@ a plugin in this repository, one folder each under `plugins/`:
 | Plugin | Folder | Who needs it |
 | --- | --- | --- |
 | **Black 4 Core** (`ai.black4`) | `plugins/black4` | Everyone. Sign-in, Reviews, Black 4 tools, and your company’s agents. |
-| **Black 4 Staff** (`ai.black4.staff`) | `plugins/staff` | Black 4 staff only. Command Center, Waiting on you, Roadmap, and Black 4 machines. |
+| **Black 4 Staff** (`ai.black4.staff`) | `plugins/staff` | Black 4 staff only. Command Center, Subscriptions, Waiting on you, Roadmap, and Black 4 machines. |
 | **Black 4 Local Subscriptions** (`ai.black4.subscriptions`) | `plugins/subscriptions` | Optional. Agents on your computer on your own Claude or ChatGPT subscription (Windows included), or Gemini or Grok on Mac and Linux. |
 
 There are no other Black 4 plugins. The old per-provider subscription plugins
@@ -33,6 +33,10 @@ Staff can add **Black 4 Staff** from **Settings → Black 4** after signing in.
 The Staff plugin adds **Black 4 hardware** to the New agent dialog and retains the
 existing machine agent type. Customer accounts stay scoped to their business and
 the community open in Buzz. Platform Control enforces business access on every host request.
+
+**Command Center → Subscriptions** shows the billing mode, provider, and agents for the sign-in slots seen on managed hosts. It also shows this device's Local Subscriptions agents and the devices that explicitly share with Black 4 staff. To add a staff device, open the tab on that device, enter a name under **This device**, and choose **Share this device**. Its reports include agent names, providers, and counts from recent completed turns. **Stop sharing** removes its row once Black 4 confirms the removal. A disconnected device's report ages independently.
+
+The provider determines which token counts are available. The screen shows reported activity for the past day, with local counts collected in hourly buckets. Exact account matches across hosts, remaining provider allowances, and reset times require provider account data. The company label beside a managed agent identifies the business it serves.
 
 **What you need:** the Buzz desktop app with the Black 4 community open, and
 your Black 4 account (the one you use at app.black4.ai). You don't need

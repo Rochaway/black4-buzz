@@ -3,7 +3,9 @@ export function apply(ctx) {
   const React = ctx.react;
   const h = React.createElement;
   const windows = /^Win/i.test(globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.platform ?? "");
-  const active = providers.filter((spec) => !windows || spec.windowsInstall).map((spec) => registerSubscription(ctx, spec));
+  const usage = subscriptionUsageStore();
+  ctx.provide?.("black4SubscriptionUsage", Object.freeze({ snapshot: usage.snapshot }));
+  const active = providers.filter((spec) => !windows || spec.windowsInstall).map((spec) => registerSubscription(ctx, spec, usage));
   const ui = buzzUi(React);
   const lookup = (name) => { try { return ctx.reflect?.get?.(name); } catch { return undefined; } };
   const updates = createUpdateWatch({

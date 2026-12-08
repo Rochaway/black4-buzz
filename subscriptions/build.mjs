@@ -37,6 +37,7 @@ const PROVIDERS = [
 ];
 const check = process.argv.includes("--check");
 const common = read("src/common.js");
+const usage = read("src/usage.js");
 const conversations = read("src/conversations.js");
 const kitStart = common.indexOf("// ---- buzz-ui kit:");
 const kitEnd = common.indexOf("// ---- end buzz-ui kit ----") + "// ---- end buzz-ui kit ----".length;
@@ -74,7 +75,7 @@ function writeBundle(directory, files) {
 for (const { provider, title, defaultModel, cli, program = provider, install, installWindows, windowsInstall, description } of PROVIDERS) {
   const name = provider[0].toUpperCase() + provider.slice(1);
   const spec = JSON.stringify({ provider, title, defaultModel, ...(windowsInstall ? { windowsInstall } : {}) }).replace(/":/g, '": ').replace(/,"/g, ', "');
-  const plugin = `export const inject = ["agents", "host", "react"];\nexport function apply(ctx) {\nconst spec = ${spec};\n${common}\n${conversations}\n${read(`src/${provider}.js`)}\n}\n`;
+  const plugin = `export const inject = ["agents", "host", "react"];\nexport function apply(ctx) {\nconst spec = ${spec};\n${usage}\nconst usageStore = subscriptionUsageStore();\n${common}\n${conversations}\n${read(`src/${provider}.js`)}\n}\n`;
   const manifest = `${JSON.stringify({
     id: `black4.${provider}-subscription`,
     name: title,
@@ -110,8 +111,10 @@ const plugin = [
   'export const inject = ["agents", "host", "react", "settingsCards"];',
   kit,
   read("../src/updates/watch.js").trimEnd(),
+  usage.trimEnd(),
+  "export { subscriptionUsageStore };",
   `const providers = ${JSON.stringify(combinedProviders.map(({ spec }) => spec), null, 2)};`,
-  "function registerSubscription(ctx, spec) {",
+  "function registerSubscription(ctx, spec, usageStore) {",
   commonRuntime.trimEnd(),
   conversations.trimEnd(),
   "switch (spec.provider) {",

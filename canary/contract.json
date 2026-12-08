@@ -669,6 +669,7 @@
       "uses": [
         "effect",
         "react",
+        "provide",
         "agents.harness",
         "agents.harness.conversation",
         "agents.harness.conversation=>.key",

@@ -2101,6 +2101,61 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
     install,
   };
 }
+// Counts from completed Buzz turns only. Provider quota, billing and account identity live outside these counters.
+const LOCAL_USAGE_HOUR = 3600_000;
+const LOCAL_USAGE_HOURS = 24;
+const LOCAL_USAGE_PREFIX = "black4.subscriptions.usage.v1:";
+const localUsageCount = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
+
+function localUsageTokens(provider, usage) {
+  if (provider === "claude" || provider === "codex") {
+    const input = localUsageCount(usage?.input_tokens);
+    const output = localUsageCount(usage?.output_tokens);
+    if (input === null || output === null) return null;
+    // Claude reports uncached, cache reads and cache writes separately. Codex includes cached input in input_tokens.
+    const cache = provider === "claude" ? (localUsageCount(usage?.cache_read_input_tokens) ?? 0) + (localUsageCount(usage?.cache_creation_input_tokens) ?? 0) : 0;
+    return localUsageCount(input + cache + output);
+  }
+  return localUsageCount(usage?.totalTokens);
+}
+
+function subscriptionUsageStore({ storage = () => globalThis.localStorage, now = () => Date.now() } = {}) {
+  const key = (agent, provider) => /^[0-9a-f]{64}$/.test(agent?.owner ?? "") && /^[0-9a-f]{64}$/.test(agent?.pubkey ?? "")
+    && ["claude", "codex", "gemini", "grok"].includes(provider) ? `${LOCAL_USAGE_PREFIX}${agent.owner}:${agent.pubkey}:${provider}` : null;
+  const currentHour = () => Math.floor(now() / LOCAL_USAGE_HOUR);
+  function read(id, hour) {
+    const bins = JSON.parse(storage()?.getItem(id) ?? "{}");
+    return Object.fromEntries(Object.entries(bins).filter(([h, bin]) => Number.isInteger(Number(h)) && Number(h) > hour - LOCAL_USAGE_HOURS && Number(h) <= hour
+      && localUsageCount(bin?.turns) !== null && localUsageCount(bin?.tokens) !== null && localUsageCount(bin?.counted) !== null && bin.counted <= bin.turns));
+  }
+  return {
+    record(agent, provider, usage) {
+      const id = key(agent, provider);
+      if (!id) return;
+      try {
+        const hour = currentHour();
+        const bins = read(id, hour);
+        const bin = bins[hour] ?? { turns: 0, tokens: 0, counted: 0 };
+        const tokens = localUsageTokens(provider, usage);
+        bin.turns += 1;
+        if (tokens !== null) { bin.tokens += tokens; bin.counted += 1; }
+        storage()?.setItem(id, JSON.stringify({ ...bins, [hour]: bin }));
+      } catch { /* Telemetry never affects agent turns. */ }
+    },
+    snapshot(agent, provider) {
+      const id = key(agent, provider);
+      if (!id) return null;
+      try {
+        const bins = Object.values(read(id, currentHour()));
+        if (!bins.length) return null;
+        const totals = bins.reduce((sum, bin) => ({ turns: sum.turns + bin.turns, tokens: sum.tokens + bin.tokens, counted: sum.counted + bin.counted }),
+          { turns: 0, tokens: 0, counted: 0 });
+        return { turns: totals.turns, tokens: totals.turns === totals.counted ? totals.tokens : null };
+      } catch { return null; }
+    },
+  };
+}
+export { subscriptionUsageStore };
 const providers = [
   {
     "provider": "claude",
@@ -2135,7 +2190,7 @@ const providers = [
     "installWindowsId": "codex-install-windows"
   }
 ];
-function registerSubscription(ctx, spec) {
+function registerSubscription(ctx, spec, usageStore) {
 const {agents, host, react: R} = ctx, h = R.createElement, kit = agents.harness;
 if (!kit || !host.spawn || !host.serveMcp) throw new Error('Update Buzz desktop to use subscription agents.');
 const processes = new Set(), runtimes = new Map(), listeners = new Set();
@@ -2668,6 +2723,7 @@ register(async(delivery,conversation,runtime,settings)=>{
   delivery.acknowledged?.();await process.end(input);consumed=true;
   const code=await process.exited;if(stopped)return;if(code!==0||protocolError)throw new Error('Claude could not finish. Check your subscription connection in Settings.');
   const result=stream?stream.result():JSON.parse(stdout);if(!result||result.is_error||!result.session_id)throw new Error('Claude did not complete successfully.');
+  usageStore.record(delivery.agent, spec.provider, result.usage);
   if (!delivery.signal.aborted && delivery.current()) c.remember(result.session_id);
   if(!c.finalSent()&&delivery.current()&&!delivery.signal.aborted&&result.result?.trim())await kit.reply(delivery.agent,conversation,result.result);
  }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}
@@ -2707,6 +2763,7 @@ register(async(delivery,conversation,runtime,settings)=>{
   const result=await client.request('session/prompt',{sessionId:id,prompt:[{type:'text',text:c.system+'\n\n'+c.prompt.text}]},PROMPT_TIMEOUT);
   if(stopped||delivery.signal.aborted||!delivery.current())return;
   if(result.stopReason!=='end_turn')throw new Error('Grok stopped: '+result.stopReason);
+  usageStore.record(delivery.agent, spec.provider, result.usage);
   c.remember(id);
   if(!c.finalSent()&&text.trim())await kit.reply(delivery.agent,conversation,text);
  }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}
@@ -2749,6 +2806,7 @@ register(async(delivery,conversation,runtime,settings)=>{
   const result=await client.request('session/prompt',{sessionId:id,prompt:[{type:'text',text:c.system+'\n\n'+c.prompt.text}]},PROMPT_TIMEOUT);
   if(stopped||delivery.signal.aborted||!delivery.current())return;
   if(result.stopReason!=='end_turn')throw new Error('Antigravity stopped: '+result.stopReason);
+  usageStore.record(delivery.agent, spec.provider, result.usage);
   c.remember(id);
   if(!c.finalSent()&&text.trim())await kit.reply(delivery.agent,conversation,text);
  }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}
@@ -2777,10 +2835,11 @@ register(async(delivery,conversation,runtime,settings)=>{
    '-c','mcp_servers.buzz.http_headers={'+c.server.headers.map(h=>toml(h.name)+'='+toml(h.value)).join(',')+'}'];
   if(model)args.push('-m',model);if(effort)args.push('-c','model_reasoning_effort='+toml(effort));
   if(c.previous)args.push(c.previous.id);args.push('-');
-  let buffer='',thread='',text='',failure='';
+  let buffer='',thread='',text='',failure='',usage;
   const line=l=>{let e;try{e=JSON.parse(l);}catch{return;}
    if(e.type==='thread.started'&&e.thread_id)thread=e.thread_id;
    else if(e.type==='item.completed'&&e.item?.type==='agent_message'&&typeof e.item.text==='string')text=e.item.text;
+   else if(e.type==='turn.completed')usage=e.usage;
    else if(e.type==='turn.failed')failure=e.error?.message||'the turn failed';
    else if(e.type==='error'&&e.message)failure=e.message;};
   process=await spawn(args,{cwd:c.cwd,onStdout:s=>{buffer+=s;if(buffer.length>8000000){void stop();return;}let i;while((i=buffer.indexOf('\n'))>=0){const l=buffer.slice(0,i);buffer=buffer.slice(i+1);if(l.trim())line(l);}}});
@@ -2789,6 +2848,7 @@ register(async(delivery,conversation,runtime,settings)=>{
   const code=await process.exited;if(stopped)return;if(buffer.trim())line(buffer);
   if(failure||code!==0)throw new Error(/401|unauthori[sz]ed|sign in|log ?in/i.test(failure)?'Codex is not signed in. Sign in with ChatGPT in this agent’s Settings.':'Codex could not finish'+(failure?': '+failure.slice(0,300):'. Check your ChatGPT sign-in in Settings.'));
   if(!thread)throw new Error('Codex did not start a session.');
+  usageStore.record(delivery.agent, spec.provider, usage);
   if(!delivery.signal.aborted&&delivery.current())c.remember(thread);
   if(!c.finalSent()&&delivery.current()&&!delivery.signal.aborted&&text.trim())await kit.reply(delivery.agent,conversation,text);
  }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}
@@ -2804,7 +2864,9 @@ export function apply(ctx) {
   const React = ctx.react;
   const h = React.createElement;
   const windows = /^Win/i.test(globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.platform ?? "");
-  const active = providers.filter((spec) => !windows || spec.windowsInstall).map((spec) => registerSubscription(ctx, spec));
+  const usage = subscriptionUsageStore();
+  ctx.provide?.("black4SubscriptionUsage", Object.freeze({ snapshot: usage.snapshot }));
+  const active = providers.filter((spec) => !windows || spec.windowsInstall).map((spec) => registerSubscription(ctx, spec, usage));
   const ui = buzzUi(React);
   const lookup = (name) => { try { return ctx.reflect?.get?.(name); } catch { return undefined; } };
   const updates = createUpdateWatch({
