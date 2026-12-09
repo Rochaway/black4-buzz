@@ -4166,13 +4166,9 @@ class Platform(Base):
         sw_back = self.req(op="settings.set", pubkey=d.name, respondTo="business", businessId="biz_a")
         self.assertTrue(sw_back.get("ok"), sw_back)
 
-        # When mcp/asker-proxy is installed alongside mcp/black4, agentctl wraps the ACP adapter through it.
-        write_exe(self.a.ASKER_PROXY, "#!/bin/sh\nexit 0\n")
-        restarted = self.req(op="start", pubkey=d.name)
-        self.assertTrue(restarted.get("ok"), restarted)
+        # Missing-proof guard stays active when no host-verified asker proof is configured.
         env = self.wait_env(d)
-        self.assertEqual(env.get("BUZZ_ACP_AGENT_COMMAND"), str(self.a.ASKER_PROXY))
-        self.assertEqual(env.get("BUZZ_ACP_AGENT_ARGS"), "claude-agent-acp")
+        self.assertEqual(env.get("BUZZ_ASKER_STRIP_MODEL_META"), "1")
 
         # Verify ask_audience passes {"businessId": "biz_a"} to get_buzz_audience.
         captured = []

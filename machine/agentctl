@@ -131,7 +131,7 @@ def set_root(home, root=None):
     """Point every path at the runner's root: <home>/workforce, or `root`
     (BLACK4_WORKFORCE_ROOT) for a second runner beside it, e.g. a dev copy.
     Tests use a temporary home."""
-    global HOME, ROOT, AGENTS, BIN, RUN, VENDOR, BLACK4_MCP, ASKER_PROXY, CRON_MARK, UNIT_NAME, PINS, STAFF_FILE, RUNNER_FILE
+    global HOME, ROOT, AGENTS, BIN, RUN, VENDOR, BLACK4_MCP, CRON_MARK, UNIT_NAME, PINS, STAFF_FILE, RUNNER_FILE
     HOME = Path(home)
     ROOT = (HOME / Path(root).expanduser()) if root else HOME / "workforce"
     # Each root has its own cron lines. The default root keeps the released
@@ -145,9 +145,6 @@ def set_root(home, root=None):
     # buzz-acp names the MCP server after this file's stem, so the agent's
     # tools appear as black4 tools (mcp__black4__<tool> in Claude Code).
     BLACK4_MCP = ROOT / "mcp" / "black4"
-    # Per-worker ACP stdio proxy that supplies a verified BUZZ_ASKER_EVENT_FILE
-    # to black4-agent-mcp on stock buzz-acp (without forking Buzz).
-    ASKER_PROXY = ROOT / "mcp" / "asker-proxy"
     # The version set this machine was installed with (machine/pins.json,
     # copied by setup.sh). doctor and machine.status check the install against it.
     PINS = ROOT / "pins.json"
@@ -3843,12 +3840,10 @@ def _start(d):
         # rest) so machine agents do not load the full catalog into every turn
         # or hit harness tool caps. An explicit caller/config value still wins.
         env.setdefault("BLACK4_MCP_TOOLS", os.environ["BLACK4_MCP_TOOLS"] if "BLACK4_MCP_TOOLS" in os.environ else "core")
-        # Wrap the ACP adapter through asker-proxy when installed so every worker
-        # gets its own verified BUZZ_ASKER_EVENT_FILE per turn (which also makes
-        # black4-agent-mcp strip any model-supplied _meta["ai.black4/asker"]).
-        if os.access(ASKER_PROXY, os.X_OK):
-            env["BUZZ_ACP_AGENT_COMMAND"] = str(ASKER_PROXY)
-            env["BUZZ_ACP_AGENT_ARGS"] = f"{command},{args}" if args else command
+        # Never allow the model to spoof _meta["ai.black4/asker"] when the host
+        # does not supply a verified asker event.
+        if not env.get("BUZZ_ASKER_EVENT_FILE") and not env.get("BUZZ_ASKER_EVENT"):
+            env.setdefault("BUZZ_ASKER_STRIP_MODEL_META", "1")
     # Whom it answers (see "whom an agent answers"): a staff or business agent
     # asks for its list now unless it just did, and starts owner-only when
     # it has never had one. `allow` is not used: no key outside the list.
