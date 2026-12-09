@@ -4139,7 +4139,7 @@ class Platform(Base):
         self.assertIn("unknown op", self.req(op="signin.sync")["error"], "only the customer-facing runner takes one")
 
     def test_customer_vm_runner_runs_full_access_for_business_and_owner_only_and_passes_business_id(self):
-        self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm"}))
+        self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm", "businessId": "biz_a", "allowedBusinessIds": ["biz_a"]}))
         # Refuses staff audience on a dedicated customer VM.
         bad = self.req(op="provision", name="Nope", community="wss://relay.example.com",
                        config={"access": "full", "respondTo": "staff"})
@@ -4160,13 +4160,19 @@ class Platform(Base):
         act = self.req(op="activate", pubkey=d.name, community="wss://relay.example.com", auth=["auth", "a" * 64, "", "b" * 128],
                        config={"respondTo": "business", "businessId": "biz_a"})
         self.assertTrue(act.get("ok"), act)
-        env = self.wait_env(d)
-        self.assertEqual(env.get("BUZZ_ASKER_STRIP_MODEL_META"), "1")
         self.assertIn("customer cloud VM", self.req(op="settings.set", pubkey=d.name, respondTo="staff")["error"])
         sw = self.req(op="settings.set", pubkey=d.name, respondTo="owner-only")
         self.assertTrue(sw.get("ok"), sw)
         sw_back = self.req(op="settings.set", pubkey=d.name, respondTo="business", businessId="biz_a")
         self.assertTrue(sw_back.get("ok"), sw_back)
+
+        # When mcp/asker-proxy is installed alongside mcp/black4, agentctl wraps the ACP adapter through it.
+        write_exe(self.a.ASKER_PROXY, "#!/bin/sh\nexit 0\n")
+        restarted = self.req(op="start", pubkey=d.name)
+        self.assertTrue(restarted.get("ok"), restarted)
+        env = self.wait_env(d)
+        self.assertEqual(env.get("BUZZ_ACP_AGENT_COMMAND"), str(self.a.ASKER_PROXY))
+        self.assertEqual(env.get("BUZZ_ACP_AGENT_ARGS"), "claude-agent-acp")
 
         # Verify ask_audience passes {"businessId": "biz_a"} to get_buzz_audience.
         captured = []
@@ -4182,8 +4188,8 @@ class Platform(Base):
         self.assertEqual(captured, [("get_buzz_audience", {"businessId": "biz_a"})])
 
     def test_customer_vm_runner_refuses_unseated_staff_and_wrong_business_agents(self):
-        self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm"}))
         (self.home / "audience-reply.json").write_text(json.dumps(platform_answer((CUSTOMER_A, "biz_a"))))
+        self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm"}))
         made = self.req(op="provision", name="Customer Helper", community="wss://relay.example.com",
                         config={"access": "full", "respondTo": "business", "businessId": "biz_a", "pays": "subscription"})
         self.assertTrue(made.get("ok"), made)
@@ -4192,10 +4198,19 @@ class Platform(Base):
         def write_whoami(payload):
             (self.home / "whoami-reply.json").write_text(json.dumps({"ok": True, "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}}))
 
+        # 0. Fail closed when runner.json lacks businessId/allowedBusinessIds.
+        write_whoami({"kind": "customer", "businesses": ["biz_a"]})
+        bad_no_host_biz = self.req(op="activate", pubkey=d.name, community="wss://relay.example.com",
+                                   auth=["auth", "a" * 64, "", "b" * 128], config={"respondTo": "business", "businessId": "biz_a"})
+        self.assertFalse(bad_no_host_biz.get("ok"))
+        self.assertIn("allowedBusinessIds", bad_no_host_biz["error"])
+
+        # Configure host business allowlist for remaining checks.
+        self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm", "businessId": "biz_a", "allowedBusinessIds": ["biz_a"]}))
+
         # 1. Fail closed when whoami cannot verify customer scope (offline / unlinked).
         (self.home / "whoami-reply.json").unlink(missing_ok=True)
-        bad_offline = self.req(op="activate", pubkey=d.name, community="wss://relay.example.com",
-                               auth=["auth", "a" * 64, "", "b" * 128], config={"respondTo": "business", "businessId": "biz_a"})
+        bad_offline = self.req(op="start", pubkey=d.name)
         self.assertFalse(bad_offline.get("ok"))
         self.assertIn("customer scope", bad_offline["error"])
 
@@ -4203,23 +4218,30 @@ class Platform(Base):
         write_whoami({"kind": "staff", "businesses": ["biz_a", "biz_b"]})
         bad_staff = self.req(op="start", pubkey=d.name)
         self.assertFalse(bad_staff.get("ok"))
-        self.assertIn("seat_agent", bad_staff["error"])
+        self.assertIn("bind/seat", bad_staff["error"].lower())
 
         # 3. Refuse staff agent even when switched to owner-only on a customer VM.
         bad_staff_private = self.req(op="settings.set", pubkey=d.name, respondTo="owner-only")
         self.assertFalse(bad_staff_private.get("ok"))
-        self.assertIn("seat_agent", bad_staff_private["error"])
+        self.assertIn("bind/seat", bad_staff_private["error"].lower())
 
-        # 4. Refuse customer agent whose whoami spans multiple businesses or wrong business for a business-scoped agent.
+        # 4. Refuse multi-business customer agent EVEN on owner-only when any business is outside host allowlist.
         write_whoami({"kind": "customer", "businesses": ["biz_a", "biz_b"]})
+        bad_owner_only_multi = self.req(op="start", pubkey=d.name)
+        self.assertFalse(bad_owner_only_multi.get("ok"))
+        self.assertIn("outside this customer VM's allowlist", bad_owner_only_multi["error"])
+
+        # 5. Refuse customer agent whose whoami spans multiple businesses on a business-scoped agent too.
         bad_multi = self.req(op="settings.set", pubkey=d.name, respondTo="business", businessId="biz_a")
         self.assertFalse(bad_multi.get("ok"))
-        self.assertIn("not scoped strictly to biz_a", bad_multi["error"])
+        self.assertIn("outside this customer VM's allowlist", bad_multi["error"])
 
-        # 5. Once seated strictly to biz_a (or owned by a single-business customer), start succeeds.
+        # 6. Once scoped strictly inside host allowlist, both business and owner-only start cleanly.
         write_whoami({"kind": "customer", "businesses": ["biz_a"]})
         ok = self.req(op="start", pubkey=d.name)
         self.assertTrue(ok.get("ok"), ok)
+        ok_private = self.req(op="settings.set", pubkey=d.name, respondTo="owner-only")
+        self.assertTrue(ok_private.get("ok"), ok_private)
 
 
 # ---------------------------------------------------------------- a mention the gate drops

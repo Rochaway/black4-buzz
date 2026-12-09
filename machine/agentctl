@@ -131,7 +131,7 @@ def set_root(home, root=None):
     """Point every path at the runner's root: <home>/workforce, or `root`
     (BLACK4_WORKFORCE_ROOT) for a second runner beside it, e.g. a dev copy.
     Tests use a temporary home."""
-    global HOME, ROOT, AGENTS, BIN, RUN, VENDOR, BLACK4_MCP, CRON_MARK, UNIT_NAME, PINS, STAFF_FILE, RUNNER_FILE
+    global HOME, ROOT, AGENTS, BIN, RUN, VENDOR, BLACK4_MCP, ASKER_PROXY, CRON_MARK, UNIT_NAME, PINS, STAFF_FILE, RUNNER_FILE
     HOME = Path(home)
     ROOT = (HOME / Path(root).expanduser()) if root else HOME / "workforce"
     # Each root has its own cron lines. The default root keeps the released
@@ -145,6 +145,9 @@ def set_root(home, root=None):
     # buzz-acp names the MCP server after this file's stem, so the agent's
     # tools appear as black4 tools (mcp__black4__<tool> in Claude Code).
     BLACK4_MCP = ROOT / "mcp" / "black4"
+    # Per-worker ACP stdio proxy that supplies a verified BUZZ_ASKER_EVENT_FILE
+    # to black4-agent-mcp on stock buzz-acp (without forking Buzz).
+    ASKER_PROXY = ROOT / "mcp" / "asker-proxy"
     # The version set this machine was installed with (machine/pins.json,
     # copied by setup.sh). doctor and machine.status check the install against it.
     PINS = ROOT / "pins.json"
@@ -3826,6 +3829,8 @@ def _start(d):
         env["BUZZ_ACP_PERMISSION_MODE"] = "default"
     else:
         env.update(FULL_ACCESS[harness])
+    # Without an executable Black 4 connector the agent has zero Black 4 MCP access,
+    # so the customer-VM principal check applies whenever BLACK4_MCP is present.
     if customer_vm_runner() and os.access(BLACK4_MCP, os.X_OK):
         problem = customer_vm_principal_problem(d, s)
         if problem: fail(problem)
@@ -3838,10 +3843,12 @@ def _start(d):
         # rest) so machine agents do not load the full catalog into every turn
         # or hit harness tool caps. An explicit caller/config value still wins.
         env.setdefault("BLACK4_MCP_TOOLS", os.environ["BLACK4_MCP_TOOLS"] if "BLACK4_MCP_TOOLS" in os.environ else "core")
-        # Never allow the model to spoof _meta["ai.black4/asker"] when the host
-        # does not supply a verified asker event.
-        if not env.get("BUZZ_ASKER_EVENT_FILE") and not env.get("BUZZ_ASKER_EVENT"):
-            env.setdefault("BUZZ_ASKER_STRIP_MODEL_META", "1")
+        # Wrap the ACP adapter through asker-proxy when installed so every worker
+        # gets its own verified BUZZ_ASKER_EVENT_FILE per turn (which also makes
+        # black4-agent-mcp strip any model-supplied _meta["ai.black4/asker"]).
+        if os.access(ASKER_PROXY, os.X_OK):
+            env["BUZZ_ACP_AGENT_COMMAND"] = str(ASKER_PROXY)
+            env["BUZZ_ACP_AGENT_ARGS"] = f"{command},{args}" if args else command
     # Whom it answers (see "whom an agent answers"): a staff or business agent
     # asks for its list now unless it just did, and starts owner-only when
     # it has never had one. `allow` is not used: no key outside the list.
@@ -5633,13 +5640,32 @@ def seated_problem(d, s):
             "Black 4 staff seat it first (seat_agent with this agent's key and that business).")
 
 
+def customer_vm_allowed_businesses():
+    """The non-empty set of business IDs this customer cloud VM is allowed to
+    serve, read from runner.json (`allowedBusinessIds` and/or `businessId`)."""
+    cfg = runner()
+    allowed = []
+    raw_list = cfg.get("allowedBusinessIds")
+    if isinstance(raw_list, list):
+        for item in raw_list:
+            if isinstance(item, str) and item.strip() and item.strip() not in allowed:
+                allowed.append(item.strip())
+    single = cfg.get("businessId")
+    if isinstance(single, str) and single.strip() and single.strip() not in allowed:
+        allowed.append(single.strip())
+    return allowed
+
+
 def customer_vm_principal_problem(d, s):
     """Why an agent on a dedicated customer cloud VM may not start, or None.
     Customer VMs run full-capability agents (`access: "full"`), so they must
     never start an agent whose Black 4 MCP identity resolves to Black 4 staff
-    (cross-business access). Every agent must resolve to `kind == "customer"`,
-    and when bound to a business (`businessId`), its businesses list must match
-    that single business (via a customer owner link or a staff-created seat)."""
+    or reaches any business outside this host's declared `allowedBusinessIds`
+    in runner.json (including for `owner-only` agents)."""
+    allowed = customer_vm_allowed_businesses()
+    if not allowed:
+        return ("This customer cloud VM's runner.json does not declare businessId/allowedBusinessIds, "
+                "so it refuses to start agents with Black 4 access. Configure allowedBusinessIds in runner.json first.")
     status, result = ask_black4(d, s, "whoami")
     if status != "ok":
         return f"Black 4 could not confirm this agent's customer scope ({result}), so it does not start."
@@ -5648,19 +5674,21 @@ def customer_vm_principal_problem(d, s):
     businesses = data.get("businesses")
     business = s.get("businessId")
     if kind != "customer":
-        target = business or runner().get("businessId") or "its business"
+        target = business or allowed[0]
         return (f"This agent on a customer cloud VM would act as {kind or 'unknown'} (cross-business access), not a customer. "
-                f"Black 4 staff must seat it in {target} first (seat_agent with this agent's key and businessId) before starting it.")
+                f"Black 4 staff must bind/seat it in {target} first before starting it.")
+    if not isinstance(businesses, list) or not businesses or not all(isinstance(b, str) and b for b in businesses):
+        return "Black 4 returned no customer businesses for this agent, so it does not start on a customer cloud VM."
+    if not set(businesses).issubset(set(allowed)):
+        return (f"This agent reaches businesses outside this customer VM's allowlist "
+                f"(whoami: {businesses!r}, host allows: {allowed!r}). Bind/seat it strictly inside {allowed!r} first.")
     if business:
-        if businesses == [business]: return None
-        return (f"This agent on a customer cloud VM is not scoped strictly to {business}: Black 4 reports {businesses!r}. "
-                f"Black 4 staff must seat it in {business} first (seat_agent with this agent's key and that business).")
-    runner_biz = runner().get("businessId")
-    if isinstance(businesses, list) and len(businesses) > 0:
-        if runner_biz and runner_biz not in businesses:
-            return f"This agent's customer account does not belong to {runner_biz}, so it does not start on this customer cloud VM."
-        return None
-    return "Black 4 returned no customer businesses for this agent, so it does not start on a customer cloud VM."
+        if business not in allowed:
+            return f"This agent targets {business}, which is outside this customer VM's allowlist ({allowed!r})."
+        if businesses != [business]:
+            return (f"This agent on a customer cloud VM is not scoped strictly to {business}: Black 4 reports {businesses!r}. "
+                    f"Bind/seat it in {business} first.")
+    return None
 
 
 def tool_allowed(name):

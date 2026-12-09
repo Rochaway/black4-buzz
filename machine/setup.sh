@@ -356,6 +356,11 @@ if [ -f "$CONNECTOR/black4-agent-mcp.mjs" ]; then
   fi
   cp "$CONNECTOR/black4-agent-mcp.mjs" "$MCP_DIR/black4-agent-mcp.mjs.tmp"
   mv "$MCP_DIR/black4-agent-mcp.mjs.tmp" "$MCP_DIR/black4-agent-mcp.mjs"
+  # Per-worker ACP proxy supplying verified BUZZ_ASKER_EVENT_FILE on stock buzz-acp.
+  if [ -f "$CONNECTOR/asker-proxy.mjs" ]; then
+    cp "$CONNECTOR/asker-proxy.mjs" "$MCP_DIR/asker-proxy.mjs.tmp"
+    mv "$MCP_DIR/asker-proxy.mjs.tmp" "$MCP_DIR/asker-proxy.mjs"
+  fi
   # The sign-in gate (agentctl, "the sign-in gate"): how an agent the owner
   # enrolled reaches a community that requires federated sign-in.
   cp "$CONNECTOR/fi-gate.mjs" "$MCP_DIR/fi-gate.mjs.tmp"
@@ -370,6 +375,16 @@ exec "$ROOT/bin/node" "$ROOT/vendor/black4-agent-mcp/black4-agent-mcp.mjs" "$@"
 SH
   chmod 755 "$ROOT/mcp/black4.tmp"
   mv "$ROOT/mcp/black4.tmp" "$ROOT/mcp/black4"
+  if [ -f "$MCP_DIR/asker-proxy.mjs" ]; then
+    cat > "$ROOT/mcp/asker-proxy.tmp" <<'SH'
+#!/bin/sh
+# Per-worker ACP proxy supplying verified BUZZ_ASKER_EVENT_FILE to black4-agent-mcp.
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+exec "$ROOT/bin/node" "$ROOT/vendor/black4-agent-mcp/asker-proxy.mjs" "$@"
+SH
+    chmod 755 "$ROOT/mcp/asker-proxy.tmp"
+    mv "$ROOT/mcp/asker-proxy.tmp" "$ROOT/mcp/asker-proxy"
+  fi
   echo "Black 4 connector installed at $ROOT/mcp/black4"
 fi
 if [ -f "$SRC/machine/agentctl" ]; then
