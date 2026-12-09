@@ -54,6 +54,22 @@ jobs:
           npm run setup
           npm run check
           npm run test:subscriptions
+      - uses: actions/checkout@v4
+        if: steps.resolve.outputs.noop != 'true' && inputs.channel == 'stable' && inputs.create_release
+        with:
+          repository: block/buzz-app
+          ref: 0920b7b29addbaefa1a961c2d3220c69a4dd80e1 # v1.0.14
+          path: buzz-app
+          persist-credentials: false
+      - name: Pack checksum-pinned Buzz plugins
+        if: steps.resolve.outputs.noop != 'true' && inputs.channel == 'stable' && inputs.create_release
+        env:
+          TARGET_SHA: ${{ inputs.ref }}
+        run: |
+          cargo build --locked --manifest-path buzz-app/Cargo.toml -p buzzodz-plugins --bin buzzodz
+          node scripts/package-managed-policy.mjs stable "$TARGET_SHA" "$RUNNER_TEMP/stock-buzz" "$PWD/buzz-app/target/debug/buzzodz"
+          mv "$RUNNER_TEMP/stock-buzz/artifacts/$TARGET_SHA/black4.json" "$RUNNER_TEMP/stock-buzz/black4-core.json"
+          mv "$RUNNER_TEMP/stock-buzz/artifacts/$TARGET_SHA/subscriptions.json" "$RUNNER_TEMP/stock-buzz/black4-local-subscriptions.json"
       - name: Fast-forward the release channel
         if: steps.resolve.outputs.noop != 'true'
         env:
@@ -73,4 +89,6 @@ jobs:
           TARGET_SHA: ${{ inputs.ref }}
         run: |
           tag="stable-$(date -u +%Y-%m-%d)-${TARGET_SHA:0:7}"
-          gh release create "$tag" --target "$TARGET_SHA" --title "Stable ${tag#stable-}" --generate-notes
+          gh release create "$tag" --target "$TARGET_SHA" --title "Stable ${tag#stable-}" --generate-notes \
+            "$RUNNER_TEMP/stock-buzz/black4-core.json" \
+            "$RUNNER_TEMP/stock-buzz/black4-local-subscriptions.json"

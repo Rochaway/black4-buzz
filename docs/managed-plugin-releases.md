@@ -51,6 +51,20 @@ internal candidates. Before customer distribution, arrange a signed desktop
 updater feed so future Buzz app releases retain the embedded policy. This is
 separate from the plugin policy feed.
 
+## Stock Buzz downloads
+
+The stable promotion workflow attaches `black4-core.json` and
+`black4-local-subscriptions.json` to each published GitHub release. Each file is
+packed from the promoted commit with Buzz's own packer. GitHub records its
+SHA-256 in the release asset metadata.
+
+On stock Buzz 1.0.14 and later, a browser link in the form
+`buzz://plugin-install?id=…&url=…&sha256=…` opens the normal install review.
+Use the versioned release asset URL and its exact digest. Existing URL
+installs can use a new pinned link to open the update review. Stock Buzz's Git
+update check does not track a URL install. Managed policy handles automatic
+updates on builds configured to trust its signer.
+
 ## Release a plugin change
 
 1. Run **promote-stable** with channel `staging` and the full merged commit SHA.
