@@ -10684,6 +10684,256 @@ const messageLink = ({ channel, id, root }) => `buzz://message?${new URLSearchPa
 const cleanTitle = (value) => value.trim().replace(/\s+/g, " ").slice(0, 160).trimEnd().toWellFormed();
 const lookupText = (value) => value.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
 
+const LEGACY_OWNER = "__legacy__";
+
+function readSessionRoster(session, { viewer, label } = {}) {
+  const humans = new Map();
+  const agents = new Map();
+  const archivedKeys = new Set();
+  const missing = [];
+  if (!session) return { humans, agents, archivedKeys, missing, hydrated: false };
+  let profiles;
+  try { profiles = session.profiles?.snapshot?.(); } catch { profiles = undefined; }
+  const viewerKey = typeof viewer === "string" && HEX.test(viewer.toLowerCase()) ? viewer.toLowerCase() : null;
+  const hydrated = !!(profiles && typeof profiles.size === "number" && profiles.size > 0);
+
+  const seenMissing = new Set();
+  try {
+    const channels = session.channels?.list?.()?.channels ?? [];
+    for (const ch of channels) {
+      if (!ch || ch.archived || !Array.isArray(ch.members)) continue;
+      for (const rawKey of ch.members) {
+        if (typeof rawKey !== "string") continue;
+        const key = rawKey.toLowerCase();
+        if (!HEX.test(key)) continue;
+        if (profiles && !profiles.has(rawKey) && !profiles.has(key) && !seenMissing.has(key)) {
+          seenMissing.add(key);
+          missing.push(key);
+        }
+      }
+    }
+  } catch {}
+
+  if (profiles && typeof profiles.forEach === "function") {
+    profiles.forEach((profile, rawKey) => {
+      if (typeof rawKey !== "string") return;
+      const pubkey = rawKey.toLowerCase();
+      if (!HEX.test(pubkey)) return;
+      if (!profile) return;
+      if (profile.archived === true || profile.deleted === true || profile.removed === true) {
+        archivedKeys.add(pubkey);
+        return;
+      }
+      const isAgent = profile.isAgent === true;
+      const rawName = !profile.nameIsFallback && typeof profile.name === "string" && profile.name.trim()
+        ? profile.name.trim()
+        : (typeof profile.displayName === "string" && profile.displayName.trim() ? profile.displayName.trim() : "");
+      const name = rawName || (!isAgent && pubkey === viewerKey ? "You" : "");
+      if (!name) return;
+      const picture = typeof profile.picture === "string" && profile.picture.trim() ? profile.picture.trim() : undefined;
+      const entry = {
+        pubkey,
+        name,
+        picture,
+        isAgent,
+        isViewer: !isAgent && pubkey === viewerKey,
+        ...(label ? { communityLabel: label } : {}),
+      };
+      if (isAgent) agents.set(pubkey, entry);
+      else humans.set(pubkey, entry);
+    });
+  }
+  return { humans, agents, archivedKeys, missing, hydrated };
+}
+
+function collectCommunityRoster({ target, communityReader, targetBusiness = null, businesses = [] } = {}) {
+  const viewer = typeof target?.viewer === "string" && HEX.test(target.viewer.toLowerCase())
+    ? target.viewer.toLowerCase()
+    : null;
+  const activeSession = target?.session ?? null;
+  const activeHost = hostOf(target?.origin);
+  const humanMap = new Map();
+  const agentMap = new Map();
+  const byPubkey = new Map();
+  const archivedKeys = new Set();
+  const missingKeys = new Set();
+  const hydratedHosts = new Set();
+  const sessions = [];
+  const missingBySession = new Map();
+  const seenSessions = new Set();
+
+  const mergeEntry = (bucket, pubkey, entry, staffOnly) => {
+    const existing = bucket.get(pubkey);
+    if (!existing) {
+      const next = staffOnly ? { ...entry, staffOnly: true } : entry;
+      bucket.set(pubkey, next);
+      byPubkey.set(pubkey, next);
+    } else if (!existing.picture && entry.picture) {
+      const upgraded = { ...existing, picture: entry.picture };
+      bucket.set(pubkey, upgraded);
+      byPubkey.set(pubkey, upgraded);
+    }
+  };
+
+  const ingest = (session, opts = {}) => {
+    if (!session || seenSessions.has(session)) return;
+    seenSessions.add(session);
+    sessions.push(session);
+    const { humans, agents, archivedKeys: sessionArchived, missing, hydrated } = readSessionRoster(session, { viewer, label: opts.label });
+    if (hydrated && opts.host) hydratedHosts.add(opts.host);
+    if (missing.length) {
+      missingBySession.set(session, missing);
+      for (const key of missing) missingKeys.add(key);
+    }
+    for (const key of sessionArchived) archivedKeys.add(key);
+    for (const [pubkey, person] of humans) mergeEntry(humanMap, pubkey, person, opts.staffOnly);
+    for (const [pubkey, bot] of agents) mergeEntry(agentMap, pubkey, bot, opts.staffOnly);
+  };
+
+  let inventory = null;
+  try { inventory = communityReader?.snapshot?.() ?? null; } catch { inventory = null; }
+  const readerViewer = inventory?.viewer ?? viewer;
+  const retainedForHost = (host) => {
+    if (!host || !communityReader || !readerViewer) return null;
+    const membership = (inventory?.memberships ?? []).find((m) => m?.id && hostOf(m.id) === host);
+    if (!membership) return null;
+    try { return communityReader.retained?.({ viewer: readerViewer, communityOrigin: membership.id })?.session ?? null; }
+    catch { return null; }
+  };
+
+  if (targetBusiness) {
+    if (targetBusiness.host && targetBusiness.host === activeHost) {
+      ingest(activeSession, { label: targetBusiness.name, host: activeHost });
+    } else {
+      const bizSession = retainedForHost(targetBusiness.host);
+      if (bizSession) ingest(bizSession, { label: targetBusiness.name, host: targetBusiness.host });
+      // Also allow assigning Black 4 staff humans or staff agents from the active Black 4 community.
+      ingest(activeSession, { label: "Black 4", host: activeHost, staffOnly: !!bizSession });
+    }
+  } else {
+    ingest(activeSession, { host: activeHost });
+    for (const biz of businesses ?? []) {
+      if (!biz?.host || biz.host === activeHost) continue;
+      const bizSession = retainedForHost(biz.host);
+      if (bizSession) ingest(bizSession, { label: biz.name, host: biz.host });
+    }
+  }
+
+  const sortRoster = (entries) => [...entries].sort((a, b) => {
+    if (a.isViewer !== b.isViewer) return a.isViewer ? -1 : 1;
+    if (!!a.staffOnly !== !!b.staffOnly) return a.staffOnly ? 1 : -1;
+    return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+  });
+  const hasBusinessSession = targetBusiness?.host ? hydratedHosts.has(targetBusiness.host) : hydratedHosts.has(activeHost);
+  return {
+    humans: sortRoster(humanMap.values()),
+    agents: sortRoster(agentMap.values()),
+    byPubkey,
+    activeAgentKeys: new Set(agentMap.keys()),
+    archivedKeys,
+    missingKeys,
+    hydratedHosts,
+    hasBusinessSession,
+    sessions,
+    missingBySession,
+  };
+}
+
+function resolveAssignee(item, rosterOrByPubkey, viewer) {
+  if (!item) return null;
+  const byPubkey = rosterOrByPubkey instanceof Map ? rosterOrByPubkey : rosterOrByPubkey?.byPubkey;
+  const rawKey = typeof item.ownerPubkey === "string" && HEX.test(item.ownerPubkey.toLowerCase())
+    ? item.ownerPubkey.toLowerCase()
+    : null;
+  const viewerKey = typeof viewer === "string" && HEX.test(viewer.toLowerCase()) ? viewer.toLowerCase() : null;
+  if (rawKey) {
+    const live = byPubkey?.get?.(rawKey);
+    const name = live?.name || (typeof item.ownerName === "string" && item.ownerName.trim()) || `Buzz user (${rawKey.slice(0, 8)}…)`;
+    return {
+      pubkey: rawKey,
+      name,
+      picture: live?.picture,
+      isViewer: !!viewerKey && rawKey === viewerKey,
+    };
+  }
+  const fallback = typeof item.ownerName === "string" ? item.ownerName.trim() : "";
+  if (fallback) return { pubkey: null, name: fallback, picture: undefined, isViewer: false };
+  return null;
+}
+
+function resolveAgentAssignee(item, rosterOrByPubkey, itemBusinessHost = "") {
+  if (!item) return null;
+  const isMap = rosterOrByPubkey instanceof Map;
+  const byPubkey = isMap ? rosterOrByPubkey : rosterOrByPubkey?.byPubkey;
+  const archivedKeys = isMap ? null : rosterOrByPubkey?.archivedKeys;
+  const activeAgentKeys = isMap ? null : rosterOrByPubkey?.activeAgentKeys;
+  const missingKeys = isMap ? null : rosterOrByPubkey?.missingKeys;
+  const hydratedHosts = isMap ? null : rosterOrByPubkey?.hydratedHosts;
+  const hasHostSession = itemBusinessHost
+    ? !!hydratedHosts?.has?.(itemBusinessHost)
+    : (!isMap && !!rosterOrByPubkey?.hasBusinessSession);
+
+  const rawKey = typeof item.agentPubkey === "string" && HEX.test(item.agentPubkey.toLowerCase())
+    ? item.agentPubkey.toLowerCase()
+    : null;
+  if (rawKey) {
+    // Killed/archived agents gracefully fall off and appear unassigned.
+    if (archivedKeys?.has?.(rawKey)) return null;
+    const live = byPubkey?.get?.(rawKey);
+    if (live && live.isAgent !== false) {
+      return { pubkey: rawKey, name: live.name, picture: live.picture };
+    }
+    // When this business's community session is loaded and the agent is gone (killed or removed),
+    // gracefully fall off as unassigned instead of rendering a dead ghost agent.
+    if (hasHostSession && !missingKeys?.has?.(rawKey) && (!activeAgentKeys || !activeAgentKeys.has(rawKey))) {
+      return null;
+    }
+    const name = (typeof item.agentName === "string" && item.agentName.trim()) || `Agent (${rawKey.slice(0, 8)}…)`;
+    return { pubkey: rawKey, name, picture: undefined };
+  }
+  const fallback = typeof item.agentName === "string" ? item.agentName.trim() : "";
+  if (fallback) return { pubkey: null, name: fallback, picture: undefined };
+  return null;
+}
+
+function buildAssigneeOptions(roster, currentPubkey, currentName, { emptyLabel = "No owner", fallbackPrefix = "Buzz user", dropMissing = false } = {}) {
+  const normKey = typeof currentPubkey === "string" && HEX.test(currentPubkey.toLowerCase())
+    ? currentPubkey.toLowerCase()
+    : "";
+  const trimmedName = typeof currentName === "string" ? currentName.trim() : "";
+  const options = [{ id: "", label: emptyLabel }];
+  const byId = new Map();
+  for (const person of roster ?? []) {
+    const label = person.isViewer
+      ? `${person.name} (You)`
+      : person.staffOnly
+        ? `${person.name} (Black 4)`
+        : person.name;
+    options.push({ id: person.pubkey, label });
+    byId.set(person.pubkey, person);
+  }
+  const keepMissingKey = normKey && !byId.has(normKey) && !dropMissing;
+  const keepLegacy = !normKey && trimmedName && !dropMissing;
+  if (keepMissingKey) {
+    options.push({ id: normKey, label: trimmedName || `${fallbackPrefix} (${normKey.slice(0, 8)}…)` });
+  } else if (keepLegacy) {
+    options.push({ id: LEGACY_OWNER, label: trimmedName });
+  }
+  const value = normKey
+    ? (byId.has(normKey) || keepMissingKey ? normKey : "")
+    : (keepLegacy ? LEGACY_OWNER : "");
+  const resolve = (nextId) => {
+    if (!nextId) return { pubkey: "", name: "" };
+    if (nextId === LEGACY_OWNER) return { pubkey: "", name: trimmedName };
+    const found = byId.get(nextId);
+    return {
+      pubkey: nextId,
+      name: (found?.name || (nextId === normKey ? trimmedName : "")).slice(0, 120),
+    };
+  };
+  return { value, options, resolve };
+}
+
 async function hashPublicCardId(rawId) {
   if (!globalThis.crypto?.subtle) return null;
   const bytes = new TextEncoder().encode(`black4-product-roadmap-card:v1\0${rawId}`);
@@ -11187,6 +11437,8 @@ function apply(ctx) {
   const navigationService = ctx.navigation ?? optional("navigation");
   const shortcutsService = optional("shortcuts");
   const notificationsService = optional("notifications");
+  const getCommunityReader = () => optional("communityReader");
+  const ensuredProfileKeys = new WeakMap();
   const idleSubscribe = () => () => {};
   let runtime;
 
@@ -11867,8 +12119,40 @@ function apply(ctx) {
     });
   }
 
+  function useCommunityRoster({ target, targetBusiness = null, businesses = [] }) {
+    const [, setTick] = useState(0);
+    const reader = getCommunityReader();
+    const collected = collectCommunityRoster({ target, communityReader: reader, targetBusiness, businesses });
+    const sessionKey = collected.sessions.length;
+
+    useEffect(() => {
+      for (const [session, missing] of collected.missingBySession) {
+        if (!missing.length || typeof session.profiles?.ensure !== "function") continue;
+        let seen = ensuredProfileKeys.get(session);
+        if (!seen) { seen = new Set(); ensuredProfileKeys.set(session, seen); }
+        const fresh = missing.filter((key) => !seen.has(key));
+        if (!fresh.length) continue;
+        for (const key of fresh) seen.add(key);
+        try { Promise.resolve(session.profiles.ensure(fresh)).catch(() => {}); } catch {}
+      }
+      const offs = [];
+      const bump = () => setTick((n) => n + 1);
+      if (typeof reader?.subscribe === "function") {
+        try { const off = reader.subscribe(bump); if (typeof off === "function") offs.push(off); } catch {}
+      }
+      for (const session of collected.sessions) {
+        if (typeof session.profiles?.subscribe === "function") {
+          try { const off = session.profiles.subscribe(bump); if (typeof off === "function") offs.push(off); } catch {}
+        }
+      }
+      return () => { for (const off of offs) { try { off(); } catch {} } };
+    }, [target, targetBusiness?.id, targetBusiness?.host, reader, sessionKey]);
+
+    return collected;
+  }
+
   function CustomerItemForm({
-    title: heading, bridge, identity, businesses, defaultBusinessId, initial, onSaved, close, note, submitLabel = "Save ticket",
+    title: heading, bridge, identity, businesses, defaultBusinessId, initial, target, onSaved, close, note, submitLabel = "Save ticket",
   }) {
     const isStaff = !!identity?.staff;
     const isEdit = !!initial?.id;
@@ -11878,7 +12162,10 @@ function apply(ctx) {
     const [stage, setStage] = useState(initial?.stage ?? "later");
     const [kind, setKind] = useState(initial?.kind ?? "task");
     const [waitingOn, setWaitingOn] = useState(initial?.waitingOn ?? "black4");
+    const [ownerPubkey, setOwnerPubkey] = useState(initial?.ownerPubkey ?? "");
     const [ownerName, setOwnerName] = useState(initial?.ownerName ?? "");
+    const [agentPubkey, setAgentPubkey] = useState(initial?.agentPubkey ?? "");
+    const [agentName, setAgentName] = useState(initial?.agentName ?? "");
     const [workstream, setWorkstream] = useState(initial?.workstream ?? "");
     const [visibility, setVisibility] = useState(initial?.visibility ?? "shared");
     const [decisionOutcome, setDecisionOutcome] = useState(initial?.decisionOutcome ?? "");
@@ -11886,8 +12173,19 @@ function apply(ctx) {
     const [error, setError] = useState("");
     const inFlight = React.useRef(false);
 
-    const activeBiz = businesses?.find((b) => b.id === businessId);
+    const activeBiz = businesses?.find((b) => b.id === businessId) ?? null;
     const customerLabel = activeBiz?.name || "Customer";
+    const rosterState = useCommunityRoster({ target, targetBusiness: activeBiz, businesses });
+    const ownerSelect = buildAssigneeOptions(rosterState.humans, ownerPubkey, ownerName, { emptyLabel: "No human owner", fallbackPrefix: "Buzz user" });
+    const agentGone = !!agentPubkey && (
+      rosterState.archivedKeys.has(agentPubkey.toLowerCase())
+      || (rosterState.hasBusinessSession && !rosterState.missingKeys.has(agentPubkey.toLowerCase()) && !rosterState.activeAgentKeys.has(agentPubkey.toLowerCase()))
+    );
+    const agentSelect = buildAssigneeOptions(rosterState.agents, agentPubkey, agentName, {
+      emptyLabel: "No agent", fallbackPrefix: "Agent", dropMissing: agentGone,
+    });
+    const effectiveAgentPubkey = agentGone ? "" : agentPubkey;
+    const effectiveAgentName = agentGone ? "" : agentName;
 
     async function submit(event) {
       event.preventDefault();
@@ -11908,6 +12206,10 @@ function apply(ctx) {
           kind,
           waitingOn: stage === "done" ? "none" : waitingOn,
           ownerName: ownerName.trim().slice(0, 120),
+          ...(ownerPubkey || initial?.ownerPubkey ? { ownerPubkey } : {}),
+          ...(effectiveAgentPubkey || initial?.agentPubkey || effectiveAgentName.trim() || initial?.agentName
+            ? { agentPubkey: effectiveAgentPubkey, agentName: effectiveAgentName.trim().slice(0, 120) }
+            : {}),
           workstream: workstream.trim().slice(0, 80),
           ...(isStaff ? { visibility } : {}),
           ...(kind === "decision" || stage === "done" || decisionOutcome.trim()
@@ -11972,13 +12274,33 @@ function apply(ctx) {
             onChange: setVisibility, disabled: saving,
           })),
         h(ui.Actions, null,
-          h(ui.Input, {
-            "aria-label": "Owner", placeholder: "Owner / exec (optional)", value: ownerName, maxLength: 120,
-            width: "12rem", disabled: saving, onChange: (event) => setOwnerName(event.target.value),
+          h(ui.Pill, {
+            label: "Human owner",
+            value: ownerSelect.value,
+            options: ownerSelect.options,
+            disabled: saving,
+            placeholder: "No human owner",
+            onChange: (nextId) => {
+              const resolved = ownerSelect.resolve(nextId);
+              setOwnerPubkey(resolved.pubkey);
+              setOwnerName(resolved.name);
+            },
+          }),
+          h(ui.Pill, {
+            label: "Agent",
+            value: agentSelect.value,
+            options: agentSelect.options,
+            disabled: saving,
+            placeholder: "No agent",
+            onChange: (nextId) => {
+              const resolved = agentSelect.resolve(nextId);
+              setAgentPubkey(resolved.pubkey);
+              setAgentName(resolved.name);
+            },
           }),
           h(ui.Input, {
             "aria-label": "Workstream", placeholder: "Area e.g. CRM, Sales (optional)", value: workstream, maxLength: 80,
-            width: "13rem", disabled: saving, onChange: (event) => setWorkstream(event.target.value),
+            width: "12rem", disabled: saving, onChange: (event) => setWorkstream(event.target.value),
           })),
         (kind === "decision" || stage === "done") && h(ui.TextField, {
           label: "Decision outcome", optional: true, rows: 2, maxLength: 1000,
@@ -12001,6 +12323,18 @@ function apply(ctx) {
     const inFlight = React.useRef(false);
 
     useEffect(() => { setConfirmArchive(false); setError(""); }, [item.id]);
+
+    const itemBusiness = businesses?.find((b) => b.id === item.businessId) ?? null;
+    const rosterState = useCommunityRoster({ target, targetBusiness: itemBusiness, businesses });
+    const humanOwner = resolveAssignee(item, rosterState, target?.viewer);
+    const agentAssignee = resolveAgentAssignee(item, rosterState, itemBusiness?.host);
+    const ownerSelect = buildAssigneeOptions(rosterState.humans, item.ownerPubkey, item.ownerName, { emptyLabel: "No human owner", fallbackPrefix: "Buzz user" });
+    const agentSelect = buildAssigneeOptions(
+      rosterState.agents,
+      agentAssignee?.pubkey ?? "",
+      agentAssignee?.name ?? "",
+      { emptyLabel: "No agent", fallbackPrefix: "Agent", dropMissing: !agentAssignee },
+    );
 
     async function patch(fields) {
       if (inFlight.current || !canWrite) return;
@@ -12060,7 +12394,6 @@ function apply(ctx) {
       h(ui.TonePill, { key: "kind", tone: itemKindTone(item.kind) }, itemKindLabel(item.kind)),
       waitText && h(ui.TonePill, { key: "wait", tone: waitingTone(item.waitingOn), dot: true }, waitText),
       item.workstream && h(ui.TonePill, { key: "ws", tone: "neutral" }, item.workstream),
-      item.ownerName && h(ui.TonePill, { key: "owner", tone: "neutral" }, `Owner: ${item.ownerName}`),
       item.visibility === "internal" && h(ui.TonePill, { key: "vis", tone: "violet" }, "Black 4 internal"),
       item.completedAt && h(ui.TonePill, { key: "done", tone: "teal" }, `Done ${formatShortDate(item.completedAt)}`),
     ].filter(Boolean);
@@ -12077,17 +12410,57 @@ function apply(ctx) {
           },
         }),
         chips.length > 0 && h(ui.ChipRow, null, ...chips),
-        canWrite && item.stage !== "done" && h(ui.Actions, null,
-          h(ui.Pill, {
-            label: "Waiting on", value: item.waitingOn,
-            options: [
-              { id: "black4", label: "Waiting on Black 4" },
-              { id: "customer", label: `Waiting on ${item.businessName}` },
-              { id: "none", label: "Not waiting" },
-            ],
-            disabled: busy,
-            onChange: (next) => { if (next !== item.waitingOn) void patch({ waitingOn: next }); },
-          })),
+        canWrite
+          ? h(ui.Actions, null,
+              item.stage !== "done" && h(ui.Pill, {
+                label: "Waiting on", value: item.waitingOn,
+                options: [
+                  { id: "black4", label: "Waiting on Black 4" },
+                  { id: "customer", label: `Waiting on ${item.businessName}` },
+                  { id: "none", label: "Not waiting" },
+                ],
+                disabled: busy,
+                onChange: (next) => { if (next !== item.waitingOn) void patch({ waitingOn: next }); },
+              }),
+              humanOwner && h(ui.Avatar, {
+                name: humanOwner.name, picture: humanOwner.picture, size: "tiny", shape: "circle",
+                label: `Human owner: ${humanOwner.name}`,
+              }),
+              h(ui.Pill, {
+                label: "Human owner",
+                value: ownerSelect.value,
+                options: ownerSelect.options,
+                disabled: busy,
+                placeholder: "No human owner",
+                onChange: (nextId) => {
+                  if (nextId === ownerSelect.value) return;
+                  const resolved = ownerSelect.resolve(nextId);
+                  void patch({ ownerPubkey: resolved.pubkey, ownerName: resolved.name });
+                },
+              }),
+              agentAssignee && h(ui.Avatar, {
+                name: agentAssignee.name, picture: agentAssignee.picture, size: "tiny", shape: "squircle",
+                label: `Assigned agent: ${agentAssignee.name}`,
+              }),
+              h(ui.Pill, {
+                label: "Agent",
+                value: agentSelect.value,
+                options: agentSelect.options,
+                disabled: busy,
+                placeholder: "No agent",
+                onChange: (nextId) => {
+                  if (nextId === agentSelect.value) return;
+                  const resolved = agentSelect.resolve(nextId);
+                  void patch({ agentPubkey: resolved.pubkey, agentName: resolved.name });
+                },
+              }))
+          : (humanOwner || agentAssignee) && h(ui.Actions, null,
+              humanOwner && h(ui.AvatarCell, {
+                avatar: h(ui.Avatar, { name: humanOwner.name, picture: humanOwner.picture, size: "tiny", shape: "circle" }),
+              }, ui.Caption(`Owner: ${humanOwner.isViewer ? `${humanOwner.name} (You)` : humanOwner.name}`)),
+              agentAssignee && h(ui.AvatarCell, {
+                avatar: h(ui.Avatar, { name: agentAssignee.name, picture: agentAssignee.picture, size: "tiny", shape: "squircle" }),
+              }, ui.Caption(`Agent: ${agentAssignee.name}`))),
         h(ui.ContextBox, { label: "Details" },
           item.details
             ? h(CardMarkdown, { content: item.details, session: target?.session })
@@ -12113,7 +12486,7 @@ function apply(ctx) {
       h(ui.Subview, { header, footer }, body),
       editing && h(CustomerItemForm, {
         title: "Edit roadmap ticket",
-        bridge, identity, businesses,
+        bridge, identity, businesses, target,
         defaultBusinessId: item.businessId,
         initial: item,
         submitLabel: "Save changes",
@@ -12149,9 +12522,16 @@ function apply(ctx) {
     const scopedBusiness = scopedBusinessId
       ? (businesses.find((b) => b.id === scopedBusinessId) ?? activeBusiness)
       : null;
+    const rosterState = useCommunityRoster({ target, targetBusiness: scopedBusiness, businesses });
+    const hostByBusinessId = new Map((businesses ?? []).map((b) => [b.id, b.host]));
+    const agentFor = (item) => resolveAgentAssignee(item, rosterState, hostByBusinessId.get(item.businessId) || scopedBusiness?.host || "");
+    const viewerKey = typeof target?.viewer === "string" && HEX.test(target.viewer.toLowerCase())
+      ? target.viewer.toLowerCase()
+      : null;
 
     const buildArgs = React.useCallback((offset = 0) => ({
       ...(scopedBusinessId ? { businessId: scopedBusinessId } : {}),
+      ...(quickFilter === "mine" && viewerKey ? { ownerPubkey: viewerKey } : {}),
       ...(quickFilter === "waiting_black4" ? { waitingOn: "black4" } : {}),
       ...(quickFilter === "waiting_customer" ? { waitingOn: "customer" } : {}),
       ...(quickFilter === "decisions" ? { kind: "decision" } : {}),
@@ -12160,7 +12540,7 @@ function apply(ctx) {
       ...(query.trim() ? { query: query.trim() } : {}),
       limit: 150,
       offset,
-    }), [scopedBusinessId, quickFilter, isStaff, query]);
+    }), [scopedBusinessId, quickFilter, viewerKey, isStaff, query]);
 
     const refresh = React.useCallback(async () => {
       if (!identity || (!isPortfolio && !scopedBusinessId)) return;
@@ -12265,6 +12645,7 @@ function apply(ctx) {
 
     const filterItems = [
       { value: "all", label: "All" },
+      ...(viewerKey ? [{ value: "mine", label: "Assigned to me" }] : []),
       { value: "waiting_black4", label: waitB4Count > 0 ? `Waiting on Black 4 · ${waitB4Count}` : "Waiting on Black 4" },
       { value: "waiting_customer", label: counts?.waitingOnCustomer ? `${customerFilterLabel} · ${counts.waitingOnCustomer}` : customerFilterLabel },
       { value: "decisions", label: counts?.decisions ? `Decisions · ${counts.decisions}` : "Decisions" },
@@ -12275,10 +12656,18 @@ function apply(ctx) {
     const showBizPill = isPortfolio && !scopedBusinessId;
     const itemPills = (item) => {
       const pills = [];
+      const humanOwner = resolveAssignee(item, rosterState, viewerKey);
+      const agentAssignee = agentFor(item);
       if (showBizPill) pills.push(h(ui.TonePill, { key: "biz", tone: "neutral" }, item.businessName));
       if (item.kind !== "task") pills.push(h(ui.TonePill, { key: "kind", tone: itemKindTone(item.kind) }, itemKindLabel(item.kind)));
       if (item.stage !== "done" && item.waitingOn !== "none") {
         pills.push(h(ui.TonePill, { key: "wait", tone: waitingTone(item.waitingOn), dot: true }, waitingLabel(item.waitingOn, showBizPill ? "" : item.businessName)));
+      }
+      if (humanOwner) {
+        pills.push(h(ui.TonePill, { key: "owner", tone: humanOwner.isViewer ? "cyan" : "neutral" }, humanOwner.name));
+      }
+      if (agentAssignee) {
+        pills.push(h(ui.TonePill, { key: "agent", tone: "teal" }, agentAssignee.name));
       }
       if (item.workstream) pills.push(h(ui.TonePill, { key: "ws", tone: "neutral" }, item.workstream));
       if (item.visibility === "internal") pills.push(h(ui.TonePill, { key: "int", tone: "violet" }, "Internal"));
@@ -12330,22 +12719,33 @@ function apply(ctx) {
           : groups.length
             ? h(ui.Stack, { gap: 4 }, ...groups.map((group) =>
                 h(ui.ListGroup, { key: group.id, label: group.label, count: group.rows.length },
-                  ...group.rows.map((item) => h(ui.SelectRow, {
-                    key: item.id,
-                    title: item.title,
-                    subtitle: previewText(item.details),
-                    meta: [
-                      showBizPill ? item.businessName : "",
-                      item.kind !== "task" ? itemKindLabel(item.kind) : "",
-                      item.stage !== "done" ? waitingLabel(item.waitingOn, "") : "",
-                    ].filter(Boolean).join(" · ") || undefined,
-                    onOpen: () => setSelected(item.id),
-                  })))))
+                  ...group.rows.map((item) => {
+                    const humanOwner = resolveAssignee(item, rosterState, viewerKey);
+                    const agentAssignee = agentFor(item);
+                    return h(ui.SelectRow, {
+                      key: item.id,
+                      title: item.title,
+                      subtitle: previewText(item.details),
+                      avatar: humanOwner
+                        ? h(ui.Avatar, { name: humanOwner.name, picture: humanOwner.picture, size: "tiny", shape: "circle" })
+                        : agentAssignee
+                          ? h(ui.Avatar, { name: agentAssignee.name, picture: agentAssignee.picture, size: "tiny", shape: "squircle" })
+                          : undefined,
+                      meta: [
+                        showBizPill ? item.businessName : "",
+                        item.kind !== "task" ? itemKindLabel(item.kind) : "",
+                        item.stage !== "done" ? waitingLabel(item.waitingOn, "") : "",
+                        humanOwner ? humanOwner.name : "",
+                        agentAssignee ? agentAssignee.name : "",
+                      ].filter(Boolean).join(" · ") || undefined,
+                      onOpen: () => setSelected(item.id),
+                    });
+                  }))))
             : h(ui.EmptyState, { glyph: "route", title: query ? "No matching tickets" : "No roadmap tickets yet", frame: "none" });
       return h(ui.Surface, { label: boardTitle },
         h(ui.Subview, { header: panelHeader }, panelToolbar, h(ui.PanelBody, null, panelBody)),
         addingStage && canWrite && h(CustomerItemForm, {
-          title: "New roadmap ticket", bridge, identity, businesses,
+          title: "New roadmap ticket", bridge, identity, businesses, target,
           defaultBusinessId: scopedBusinessId,
           initial: { stage: addingStage },
           close: () => setAddingStage(null),
@@ -12435,8 +12835,24 @@ function apply(ctx) {
             : ui.Caption("—"),
         },
         {
-          key: "owner", label: "Owner", width: "7.5rem",
-          render: (item) => item.ownerName ? ui.Caption(item.ownerName) : ui.Caption("—"),
+          key: "owner", label: "Owner & agent", width: "11rem",
+          render: (item) => {
+            const humanOwner = resolveAssignee(item, rosterState, viewerKey);
+            const agentAssignee = agentFor(item);
+            if (!humanOwner && !agentAssignee) return ui.Caption("—");
+            return ui.Lines(
+              humanOwner
+                ? h(ui.AvatarCell, {
+                    avatar: h(ui.Avatar, { name: humanOwner.name, picture: humanOwner.picture, size: "tiny", shape: "circle" }),
+                  }, ui.Caption(humanOwner.isViewer ? `${humanOwner.name} (You)` : humanOwner.name))
+                : null,
+              agentAssignee
+                ? h(ui.AvatarCell, {
+                    avatar: h(ui.Avatar, { name: agentAssignee.name, picture: agentAssignee.picture, size: "tiny", shape: "squircle" }),
+                  }, ui.Caption(agentAssignee.name))
+                : null,
+            );
+          },
         },
       ];
       const listContent = h(ui.Stack, { gap: 4 },
@@ -12535,7 +12951,7 @@ function apply(ctx) {
       body,
       addingStage && canWrite && h(CustomerItemForm, {
         title: "New roadmap ticket",
-        bridge, identity, businesses,
+        bridge, identity, businesses, target,
         defaultBusinessId: scopedBusinessId,
         initial: { stage: addingStage },
         close: () => setAddingStage(null),
@@ -12797,7 +13213,7 @@ function apply(ctx) {
       const parsed = !command && isPublic ? fromText(message.content) : { title: "", details: "" };
       return h(CustomerItemForm, {
         title: `Save to ${activeBiz.name} Roadmap`,
-        bridge, identity,
+        bridge, identity, target,
         businesses: bizCache.list,
         defaultBusinessId: activeBiz.id,
         initial: { title: parsed.title, details: parsed.details, stage: "later", kind: "request", waitingOn: "black4", sourceUrl },
@@ -13363,7 +13779,7 @@ function apply(ctx) {
   });
   ctx.agents.addInstructions({
     id: "roadmap-capture",
-    text: "Two roadmaps exist: each business's Customer Roadmap (list_roadmap_items / save_roadmap_item in Black 4 MCP) and the Black 4 Public Roadmap (roadmap_search_product). Whenever a person shares product feedback, a feature request, bug, decision, blocker, or onboarding step to track (for example “add that to the roadmap”), first call list_roadmap_items (including Done) to avoid duplicates, then call save_roadmap_item with that business's businessId, a concise title, details, stage (now/next/later/done), kind (decision/blocker/onboarding/request/task), waitingOn (black4/customer/none), and sourceUrl (buzz://message?channel=...&id=...) when from a public channel. Never copy private conversation text into a shared ticket. When in Black 4's #roadmap channel, call roadmap_search before adding a card, or roadmap_capture when your owner says “Add that to the roadmap”.",
+    text: "Two roadmaps exist: each business's Customer Roadmap (list_roadmap_items / save_roadmap_item in Black 4 MCP) and the Black 4 Public Roadmap (roadmap_search_product). Customer roadmap tickets carry both a human owner (ownerPubkey/ownerName) and an executing agent (agentPubkey/agentName) so both stay intact on the card together. When someone asks what is on the roadmap for them or their team, call list_roadmap_items filtered by their ownerPubkey, your agentPubkey, or the businessId. Whenever a person shares product feedback, a feature request, bug, decision, blocker, or onboarding step to track (for example “add that to the roadmap”), first call list_roadmap_items (including Done) to avoid duplicates, then call save_roadmap_item with businessId, title, details, stage (now/next/later/done), kind (decision/blocker/onboarding/request/task), waitingOn (black4/customer/none), ownerPubkey/ownerName and/or agentPubkey/agentName when assigned, and sourceUrl (buzz://message?channel=...&id=...) when from a public channel. Never copy private conversation text into a shared ticket. When in Black 4's #roadmap channel, call roadmap_search before adding a card, or roadmap_capture when your owner says “Add that to the roadmap”.",
   });
 }
 apply(ctx);

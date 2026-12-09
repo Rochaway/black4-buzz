@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { apply, createStore, createWorkStarter } from "../src/roadmap/plugin.js";
+import { apply, buildAssigneeOptions, collectCommunityRoster, createStore, createWorkStarter, readSessionRoster, resolveAgentAssignee, resolveAssignee } from "../src/roadmap/plugin.js";
 
 const hex = (char) => char.repeat(64);
 const viewer = hex("a");
@@ -981,4 +981,160 @@ test("Black 4 Core embeds Roadmap without colliding on any messageAction, instru
   assert.equal(seen.accessories.has("typed-feedback-receipt"), false);
   assert.equal(seen.tools.has("roadmap_search"), true);
   assert.equal(seen.tools.has("roadmap_capture"), true);
+});
+
+test("readSessionRoster separates humans and agents, skips archived users, and reports unhydrated channel members", () => {
+  const humanA = hex("1");
+  const humanB = hex("2");
+  const botKey = hex("3");
+  const archivedKey = hex("4");
+  const missingKey = hex("5");
+  const profiles = new Map([
+    [humanA, { name: "Alex", picture: "https://cdn.example/alex.png" }],
+    [humanB, { displayName: "Morgan", name: "fallback", nameIsFallback: true }],
+    [botKey, { name: "Helper Bot", isAgent: true, picture: "https://cdn.example/bot.png" }],
+    [archivedKey, { name: "Former Member", archived: true }],
+  ]);
+  const session = {
+    profiles: { snapshot: () => profiles },
+    channels: {
+      list: () => ({
+        channels: [
+          { id: "general", archived: false, members: [humanA, botKey, missingKey] },
+          { id: "old", archived: true, members: [hex("6")] },
+        ],
+      }),
+    },
+  };
+  const res = readSessionRoster(session, { viewer: humanA, label: "Meadowlark" });
+  assert.deepEqual([...res.humans.keys()], [humanA, humanB]);
+  assert.deepEqual([...res.agents.keys()], [botKey]);
+  assert.equal(res.humans.get(humanA).name, "Alex");
+  assert.equal(res.humans.get(humanA).isViewer, true);
+  assert.equal(res.humans.get(humanA).picture, "https://cdn.example/alex.png");
+  assert.equal(res.humans.get(humanB).name, "Morgan");
+  assert.equal(res.humans.get(humanB).isViewer, false);
+  assert.equal(res.agents.get(botKey).name, "Helper Bot");
+  assert.equal(res.agents.get(botKey).isAgent, true);
+  assert.equal(res.agents.get(botKey).picture, "https://cdn.example/bot.png");
+  assert.deepEqual(res.missing, [missingKey]);
+});
+
+test("collectCommunityRoster merges customer and Black 4 humans and agents for dual co-assignment", () => {
+  const viewerKey = hex("1");
+  const custHuman = hex("2");
+  const staffOnly = hex("3");
+  const sharedStaff = hex("4");
+  const custAgent = hex("8");
+  const staffAgent = hex("9");
+  const custProfiles = new Map([
+    [viewerKey, { name: "Alex" }],
+    [custHuman, { name: "Taylor", picture: "https://cdn.example/taylor.png" }],
+    [sharedStaff, { name: "Jordan" }],
+    [custAgent, { name: "Atlas", isAgent: true, picture: "https://cdn.example/atlas.png" }],
+  ]);
+  const staffProfiles = new Map([
+    [viewerKey, { name: "Alex", picture: "https://cdn.example/alex.png" }],
+    [sharedStaff, { name: "Jordan", picture: "https://cdn.example/jordan.png" }],
+    [staffOnly, { name: "Casey" }],
+    [staffAgent, { name: "Scout", isAgent: true }],
+  ]);
+  const custSession = { profiles: { snapshot: () => custProfiles } };
+  const staffSession = { profiles: { snapshot: () => staffProfiles } };
+  const communityReader = {
+    snapshot: () => ({
+      viewer: viewerKey,
+      memberships: [{ id: "https://meadowlark.communities.buzz.xyz" }],
+    }),
+    retained: ({ communityOrigin }) => communityOrigin === "https://meadowlark.communities.buzz.xyz"
+      ? { session: custSession }
+      : null,
+  };
+  const collected = collectCommunityRoster({
+    target: { session: staffSession, origin: "https://black4.communities.buzz.xyz", viewer: viewerKey },
+    communityReader,
+    targetBusiness: { id: "business-meadowlark", name: "Meadowlark", host: "meadowlark.communities.buzz.xyz" },
+  });
+  assert.deepEqual(collected.humans.map((p) => p.name), ["Alex", "Jordan", "Taylor", "Casey"]);
+  assert.deepEqual(collected.agents.map((a) => a.name), ["Atlas", "Scout"]);
+  assert.equal(collected.humans[0].isViewer, true);
+  assert.equal(collected.humans[0].picture, "https://cdn.example/alex.png");
+  assert.equal(collected.humans[1].picture, "https://cdn.example/jordan.png");
+  assert.equal(collected.humans[3].staffOnly, true);
+  assert.equal(collected.agents[0].staffOnly, undefined);
+  assert.equal(collected.agents[1].staffOnly, true);
+
+  const ownerOpts = buildAssigneeOptions(collected.humans, "", "", { emptyLabel: "No human owner" });
+  assert.equal(ownerOpts.options[0].label, "No human owner");
+  assert.equal(ownerOpts.options[1].label, "Alex (You)");
+  assert.equal(ownerOpts.options[4].label, "Casey (Black 4)");
+  // Resolving strips "(You)" / "(Black 4)" suffixes so clean display names are saved.
+  assert.deepEqual(ownerOpts.resolve(viewerKey), { pubkey: viewerKey, name: "Alex" });
+  assert.deepEqual(ownerOpts.resolve(staffOnly), { pubkey: staffOnly, name: "Casey" });
+  assert.deepEqual(ownerOpts.resolve(""), { pubkey: "", name: "" });
+
+  const agentOpts = buildAssigneeOptions(collected.agents, "", "", { emptyLabel: "No agent", fallbackPrefix: "Agent" });
+  assert.equal(agentOpts.options[0].label, "No agent");
+  assert.equal(agentOpts.options[1].label, "Atlas");
+  assert.equal(agentOpts.options[2].label, "Scout (Black 4)");
+  assert.deepEqual(agentOpts.resolve(staffAgent), { pubkey: staffAgent, name: "Scout" });
+
+  // Preserves out-of-roster pubkey or legacy ownerName without clobbering.
+  const outsideKey = hex("7");
+  const preserved = buildAssigneeOptions(collected.humans, outsideKey, "Sam");
+  assert.equal(preserved.value, outsideKey);
+  assert.equal(preserved.options.some((o) => o.id === outsideKey && o.label === "Sam"), true);
+  assert.deepEqual(preserved.resolve(outsideKey), { pubkey: outsideKey, name: "Sam" });
+
+  const legacy = buildAssigneeOptions(collected.humans, "", "Legacy Exec");
+  assert.equal(legacy.value, "__legacy__");
+  assert.deepEqual(legacy.resolve("__legacy__"), { pubkey: "", name: "Legacy Exec" });
+
+  // Both human owner and agent resolve live Buzz names + pictures independently on the same card.
+  const card = { ownerPubkey: custHuman, ownerName: "Old Name", agentPubkey: custAgent, agentName: "Old Bot" };
+  assert.deepEqual(resolveAssignee(card, collected.byPubkey, viewerKey), {
+    pubkey: custHuman, name: "Taylor", picture: "https://cdn.example/taylor.png", isViewer: false,
+  });
+  assert.deepEqual(resolveAgentAssignee(card, collected.byPubkey), {
+    pubkey: custAgent, name: "Atlas", picture: "https://cdn.example/atlas.png",
+  });
+  assert.deepEqual(resolveAssignee({ ownerPubkey: outsideKey, ownerName: "Sam" }, collected.byPubkey, viewerKey), {
+    pubkey: outsideKey, name: "Sam", picture: undefined, isViewer: false,
+  });
+  assert.deepEqual(resolveAgentAssignee({ agentPubkey: outsideKey, agentName: "Helper" }, collected.byPubkey), {
+    pubkey: outsideKey, name: "Helper", picture: undefined,
+  });
+
+  // Killed or removed agents gracefully fall off and become unassigned while keeping the human owner intact.
+  const killedAgent = hex("f");
+  const removedAgent = hex("e");
+  const archivedProfiles = new Map([
+    [custHuman, { name: "Taylor", picture: "https://cdn.example/taylor.png" }],
+    [custAgent, { name: "Atlas", isAgent: true }],
+    [killedAgent, { name: "Retired Bot", isAgent: true, archived: true }],
+  ]);
+  const liveRoster = collectCommunityRoster({
+    target: {
+      session: { profiles: { snapshot: () => archivedProfiles } },
+      origin: "https://meadowlark.communities.buzz.xyz",
+      viewer: custHuman,
+    },
+    targetBusiness: { id: "business-meadowlark", name: "Meadowlark", host: "meadowlark.communities.buzz.xyz" },
+  });
+  // Archived/killed agent falls off to null; human owner remains intact.
+  const killedCard = { ownerPubkey: custHuman, ownerName: "Taylor", agentPubkey: killedAgent, agentName: "Retired Bot" };
+  assert.equal(resolveAgentAssignee(killedCard, liveRoster, "meadowlark.communities.buzz.xyz"), null);
+  assert.equal(resolveAssignee(killedCard, liveRoster, custHuman).name, "Taylor");
+  // Completely removed agent (no longer in hydrated community profiles) also falls off to null.
+  const removedCard = { ownerPubkey: custHuman, ownerName: "Taylor", agentPubkey: removedAgent, agentName: "Gone Bot" };
+  assert.equal(resolveAgentAssignee(removedCard, liveRoster, "meadowlark.communities.buzz.xyz"), null);
+  // Active agent still resolves normally.
+  const activeCard = { ownerPubkey: custHuman, ownerName: "Taylor", agentPubkey: custAgent, agentName: "Atlas" };
+  assert.equal(resolveAgentAssignee(activeCard, liveRoster, "meadowlark.communities.buzz.xyz").name, "Atlas");
+  // Dropdown with dropMissing=true resets a dead/removed agent cleanly to "" ("No agent").
+  const droppedOpts = buildAssigneeOptions(liveRoster.agents, "", "", { emptyLabel: "No agent", dropMissing: true });
+  assert.equal(droppedOpts.value, "");
+  assert.equal(droppedOpts.options.some((o) => o.id === killedAgent || o.id === removedAgent), false);
+  // For an unopened customer community in staff portfolio view, cached agent name is preserved until hydrated.
+  assert.equal(resolveAgentAssignee(removedCard, liveRoster, "northwind.communities.buzz.xyz").name, "Gone Bot");
 });
