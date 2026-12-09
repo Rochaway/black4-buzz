@@ -1572,11 +1572,13 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   /** A small square for a place without its own icon: its first letter in a categorical color (blue, green, purple, amber),
    * or its image when `src` is given. */
+  const TILE_TEXT = { blue: "var(--text-categorical-blue)", green: "var(--text-categorical-green)", purple: "var(--text-categorical-purple)", amber: "var(--text-categorical-amber)" };
+  const TILE_SURFACE = { blue: "var(--surface-categorical-blue)", green: "var(--surface-categorical-green)", purple: "var(--surface-categorical-purple)", amber: "var(--surface-categorical-amber)" };
   const InitialTile = ({ label = "", color = "blue", src = null, size = 16 }) => src
     ? h("img", { src, alt: "", width: size, height: size, style: { borderRadius: 4, objectFit: "cover", flex: "none" } })
     : h("span", { "aria-hidden": true, style: { display: "inline-flex", alignItems: "center", justifyContent: "center", width: size, height: size,
       flex: "none", borderRadius: 4, fontSize: Math.round(size * 0.56), fontWeight: 600,
-      color: `var(--text-categorical-${color})`, background: `var(--surface-categorical-${color})` } },
+      color: TILE_TEXT[color] ?? TILE_TEXT.blue, background: TILE_SURFACE[color] ?? TILE_SURFACE.blue } },
     ((String(label).match(/[A-Za-z0-9]/g) ?? ["?"])[0]).toUpperCase());
 
   /** A mark beside a label, as a section heading shows a provider: [logo] Claude. */
