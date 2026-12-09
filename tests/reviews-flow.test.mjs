@@ -67,9 +67,8 @@ async function app(t, options = {}) {
     settingsCards: { register() {} }, pages: { register: (value) => { if (value.id === "reviews") registered.page = value; } }, panels: { register: (value) => { registered.panel = value; } },
     conversation: {
       registerLink: (value) => { if (value.id === "review-link") registered.link = value; },
-      ...(options.legacyConversation
-        ? { registerLinkPreview: (value) => { if (value.id === "review-preview") registered.preview = value; } }
-        : { registerAccessory: (value) => { if (value.id === "review-decisions") registered.accessory = value; } }),
+      registerLinkPreview: (value) => { registered[value.id] = value; },
+      ...(options.legacyConversation ? {} : { registerAccessory: (value) => { if (value.id === "review-decisions") registered.accessory = value; } }),
     },
     browser: options.browser ?? { available: false },
     ...(options.navigation ? { reflect: { get: (name) => (name === "navigation" ? options.navigation : undefined) } } : {}),
@@ -246,10 +245,18 @@ test("Review references stay clickable without rendering a decision card", async
   assert.equal(render(`Reference: ${LINK}&card=0.`), null);
   assert.equal(render("https://example.test/r/rv_bakery?card=1"), null);
   assert.ok(render(`Ready for a decision: [Open Review](${PRESENTED_LINK}).`));
+  const quiet = a.registered["review-reference"];
+  assert.equal(quiet.matches(LINK), true);
+  assert.equal(quiet.matches(PRESENTED_LINK), true, "the message accessory supplies the only card");
+  assert.equal(quiet.matches("https://app.black4.ai/settings"), false);
+  assert.equal(quiet.status(), "checking", "the host excludes quiet links from the preview fold count");
+  assert.equal(quiet.component(), null);
 
   const older = await app(t, { legacyConversation: true });
-  assert.equal(older.registered.preview.matches(LINK), false);
-  assert.equal(older.registered.preview.matches(PRESENTED_LINK), true);
+  const preview = older.registered["review-preview"];
+  assert.equal(preview.matches(LINK), false);
+  assert.equal(preview.matches(PRESENTED_LINK), true);
+  assert.ok(preview.order < older.registered["review-reference"].order, "the explicit card wins over the quiet preview on older Buzz");
 });
 
 test("the message card: 1-2 presented review links start expanded with inline Approve, Undo, Collapse, Full view, and deduplicated status", async (t) => {
