@@ -63,7 +63,7 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
     // How Agents Work
     "Hero", "FlowStrip", "Accordion", "RosterTable",
     // Reviews
-    "ChangeTable", "Checkbox", "Chip", "ChipRow", "DecisionBar", "DecisionCard", "DiffText", "Frame", "ListGroup", "MediaPair", "MessageCard", "MessageRow", "SelectRow", "Skeleton",
+    "ChangeTable", "Checkbox", "ChoiceCards", "Chip", "ChipRow", "DecisionBar", "DecisionCard", "DiffText", "Frame", "ListGroup", "MediaPair", "MessageCard", "MessageRow", "SelectRow", "Skeleton",
     "Split", "Surface", "Avatar", "Byline", "Canvas", "CanvasImage", "QuietLine", "Question", "Permits", "Article", "Layers",
     // Fleet / Command Center
     "StatusDot", "StatusBadge", "QuotaMeter", "QuotaMeters", "Kbd", "ActivityStrip", "AttentionLane", "DataTable", "CommandPalette", "CommandWorkspace", "RailRow",
