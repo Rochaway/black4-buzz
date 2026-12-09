@@ -4217,9 +4217,42 @@ class Platform(Base):
         self.assertIn("not scoped strictly to biz_a", bad_multi["error"])
 
         # 5. Once seated strictly to biz_a (or owned by a single-business customer), start succeeds.
+        # Live Platform Control returns business summary objects, not bare ID strings.
+        write_whoami({"kind": "customer", "businesses": [{"businessId": "biz_a", "name": "Business A", "admin": False, "permissions": ["business:view"]}]})
+        ok_obj = self.req(op="start", pubkey=d.name)
+        self.assertTrue(ok_obj.get("ok"), ok_obj)
+
+        # 6. Malformed business object (missing businessId) fails closed.
+        write_whoami({"kind": "customer", "businesses": [{"name": "Business A"}]})
+        bad_shape = self.req(op="start", pubkey=d.name)
+        self.assertFalse(bad_shape.get("ok"))
+        self.assertIn("not scoped strictly to biz_a", bad_shape["error"])
+
+        # 7. Multi-business object payload is also rejected for a business-scoped agent.
+        write_whoami({"kind": "customer", "businesses": [{"businessId": "biz_a"}, {"businessId": "biz_b"}]})
+        bad_multi_obj = self.req(op="start", pubkey=d.name)
+        self.assertFalse(bad_multi_obj.get("ok"))
+        self.assertIn("not scoped strictly to biz_a", bad_multi_obj["error"])
+
+        # 8. Legacy bare-string whoami fixtures continue to pass.
         write_whoami({"kind": "customer", "businesses": ["biz_a"]})
         ok = self.req(op="start", pubkey=d.name)
         self.assertTrue(ok.get("ok"), ok)
+
+    def test_seated_problem_accepts_live_whoami_business_objects(self):
+        self.a.RUNNER_FILE.write_text(json.dumps({"profile": "platform"}))
+        (self.home / "audience-reply.json").write_text(json.dumps(platform_answer((CUSTOMER_A, "biz_a"))))
+        made = self.req(op="provision", name="Platform Helper", community="wss://relay.example.com",
+                        config={"access": "platform", "respondTo": "business", "businessId": "biz_a", "pays": "subscription"})
+        self.assertTrue(made.get("ok"), made)
+        d = self.a.AGENTS / made["pubkey"]
+        (self.home / "whoami-reply.json").write_text(json.dumps({"ok": True, "result": {"content": [{"type": "text", "text": json.dumps({
+            "kind": "customer",
+            "businesses": [{"businessId": "biz_a", "name": "Business A", "admin": False, "permissions": ["business:view"]}],
+        })}]}}))
+        s = json.loads((d / "agent.json").read_text())
+        s["auth"] = ["auth", "a" * 64, "", "b" * 128]
+        self.assertIsNone(self.a.seated_problem(d, s))
 
 
 # ---------------------------------------------------------------- a mention the gate drops

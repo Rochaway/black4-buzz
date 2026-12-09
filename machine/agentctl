@@ -5619,6 +5619,25 @@ def _whoami_data(result):
     return (data or {}).get("data", data) if isinstance(data, dict) else {}
 
 
+def _whoami_business_ids(data):
+    """Extract normalized business IDs from whoami's `businesses` field, or None
+    if malformed or non-list (for example staff `"all"`). Live Platform Control
+    returns business objects (`{"businessId": "...", ...}`), while older test
+    fixtures pass bare ID strings; accept both and fail closed on any other shape."""
+    raw = data.get("businesses")
+    if not isinstance(raw, list):
+        return None
+    ids = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            ids.append(item.strip())
+        elif isinstance(item, dict) and isinstance(item.get("businessId"), str) and item["businessId"].strip():
+            ids.append(item["businessId"].strip())
+        else:
+            return None
+    return ids
+
+
 def seated_problem(d, s):
     """Why this customer-facing agent may not start, or None. Black 4 acts as
     an agent's owner unless the agent is seated in a business (Platform
@@ -5628,7 +5647,8 @@ def seated_problem(d, s):
     if status != "ok": return f"Black 4 could not confirm this agent's seat ({result}), so it does not start."
     data = _whoami_data(result)
     business = s.get("businessId")
-    if data.get("kind") == "customer" and data.get("businesses") == [business]: return None
+    businesses = _whoami_business_ids(data)
+    if data.get("kind") == "customer" and businesses == [business]: return None
     return (f"This customer-facing agent is not seated in {business}: Black 4 would let it act as its owner ({data.get('kind') or 'unknown'}). "
             "Black 4 staff seat it first (seat_agent with this agent's key and that business).")
 
@@ -5645,7 +5665,7 @@ def customer_vm_principal_problem(d, s):
         return f"Black 4 could not confirm this agent's customer scope ({result}), so it does not start."
     data = _whoami_data(result)
     kind = data.get("kind")
-    businesses = data.get("businesses")
+    businesses = _whoami_business_ids(data)
     business = s.get("businessId")
     if kind != "customer":
         target = business or runner().get("businessId") or "its business"
@@ -5653,7 +5673,7 @@ def customer_vm_principal_problem(d, s):
                 f"Black 4 staff must seat it in {target} first (seat_agent with this agent's key and businessId) before starting it.")
     if business:
         if businesses == [business]: return None
-        return (f"This agent on a customer cloud VM is not scoped strictly to {business}: Black 4 reports {businesses!r}. "
+        return (f"This agent on a customer cloud VM is not scoped strictly to {business}: Black 4 reports {businesses if businesses is not None else data.get('businesses')!r}. "
                 f"Black 4 staff must seat it in {business} first (seat_agent with this agent's key and that business).")
     runner_biz = runner().get("businessId")
     if isinstance(businesses, list) and len(businesses) > 0:
