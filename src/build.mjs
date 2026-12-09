@@ -45,6 +45,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const roadmapSource = read("src/roadmap/plugin.js");
   const roadmapStart = roadmapSource.indexOf('const PLUGIN = "black4.roadmap";');
   if (roadmapStart < 0) throw new Error("The Roadmap entry point is missing.");
+  const coreRoadmapBody = roadmapSource.slice(roadmapStart)
+    .replace('const PLUGIN = "black4.roadmap";', 'const PLUGIN = "ai.black4";')
+    .replace(/^export /gm, "");
+  text = stampModule(text, "roadmap", `function applyCoreRoadmap(ctx) {\n${coreRoadmapBody.trimEnd()}\napply(ctx);\n}`);
+  if (text === null) { console.error(`${TARGET} has no roadmap block (${begin("roadmap")})`); process.exit(1); }
   const roadmap = roadmapSource.slice(roadmapStart)
     .replace('const PLUGIN = "black4.roadmap";', 'const PLUGIN = "ai.black4.staff";')
     .replace(/^export /gm, "");

@@ -1973,6 +1973,46 @@ const STAFF_FILTERS = [
   { value: "requested", label: "Requested" },
   { value: "needs_title", label: "Needs title" },
 ];
+const ITEM_KINDS = [
+  { id: "task", label: "Task", tone: "neutral" },
+  { id: "decision", label: "Decision", tone: "violet" },
+  { id: "blocker", label: "Blocker", tone: "magenta" },
+  { id: "onboarding", label: "Onboarding", tone: "teal" },
+  { id: "request", label: "Request", tone: "cyan" },
+];
+const WAITING_OPTIONS = [
+  { id: "black4", label: "Black 4", tone: "amber" },
+  { id: "customer", label: "Customer", tone: "cyan" },
+  { id: "none", label: "None", tone: "neutral" },
+];
+const VISIBILITY_OPTIONS = [
+  { id: "shared", label: "Shared" },
+  { id: "internal", label: "Black 4 internal" },
+];
+const itemKindLabel = (id) => ITEM_KINDS.find((item) => item.id === id)?.label ?? "Task";
+const itemKindTone = (id) => ITEM_KINDS.find((item) => item.id === id)?.tone ?? "neutral";
+const waitingTone = (id) => (id === "black4" ? "amber" : id === "customer" ? "cyan" : "neutral");
+const waitingLabel = (id, businessName) => {
+  if (id === "black4") return "Waiting on Black 4";
+  if (id === "customer") return businessName ? `Waiting on ${businessName}` : "Waiting on customer";
+  return "";
+};
+const hostOf = (value) => {
+  try { return new URL(String(value ?? "").replace(/^relay:/, "")).host.toLowerCase(); }
+  catch { return ""; }
+};
+const parseBuzzMessageUrl = (url) => {
+  if (typeof url !== "string" || !url.startsWith("buzz://message?")) return null;
+  try {
+    const parsed = new URL(url);
+    const channel = parsed.searchParams.get("channel") ?? "";
+    const id = parsed.searchParams.get("id") ?? "";
+    const root = parsed.searchParams.get("thread") ?? undefined;
+    if (!CHANNEL.test(channel) || !HEX.test(id) || (root && !HEX.test(root))) return null;
+    return { channel, id, root };
+  } catch { return null; }
+};
+const cleanItemDetails = (value) => String(value ?? "").replace(/\r\n?/g, "\n").trim().slice(0, 4000).trimEnd().toWellFormed();
 const STOP_WORDS = new Set([
   "the", "and", "for", "with", "that", "this", "from", "when", "into", "have", "has", "was", "are",
   "not", "but", "you", "your", "our", "can", "cant", "could", "should", "would", "will", "just",
@@ -2466,11 +2506,11 @@ export function createWorkStarter(store, session, lifetime) {
   };
 }
 
-function createRuntime(ctx, connected) {
+function createRuntime(ctx, connected, relayService = ctx.relay) {
   const { session, origin, viewer } = connected;
   const lifetime = new AbortController();
-  const active = () => !lifetime.signal.aborted && ctx.relay.snapshot().session === session
-    && ctx.relay.snapshot().status === "ready";
+  const active = () => !lifetime.signal.aborted && relayService.snapshot().session === session
+    && relayService.snapshot().status === "ready";
   const store = createStore(session, active, lifetime.signal);
   const startWork = createWorkStarter(store, session, lifetime.signal);
   const origins = privateSources(session.scope);
@@ -2512,7 +2552,9 @@ function createRuntime(ctx, connected) {
   });
   const open = async (link) => {
     if (!active()) throw new Error("Open Roadmap again in the original community.");
-    const result = await ctx.navigation.open({
+    const nav = ctx.navigation ?? (() => { try { return ctx.reflect?.get?.("navigation"); } catch { return undefined; } })();
+    if (!nav?.open) throw new Error("Buzz couldn’t open that conversation.");
+    const result = await nav.open({
       version: 1, kind: "conversation", scope: { viewer, communityOrigin: origin },
       channelId: link.channel, messageId: link.id, threadRootId: link.root,
     });
@@ -2549,6 +2591,8 @@ export function apply(ctx) {
   const h = React.createElement;
   const { useEffect, useState, useSyncExternalStore } = React;
   const ui = buzzUi(React, { nativeSelect: true });
+  const relayService = ctx.relay;
+  const agentsService = ctx.agents;
   const HostDialog = ctx.reflect.get("ui")?.Dialog;
   const HostMarkdown = ctx.conversation?.ui?.Markdown;
   const HostThread = ctx.conversation?.ui?.Thread;
@@ -2592,13 +2636,13 @@ export function apply(ctx) {
 
   ctx.effect(() => {
     const connect = () => {
-      const snapshot = ctx.relay.snapshot();
+      const snapshot = relayService.snapshot();
       if (runtime?.active()) return;
       runtime?.stop();
       runtime = snapshot.status === "ready" && snapshot.origin && snapshot.viewer
-        ? createRuntime(ctx, snapshot) : undefined;
+        ? createRuntime(ctx, snapshot, relayService) : undefined;
     };
-    const stop = ctx.relay.subscribe(connect);
+    const stop = relayService.subscribe(connect);
     connect();
     return () => {
       stop();
@@ -2607,7 +2651,7 @@ export function apply(ctx) {
     };
   });
 
-  const openBoard = () => ctx.navigation?.open?.({ version: 1, kind: "plugin", pluginId: PLUGIN, pageId: "board" });
+  const openBoard = () => navigationService?.open?.({ version: 1, kind: "page", pluginId: PLUGIN, pageId: "board" });
 
   function Dialog({ title, close, children }) {
     if (HostDialog) return h(HostDialog, {
@@ -2620,14 +2664,66 @@ export function apply(ctx) {
     try { return ctx.reflect.get("black4Roadmap") ?? null; }
     catch { return null; }
   };
-  const observeBridge = (listener) => ctx.on?.("internal/service", (name) => {
-    if (name === "black4Roadmap") listener();
-  }) ?? idleSubscribe();
+  const observeBridge = (listener) => {
+    try {
+      return ctx.on?.("internal/service", (name) => {
+        if (name === "black4Roadmap") listener();
+      }) ?? idleSubscribe();
+    } catch { return idleSubscribe(); }
+  };
   const noIdentity = () => null;
-  const staffBoard = (target, identity) => !!identity?.staff && target?.active()
-    && originKey(target.origin) === BLACK4_ORIGIN && target.store.getChannel().id === BLACK4_ROADMAP
-    && writable(target.session, target.session.channels.get?.(BLACK4_ROADMAP));
+  const staffBoard = (target, identity) => {
+    if (!identity?.staff || !target?.active() || originKey(target.origin) !== BLACK4_ORIGIN) return false;
+    try {
+      return target.store.getChannel().id === BLACK4_ROADMAP
+        && writable(target.session, target.session.channels.get?.(BLACK4_ROADMAP));
+    } catch { return false; }
+  };
   const hasEngagement = (bridge) => !!bridge?.supports?.("vote_product_roadmap_card");
+  const hasCustomerRoadmap = (bridge) => !!bridge?.supports?.("list_roadmap_items");
+  const canWriteCustomerRoadmap = (bridge) => !!bridge?.supports?.("save_roadmap_item");
+
+  // Business directory cache for resolving the active community -> businessId
+  // and powering Staff's cross-customer picker.
+  let businessCache = { generation: null, loadedAt: 0, list: [], byHost: new Map(), ready: false };
+  const businessListeners = new Set();
+  const subscribeBusinesses = (listener) => { businessListeners.add(listener); return () => businessListeners.delete(listener); };
+  const readBusinessCache = () => businessCache;
+  let businessInFlight = null;
+  const loadBusinesses = async (bridge, identity, { force = false } = {}) => {
+    if (!bridge || !identity || !bridge.supports?.("list_businesses")) return businessCache;
+    if (!force && businessCache.generation === identity.generation && businessCache.ready && Date.now() - businessCache.loadedAt < 60000) {
+      return businessCache;
+    }
+    if (!force && businessInFlight && businessInFlight.generation === identity.generation) return businessInFlight.promise;
+    const promise = bridge.call(identity, "list_businesses", {}).then((answer) => {
+      const list = [];
+      const byHost = new Map();
+      for (const row of answer?.businesses ?? []) {
+        if (typeof row?.businessId !== "string" || row.status === "retired") continue;
+        const name = typeof row.name === "string" && row.name.trim() ? row.name.trim() : row.businessId;
+        const host = hostOf(row.buzzCommunity?.communityId ?? row.buzzCommunity?.host);
+        const entry = { id: row.businessId, name, host };
+        list.push(entry);
+        if (host) byHost.set(host, byHost.has(host) ? null : entry);
+      }
+      for (const [host, entry] of byHost) if (!entry) byHost.delete(host);
+      list.sort((a, b) => a.name.localeCompare(b.name));
+      businessCache = { generation: identity.generation, loadedAt: Date.now(), list, byHost, ready: true };
+      for (const listener of [...businessListeners]) listener();
+      return businessCache;
+    }).catch(() => businessCache).finally(() => {
+      if (businessInFlight?.promise === promise) businessInFlight = null;
+    });
+    businessInFlight = { generation: identity.generation, promise };
+    return promise;
+  };
+  const businessForOrigin = (cache, origin) => {
+    const host = hostOf(origin);
+    if (host && cache?.byHost?.has(host)) return cache.byHost.get(host);
+    if (cache?.list?.length === 1 && originKey(origin) !== BLACK4_ORIGIN) return cache.list[0];
+    return null;
+  };
 
   // Shared published-board cache so MessageCard accessories, FeedbackForm duplicate
   // detection, ProductBoard, and Staff demand counts stay synchronized cleanly.
@@ -2700,7 +2796,7 @@ export function apply(ctx) {
           sourceKey: `roadmap-shipped:${item.id}`,
           title: "Shipped on Black 4 Roadmap",
           body: item.title,
-          target: { version: 1, kind: "plugin", pluginId: PLUGIN, pageId: "board" },
+          target: { version: 1, kind: "page", pluginId: PLUGIN, pageId: "board" },
         })).catch(() => {});
       } catch {}
     }
@@ -3681,6 +3777,682 @@ export function apply(ctx) {
     });
   }
 
+  function CustomerItemForm({
+    title: heading, bridge, identity, businesses, defaultBusinessId, initial, onSaved, close, note, submitLabel = "Save ticket",
+  }) {
+    const isStaff = !!identity?.staff;
+    const isEdit = !!initial?.id;
+    const [businessId, setBusinessId] = useState(initial?.businessId || defaultBusinessId || businesses?.[0]?.id || "");
+    const [title, setTitle] = useState(initial?.title ?? "");
+    const [details, setDetails] = useState(initial?.details ?? "");
+    const [stage, setStage] = useState(initial?.stage ?? "later");
+    const [kind, setKind] = useState(initial?.kind ?? "task");
+    const [waitingOn, setWaitingOn] = useState(initial?.waitingOn ?? "black4");
+    const [ownerName, setOwnerName] = useState(initial?.ownerName ?? "");
+    const [workstream, setWorkstream] = useState(initial?.workstream ?? "");
+    const [visibility, setVisibility] = useState(initial?.visibility ?? "shared");
+    const [decisionOutcome, setDecisionOutcome] = useState(initial?.decisionOutcome ?? "");
+    const [saving, setSaving] = useState(false);
+    const [error, setError] = useState("");
+    const inFlight = React.useRef(false);
+
+    const activeBiz = businesses?.find((b) => b.id === businessId);
+    const customerLabel = activeBiz?.name || "Customer";
+
+    async function submit(event) {
+      event.preventDefault();
+      if (inFlight.current) return;
+      const trimmedTitle = cleanTitle(title);
+      if (!businessId) { setError("Choose a business for this roadmap ticket."); return; }
+      if (!trimmedTitle) { setError("Enter a title."); return; }
+      inFlight.current = true;
+      setSaving(true);
+      setError("");
+      try {
+        const payload = {
+          businessId,
+          ...(isEdit ? { id: initial.id } : {}),
+          title: trimmedTitle,
+          details: cleanItemDetails(details),
+          stage,
+          kind,
+          waitingOn: stage === "done" ? "none" : waitingOn,
+          ownerName: ownerName.trim().slice(0, 120),
+          workstream: workstream.trim().slice(0, 80),
+          ...(isStaff ? { visibility } : {}),
+          ...(kind === "decision" || stage === "done" || decisionOutcome.trim()
+            ? { decisionOutcome: decisionOutcome.trim().slice(0, 1000) }
+            : {}),
+          ...(!isEdit && initial?.sourceUrl ? { sourceUrl: initial.sourceUrl } : {}),
+        };
+        const res = await bridge.call(identity, "save_roadmap_item", payload);
+        await onSaved(res?.item ?? res);
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        inFlight.current = false;
+        setSaving(false);
+      }
+    }
+
+    return h(Dialog, { title: heading, close: () => { if (!inFlight.current) close(); } },
+      h(ui.Stack, { as: "form", gap: 4, onSubmit: submit },
+        note && ui.Note(note),
+        !isEdit && !defaultBusinessId && businesses?.length > 1 && h(ui.Pill, {
+          label: "Customer",
+          value: businessId,
+          options: businesses.map((b) => ({ id: b.id, label: b.name })),
+          onChange: setBusinessId,
+          disabled: saving,
+          placeholder: "Choose business",
+        }),
+        h(ui.Input, {
+          "aria-label": "Title", placeholder: "Short summary of the decision, blocker, or request",
+          value: title, maxLength: 160, autoFocus: true, disabled: saving,
+          onChange: (event) => setTitle(event.target.value),
+        }),
+        h(ui.TextField, {
+          label: "Details", optional: true, rows: 4, maxLength: 4000,
+          placeholder: "Context, next steps, or links…",
+          value: details, disabled: saving, onChange: setDetails,
+        }),
+        h(ui.Tabs, {
+          variant: "segmented", label: "Stage", value: stage,
+          items: COLUMNS.map(({ id, label, tone }) => ({ value: id, label, tone })),
+          onChange: setStage,
+        }),
+        h(ui.Actions, null,
+          h(ui.Pill, {
+            label: "Type", value: kind,
+            options: ITEM_KINDS.map((k) => ({ id: k.id, label: k.label })),
+            onChange: setKind, disabled: saving,
+          }),
+          stage !== "done" && h(ui.Pill, {
+            label: "Waiting on", value: waitingOn,
+            options: [
+              { id: "black4", label: "Waiting on Black 4" },
+              { id: "customer", label: `Waiting on ${customerLabel}` },
+              { id: "none", label: "Not waiting" },
+            ],
+            onChange: setWaitingOn, disabled: saving,
+          }),
+          isStaff && h(ui.Pill, {
+            label: "Visibility", value: visibility,
+            options: VISIBILITY_OPTIONS,
+            onChange: setVisibility, disabled: saving,
+          })),
+        h(ui.Actions, null,
+          h(ui.Input, {
+            "aria-label": "Owner", placeholder: "Owner / exec (optional)", value: ownerName, maxLength: 120,
+            width: "12rem", disabled: saving, onChange: (event) => setOwnerName(event.target.value),
+          }),
+          h(ui.Input, {
+            "aria-label": "Workstream", placeholder: "Area e.g. CRM, Sales (optional)", value: workstream, maxLength: 80,
+            width: "13rem", disabled: saving, onChange: (event) => setWorkstream(event.target.value),
+          })),
+        (kind === "decision" || stage === "done") && h(ui.TextField, {
+          label: "Decision outcome", optional: true, rows: 2, maxLength: 1000,
+          placeholder: "What was decided or resolved…",
+          value: decisionOutcome, disabled: saving, onChange: setDecisionOutcome,
+        }),
+        error && ui.ErrorLine(error),
+        h(ui.Actions, null,
+          h(ui.Button, { variant: "prominent", type: "submit", loading: saving }, submitLabel),
+          h(ui.Button, { variant: "outline", disabled: saving, onClick: close }, "Cancel"))));
+  }
+
+  function CustomerItemInspector({
+    item, bridge, identity, businesses, showBusiness, canWrite, target, step, onBack, onClose, onMutated,
+  }) {
+    const [editing, setEditing] = useState(false);
+    const [confirmArchive, setConfirmArchive] = useState(false);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState("");
+    const inFlight = React.useRef(false);
+
+    useEffect(() => { setConfirmArchive(false); setError(""); }, [item.id]);
+
+    async function patch(fields) {
+      if (inFlight.current || !canWrite) return;
+      inFlight.current = true;
+      setBusy(true);
+      setError("");
+      try {
+        const res = await bridge.call(identity, "save_roadmap_item", {
+          businessId: item.businessId,
+          id: item.id,
+          ...fields,
+        });
+        await onMutated(res?.item ?? null, !!fields.archived);
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        inFlight.current = false;
+        setBusy(false);
+      }
+    }
+
+    const buzzSource = parseBuzzMessageUrl(item.sourceUrl);
+    const waitText = item.stage !== "done" ? waitingLabel(item.waitingOn, item.businessName) : "";
+
+    const header = h(ui.PanelHeader, {
+      title: columnName(item.stage),
+      lead: [
+        h(ui.TonePill, { key: "stage", tone: columnTone(item.stage), dot: true }, columnName(item.stage)),
+        step ? h(ui.IconButton, { key: "prev", label: "Previous ticket", glyph: "up", disabled: !step.previous, onClick: step.previous }) : null,
+        step ? h(ui.IconButton, { key: "next", label: "Next ticket", glyph: "down", disabled: !step.next, onClick: step.next }) : null,
+      ].filter(Boolean),
+      navigation: onBack ? h(ui.IconButton, { label: "Back to roadmap", glyph: "back", large: true, onClick: onBack }) : null,
+      actions: [
+        canWrite ? h(ui.Button, { key: "edit", size: "sm", variant: "subtle", disabled: busy, onClick: () => setEditing(true) }, "Edit") : null,
+        onClose ? h(ui.IconButton, { key: "close", label: "Close ticket", glyph: "x", onClick: onClose }) : null,
+      ].filter(Boolean),
+    });
+
+    const footer = canWrite
+      ? h(ui.DecisionBar, {
+          status: error
+            ? ui.Line(error, { role: "alert", danger: true })
+            : busy
+              ? ui.Status("Saving")
+              : ui.Caption("J/K navigate · 1–4 move · C new"),
+        },
+        confirmArchive
+          ? [
+              h(ui.Button, { key: "yes", size: "sm", variant: "prominent", loading: busy, onClick: () => void patch({ archived: true }) }, "Confirm archive"),
+              h(ui.Button, { key: "no", size: "sm", variant: "outline", disabled: busy, onClick: () => setConfirmArchive(false) }, "Cancel"),
+            ]
+          : h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setConfirmArchive(true) }, "Archive"))
+      : null;
+
+    const chips = [
+      showBusiness && h(ui.TonePill, { key: "biz", tone: "neutral" }, item.businessName),
+      h(ui.TonePill, { key: "kind", tone: itemKindTone(item.kind) }, itemKindLabel(item.kind)),
+      waitText && h(ui.TonePill, { key: "wait", tone: waitingTone(item.waitingOn), dot: true }, waitText),
+      item.workstream && h(ui.TonePill, { key: "ws", tone: "neutral" }, item.workstream),
+      item.ownerName && h(ui.TonePill, { key: "owner", tone: "neutral" }, `Owner: ${item.ownerName}`),
+      item.visibility === "internal" && h(ui.TonePill, { key: "vis", tone: "violet" }, "Black 4 internal"),
+      item.completedAt && h(ui.TonePill, { key: "done", tone: "teal" }, `Done ${formatShortDate(item.completedAt)}`),
+    ].filter(Boolean);
+
+    const body = h(ui.PanelBody, null,
+      h(ui.Stack, { gap: 4 },
+        ui.Title(item.title),
+        canWrite && h(ui.Tabs, {
+          variant: "segmented", label: "Stage", value: item.stage,
+          items: COLUMNS.map(({ id, label, tone }) => ({ value: id, label, tone })),
+          onChange: (next) => {
+            if (next === item.stage) return;
+            void patch({ stage: next, ...(next === "done" ? { waitingOn: "none" } : {}) });
+          },
+        }),
+        chips.length > 0 && h(ui.ChipRow, null, ...chips),
+        canWrite && item.stage !== "done" && h(ui.Actions, null,
+          h(ui.Pill, {
+            label: "Waiting on", value: item.waitingOn,
+            options: [
+              { id: "black4", label: "Waiting on Black 4" },
+              { id: "customer", label: `Waiting on ${item.businessName}` },
+              { id: "none", label: "Not waiting" },
+            ],
+            disabled: busy,
+            onChange: (next) => { if (next !== item.waitingOn) void patch({ waitingOn: next }); },
+          })),
+        h(ui.ContextBox, { label: "Details" },
+          item.details
+            ? h(CardMarkdown, { content: item.details, session: target?.session })
+            : ui.Note(canWrite ? "No details yet. Select Edit to add context or next steps." : "No additional details.")),
+        item.decisionOutcome && h(ui.ContextBox, { label: "Decision outcome" },
+          h(CardMarkdown, { content: item.decisionOutcome, session: target?.session })),
+        buzzSource && target && h(ui.ContextBox, { label: "Source conversation", inset: false, padded: false },
+          h(ui.Group, null,
+            h(ui.Row, {
+              title: channelLabel(target.session, buzzSource.channel) || "Source thread",
+              description: "Original Buzz conversation",
+              trailing: h(ui.Button, {
+                size: "sm", variant: "subtle",
+                onClick: () => { void target.open(buzzSource).catch((reason) => setError(errorText(reason))); },
+              }, "Open thread →"),
+            }))),
+        ui.Caption([
+          item.createdByAgent ? `Added by ${item.createdByAgent} (${item.createdBy})` : `Added by ${item.createdBy}`,
+          item.updatedAt ? `Updated ${formatShortDate(item.updatedAt)}` : "",
+        ].filter(Boolean).join(" · "))));
+
+    return h(React.Fragment, null,
+      h(ui.Subview, { header, footer }, body),
+      editing && h(CustomerItemForm, {
+        title: "Edit roadmap ticket",
+        bridge, identity, businesses,
+        defaultBusinessId: item.businessId,
+        initial: item,
+        submitLabel: "Save changes",
+        close: () => setEditing(false),
+        async onSaved(saved) { setEditing(false); await onMutated(saved, false); },
+      }));
+  }
+
+  function CustomerRoadmapBoard({
+    bridge, identity, target, panel = false, isBlack4Community, activeBusiness, businesses, navTabs, tab, onTab,
+  }) {
+    const isStaff = !!identity?.staff;
+    const isPortfolio = isStaff && isBlack4Community;
+    const canWrite = canWriteCustomerRoadmap(bridge);
+    const [businessFilter, setBusinessFilter] = useState("all");
+    const [quickFilter, setQuickFilter] = useState("all");
+    const [layout, setLayout] = useState("board");
+    const [columnFilter, setColumnFilter] = useState("all");
+    const [query, setQuery] = useState("");
+    const [data, setData] = useState(null);
+    const [error, setError] = useState("");
+    const [selected, setSelected] = useState(null);
+    const [addingStage, setAddingStage] = useState(null);
+    const [dragId, setDragId] = useState(null);
+    const [dropCol, setDropCol] = useState(null);
+    const [loadingMore, setLoadingMore] = useState(false);
+    const searchRef = React.useRef(null);
+    const sequence = React.useRef(0);
+
+    const scopedBusinessId = isPortfolio
+      ? (businessFilter === "all" ? undefined : businessFilter)
+      : activeBusiness?.id;
+    const scopedBusiness = scopedBusinessId
+      ? (businesses.find((b) => b.id === scopedBusinessId) ?? activeBusiness)
+      : null;
+
+    const buildArgs = React.useCallback((offset = 0) => ({
+      ...(scopedBusinessId ? { businessId: scopedBusinessId } : {}),
+      ...(quickFilter === "waiting_black4" ? { waitingOn: "black4" } : {}),
+      ...(quickFilter === "waiting_customer" ? { waitingOn: "customer" } : {}),
+      ...(quickFilter === "decisions" ? { kind: "decision" } : {}),
+      ...(quickFilter === "blockers" ? { kind: "blocker" } : {}),
+      ...(quickFilter === "internal" && isStaff ? { visibility: "internal" } : {}),
+      ...(query.trim() ? { query: query.trim() } : {}),
+      limit: 150,
+      offset,
+    }), [scopedBusinessId, quickFilter, isStaff, query]);
+
+    const refresh = React.useCallback(async () => {
+      if (!identity || (!isPortfolio && !scopedBusinessId)) return;
+      const attempt = ++sequence.current;
+      try {
+        const res = await bridge.call(identity, "list_roadmap_items", buildArgs(0));
+        if (attempt === sequence.current) {
+          setData(res);
+          setError("");
+        }
+      } catch (reason) {
+        if (attempt === sequence.current) setError(errorText(reason));
+      }
+    }, [bridge, identity, isPortfolio, scopedBusinessId, buildArgs]);
+
+    useEffect(() => {
+      const timer = setTimeout(() => { void refresh(); }, query ? 180 : 0);
+      return () => { clearTimeout(timer); ++sequence.current; };
+    }, [refresh, query]);
+
+    useEffect(() => {
+      if (!identity || (!isPortfolio && !scopedBusinessId)) return;
+      const timer = setInterval(() => {
+        if (typeof document === "undefined" || document.visibilityState !== "hidden") void refresh();
+      }, 20000);
+      return () => clearInterval(timer);
+    }, [identity, isPortfolio, scopedBusinessId, refresh]);
+
+    const loadMore = async () => {
+      if (!data?.hasMore || loadingMore || !identity) return;
+      setLoadingMore(true);
+      try {
+        const next = await bridge.call(identity, "list_roadmap_items", buildArgs(data.items.length));
+        setData((prev) => prev ? {
+          ...next,
+          items: [...prev.items, ...(next.items ?? []).filter((row) => !prev.items.some((e) => e.id === row.id))],
+        } : next);
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        setLoadingMore(false);
+      }
+    };
+
+    const items = data?.items ?? [];
+    const counts = data?.counts;
+    const ordered = COLUMNS.flatMap((col) => items.filter((item) => item.stage === col.id));
+    const effectiveSelected = !panel && layout === "list"
+      ? (selected && ordered.some((item) => item.id === selected) ? selected : ordered[0]?.id ?? null)
+      : selected;
+    const current = items.find((item) => item.id === effectiveSelected) ?? null;
+    const step = stepFor(ordered, effectiveSelected, setSelected);
+
+    const handleMove = React.useCallback(async (item, nextStage) => {
+      if (!canWrite || !item || item.stage === nextStage) return;
+      setData((prev) => prev ? {
+        ...prev,
+        items: prev.items.map((row) => row.id === item.id ? {
+          ...row, stage: nextStage, ...(nextStage === "done" ? { waitingOn: "none" } : {}),
+        } : row),
+      } : prev);
+      try {
+        await bridge.call(identity, "save_roadmap_item", {
+          businessId: item.businessId,
+          id: item.id,
+          stage: nextStage,
+          ...(nextStage === "done" ? { waitingOn: "none" } : {}),
+        });
+        await refresh();
+      } catch (reason) {
+        setError(errorText(reason));
+        await refresh();
+      }
+    }, [canWrite, bridge, identity, refresh]);
+
+    useEffect(() => {
+      if (panel) return;
+      boardCommands = {
+        modalOpen: !!addingStage,
+        next: ordered.length ? () => {
+          const idx = ordered.findIndex((c) => c.id === effectiveSelected);
+          setSelected(ordered[Math.min(idx + 1, ordered.length - 1)].id);
+        } : undefined,
+        previous: ordered.length ? () => {
+          const idx = ordered.findIndex((c) => c.id === effectiveSelected);
+          setSelected(ordered[idx <= 0 ? 0 : idx - 1].id);
+        } : undefined,
+        focusSearch: () => searchRef.current?.focus?.(),
+        newCard: canWrite ? () => setAddingStage("later") : undefined,
+        moveSelected: canWrite && current ? (stage) => { void handleMove(current, stage); } : undefined,
+        closeInspector: layout === "board" && selected ? () => setSelected(null) : undefined,
+      };
+      return () => { boardCommands = {}; };
+    });
+
+    const boardTitle = isPortfolio
+      ? (scopedBusiness ? `${scopedBusiness.name} Roadmap` : "Customer Roadmaps")
+      : (activeBusiness ? `${activeBusiness.name} Roadmap` : "Customer Roadmap");
+    const customerFilterLabel = scopedBusiness ? `Waiting on ${scopedBusiness.name}` : "Waiting on customer";
+    const activeCount = counts ? (counts.now + counts.next + counts.later) : items.filter((i) => i.stage !== "done").length;
+    const waitB4Count = counts?.waitingOnBlack4 ?? 0;
+
+    const filterItems = [
+      { value: "all", label: "All" },
+      { value: "waiting_black4", label: waitB4Count > 0 ? `Waiting on Black 4 · ${waitB4Count}` : "Waiting on Black 4" },
+      { value: "waiting_customer", label: counts?.waitingOnCustomer ? `${customerFilterLabel} · ${counts.waitingOnCustomer}` : customerFilterLabel },
+      { value: "decisions", label: counts?.decisions ? `Decisions · ${counts.decisions}` : "Decisions" },
+      { value: "blockers", label: counts?.blockers ? `Blockers · ${counts.blockers}` : "Blockers" },
+      ...(isStaff ? [{ value: "internal", label: "Internal" }] : []),
+    ];
+
+    const showBizPill = isPortfolio && !scopedBusinessId;
+    const itemPills = (item) => {
+      const pills = [];
+      if (showBizPill) pills.push(h(ui.TonePill, { key: "biz", tone: "neutral" }, item.businessName));
+      if (item.kind !== "task") pills.push(h(ui.TonePill, { key: "kind", tone: itemKindTone(item.kind) }, itemKindLabel(item.kind)));
+      if (item.stage !== "done" && item.waitingOn !== "none") {
+        pills.push(h(ui.TonePill, { key: "wait", tone: waitingTone(item.waitingOn), dot: true }, waitingLabel(item.waitingOn, showBizPill ? "" : item.businessName)));
+      }
+      if (item.workstream) pills.push(h(ui.TonePill, { key: "ws", tone: "neutral" }, item.workstream));
+      if (item.visibility === "internal") pills.push(h(ui.TonePill, { key: "int", tone: "violet" }, "Internal"));
+      return pills.length ? pills : undefined;
+    };
+
+    const detail = current ? (narrow) => h(CustomerItemInspector, {
+      key: current.id,
+      item: current,
+      bridge, identity, businesses,
+      showBusiness: isPortfolio,
+      canWrite,
+      target,
+      step,
+      onBack: narrow ? () => setSelected(null) : undefined,
+      onClose: !narrow && layout === "board" ? () => setSelected(null) : undefined,
+      async onMutated(saved, archived) {
+        if (archived) setSelected(null);
+        else if (saved?.id) setSelected(saved.id);
+        await refresh();
+      },
+    }) : null;
+
+    if (panel) {
+      if (current) {
+        return h(ui.Surface, { label: boardTitle }, detail(true));
+      }
+      const panelHeader = h(ui.PanelHeader, {
+        title: boardTitle,
+        actions: [
+          h(ui.Button, { key: "full", size: "sm", variant: "outline", onClick: openBoard }, "Full board"),
+          h(ui.IconButton, { key: "refresh", label: "Refresh roadmap", glyph: "refresh", onClick: refresh }),
+          canWrite && h(ui.IconButton, { key: "add", label: "New roadmap ticket", glyph: "plus", onClick: () => setAddingStage("later") }),
+        ].filter(Boolean),
+      });
+      const panelToolbar = h(ui.Toolbar, null,
+        h(ui.SearchField, { label: "Search roadmap", placeholder: "Search roadmap…", value: query, onChange: setQuery, width: "100%" }),
+        h(ui.Tabs, {
+          label: "Filter by stage", value: columnFilter,
+          items: [{ value: "all", label: "All" }, ...COLUMNS.map((c) => ({ value: c.id, label: c.label, tone: c.tone }))],
+          onChange: setColumnFilter,
+        }));
+      const visibleCols = columnFilter === "all" ? COLUMNS : COLUMNS.filter((c) => c.id === columnFilter);
+      const groups = visibleCols.map((col) => ({ ...col, rows: items.filter((item) => item.stage === col.id) })).filter((g) => g.rows.length > 0);
+      const panelBody = error && !data
+        ? h(ui.Failure, { message: error, retry: refresh })
+        : !data
+          ? h(ui.Skeleton, { layout: "list" })
+          : groups.length
+            ? h(ui.Stack, { gap: 4 }, ...groups.map((group) =>
+                h(ui.ListGroup, { key: group.id, label: group.label, count: group.rows.length },
+                  ...group.rows.map((item) => h(ui.SelectRow, {
+                    key: item.id,
+                    title: item.title,
+                    subtitle: previewText(item.details),
+                    meta: [
+                      showBizPill ? item.businessName : "",
+                      item.kind !== "task" ? itemKindLabel(item.kind) : "",
+                      item.stage !== "done" ? waitingLabel(item.waitingOn, "") : "",
+                    ].filter(Boolean).join(" · ") || undefined,
+                    onOpen: () => setSelected(item.id),
+                  })))))
+            : h(ui.EmptyState, { glyph: "route", title: query ? "No matching tickets" : "No roadmap tickets yet", frame: "none" });
+      return h(ui.Surface, { label: boardTitle },
+        h(ui.Subview, { header: panelHeader }, panelToolbar, h(ui.PanelBody, null, panelBody)),
+        addingStage && canWrite && h(CustomerItemForm, {
+          title: "New roadmap ticket", bridge, identity, businesses,
+          defaultBusinessId: scopedBusinessId,
+          initial: { stage: addingStage },
+          close: () => setAddingStage(null),
+          async onSaved(saved) { setAddingStage(null); if (saved?.id) setSelected(saved.id); await refresh(); },
+        }));
+    }
+
+    const header = h(ui.PanelHeader, {
+      title: boardTitle, glyph: "route", transparent: true,
+      meta: data ? h(ui.TonePill, { tone: waitB4Count > 0 ? "amber" : "teal", dot: true },
+        waitB4Count > 0 ? `${activeCount} active · ${waitB4Count} waiting on Black 4` : `${activeCount} active · ${counts?.done ?? 0} done`) : null,
+      actions: [
+        h(ui.Tabs, {
+          key: "layout", variant: "segmented", label: "View layout", value: layout,
+          items: [{ value: "board", label: "Board" }, { value: "list", label: "List" }],
+          onChange: setLayout,
+        }),
+        h(ui.IconButton, { key: "refresh", label: "Refresh roadmap", glyph: "refresh", onClick: refresh }),
+        canWrite && h(ui.Button, { key: "add", size: "sm", variant: "prominent", onClick: () => setAddingStage("later") }, "+ New ticket"),
+      ].filter(Boolean),
+    });
+
+    const toolbar = h(ui.Toolbar, {
+      flush: true, transparent: true,
+      trailing: [
+        isPortfolio && businesses.length > 0 && h(ui.Pill, {
+          key: "biz", label: "Customer", value: businessFilter,
+          options: [{ id: "all", label: "All customers" }, ...businesses.map((b) => ({ id: b.id, label: b.name }))],
+          onChange: (next) => { setBusinessFilter(next); setSelected(null); },
+        }),
+        h(ui.FilterPills, {
+          key: "filter", label: "Quick filter", value: quickFilter,
+          items: filterItems, onChange: setQuickFilter,
+        }),
+        h(ui.SearchField, {
+          key: "search", inputRef: searchRef, label: "Search roadmap", placeholder: "Search tickets…",
+          value: query, onChange: setQuery, shortcut: "/",
+        }),
+      ].filter(Boolean),
+    }, navTabs ? h(ui.Tabs, { label: "Roadmap view", value: tab, items: navTabs, onChange: onTab }) : null);
+
+    let body;
+    if (!identity) {
+      body = h(ui.PanelBody, null, h(ui.EmptyState, {
+        glyph: "route", title: "Sign in to Black 4",
+        description: "Sign in to view and manage this roadmap.",
+        frame: "none", action: h(bridge.SignInPrompt),
+      }));
+    } else if (!isPortfolio && !scopedBusinessId) {
+      body = h(ui.PanelBody, null, h(ui.EmptyState, {
+        glyph: "route", title: "Community not linked to a business",
+        description: "Link this Buzz community to a business in Black 4 to use its customer roadmap.",
+        frame: "none",
+      }));
+    } else if (error && !data) {
+      body = h(ui.PanelBody, null, h(ui.Failure, { message: error, retry: refresh }));
+    } else if (!data) {
+      body = h(ui.Skeleton, { layout: layout === "board" ? "board" : "list" });
+    } else if (layout === "list") {
+      const visible = columnFilter === "all" ? items : items.filter((item) => item.stage === columnFilter);
+      const stageCounts = Object.fromEntries(COLUMNS.map(({ id }) => [id, items.filter((i) => i.stage === id).length]));
+      const tableCols = [
+        ...(showBizPill ? [{
+          key: "business", label: "Customer", width: "9.5rem",
+          render: (item) => ui.Strong(item.businessName),
+        }] : []),
+        {
+          key: "title", label: "Ticket", wrap: true,
+          render: (item) => {
+            const summary = previewText(item.details);
+            const clipped = summary.length > 100 ? `${summary.slice(0, 98).trimEnd()}…` : summary;
+            return ui.Lines(ui.Strong(item.title), clipped ? ui.Caption(clipped) : null);
+          },
+        },
+        {
+          key: "stage", label: "Stage", width: "6rem",
+          render: (item) => h(ui.TonePill, { tone: columnTone(item.stage), dot: true }, columnName(item.stage)),
+        },
+        {
+          key: "kind", label: "Type", width: "6.5rem",
+          render: (item) => h(ui.TonePill, { tone: itemKindTone(item.kind) }, itemKindLabel(item.kind)),
+        },
+        {
+          key: "waiting", label: "Waiting on", width: "9.5rem",
+          render: (item) => item.stage !== "done" && item.waitingOn !== "none"
+            ? h(ui.TonePill, { tone: waitingTone(item.waitingOn), dot: true }, item.waitingOn === "black4" ? "Black 4" : item.businessName)
+            : ui.Caption("—"),
+        },
+        {
+          key: "owner", label: "Owner", width: "7.5rem",
+          render: (item) => item.ownerName ? ui.Caption(item.ownerName) : ui.Caption("—"),
+        },
+      ];
+      const listContent = h(ui.Stack, { gap: 4 },
+        h(ui.Tabs, {
+          label: "Filter by stage", value: columnFilter,
+          items: [
+            { value: "all", label: `All · ${items.length}` },
+            ...COLUMNS.map((col) => ({ value: col.id, label: `${col.label} · ${stageCounts[col.id]}`, tone: col.tone })),
+          ],
+          onChange: setColumnFilter,
+        }),
+        visible.length
+          ? h(ui.ContextBox, { inset: false, padded: false },
+              h(ui.DataTable, {
+                label: boardTitle, columns: tableCols, rows: visible, selectedId: effectiveSelected,
+                onSelect: (item) => setSelected(item.id),
+                onActivate: (item) => setSelected(item.id),
+              }))
+          : h(ui.EmptyState, {
+              glyph: "route",
+              title: query || quickFilter !== "all" ? "No matching tickets" : "No tickets yet",
+              description: query || quickFilter !== "all"
+                ? "Try clearing your search or filter."
+                : "Ask an agent to add something to the roadmap or click + New ticket.",
+              frame: "none",
+            }),
+        data.hasMore && h(ui.Actions, null,
+          h(ui.Button, { size: "sm", variant: "outline", loading: loadingMore, onClick: loadMore }, `Load more (${items.length} of ${data.total})`)));
+      body = h(ui.BoardWorkspace, { label: boardTitle, board: listContent, detail, showing: !!detail });
+    } else {
+      const board = (query || quickFilter !== "all") && !items.length
+        ? h(ui.EmptyState, {
+            glyph: "route", title: "No matching tickets",
+            description: "Try another keyword or switch filters.",
+            frame: "none",
+          })
+        : h(ui.Stack, { gap: 4 },
+            h(ui.BoardColumns, { label: boardTitle }, COLUMNS.map((column) => {
+              const colItems = items.filter((item) => item.stage === column.id);
+              return h(ui.BoardColumn, {
+                key: column.id,
+                label: column.label,
+                tone: column.tone,
+                glyph: column.glyph,
+                count: colItems.length,
+                dropActive: canWrite && dropCol === column.id,
+                onDragOver: canWrite ? (event) => { event.preventDefault(); if (dropCol !== column.id) setDropCol(column.id); } : undefined,
+                onDragLeave: canWrite ? (event) => { if (!event.currentTarget.contains(event.relatedTarget)) setDropCol((prev) => prev === column.id ? null : prev); } : undefined,
+                onDrop: canWrite ? (event) => {
+                  event.preventDefault();
+                  const movedId = dragId || event.dataTransfer?.getData?.("text/plain");
+                  setDragId(null);
+                  setDropCol(null);
+                  const moved = items.find((i) => i.id === movedId);
+                  if (moved) void handleMove(moved, column.id);
+                } : undefined,
+                action: canWrite
+                  ? h(ui.IconButton, { label: `Add ticket to ${column.label}`, glyph: "plus", onClick: () => setAddingStage(column.id) })
+                  : null,
+              }, colItems.map((item) => {
+                const menuItems = canWrite ? [
+                  ...COLUMNS.filter((c) => c.id !== item.stage).map((c) => ({
+                    label: `Move to ${c.label}`,
+                    onSelect: () => handleMove(item, c.id),
+                  })),
+                ] : [];
+                return h(ui.BoardCard, {
+                  key: item.id,
+                  title: item.title,
+                  summary: previewText(item.details) || (item.decisionOutcome ? `Decision: ${previewText(item.decisionOutcome)}` : ""),
+                  meta: itemPills(item),
+                  trailing: canWrite ? h(ui.Menu, { label: `Actions for ${item.title}`, variant: "ghost", items: menuItems }) : null,
+                  selected: effectiveSelected === item.id,
+                  draggable: canWrite,
+                  onDragStart: canWrite ? (event) => {
+                    setDragId(item.id);
+                    try { event.dataTransfer?.setData?.("text/plain", item.id); } catch {}
+                  } : undefined,
+                  onDragEnd: canWrite ? () => { setDragId(null); setDropCol(null); } : undefined,
+                  onOpen: () => setSelected(item.id),
+                });
+              }));
+            })),
+            data.hasMore && h(ui.Actions, null,
+              h(ui.Button, { size: "sm", variant: "outline", loading: loadingMore, onClick: loadMore }, `Load more (${items.length} of ${data.total})`)));
+      body = h(ui.BoardWorkspace, { label: boardTitle, board, detail, showing: !!detail });
+    }
+
+    return h(ui.Page, {
+      label: boardTitle, fill: true, aurora: true, header,
+      onFocus: () => { boardFocused = true; },
+      onBlur: (event) => { if (!event.currentTarget.contains(event.relatedTarget)) boardFocused = false; },
+    },
+      toolbar,
+      error && data && ui.ErrorLine(error),
+      body,
+      addingStage && canWrite && h(CustomerItemForm, {
+        title: "New roadmap ticket",
+        bridge, identity, businesses,
+        defaultBusinessId: scopedBusinessId,
+        initial: { stage: addingStage },
+        close: () => setAddingStage(null),
+        async onSaved(saved) { setAddingStage(null); if (saved?.id) setSelected(saved.id); await refresh(); },
+      }));
+  }
+
   function ProductBoard({ bridge, identity, navTabs, tab, onTab }) {
     const engagement = hasEngagement(bridge);
     const [data, setData] = useState(null);
@@ -3767,17 +4539,21 @@ export function apply(ctx) {
       { value: "board", label: "Board" },
       { value: "list", label: "List" },
       { value: "shipped", label: "Shipped" },
+      ...(engagement && identity ? [{ value: "my-reports", label: "My reports" }] : []),
     ];
 
     const header = h(ui.PanelHeader, {
-      title: "Black 4 Roadmap", glyph: "route", transparent: true,
+      title: "Black 4 Public Roadmap", glyph: "route", transparent: true,
       meta: data?.publication
         ? h(ui.TonePill, { tone: "teal", dot: true }, `${cards.length} ${cards.length === 1 ? "item" : "items"}`)
         : null,
       actions: [
-        identity && data?.publication && !showingMyReports && h(ui.Tabs, {
-          key: "layout", variant: "segmented", label: "View layout", value: layout,
-          items: layoutItems, onChange: setLayout,
+        identity && (data?.publication || showingMyReports) && h(ui.Tabs, {
+          key: "layout", variant: "segmented", label: "View layout", value: showingMyReports ? "my-reports" : layout,
+          items: layoutItems, onChange: (next) => {
+            if (tab === "my-reports" && next !== "my-reports") onTab("product");
+            setLayout(next);
+          },
         }),
         identity && h(ui.IconButton, { key: "refresh", label: "Refresh Black 4 Roadmap", glyph: "refresh", onClick: refresh }),
         identity && h(ui.Button, { key: "feedback", size: "sm", variant: "prominent", onClick: () => setReporting({ title: "", details: "" }) }, "Send to Black 4"),
@@ -3929,7 +4705,42 @@ export function apply(ctx) {
 
   function CaptureForm({ message, session, close, command }) {
     const target = runtime;
+    const bridge = useSyncExternalStore(observeBridge, connection, connection);
+    const identity = useSyncExternalStore(bridge?.subscribe ?? idleSubscribe, bridge?.snapshot ?? noIdentity, noIdentity);
+    const bizCache = useSyncExternalStore(subscribeBusinesses, readBusinessCache, readBusinessCache);
+    useEffect(() => {
+      if (bridge && identity && hasCustomerRoadmap(bridge)) void loadBusinesses(bridge, identity);
+    }, [bridge, identity]);
+
     if (!target || session !== target.session) return h(Dialog, { title: "Save to roadmap", close }, ui.Line("Connect to this Buzz community to save."));
+    const isBlack4 = originKey(target.origin) === BLACK4_ORIGIN;
+    const activeBiz = !isBlack4 && identity && bizCache.generation === identity.generation
+      ? businessForOrigin(bizCache, target.origin)
+      : null;
+
+    if (activeBiz && bridge && identity && canWriteCustomerRoadmap(bridge)) {
+      const ch = session.channels.get?.(message.channelId);
+      const isPublic = !!ch && ch.visibility === "public" && !ch.private && !ch.hidden && !ch.huddle;
+      const sourceUrl = isPublic ? messageLink({ channel: message.channelId, id: message.id, root: message.threadRootId }) : undefined;
+      const parsed = !command && isPublic ? fromText(message.content) : { title: "", details: "" };
+      return h(CustomerItemForm, {
+        title: `Save to ${activeBiz.name} Roadmap`,
+        bridge, identity,
+        businesses: bizCache.list,
+        defaultBusinessId: activeBiz.id,
+        initial: { title: parsed.title, details: parsed.details, stage: "later", kind: "request", waitingOn: "black4", sourceUrl },
+        note: isPublic
+          ? `Saves directly to ${activeBiz.name}'s roadmap with a link to this message.`
+          : `Enter what to track on ${activeBiz.name}'s roadmap. Private chat text stays here.`,
+        submitLabel: "Save to roadmap",
+        close,
+        onSaved() {
+          close();
+          if (!command) void openBoard();
+        },
+      });
+    }
+
     let roadmap;
     try {
       roadmap = target.store.getChannel();
@@ -4051,7 +4862,7 @@ export function apply(ctx) {
       return () => clearInterval(timer);
     }, [canTriage, refreshStaffMeta]);
 
-    const cards = data?.channelId === channelId ? data.cards : undefined;
+    const cards = channelId && data?.channelId === channelId ? data.cards : undefined;
 
     // Map published card demand counts, publication status, and linked reports back to local #roadmap cards via SHA-256(rawId).
     useEffect(() => {
@@ -4316,39 +5127,76 @@ export function apply(ctx) {
   }
 
   function Board({ panel = false }) {
-    const snapshot = useSyncExternalStore(ctx.relay.subscribe, ctx.relay.snapshot, ctx.relay.snapshot);
+    const snapshot = useSyncExternalStore(relayService.subscribe, relayService.snapshot, relayService.snapshot);
     const bridge = useSyncExternalStore(observeBridge, connection, connection);
     const identity = useSyncExternalStore(bridge?.subscribe ?? idleSubscribe, bridge?.snapshot ?? noIdentity, noIdentity);
     const badge = useSyncExternalStore(subscribeFeedbackBadge, () => feedbackBadge, () => feedbackBadge);
+    const bizCache = useSyncExternalStore(subscribeBusinesses, readBusinessCache, readBusinessCache);
     const [view, setView] = useState(null);
     const select = (tab) => setView({ scope: snapshot.scope, tab });
     const isBlack4Community = originKey(snapshot.origin) === BLACK4_ORIGIN;
-    const defaultTab = isBlack4Community ? "local" : "product";
-    const tab = view && view.scope === snapshot.scope ? view.tab : defaultTab;
+    const customerCapable = !!bridge && hasCustomerRoadmap(bridge);
+
+    useEffect(() => {
+      if (bridge && identity && customerCapable) void loadBusinesses(bridge, identity);
+    }, [bridge, identity, customerCapable]);
+
+    const businesses = identity && bizCache.generation === identity.generation ? bizCache.list : [];
+    const activeBusiness = !isBlack4Community && identity && bizCache.generation === identity.generation
+      ? businessForOrigin(bizCache, snapshot.origin)
+      : null;
     const target = runtime;
     const connected = snapshot.status === "ready" && snapshot.session === target?.session;
     const canTriage = connected && !!bridge && staffBoard(target, identity);
     const engagement = hasEngagement(bridge);
     const untriagedCount = identity && badge.generation === identity.generation ? badge.count : 0;
+
+    const showCustomerDefault = customerCapable && (
+      (!isBlack4Community) || (isBlack4Community && !!identity?.staff)
+    );
+    const defaultTab = showCustomerDefault ? "customer" : (isBlack4Community ? "local" : "product");
+    const tab = view && view.scope === snapshot.scope ? view.tab : defaultTab;
+
+    const customerTabLabel = isBlack4Community
+      ? "Customer roadmaps"
+      : (activeBusiness ? `${activeBusiness.name} roadmap` : "Customer roadmap");
+
     const navTabs = !panel && bridge
       ? (isBlack4Community
           ? [
-              { value: "local", label: "Team roadmap" },
-              { value: "product", label: "Customer view" },
+              ...(customerCapable && identity?.staff ? [{ value: "customer", label: customerTabLabel }] : []),
+              { value: "local", label: "Black 4 roadmap" },
+              { value: "product", label: "Public view" },
               ...(canTriage ? [{ value: "feedback", label: "Feedback", count: untriagedCount }] : []),
-              ...(engagement && identity ? [{ value: "my-reports", label: "My reports" }] : []),
             ]
           : [
-              { value: "product", label: "Black 4 Roadmap" },
-              ...(engagement && identity ? [{ value: "my-reports", label: "My reports" }] : []),
-              ...(connected ? [{ value: "local", label: "Community roadmap" }] : []),
+              ...(customerCapable ? [{ value: "customer", label: customerTabLabel }] : []),
+              { value: "product", label: "Black 4 public roadmap" },
+              ...(!customerCapable && engagement && identity ? [{ value: "my-reports", label: "My reports" }] : []),
+              ...(!customerCapable && connected ? [{ value: "local", label: "Community roadmap" }] : []),
             ])
       : null;
+
     const viewKey = `${snapshot.scope ?? ""}:${identity?.generation ?? "signed-out"}`;
-    if (!panel && bridge && (tab === "product" || tab === "my-reports"))
+
+    if (panel && customerCapable && !isBlack4Community && identity && activeBusiness) {
+      return h(CustomerRoadmapBoard, {
+        key: `${viewKey}:panel`, bridge, identity, target: connected ? target : null, panel: true,
+        isBlack4Community: false, activeBusiness, businesses, navTabs: null, tab: "customer", onTab: select,
+      });
+    }
+    if (!panel && bridge && customerCapable && tab === "customer") {
+      return h(CustomerRoadmapBoard, {
+        key: `${viewKey}:customer`, bridge, identity, target: connected ? target : null, panel: false,
+        isBlack4Community, activeBusiness, businesses, navTabs, tab, onTab: select,
+      });
+    }
+    if (!panel && bridge && (tab === "product" || tab === "my-reports")) {
       return h(ProductBoard, { key: viewKey, bridge, identity, navTabs, tab, onTab: select });
-    if (connected)
+    }
+    if (connected) {
       return h(ConnectedBoard, { key: viewKey, target, panel, bridge, identity, navTabs, tab: tab === "feedback" && !canTriage ? "local" : tab, onTab: select });
+    }
     return h(ui.Page, { label: "Roadmap", header: h(ui.PanelHeader, { title: "Roadmap", glyph: "route" }) },
       h(ui.EmptyState, { glyph: "route", title: "Open a Buzz community", frame: "none" }));
   }
@@ -4372,23 +5220,25 @@ export function apply(ctx) {
       && (!message.delivery || ["accepted", "seen"].includes(message.delivery)) && message.audience !== "agents",
     component: CaptureForm,
   });
-  ctx.conversation.registerMessageAction({
-    id: "send-product-feedback", title: "Send to Black 4",
-    matches: (message, session) => !connection()?.handlesFeedback && runtime?.session === session && !!connection()?.snapshot()
-      && !!message.content.trim() && (!message.delivery || ["accepted", "seen"].includes(message.delivery)),
-    component: FeedbackFromMessage,
-  });
-  ctx.agents.addInstructions({
-    id: "product-feedback",
-    when: (agent) => !connection()?.handlesFeedback && runtime?.active() && originKey(agent.relay) === originKey(runtime.origin)
-      && originKey(runtime.origin) !== BLACK4_ORIGIN && connection()?.snapshot()?.staff === false,
-    text: "When a person runs into a concrete Black 4 product problem or feature gap, first call roadmap_search_product with their message's Buzz event ID to see if Black 4 already tracks or shipped it. If it is already on the roadmap, tell them its current stage (Now, Next, Later, or Done) and offer to let them +1 or add their context. Otherwise offer a reviewed draft in a separate reply, starting with the plain line Black 4 feedback draft, then a short title on the next line, optional Category: bug|feature|connector and Impact: blocking|annoying|idea lines, a blank line, and a concise description with expected and observed behavior. Omit credentials, private conversation links and unrelated business information. Tell the person they can click Review & send to Black 4 right below the draft (or choose Send to Black 4 from the draft message’s menu). Never send feedback on their behalf.",
-  });
+  if (PLUGIN !== "ai.black4") {
+    ctx.conversation.registerMessageAction({
+      id: "send-product-feedback", title: "Send to Black 4",
+      matches: (message, session) => !connection()?.handlesFeedback && runtime?.session === session && !!connection()?.snapshot()
+        && !!message.content.trim() && (!message.delivery || ["accepted", "seen"].includes(message.delivery)),
+      component: FeedbackFromMessage,
+    });
+    ctx.agents.addInstructions({
+      id: "product-feedback",
+      when: (agent) => !connection()?.handlesFeedback && runtime?.active() && originKey(agent.relay) === originKey(runtime.origin)
+        && originKey(runtime.origin) !== BLACK4_ORIGIN && connection()?.snapshot()?.staff === false,
+      text: "When a person runs into a concrete Black 4 product problem or feature gap, first call roadmap_search_product with their message's Buzz event ID to see if Black 4 already tracks or shipped it. If it is already on the roadmap, tell them its current stage (Now, Next, Later, or Done) and offer to let them +1 or add their context. Otherwise offer a reviewed draft in a separate reply, starting with the plain line Black 4 feedback draft, then a short title on the next line, optional Category: bug|feature|connector and Impact: blocking|annoying|idea lines, a blank line, and a concise description with expected and observed behavior. Omit credentials, private conversation links and unrelated business information. Tell the person they can click Review & send to Black 4 right below the draft (or choose Send to Black 4 from the draft message’s menu). Never send feedback on their behalf.",
+    });
+  }
   ctx.conversation.registerAccessory({ id: "roadmap-receipt", title: "Roadmap receipt", placement: "message", component: CommandReceipt });
   ctx.conversation.registerAccessory({ id: "feedback-draft", title: "Black 4 feedback draft", placement: "message", component: FeedbackDraftCard });
   const currentAgentTarget = (client, context) => {
     const target = runtime;
-    const agent = ctx.agents.snapshot().running.find((item) => item.key === client.key);
+    const agent = agentsService.snapshot().running.find((item) => item.key === client.key);
     if (!target?.active() || !agent || client.owner !== target.viewer
       || originKey(agent.relay) !== originKey(target.origin) || typeof context.channel !== "string" || !CHANNEL.test(context.channel))
       throw new Error("Use Roadmap in the owner's current Buzz community.");
@@ -4496,6 +5346,6 @@ export function apply(ctx) {
   });
   ctx.agents.addInstructions({
     id: "roadmap-capture",
-    text: "When your owner asks about the roadmap in its channel, call roadmap_search with their request's Buzz event ID before recommending a new card. Search Done as well. Refer to the existing card when it covers the same work. If your owner directly asks “Add that to the roadmap” (optionally followed by a colon and a title), call roadmap_capture with that request's Buzz event ID. The plugin handles duplicate capture if the sender also saved it. Report the result briefly. Private conversations are saved as a private-source card. A title supplied after a colon is shared on the roadmap. Never copy private conversation text into a shared roadmap yourself.",
+    text: "Two roadmaps exist: each business's Customer Roadmap (list_roadmap_items / save_roadmap_item in Black 4 MCP) and the Black 4 Public Roadmap (roadmap_search_product). Whenever a person asks to add, update, or track an item, decision, blocker, onboarding step, or request on their business's roadmap (for example “add that to the roadmap”), first call list_roadmap_items (including Done) to avoid duplicates, then call save_roadmap_item with that business's businessId, a concise title, details, stage (now/next/later/done), kind (decision/blocker/onboarding/request/task), waitingOn (black4/customer/none), and sourceUrl (buzz://message?channel=...&id=...) when from a public channel. Never copy private conversation text into a shared ticket. When in Black 4's #roadmap channel, call roadmap_search before adding a card, or roadmap_capture when your owner says “Add that to the roadmap”.",
   });
 }

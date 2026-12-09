@@ -38,6 +38,7 @@
       ],
       "uses": [
         "effect",
+        "on",
         "react",
         "provide",
         "host.spawn",
@@ -100,6 +101,9 @@
         "conversation.registerLinkPreview",
         "conversation.registerLinkPreview(0).component(0).url",
         "conversation.registerLinkPreview(0).component(0).open",
+        "conversation.ui.Markdown",
+        "conversation.ui.Thread",
+        "conversation.ui.DocumentEditor",
         "settingsCards.register",
         "reflect.get",
         "navigation.open",
