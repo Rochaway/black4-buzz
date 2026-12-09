@@ -7016,6 +7016,176 @@ function findSimilarCards(cards, title, details = "", limit = 3) {
   }).sort((a, b) => b.score - a.score || (b.card.upvotes ?? 0) - (a.card.upvotes ?? 0)).slice(0, limit).map(({ card }) => card);
 }
 
+const LEGACY_OWNER = "__legacy__";
+
+function readSessionHumans(session, { viewer, label } = {}) {
+  const humans = new Map();
+  const missing = [];
+  if (!session) return { humans, missing };
+  let profiles;
+  try { profiles = session.profiles?.snapshot?.(); } catch { profiles = undefined; }
+  const viewerKey = typeof viewer === "string" && HEX.test(viewer.toLowerCase()) ? viewer.toLowerCase() : null;
+
+  const seenMissing = new Set();
+  try {
+    const channels = session.channels?.list?.()?.channels ?? [];
+    for (const ch of channels) {
+      if (!ch || ch.archived || !Array.isArray(ch.members)) continue;
+      for (const rawKey of ch.members) {
+        if (typeof rawKey !== "string") continue;
+        const key = rawKey.toLowerCase();
+        if (!HEX.test(key)) continue;
+        if (profiles && !profiles.has(rawKey) && !profiles.has(key) && !seenMissing.has(key)) {
+          seenMissing.add(key);
+          missing.push(key);
+        }
+      }
+    }
+  } catch {}
+
+  if (profiles && typeof profiles.forEach === "function") {
+    profiles.forEach((profile, rawKey) => {
+      if (typeof rawKey !== "string") return;
+      const pubkey = rawKey.toLowerCase();
+      if (!HEX.test(pubkey)) return;
+      if (!profile || profile.isAgent === true || profile.archived === true || profile.deleted === true) return;
+      const rawName = !profile.nameIsFallback && typeof profile.name === "string" && profile.name.trim()
+        ? profile.name.trim()
+        : (typeof profile.displayName === "string" && profile.displayName.trim() ? profile.displayName.trim() : "");
+      const name = rawName || (pubkey === viewerKey ? "You" : "");
+      if (!name) return;
+      const picture = typeof profile.picture === "string" && profile.picture.trim() ? profile.picture.trim() : undefined;
+      humans.set(pubkey, {
+        pubkey,
+        name,
+        picture,
+        isViewer: pubkey === viewerKey,
+        ...(label ? { communityLabel: label } : {}),
+      });
+    });
+  }
+  return { humans, missing };
+}
+
+function collectCommunityHumans({ target, communityReader, targetBusiness = null, businesses = [] } = {}) {
+  const viewer = typeof target?.viewer === "string" && HEX.test(target.viewer.toLowerCase())
+    ? target.viewer.toLowerCase()
+    : null;
+  const activeSession = target?.session ?? null;
+  const activeHost = hostOf(target?.origin);
+  const byPubkey = new Map();
+  const sessions = [];
+  const missingBySession = new Map();
+  const seenSessions = new Set();
+
+  const ingest = (session, opts = {}) => {
+    if (!session || seenSessions.has(session)) return;
+    seenSessions.add(session);
+    sessions.push(session);
+    const { humans, missing } = readSessionHumans(session, { viewer, label: opts.label });
+    if (missing.length) missingBySession.set(session, missing);
+    for (const [pubkey, person] of humans) {
+      const existing = byPubkey.get(pubkey);
+      if (!existing) {
+        byPubkey.set(pubkey, opts.staffOnly ? { ...person, staffOnly: true } : person);
+      } else if (!existing.picture && person.picture) {
+        byPubkey.set(pubkey, { ...existing, picture: person.picture });
+      }
+    }
+  };
+
+  let inventory = null;
+  try { inventory = communityReader?.snapshot?.() ?? null; } catch { inventory = null; }
+  const readerViewer = inventory?.viewer ?? viewer;
+  const retainedForHost = (host) => {
+    if (!host || !communityReader || !readerViewer) return null;
+    const membership = (inventory?.memberships ?? []).find((m) => m?.id && hostOf(m.id) === host);
+    if (!membership) return null;
+    try { return communityReader.retained?.({ viewer: readerViewer, communityOrigin: membership.id })?.session ?? null; }
+    catch { return null; }
+  };
+
+  if (targetBusiness) {
+    if (targetBusiness.host && targetBusiness.host === activeHost) {
+      ingest(activeSession, { label: targetBusiness.name });
+    } else {
+      const bizSession = retainedForHost(targetBusiness.host);
+      if (bizSession) ingest(bizSession, { label: targetBusiness.name });
+      // Also allow assigning Black 4 staff from the active Black 4 community.
+      ingest(activeSession, { label: "Black 4", staffOnly: !!bizSession });
+    }
+  } else {
+    ingest(activeSession);
+    for (const biz of businesses ?? []) {
+      if (!biz?.host || biz.host === activeHost) continue;
+      const bizSession = retainedForHost(biz.host);
+      if (bizSession) ingest(bizSession, { label: biz.name });
+    }
+  }
+
+  const list = [...byPubkey.values()].sort((a, b) => {
+    if (a.isViewer !== b.isViewer) return a.isViewer ? -1 : 1;
+    if (!!a.staffOnly !== !!b.staffOnly) return a.staffOnly ? 1 : -1;
+    return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+  });
+  return { list, byPubkey, sessions, missingBySession };
+}
+
+function resolveAssignee(item, byPubkey, viewer) {
+  if (!item) return null;
+  const rawKey = typeof item.ownerPubkey === "string" && HEX.test(item.ownerPubkey.toLowerCase())
+    ? item.ownerPubkey.toLowerCase()
+    : null;
+  const viewerKey = typeof viewer === "string" && HEX.test(viewer.toLowerCase()) ? viewer.toLowerCase() : null;
+  if (rawKey) {
+    const live = byPubkey?.get?.(rawKey);
+    const name = live?.name || (typeof item.ownerName === "string" && item.ownerName.trim()) || `Buzz user (${rawKey.slice(0, 8)}…)`;
+    return {
+      pubkey: rawKey,
+      name,
+      picture: live?.picture,
+      isViewer: !!viewerKey && rawKey === viewerKey,
+    };
+  }
+  const fallback = typeof item.ownerName === "string" ? item.ownerName.trim() : "";
+  if (fallback) return { pubkey: null, name: fallback, picture: undefined, isViewer: false };
+  return null;
+}
+
+function buildAssigneeOptions(roster, currentPubkey, currentName) {
+  const normKey = typeof currentPubkey === "string" && HEX.test(currentPubkey.toLowerCase())
+    ? currentPubkey.toLowerCase()
+    : "";
+  const trimmedName = typeof currentName === "string" ? currentName.trim() : "";
+  const options = [{ id: "", label: "Unassigned" }];
+  const byId = new Map();
+  for (const person of roster ?? []) {
+    const label = person.isViewer
+      ? `${person.name} (You)`
+      : person.staffOnly
+        ? `${person.name} (Black 4)`
+        : person.name;
+    options.push({ id: person.pubkey, label });
+    byId.set(person.pubkey, person);
+  }
+  if (normKey && !byId.has(normKey)) {
+    options.push({ id: normKey, label: trimmedName || `Buzz user (${normKey.slice(0, 8)}…)` });
+  } else if (!normKey && trimmedName) {
+    options.push({ id: LEGACY_OWNER, label: trimmedName });
+  }
+  const value = normKey || (trimmedName ? LEGACY_OWNER : "");
+  const resolve = (nextId) => {
+    if (!nextId) return { ownerPubkey: "", ownerName: "" };
+    if (nextId === LEGACY_OWNER) return { ownerPubkey: "", ownerName: trimmedName };
+    const found = byId.get(nextId);
+    return {
+      ownerPubkey: nextId,
+      ownerName: (found?.name || (nextId === normKey ? trimmedName : "")).slice(0, 120),
+    };
+  };
+  return { value, options, resolve };
+}
+
 async function hashPublicCardId(rawId) {
   if (!globalThis.crypto?.subtle) return null;
   const bytes = new TextEncoder().encode(`black4-product-roadmap-card:v1\0${rawId}`);
@@ -7519,6 +7689,8 @@ function apply(ctx) {
   const navigationService = ctx.navigation ?? optional("navigation");
   const shortcutsService = optional("shortcuts");
   const notificationsService = optional("notifications");
+  const getCommunityReader = () => optional("communityReader");
+  const ensuredProfileKeys = new WeakMap();
   const idleSubscribe = () => () => {};
   let runtime;
 
@@ -8695,8 +8867,40 @@ function apply(ctx) {
     });
   }
 
+  function useCommunityHumans({ target, targetBusiness = null, businesses = [] }) {
+    const [, setTick] = useState(0);
+    const reader = getCommunityReader();
+    const collected = collectCommunityHumans({ target, communityReader: reader, targetBusiness, businesses });
+    const sessionKey = collected.sessions.length;
+
+    useEffect(() => {
+      for (const [session, missing] of collected.missingBySession) {
+        if (!missing.length || typeof session.profiles?.ensure !== "function") continue;
+        let seen = ensuredProfileKeys.get(session);
+        if (!seen) { seen = new Set(); ensuredProfileKeys.set(session, seen); }
+        const fresh = missing.filter((key) => !seen.has(key));
+        if (!fresh.length) continue;
+        for (const key of fresh) seen.add(key);
+        try { Promise.resolve(session.profiles.ensure(fresh)).catch(() => {}); } catch {}
+      }
+      const offs = [];
+      const bump = () => setTick((n) => n + 1);
+      if (typeof reader?.subscribe === "function") {
+        try { const off = reader.subscribe(bump); if (typeof off === "function") offs.push(off); } catch {}
+      }
+      for (const session of collected.sessions) {
+        if (typeof session.profiles?.subscribe === "function") {
+          try { const off = session.profiles.subscribe(bump); if (typeof off === "function") offs.push(off); } catch {}
+        }
+      }
+      return () => { for (const off of offs) { try { off(); } catch {} } };
+    }, [target, targetBusiness?.id, targetBusiness?.host, reader, sessionKey]);
+
+    return collected;
+  }
+
   function CustomerItemForm({
-    title: heading, bridge, identity, businesses, defaultBusinessId, initial, onSaved, close, note, submitLabel = "Save ticket",
+    title: heading, bridge, identity, businesses, defaultBusinessId, initial, target, onSaved, close, note, submitLabel = "Save ticket",
   }) {
     const isStaff = !!identity?.staff;
     const isEdit = !!initial?.id;
@@ -8706,6 +8910,7 @@ function apply(ctx) {
     const [stage, setStage] = useState(initial?.stage ?? "later");
     const [kind, setKind] = useState(initial?.kind ?? "task");
     const [waitingOn, setWaitingOn] = useState(initial?.waitingOn ?? "black4");
+    const [ownerPubkey, setOwnerPubkey] = useState(initial?.ownerPubkey ?? "");
     const [ownerName, setOwnerName] = useState(initial?.ownerName ?? "");
     const [workstream, setWorkstream] = useState(initial?.workstream ?? "");
     const [visibility, setVisibility] = useState(initial?.visibility ?? "shared");
@@ -8714,8 +8919,10 @@ function apply(ctx) {
     const [error, setError] = useState("");
     const inFlight = React.useRef(false);
 
-    const activeBiz = businesses?.find((b) => b.id === businessId);
+    const activeBiz = businesses?.find((b) => b.id === businessId) ?? null;
     const customerLabel = activeBiz?.name || "Customer";
+    const { list: roster } = useCommunityHumans({ target, targetBusiness: activeBiz, businesses });
+    const assigneeSelect = buildAssigneeOptions(roster, ownerPubkey, ownerName);
 
     async function submit(event) {
       event.preventDefault();
@@ -8736,6 +8943,7 @@ function apply(ctx) {
           kind,
           waitingOn: stage === "done" ? "none" : waitingOn,
           ownerName: ownerName.trim().slice(0, 120),
+          ...(ownerPubkey || initial?.ownerPubkey ? { ownerPubkey } : {}),
           workstream: workstream.trim().slice(0, 80),
           ...(isStaff ? { visibility } : {}),
           ...(kind === "decision" || stage === "done" || decisionOutcome.trim()
@@ -8800,9 +9008,17 @@ function apply(ctx) {
             onChange: setVisibility, disabled: saving,
           })),
         h(ui.Actions, null,
-          h(ui.Input, {
-            "aria-label": "Owner", placeholder: "Owner / exec (optional)", value: ownerName, maxLength: 120,
-            width: "12rem", disabled: saving, onChange: (event) => setOwnerName(event.target.value),
+          h(ui.Pill, {
+            label: "Assignee",
+            value: assigneeSelect.value,
+            options: assigneeSelect.options,
+            disabled: saving,
+            placeholder: "Unassigned",
+            onChange: (nextId) => {
+              const resolved = assigneeSelect.resolve(nextId);
+              setOwnerPubkey(resolved.ownerPubkey);
+              setOwnerName(resolved.ownerName);
+            },
           }),
           h(ui.Input, {
             "aria-label": "Workstream", placeholder: "Area e.g. CRM, Sales (optional)", value: workstream, maxLength: 80,
@@ -8829,6 +9045,11 @@ function apply(ctx) {
     const inFlight = React.useRef(false);
 
     useEffect(() => { setConfirmArchive(false); setError(""); }, [item.id]);
+
+    const itemBusiness = businesses?.find((b) => b.id === item.businessId) ?? null;
+    const { list: roster, byPubkey } = useCommunityHumans({ target, targetBusiness: itemBusiness, businesses });
+    const assignee = resolveAssignee(item, byPubkey, target?.viewer);
+    const assigneeSelect = buildAssigneeOptions(roster, item.ownerPubkey, item.ownerName);
 
     async function patch(fields) {
       if (inFlight.current || !canWrite) return;
@@ -8888,7 +9109,6 @@ function apply(ctx) {
       h(ui.TonePill, { key: "kind", tone: itemKindTone(item.kind) }, itemKindLabel(item.kind)),
       waitText && h(ui.TonePill, { key: "wait", tone: waitingTone(item.waitingOn), dot: true }, waitText),
       item.workstream && h(ui.TonePill, { key: "ws", tone: "neutral" }, item.workstream),
-      item.ownerName && h(ui.TonePill, { key: "owner", tone: "neutral" }, `Owner: ${item.ownerName}`),
       item.visibility === "internal" && h(ui.TonePill, { key: "vis", tone: "violet" }, "Black 4 internal"),
       item.completedAt && h(ui.TonePill, { key: "done", tone: "teal" }, `Done ${formatShortDate(item.completedAt)}`),
     ].filter(Boolean);
@@ -8905,17 +9125,37 @@ function apply(ctx) {
           },
         }),
         chips.length > 0 && h(ui.ChipRow, null, ...chips),
-        canWrite && item.stage !== "done" && h(ui.Actions, null,
-          h(ui.Pill, {
-            label: "Waiting on", value: item.waitingOn,
-            options: [
-              { id: "black4", label: "Waiting on Black 4" },
-              { id: "customer", label: `Waiting on ${item.businessName}` },
-              { id: "none", label: "Not waiting" },
-            ],
-            disabled: busy,
-            onChange: (next) => { if (next !== item.waitingOn) void patch({ waitingOn: next }); },
-          })),
+        canWrite
+          ? h(ui.Actions, null,
+              item.stage !== "done" && h(ui.Pill, {
+                label: "Waiting on", value: item.waitingOn,
+                options: [
+                  { id: "black4", label: "Waiting on Black 4" },
+                  { id: "customer", label: `Waiting on ${item.businessName}` },
+                  { id: "none", label: "Not waiting" },
+                ],
+                disabled: busy,
+                onChange: (next) => { if (next !== item.waitingOn) void patch({ waitingOn: next }); },
+              }),
+              assignee && h(ui.Avatar, {
+                name: assignee.name, picture: assignee.picture, size: "tiny", shape: "circle",
+                label: `Assigned to ${assignee.name}`,
+              }),
+              h(ui.Pill, {
+                label: "Assignee",
+                value: assigneeSelect.value,
+                options: assigneeSelect.options,
+                disabled: busy,
+                placeholder: "Unassigned",
+                onChange: (nextId) => {
+                  if (nextId === assigneeSelect.value) return;
+                  const resolved = assigneeSelect.resolve(nextId);
+                  void patch({ ownerPubkey: resolved.ownerPubkey, ownerName: resolved.ownerName });
+                },
+              }))
+          : assignee && h(ui.AvatarCell, {
+              avatar: h(ui.Avatar, { name: assignee.name, picture: assignee.picture, size: "tiny", shape: "circle" }),
+            }, ui.Caption(`Assigned to ${assignee.isViewer ? `${assignee.name} (You)` : assignee.name}`)),
         h(ui.ContextBox, { label: "Details" },
           item.details
             ? h(CardMarkdown, { content: item.details, session: target?.session })
@@ -8941,7 +9181,7 @@ function apply(ctx) {
       h(ui.Subview, { header, footer }, body),
       editing && h(CustomerItemForm, {
         title: "Edit roadmap ticket",
-        bridge, identity, businesses,
+        bridge, identity, businesses, target,
         defaultBusinessId: item.businessId,
         initial: item,
         submitLabel: "Save changes",
@@ -8977,9 +9217,14 @@ function apply(ctx) {
     const scopedBusiness = scopedBusinessId
       ? (businesses.find((b) => b.id === scopedBusinessId) ?? activeBusiness)
       : null;
+    const { byPubkey } = useCommunityHumans({ target, targetBusiness: scopedBusiness, businesses });
+    const viewerKey = typeof target?.viewer === "string" && HEX.test(target.viewer.toLowerCase())
+      ? target.viewer.toLowerCase()
+      : null;
 
     const buildArgs = React.useCallback((offset = 0) => ({
       ...(scopedBusinessId ? { businessId: scopedBusinessId } : {}),
+      ...(quickFilter === "mine" && viewerKey ? { ownerPubkey: viewerKey } : {}),
       ...(quickFilter === "waiting_black4" ? { waitingOn: "black4" } : {}),
       ...(quickFilter === "waiting_customer" ? { waitingOn: "customer" } : {}),
       ...(quickFilter === "decisions" ? { kind: "decision" } : {}),
@@ -8988,7 +9233,7 @@ function apply(ctx) {
       ...(query.trim() ? { query: query.trim() } : {}),
       limit: 150,
       offset,
-    }), [scopedBusinessId, quickFilter, isStaff, query]);
+    }), [scopedBusinessId, quickFilter, viewerKey, isStaff, query]);
 
     const refresh = React.useCallback(async () => {
       if (!identity || (!isPortfolio && !scopedBusinessId)) return;
@@ -9093,6 +9338,7 @@ function apply(ctx) {
 
     const filterItems = [
       { value: "all", label: "All" },
+      ...(viewerKey ? [{ value: "mine", label: "Assigned to me" }] : []),
       { value: "waiting_black4", label: waitB4Count > 0 ? `Waiting on Black 4 · ${waitB4Count}` : "Waiting on Black 4" },
       { value: "waiting_customer", label: counts?.waitingOnCustomer ? `${customerFilterLabel} · ${counts.waitingOnCustomer}` : customerFilterLabel },
       { value: "decisions", label: counts?.decisions ? `Decisions · ${counts.decisions}` : "Decisions" },
@@ -9103,10 +9349,14 @@ function apply(ctx) {
     const showBizPill = isPortfolio && !scopedBusinessId;
     const itemPills = (item) => {
       const pills = [];
+      const assignee = resolveAssignee(item, byPubkey, viewerKey);
       if (showBizPill) pills.push(h(ui.TonePill, { key: "biz", tone: "neutral" }, item.businessName));
       if (item.kind !== "task") pills.push(h(ui.TonePill, { key: "kind", tone: itemKindTone(item.kind) }, itemKindLabel(item.kind)));
       if (item.stage !== "done" && item.waitingOn !== "none") {
         pills.push(h(ui.TonePill, { key: "wait", tone: waitingTone(item.waitingOn), dot: true }, waitingLabel(item.waitingOn, showBizPill ? "" : item.businessName)));
+      }
+      if (assignee) {
+        pills.push(h(ui.TonePill, { key: "owner", tone: assignee.isViewer ? "cyan" : "neutral" }, assignee.name));
       }
       if (item.workstream) pills.push(h(ui.TonePill, { key: "ws", tone: "neutral" }, item.workstream));
       if (item.visibility === "internal") pills.push(h(ui.TonePill, { key: "int", tone: "violet" }, "Internal"));
@@ -9158,22 +9408,27 @@ function apply(ctx) {
           : groups.length
             ? h(ui.Stack, { gap: 4 }, ...groups.map((group) =>
                 h(ui.ListGroup, { key: group.id, label: group.label, count: group.rows.length },
-                  ...group.rows.map((item) => h(ui.SelectRow, {
-                    key: item.id,
-                    title: item.title,
-                    subtitle: previewText(item.details),
-                    meta: [
-                      showBizPill ? item.businessName : "",
-                      item.kind !== "task" ? itemKindLabel(item.kind) : "",
-                      item.stage !== "done" ? waitingLabel(item.waitingOn, "") : "",
-                    ].filter(Boolean).join(" · ") || undefined,
-                    onOpen: () => setSelected(item.id),
-                  })))))
+                  ...group.rows.map((item) => {
+                    const assignee = resolveAssignee(item, byPubkey, viewerKey);
+                    return h(ui.SelectRow, {
+                      key: item.id,
+                      title: item.title,
+                      subtitle: previewText(item.details),
+                      avatar: assignee ? h(ui.Avatar, { name: assignee.name, picture: assignee.picture, size: "tiny", shape: "circle" }) : undefined,
+                      meta: [
+                        showBizPill ? item.businessName : "",
+                        item.kind !== "task" ? itemKindLabel(item.kind) : "",
+                        item.stage !== "done" ? waitingLabel(item.waitingOn, "") : "",
+                        assignee ? assignee.name : "",
+                      ].filter(Boolean).join(" · ") || undefined,
+                      onOpen: () => setSelected(item.id),
+                    });
+                  }))))
             : h(ui.EmptyState, { glyph: "route", title: query ? "No matching tickets" : "No roadmap tickets yet", frame: "none" });
       return h(ui.Surface, { label: boardTitle },
         h(ui.Subview, { header: panelHeader }, panelToolbar, h(ui.PanelBody, null, panelBody)),
         addingStage && canWrite && h(CustomerItemForm, {
-          title: "New roadmap ticket", bridge, identity, businesses,
+          title: "New roadmap ticket", bridge, identity, businesses, target,
           defaultBusinessId: scopedBusinessId,
           initial: { stage: addingStage },
           close: () => setAddingStage(null),
@@ -9263,8 +9518,14 @@ function apply(ctx) {
             : ui.Caption("—"),
         },
         {
-          key: "owner", label: "Owner", width: "7.5rem",
-          render: (item) => item.ownerName ? ui.Caption(item.ownerName) : ui.Caption("—"),
+          key: "owner", label: "Assignee", width: "9.5rem",
+          render: (item) => {
+            const assignee = resolveAssignee(item, byPubkey, viewerKey);
+            if (!assignee) return ui.Caption("—");
+            return h(ui.AvatarCell, {
+              avatar: h(ui.Avatar, { name: assignee.name, picture: assignee.picture, size: "tiny", shape: "circle" }),
+            }, ui.Caption(assignee.isViewer ? `${assignee.name} (You)` : assignee.name));
+          },
         },
       ];
       const listContent = h(ui.Stack, { gap: 4 },
@@ -9363,7 +9624,7 @@ function apply(ctx) {
       body,
       addingStage && canWrite && h(CustomerItemForm, {
         title: "New roadmap ticket",
-        bridge, identity, businesses,
+        bridge, identity, businesses, target,
         defaultBusinessId: scopedBusinessId,
         initial: { stage: addingStage },
         close: () => setAddingStage(null),
@@ -9643,7 +9904,7 @@ function apply(ctx) {
       const parsed = !command && isPublic ? fromText(message.content) : { title: "", details: "" };
       return h(CustomerItemForm, {
         title: `Save to ${activeBiz.name} Roadmap`,
-        bridge, identity,
+        bridge, identity, target,
         businesses: bizCache.list,
         defaultBusinessId: activeBiz.id,
         initial: { title: parsed.title, details: parsed.details, stage: "later", kind: "request", waitingOn: "black4", sourceUrl },
@@ -10264,7 +10525,7 @@ function apply(ctx) {
   });
   ctx.agents.addInstructions({
     id: "roadmap-capture",
-    text: "Two roadmaps exist: each business's Customer Roadmap (list_roadmap_items / save_roadmap_item in Black 4 MCP) and the Black 4 Public Roadmap (roadmap_search_product). Whenever a person asks to add, update, or track an item, decision, blocker, onboarding step, or request on their business's roadmap (for example “add that to the roadmap”), first call list_roadmap_items (including Done) to avoid duplicates, then call save_roadmap_item with that business's businessId, a concise title, details, stage (now/next/later/done), kind (decision/blocker/onboarding/request/task), waitingOn (black4/customer/none), and sourceUrl (buzz://message?channel=...&id=...) when from a public channel. Never copy private conversation text into a shared ticket. When in Black 4's #roadmap channel, call roadmap_search before adding a card, or roadmap_capture when your owner says “Add that to the roadmap”.",
+    text: "Two roadmaps exist: each business's Customer Roadmap (list_roadmap_items / save_roadmap_item in Black 4 MCP) and the Black 4 Public Roadmap (roadmap_search_product). Whenever a person asks to add, update, or track an item, decision, blocker, onboarding step, or request on their business's roadmap (for example “add that to the roadmap”), first call list_roadmap_items (including Done) to avoid duplicates, then call save_roadmap_item with that business's businessId, a concise title, details, stage (now/next/later/done), kind (decision/blocker/onboarding/request/task), waitingOn (black4/customer/none), ownerPubkey/ownerName when assigned to a human in the Buzz community, and sourceUrl (buzz://message?channel=...&id=...) when from a public channel. Never copy private conversation text into a shared ticket. When in Black 4's #roadmap channel, call roadmap_search before adding a card, or roadmap_capture when your owner says “Add that to the roadmap”.",
   });
 }
 apply(ctx);
