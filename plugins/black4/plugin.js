@@ -13731,11 +13731,6 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       ...(allowSelf ? [{ id: "owner-only", label: "Only me" }] : []),
     ];
   };
-  const DM_POLICY_OPTIONS = [
-    { id: "owner-only", label: "Owner only" },
-    { id: "allowlist", label: "Approved teammates" },
-    { id: "nobody", label: "Disabled" },
-  ];
   const BILLING_POOL_OPTIONS = [
     { id: "business-pool", label: "Company model pool" },
     { id: "", label: "My own credentials" },
@@ -13795,9 +13790,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         h(ModelRows, { models, harness: value.harness, value: { ...value, pays }, disabled, onPick: (pick) => onChange({ ...value, ...pick }) }),
         h(Row, { title: "Audience", description: cloudMode ? "Shared team agent or personal cloud agent." : value.access === "platform" ? "Customer-facing: only the Black 4 tools." : "Who it answers in the community.", trailing: h(Pill, { label: "Audience", value: audience,
           options: audienceChoices, disabled, onChange: (next) => {
-            const nextSettings = audienceSettings(next);
-            const nextDm = nextSettings.respondTo !== "business" && value.dmRespondTo === "allowlist" ? "owner-only" : (value.dmRespondTo || "owner-only");
-            onChange({ ...value, ...nextSettings, dmRespondTo: nextDm, ...(cloudMode ? { access: "full" } : {}) });
+            onChange({ ...value, ...audienceSettings(next), ...(cloudMode ? { access: "full" } : {}) });
           } }) }),
         cloudMode && (machine.capabilities?.canManagePool || machine.capabilities?.canPublishTeam) && h(Row, {
           title: "Model billing",
@@ -13808,17 +13801,6 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
             options: BILLING_POOL_OPTIONS,
             disabled,
             onChange: (billingAccount) => onChange({ ...value, billingAccount, ...(billingAccount === "business-pool" ? { pays: "key" } : {}) }),
-          }),
-        }),
-        cloudMode && audience.startsWith("business:") && (!machine.capabilities || machine.capabilities.canPublishTeam) && h(Row, {
-          title: "Direct messages",
-          description: "Who can DM this shared cloud agent directly (opt-in).",
-          trailing: h(Pill, {
-            label: "Direct messages",
-            value: value.dmRespondTo || "owner-only",
-            options: DM_POLICY_OPTIONS,
-            disabled,
-            onChange: (dmRespondTo) => onChange({ ...value, dmRespondTo }),
           }),
         }),
         ask && value.billingAccount !== "business-pool" && h(SignInRows, { machineId: machine.id, harness: value.harness, status, disabled, pays })),
@@ -14048,18 +14030,6 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
                   : audienceOptions([], { settings: true, current: respondTo }),
               onChange: (next) => { const { respondTo: mode, businessId } = audienceSettings(next); void pick({ controls: mode === "business" ? { respondTo: mode, businessId } : { respondTo: mode } }, "machine"); } })
             : Value(run.loading ? "…" : "Unknown") }),
-          machine.kind === "cloud" && respondTo?.startsWith("business:") && (!machine.capabilities || machine.capabilities.canPublishTeam) && h(Row, {
-            title: "Direct messages",
-            description: "Who can DM this shared cloud agent directly (opt-in).",
-            trailing: h(Pill, {
-              label: "Direct messages",
-              shape,
-              value: run.dmRespondTo || "owner-only",
-              options: DM_POLICY_OPTIONS,
-              disabled: busy,
-              onChange: (dmRespondTo) => void pick({ controls: { dmRespondTo } }, "machine"),
-            }),
-          }),
           // What its gate dropped: silent to the sender, so said here.
           run.unheard && h(Row, { title: "Not heard", description: run.unheard })),
         picked("machine")),
