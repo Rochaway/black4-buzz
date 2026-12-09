@@ -6,7 +6,7 @@ import test from "node:test";
 import { freshPlugin, settle } from "./fakes.mjs";
 
 const HOUR = 60 * 60 * 1000;
-const { createUpdateWatch, UPDATE_SEEN_KEY, UPDATE_REQUIRED_TEXT } = await freshPlugin();
+const { createUpdateWatch, stockUpdateChecks, UPDATE_SEEN_KEY, UPDATE_REQUIRED_TEXT } = await freshPlugin();
 
 function world({ candidate = { token: "t1", id: "ai.black4", installedRevision: "old", candidateRevision: "new" }, stored, pluginId = "ai.black4", label, pauseTools } = {}) {
   let clock = 1_000_000;
@@ -66,6 +66,46 @@ test("Update now opens Buzz's Update review for this plugin's candidate", async 
   w.watch.start();
   await w.close("update");
   assert.deepEqual(w.queued, [["t1"]]);
+});
+
+test("stock Core offers the pinned release to an HTTPS install and opens native review only on request", async () => {
+  const root = "https://github.com/joeyblack4/black4-buzz/releases/download/stable-2026-12-08-0c28f9c";
+  const core = { id: "ai.black4", url: `${root}/black4-core.json`, sha256: "a".repeat(64) };
+  const subscriptions = { id: "ai.black4.subscriptions", url: `${root}/black4-local-subscriptions.json`, sha256: "b".repeat(64) };
+  const reviewed = [];
+  let payload = { core, subscriptions };
+  let hash = "0".repeat(64);
+  let source = "url";
+  const checks = stockUpdateChecks({
+    installer: {
+      sources: ["git", "url"],
+      getInstallationSource: (id) => id === core.id ? source : "absent",
+      getInstallationArtifactHash: () => ({ status: "available", sha256: hash }),
+      requestInstall: async (pin) => { reviewed.push(pin); hash = pin.sha256; },
+    },
+    request: async ({ url, headers }) => {
+      assert.equal(url, "https://api.black4.ai/api/v1/agent-hosts/buzz/plugins");
+      assert.equal(headers, undefined);
+      return { status: 200, body: JSON.stringify(payload) };
+    },
+  });
+  payload = { core: { ...core, url: "https://wrong.example/black4-core.json" }, subscriptions };
+  await checks.refresh();
+  assert.deepEqual(checks.getSnapshot().candidates, []);
+  payload = { core, subscriptions };
+  await checks.refresh();
+  assert.deepEqual(reviewed, []);
+  const [candidate] = checks.getSnapshot().candidates;
+  assert.equal(candidate.id, core.id);
+  assert.equal(candidate.candidateRevision, core.sha256);
+  assert.equal(checks.queueUpdates([candidate.token]), true);
+  assert.equal(checks.queueUpdates([candidate.token]), false);
+  await settle();
+  assert.deepEqual(reviewed, [core]);
+  assert.deepEqual(checks.getSnapshot().candidates, []);
+  hash = "0".repeat(64);
+  source = "git";
+  assert.deepEqual(checks.getSnapshot().candidates, []);
 });
 
 test("overdue after a day on this device: tools refuse, the notice says so and returns every 15 minutes", async () => {

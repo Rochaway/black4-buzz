@@ -923,6 +923,73 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
     install,
   };
 }
+
+// The release packer flips this only in stock Buzz's Core download.
+// A managed policy owns its own pins and consent prompts.
+const STOCK_BUZZ_DOWNLOAD = false;
+const STOCK_RELEASE_FEED = "https://api.black4.ai/api/v1/agent-hosts/buzz/plugins";
+const STOCK_SUBSCRIPTIONS_PAGE = "https://app.black4.ai/api/v1/agent-hosts/buzz/plugins/subscriptions";
+const STOCK_PLUGINS = [
+  { key: "core", id: "ai.black4", file: "black4-core.json" },
+  { key: "subscriptions", id: "ai.black4.subscriptions", file: "black4-local-subscriptions.json" },
+];
+
+export function stockUpdateChecks({ installer, request }) {
+  if (!installer?.sources?.includes("url") || typeof installer.getInstallationArtifactHash !== "function"
+    || typeof installer.getInstallationSource !== "function" || typeof installer.requestInstall !== "function") return;
+
+  let release = null;
+  let checking;
+  const listeners = new Set();
+  const reviewing = new Set();
+  const candidates = () => STOCK_PLUGINS.flatMap(({ key, id }) => {
+    if (!release?.[key] || installer.getInstallationSource(id) !== "url") return [];
+    const { status, sha256: installedRevision } = installer.getInstallationArtifactHash(id);
+    const source = release[key];
+    return status === "available" && installedRevision !== source.sha256
+      ? [{ id, installedRevision, candidateRevision: source.sha256, token: `${id}:${source.sha256}`, source }]
+      : [];
+  });
+
+  const refresh = async () => {
+    const response = await request({ url: STOCK_RELEASE_FEED, method: "GET", timeoutMs: 10_000 });
+    if (response.status !== 200 || typeof response.body !== "string" || response.body.length > 4096) return;
+    const payload = JSON.parse(response.body);
+    const pins = {};
+    for (const { key, id, file } of STOCK_PLUGINS) {
+      const source = payload?.[key];
+      if (source?.id !== id || typeof source.url !== "string" || typeof source.sha256 !== "string"
+        || !/^[a-f0-9]{64}$/.test(source.sha256)) return;
+      const url = new URL(source.url);
+      const [, owner, repo, releasePath, download, tag, asset, extra] = url.pathname.split("/");
+      if (url.origin !== "https://github.com" || url.username || url.password || url.search || url.hash
+        || owner !== "joeyblack4" || repo !== "black4-buzz" || releasePath !== "releases" || download !== "download"
+        || !/^stable-\d{4}-\d{2}-\d{2}-[a-f0-9]{7}$/.test(tag) || asset !== file || extra !== undefined) return;
+      pins[key] = { id, url: url.href, sha256: source.sha256 };
+    }
+    release = pins;
+    for (const listener of listeners) listener();
+  };
+
+  return {
+    getSnapshot: () => ({ candidates: candidates().map(({ source: _source, ...candidate }) => candidate) }),
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    refresh() {
+      checking ??= refresh().catch(() => {}).finally(() => { checking = undefined; });
+      return checking;
+    },
+    queueUpdates(tokens) {
+      const candidate = candidates().find(({ token }) => tokens.includes(token));
+      if (!candidate || reviewing.has(candidate.id)) return false;
+      reviewing.add(candidate.id);
+      void Promise.resolve().then(() => installer.requestInstall(candidate.source)).catch(() => {}).finally(() => {
+        reviewing.delete(candidate.id);
+        for (const listener of listeners) listener();
+      });
+      return true;
+    },
+  };
+}
 // ---- end updates ----
 
 export function apply(ctx) {
@@ -977,14 +1044,25 @@ export function apply(ctx) {
   // Buzz's own update check finds the new release; the watch keeps serving it
   // until it is installed, and pauses the agent tools once it is overdue.
   const reflected = (name) => { try { return ctx.reflect?.get?.(name) ?? undefined; } catch { return undefined; } };
+  const stockInstaller = STOCK_BUZZ_DOWNLOAD ? reflected("pluginInstaller") : undefined;
+  const stockUpdates = stockUpdateChecks({ installer: stockInstaller, request: hostRequest });
+  const isStockInstall = STOCK_BUZZ_DOWNLOAD && stockInstaller?.getInstallationSource?.("ai.black4") === "url";
+  const stockSubscriptions = isStockInstall && stockUpdates ? createUpdateWatch({
+    pluginId: "ai.black4.subscriptions", label: "Black 4 Local Subscriptions", pauseTools: false,
+    updates: stockUpdates, notices: reflected("notices"),
+  }) : null;
   const updateWatch = createUpdateWatch({
     pluginId: ctx.pluginOwner?.id ?? "ai.black4",
-    updates: (() => { try { return reflected("pluginInstaller")?.updates; } catch { return undefined; } })(),
+    updates: (isStockInstall && stockUpdates) || (() => { try { return reflected("pluginInstaller")?.updates; } catch { return undefined; } })(),
     notices: reflected("notices"),
     storage: (() => { try { return globalThis.localStorage; } catch { return undefined; } })(),
     onChange: () => update({ updateNeeded: updateWatch.status() }),
   });
-  ctx.effect(() => { updateWatch.start(); return () => updateWatch.stop(); });
+  ctx.effect(() => {
+    updateWatch.start();
+    stockSubscriptions?.start();
+    return () => { updateWatch.stop(); stockSubscriptions?.stop(); };
+  });
   let retry = 0;
   let retryTimer = null;
   let stopped = false;
@@ -2713,6 +2791,7 @@ export function apply(ctx) {
     const route = harnessInstallRoute(installer, ctx.pluginOwner?.id ?? "ai.black4");
     const openPlugins = () => open({ kind: "settings", section: "plugins" });
     const installPlugin = async (entry) => {
+      if (isStockInstall && entry.pluginId === "ai.black4.subscriptions") { openInBrowser(STOCK_SUBSCRIPTIONS_PAGE); return; }
       if (route === "plugins" && entry.pluginId !== STAFF_PLUGIN.pluginId) { openPlugins(); return; }
       setBusy(entry.pluginId); setError("");
       try {
@@ -2743,7 +2822,7 @@ export function apply(ctx) {
         const installed = entry.installStatus === "installed";
         const description = installed
           ? `Turn on ${entry.pluginName} in Settings → Plugins.`
-          : route === "plugins" && entry.pluginId !== STAFF_PLUGIN.pluginId ? `${entry.description} Add it in Settings → Plugins, where Black 4 recommends it as ${entry.pluginName}.`
+          : route === "plugins" && !isStockInstall && entry.pluginId !== STAFF_PLUGIN.pluginId ? `${entry.description} Add it in Settings → Plugins, where Black 4 recommends it as ${entry.pluginName}.`
           : entry.description;
         const action = installed || typeof installer?.requestInstall !== "function"
           ? h(ui.Button, { size: "sm", variant: "outline", onClick: openPlugins }, "Open Plugins")
@@ -2805,6 +2884,7 @@ export function apply(ctx) {
       openSettingsSection("ai.black4.subscriptions/subscriptions");
       return;
     }
+    if (isStockInstall && sub.status !== "installed") { openInBrowser(STOCK_SUBSCRIPTIONS_PAGE); return; }
     const route = harnessInstallRoute(installer, ctx.pluginOwner?.id ?? "ai.black4");
     if (sub.status === "installed" || route === "plugins" || typeof installer?.requestInstall !== "function" || !sub.entry?.source) {
       openSettingsSection("plugins");
