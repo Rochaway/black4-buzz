@@ -1153,16 +1153,13 @@ function fleetScreens(React, store, bridge) {
         },
       },
       {
-        key: "kind", label: "Kind", width: "11%",
-        render: ({ item }) => h(StatusBadge, { tone: fleetKindTone(item.kind) }, fleetKindLabel(item.kind)),
-      },
-      {
-        key: "community", label: "Community", width: "14%",
-        render: ({ item }) => h(Badge, null, item.communityName),
+        key: "community", label: "Community", width: "16%",
+        render: ({ item }) => h(IconLabel, { icon: h(InitialTile, { label: item.communityName, color: fleetTileColor(item.communityId), size: 16 }) }, Caption(item.communityName)),
       },
       {
         key: "preview", label: "Message", wrap: true,
-        render: ({ item }) => Line(fleetPreviewText(item.preview)),
+        // What kind of ask it is, in small print above what it says: no pill.
+        render: ({ item }) => Lines(Line(fleetPreviewText(item.preview)), Caption(fleetKindLabel(item.kind))),
       },
       {
         key: "when", label: "When", numeric: true, width: "7rem",
