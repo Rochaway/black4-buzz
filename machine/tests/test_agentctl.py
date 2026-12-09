@@ -4034,7 +4034,13 @@ class Audience(Base):
 
 # ---------------------------------------------------------------- the customer-facing profile
 
-def whoami_answer(kind, businesses):
+def whoami_answer(kind, businesses, legacy_strings=False):
+    if isinstance(businesses, list) and not legacy_strings:
+        businesses = [
+            {"businessId": b, "name": f"Business {b}", "admin": False, "permissions": ["business:view"]}
+            if isinstance(b, str) else b
+            for b in businesses
+        ]
     return {"ok": True, "result": {"content": [{"type": "text", "text": json.dumps({"data": {"kind": kind, "email": "agent@example.com", "businesses": businesses}})}]}}
 
 
@@ -4053,7 +4059,7 @@ class Platform(Base):
     def test_a_platform_agent_starts_only_when_black4_says_it_is_seated_in_its_business(self):
         self.a.RUNNER_FILE.write_text(json.dumps({"profile": "platform"}))
         d = self.platform_agent()
-        for kind, businesses in (("staff", "all"), ("customer", ["biz_a", "biz_b"]), ("customer", ["biz_b"])):
+        for kind, businesses in (("staff", "all"), ("customer", ["biz_a", "biz_b"]), ("customer", ["biz_b"]), ("customer", [{"name": "Business A"}])):
             self.seat(kind, businesses)
             r = self.req(op="start", pubkey=d.name)
             self.assertIn("not seated in biz_a", r["error"], (kind, businesses))
@@ -4061,6 +4067,9 @@ class Platform(Base):
         (self.home / "whoami-reply.json").unlink()
         self.assertIn("could not confirm this agent's seat (offline)", self.req(op="start", pubkey=d.name)["error"], "unreachable: closed")
         self.seat("customer", ["biz_a"])
+        self.assertTrue(self.req(op="start", pubkey=d.name)["ok"])
+        # Legacy bare-string whoami fixtures remain accepted for compatibility.
+        (self.home / "whoami-reply.json").write_text(json.dumps(whoami_answer("customer", ["biz_a"], legacy_strings=True)))
         self.assertTrue(self.req(op="start", pubkey=d.name)["ok"])
 
     def platform_agent(self):
@@ -4156,7 +4165,7 @@ class Platform(Base):
 
         # Activation and settings.set allow business <-> owner-only, refuse staff.
         (self.home / "audience-reply.json").write_text(json.dumps(platform_answer((CUSTOMER_A, "biz_a"))))
-        (self.home / "whoami-reply.json").write_text(json.dumps({"ok": True, "result": {"content": [{"type": "text", "text": json.dumps({"kind": "customer", "businesses": ["biz_a"]})}]}}))
+        (self.home / "whoami-reply.json").write_text(json.dumps(whoami_answer("customer", ["biz_a"])))
         act = self.req(op="activate", pubkey=d.name, community="wss://relay.example.com", auth=["auth", "a" * 64, "", "b" * 128],
                        config={"respondTo": "business", "businessId": "biz_a"})
         self.assertTrue(act.get("ok"), act)
@@ -4195,7 +4204,7 @@ class Platform(Base):
             (self.home / "whoami-reply.json").write_text(json.dumps({"ok": True, "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}}))
 
         # 0. Fail closed when runner.json lacks businessId/allowedBusinessIds.
-        write_whoami({"kind": "customer", "businesses": ["biz_a"]})
+        write_whoami({"kind": "customer", "businesses": [{"businessId": "biz_a", "name": "Business A", "admin": False, "permissions": ["business:view"]}]})
         bad_no_host_biz = self.req(op="activate", pubkey=d.name, community="wss://relay.example.com",
                                    auth=["auth", "a" * 64, "", "b" * 128], config={"respondTo": "business", "businessId": "biz_a"})
         self.assertFalse(bad_no_host_biz.get("ok"))
@@ -4211,7 +4220,7 @@ class Platform(Base):
         self.assertIn("customer scope", bad_offline["error"])
 
         # 2. Refuse unseated staff agent on a customer VM (even with full access).
-        write_whoami({"kind": "staff", "businesses": ["biz_a", "biz_b"]})
+        write_whoami({"kind": "staff", "businesses": [{"businessId": "biz_a"}, {"businessId": "biz_b"}]})
         bad_staff = self.req(op="start", pubkey=d.name)
         self.assertFalse(bad_staff.get("ok"))
         self.assertIn("bind/seat", bad_staff["error"].lower())
@@ -4222,7 +4231,7 @@ class Platform(Base):
         self.assertIn("bind/seat", bad_staff_private["error"].lower())
 
         # 4. Refuse multi-business customer agent EVEN on owner-only when any business is outside host allowlist.
-        write_whoami({"kind": "customer", "businesses": ["biz_a", "biz_b"]})
+        write_whoami({"kind": "customer", "businesses": [{"businessId": "biz_a"}, {"businessId": "biz_b"}]})
         bad_owner_only_multi = self.req(op="start", pubkey=d.name)
         self.assertFalse(bad_owner_only_multi.get("ok"))
         self.assertIn("outside this customer VM's allowlist", bad_owner_only_multi["error"])
