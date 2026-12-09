@@ -176,6 +176,9 @@ export async function checkPass({ authorization, body, machine, keys, replay, no
   if (claims.owner !== null && !(typeof claims.owner === "string" && HEX64.test(claims.owner))) {
     throw new PassError("the pass owner must be a 64-hex key or null");
   }
+  if (claims.admin !== undefined && typeof claims.admin !== "boolean") {
+    throw new PassError("the pass admin claim must be a boolean");
+  }
   if (typeof claims.jti !== "string" || !JTI.test(claims.jti)) throw new PassError("the pass has no valid jti");
   if (replay.has(claims.jti)) throw new PassError("the pass was already used");
   replay.add(claims.jti, exp + SKEW);
@@ -195,14 +198,18 @@ export async function checkPass({ authorization, body, machine, keys, replay, no
 
 /** Runs agentctl as `caller` with `body` on stdin; resolves its JSON reply text. */
 export function agentctlRunner({ python = "/usr/bin/python3", agentctl, env = {}, timeout = AGENTCTL_TIMEOUT }) {
-  return (caller, body) => new Promise((resolve, reject) => {
+  return (caller, body, opts = {}) => new Promise((resolve, reject) => {
     if (!EMAIL.test(caller)) return reject(new Error("caller is not an email"));
     // The environment cron gives agentctl, so agents started from here match
     // the ones the supervisor starts. XDG_RUNTIME_DIR goes through when set:
     // on Linux agentctl reaches the user's systemd through it.
     const me = os.userInfo();
     const runtime = process.env.XDG_RUNTIME_DIR ? { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR } : {};
-    const child = spawn(python, [agentctl, "--caller", caller], {
+    const args = [agentctl, "--caller", caller];
+    if (typeof opts?.admin === "boolean") {
+      args.push("--caller-role", opts.admin ? "admin" : "member");
+    }
+    const child = spawn(python, args, {
       stdio: ["pipe", "pipe", "ignore"],
       env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: os.homedir(), USER: me.username, LOGNAME: me.username, SHELL: me.shell || "/bin/sh", ...runtime, ...env },
     });
@@ -288,7 +295,7 @@ export function createDoor({ machine, keys, replay, run, now = () => Date.now() 
     }
     const started = Date.now();
     try {
-      const reply = await run(claims.email, body);
+      const reply = await run(claims.email, body, { admin: claims.admin });
       log(`ran ${claims.op} for ${claims.email} (jti ${claims.jti.slice(0, 6)}…) in ${Date.now() - started} ms`);
       send(res, 200, reply);
     } catch (e) {

@@ -47,6 +47,20 @@ function antigravityQuotaData(reply) {
   return providerQuota("antigravity", null, null, windows);
 }
 
+/** Grok's `_x.ai/billing` answer: the share of the current period's credits used, and when the period ends. */
+async function grokQuotaData(billing, meta) {
+  const config = billing?.config;
+  const used = config?.creditUsagePercent;
+  if (typeof used !== "number" || !Number.isFinite(used) || used < 0 || used > 100) return null;
+  const period = { USAGE_PERIOD_TYPE_WEEKLY: "Weekly", USAGE_PERIOD_TYPE_MONTHLY: "Monthly", USAGE_PERIOD_TYPE_DAILY: "Daily" }[config.currentPeriod?.type] ?? "Plan";
+  let accountKey = null;
+  if (typeof meta?.team_id === "string" && meta.team_id) {
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`grok\n${meta.team_id}`));
+    accountKey = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+  return providerQuota("grok", billing.subscription_tier, accountKey, quotaWindow("grok/credits", period, Math.round((100 - used) * 10) / 10, config.currentPeriod?.end));
+}
+
 function claudeQuotaData(report, plan) {
   const limits = report?.rate_limits?.limits;
   if (!Array.isArray(limits)) return null;
