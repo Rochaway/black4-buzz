@@ -6,7 +6,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PROXY_PATH = path.join(ROOT, "bridge/black4-agent-mcp/asker-proxy.mjs");
@@ -21,8 +21,8 @@ const {
   fetchSignedEvent,
   injectAskerEnvIntoSessionNew,
   verifyNostrEvent,
-} = await import(PROXY_PATH);
-const { schnorr } = await import(MCP_PATH);
+} = await import(pathToFileURL(PROXY_PATH).href);
+const { schnorr } = await import(pathToFileURL(MCP_PATH).href);
 
 const sha256Hex = (s) => crypto.createHash("sha256").update(s, "utf8").digest("hex");
 
