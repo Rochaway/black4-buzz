@@ -1706,43 +1706,35 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     if (!items.length) return null;
     const shown = collapsed ? [] : all ? items : items.slice(0, limit);
     const overflow = items.length - shown.length;
+    // One quiet line per alert, as Buzz lists read: what happened, what to do, then its action. No cards on a tinted band.
     return h("section", {
       "aria-label": title,
-      style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-2) var(--space-3)",
-        borderBottom: "1px solid var(--border-standard)",
-        background: "color-mix(in srgb, var(--affordance-danger) 6%, var(--surface-panel))" },
+      style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", padding: "var(--space-2) var(--space-3)", borderBottom: "1px solid var(--border-standard)" },
     },
       h("div", { className: "flex items-center justify-between gap-2" },
         h("div", { className: "flex items-center gap-2" },
           h(StatusDot, { tone: items.some((i) => i.severity === "down") ? "down" : "warning", size: 8 }),
           h("span", { className: "text-label-sm text-standard" }, title),
           h("span", { className: "text-caption text-subtle tabular-nums" }, countLabel ? countLabel(items.length) : String(items.length))),
-        onToggle ? h(Button, { variant: "ghost", size: "sm", onClick: onToggle }, collapsed ? `Show (${items.length})` : "Hide") : null),
-      !collapsed ? h("div", {
-        style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(18rem, 1fr))", gap: "var(--space-2)" },
-      }, ...shown.map((item, idx) => h("div", {
+        h("span", { className: "flex items-center gap-1" },
+          !collapsed && (overflow > 0 || all) && items.length > limit
+            ? h(Button, { variant: "ghost", size: "sm", onClick: () => setAll((v) => !v) }, all ? "Show fewer" : `Show ${overflow} more`) : null,
+          onToggle ? h(Button, { variant: "ghost", size: "sm", onClick: onToggle }, collapsed ? `Show (${items.length})` : "Hide") : null)),
+      ...shown.map((item, idx) => h("div", {
         key: item.id ?? `${item.title}-${idx}`,
-        // What happened, what to do (it may wrap), then the action on its own line: the button never squeezes the words.
-        style: { display: "flex", flexDirection: "column", alignItems: "stretch", gap: "var(--space-2)",
-          padding: "var(--space-2) var(--space-3)", borderRadius: "var(--radius-control)",
-          background: "var(--surface-panel)", border: "1px solid var(--border-standard)", minWidth: 0 },
+        style: { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0, minHeight: "2.25rem",
+          borderTop: idx ? "1px solid var(--border-standard)" : undefined },
       },
         h("button", {
           type: "button", onClick: () => onSelect?.(item),
-          style: { display: "flex", flexDirection: "column", gap: "2px", minWidth: 0, flex: 1, textAlign: "left",
-            background: "transparent", border: 0, padding: 0, cursor: "pointer", color: "inherit" },
+          style: { display: "flex", alignItems: "baseline", gap: "var(--space-2)", minWidth: 0, flex: 1, textAlign: "left",
+            background: "transparent", border: 0, padding: "var(--space-1) 0", cursor: "pointer", color: "inherit" },
         },
-          h("span", { className: "flex items-center gap-1 text-label-sm text-standard", style: { minWidth: 0 } },
-            h(StatusDot, { tone: item.severity === "down" ? "down" : "warning", size: 7 }),
-            h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.title)),
-          item.detail ? h("span", { className: "text-caption text-subtle",
-            style: { overflow: "hidden", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, item.detail) : null),
-        (item.action && onAction) || (item.jump && onJump) ? h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-1)" } },
-          item.action && onAction ? h(Button, { size: "sm", variant: "outline", onClick: () => onAction(item) }, item.action) : null,
-          item.jump && onJump ? h(IconButton, { label: `Open ${item.title}`, glyph: "external", onClick: () => onJump(item) }) : null) : null))) : null,
-      !collapsed && (overflow > 0 || all) && items.length > limit
-        ? h("span", null, h(Button, { variant: "ghost", size: "sm", onClick: () => setAll((v) => !v) }, all ? "Show fewer" : `Show ${overflow} more`))
-        : null);
+          h("span", { style: { alignSelf: "center", display: "inline-flex" } }, h(StatusDot, { tone: item.severity === "down" ? "down" : "warning", size: 7 })),
+          h("span", { className: "text-label-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: "none", maxWidth: "45%" } }, item.title),
+          item.detail ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 } }, item.detail) : null),
+        item.action && onAction ? h(Button, { size: "sm", variant: "outline", onClick: () => onAction(item) }, item.action) : null,
+        item.jump && onJump ? h(IconButton, { label: `Open ${item.title}`, glyph: "external", onClick: () => onJump(item) }) : null)));
   };
 
   /** Dense sticky-header sortable & groupable DataTable for 100-500+ rows. */
@@ -5109,6 +5101,13 @@ function fleetScreens(React, store, bridge) {
     // Overview first: what needs you, every community, every subscription (Joey, 2026-12-08). "communities" was the old landing.
     const [view, setViewState] = React.useState(!memory.view || memory.view === "communities" ? "overview" : memory.view);
     const setView = (value) => { memory.view = value; setViewState(value); };
+    React.useEffect(() => {
+      const requests = bridge.viewRequests;
+      if (!requests) return undefined;
+      const listener = (value) => setViewState(value);
+      requests.listeners.add(listener);
+      return () => requests.listeners.delete(listener);
+    }, []);
     const [selectedPubkey, setSelectedPubkeyState] = React.useState(memory.selectedPubkey ?? null);
     const [addingFor, setAddingFor] = React.useState(memory.addingFor ?? null);
     const [deployHostId, setDeployHostId] = React.useState(null);
@@ -6101,7 +6100,22 @@ function fleetScreens(React, store, bridge) {
 
       // Overview: what needs you, every community as one quiet line, a line per subscription provider.
       const needsItems = snap.attention ?? [];
-      const needsSection = h(ListSection, { title: "Needs you", meta: needsItems.length || waiting.items.length ? null : "All clear" },
+      // Waiting on you leads: the conversations themselves, newest first, each one click from opening (Joey, 2026-12-09).
+      const newestWaiting = [...waiting.items].sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+      const waitingSection = h(ListSection, { title: "Waiting on you", meta: waiting.items.length ? String(waiting.items.length) : waitingNote ? null : "Nothing waiting",
+        action: waiting.items.length ? h(Button, { size: "sm", variant: "ghost", onClick: () => setView("waiting") }, "See all") : null },
+        ...newestWaiting.slice(0, 6).map((item) => {
+          const agent = item.authorId ? agentsByKey.get(item.authorId) ?? null : null;
+          const name = item.sender?.name ?? agent?.name ?? (item.authorId ? fleetShortKey(item.authorId) : "Someone");
+          return h(ListRow, { key: `${item.communityId}|${item.id}`,
+            leading: h(Avatar, { name, picture: item.sender?.picture ?? agent?.picture, size: "tiny", shape: agent || item.sender?.agent ? "squircle" : "circle" }),
+            title: name, subtitle: fleetPreviewText(item.preview, 120),
+            figures: [item.communityName, item.createdAt ? fleetFormatAge(item.createdAt, now) : null],
+            onClick: () => jumpTo(waitingTarget(item)) });
+        }),
+        waiting.items.length > 6 ? h(ListRow, { key: "more", title: `${waiting.items.length - 6} more`, onClick: () => setView("waiting") }) : null,
+        !waiting.items.length ? h(ListRow, { key: "none", tone: "ok", title: "Nothing is waiting on you", subtitle: waitingNote ?? "DMs, mentions and replies from every community show up here." }) : null);
+      const needsSection = !needsItems.length ? null : h(ListSection, { title: "Needs you" },
         ...needsItems.slice(0, 8).map((issue, index) => {
           const action = issueAction(issue);
           return h(ListRow, { key: issue.id ?? `${issue.title}-${index}`, tone: issue.severity === "down" ? "down" : "warning", title: issue.title, subtitle: issue.detail,
@@ -6110,10 +6124,7 @@ function fleetScreens(React, store, bridge) {
               issue.jump ? h(IconButton, { key: "open", label: `Open ${issue.title}`, glyph: "external", onClick: () => jumpTo(issue.jump) }) : null].filter(Boolean) });
         }),
         needsItems.length > 8 ? h(ListRow, { key: "more", title: `${needsItems.length - 8} more`, onClick: () => setView("agents") }) : null,
-        waiting.items.length ? h(ListRow, { key: "waiting", tone: "working", title: `${fleetPlural(waiting.items.length, "conversation", "conversations")} waiting on you`,
-          subtitle: [...new Set(waiting.items.map((item) => item.communityName).filter(Boolean))].join(", "), onClick: () => setView("waiting"),
-          trailing: h(Button, { size: "sm", variant: "outline", onClick: () => setView("waiting") }, "Open") }) : null,
-        !needsItems.length && !waiting.items.length ? h(ListRow, { key: "clear", tone: "ok", title: "Nothing needs you", subtitle: "Every agent Buzz can see is healthy, and nothing is waiting on you." }) : null);
+        null);
       const overviewCommunities = [...visibleCommunities.pinned, ...visibleCommunities.rest];
       const communitiesSection = h(ListSection, { title: "Communities", meta: fleetPlural(overviewCommunities.length, "community", "communities") },
         ...overviewCommunities.map((c) => {
@@ -6130,7 +6141,7 @@ function fleetScreens(React, store, bridge) {
             onClick: () => { setSelectedCommunity(c.id); setView("agents"); },
             trailing: h(IconButton, { label: `Open ${c.name} in Buzz`, glyph: "external", onClick: () => jumpTo({ communityId: c.id }) }) });
         }));
-      const overviewMain = h(CenteredScroll, { maxWidth: "60rem" }, needsSection, communitiesSection, subscriptions?.overview ?? null);
+      const overviewMain = h(CenteredScroll, { maxWidth: "60rem" }, waitingSection, needsSection, communitiesSection, subscriptions?.overview ?? null);
 
       const table = h(DataTable, {
         label: "Fleet agents",
@@ -6908,8 +6919,11 @@ function fleetPart(child, bridge = {}) {
   }, everywhere);
   // What the page had open, so leaving for Buzz and coming back lands on the same agent.
   const memory = bridge.memory ?? { selectedPubkey: null, focusCommunity: null };
+  // Another surface (the sidebar's Waiting on you card) asks the page to show a tab, whether or not it is mounted.
+  const viewRequests = { listeners: new Set(), request(view) { memory.view = view; for (const fn of this.listeners) { try { fn(view); } catch {} } } };
   const screens = fleetScreens(React, store, {
     memory,
+    viewRequests,
     deviceReporting: bridge.deviceReporting,
     readLocalQuotas: bridge.readLocalQuotas,
     async refreshLocalQuotas(providers) {
@@ -6976,6 +6990,8 @@ function fleetPart(child, bridge = {}) {
   else if (reg?.dispose) disposers.push(() => reg.dispose());
 
   // Every community in the sidebar, so moving between them is one click from anywhere (Joey, 2026-12-08).
+  // What waits on you, from every community, one click from anywhere (Joey, 2026-12-09: "three clicks to get there").
+  try { fleetWaitingCard(child, React, store, viewer, () => viewRequests.request("waiting")); } catch (error) { bridge.report?.(error); }
   try { fleetCommunitiesCard(child, React, store, viewer); } catch (error) { bridge.report?.(error); }
 
   return {
@@ -7001,6 +7017,56 @@ function fleetCommunityRows(fleet, viewer) {
       trailing: down ? `${down} down` : asks ? `${asks} waiting` : undefined,
       destination: { version: 1, kind: "page", pluginId: "buzz.channels", pageId: "channels", scope: { viewer, communityOrigin: community.id } },
     };
+  });
+}
+
+const FLEET_WAITING_CARD_ROWS = 8;
+const fleetWaitingMs = (value) => typeof value === "number" ? value : Date.parse(value ?? "") || 0;
+
+/** Rows for the sidebar's Waiting on you card, newest first: who, the start of what they said, where and when, and the
+ * conversation to open. */
+function fleetWaitingRows(fleet, viewer, now = Date.now()) {
+  if (!viewer) return { rows: [], total: 0, notCounted: 0 };
+  const items = [...(fleet?.waiting?.items ?? [])].sort((a, b) => fleetWaitingMs(b.createdAt) - fleetWaitingMs(a.createdAt));
+  const agents = new Map((fleet?.agents ?? []).map((agent) => [agent.pubkey, agent]));
+  const rows = [];
+  for (const item of items) {
+    if (rows.length >= FLEET_WAITING_CARD_ROWS) break;
+    let destination;
+    try { destination = fleetOpenTarget({ communityId: item.communityId, ...(item.open ?? { channelId: item.channelId }) }, viewer); } catch { continue; }
+    const at = fleetWaitingMs(item.createdAt);
+    rows.push({
+      id: `${item.communityId}|${item.id}`,
+      sender: item.sender?.name ?? agents.get(item.authorId)?.name ?? "Someone",
+      // The community leads the second line: across communities, where it is matters as much as what it says.
+      preview: [item.communityName, fleetPreviewText(item.preview, 80)].filter(Boolean).join(" · "),
+      meta: at ? fleetFormatAge(at, now) : "",
+      destination,
+    });
+  }
+  return { rows, total: items.length, notCounted: (fleet?.waiting?.notCounted ?? []).length };
+}
+
+function fleetWaitingCard(child, React, store, viewer, openTab) {
+  const h = React.createElement;
+  let sections;
+  try { sections = child.reflect?.get?.("sidebarSections") ?? child.sidebarSections; } catch { sections = undefined; }
+  if (typeof sections?.registerCard !== "function") return;
+  const ui = buzzUi(React);
+  const tab = { version: 1, kind: "page", pluginId: "ai.black4.staff", pageId: FLEET_PAGE };
+  const seeAll = (open) => { openTab(); open(tab); };
+  sections.registerCard({
+    id: "waiting", title: "Waiting on you", icon: ui.Glyph({ name: "inbox" }),
+    component: ({ open }) => {
+      const [, setTick] = React.useState(0);
+      React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
+      const { rows, total, notCounted } = fleetWaitingRows(store.snapshot()?.snapshot, viewer());
+      return h(React.Fragment, null,
+        ...rows.map((row) => h(ui.RailRow, { key: row.id, label: row.sender, subtitle: row.preview, meta: row.meta, onClick: () => open(row.destination) })),
+        !rows.length ? h(ui.CardNote, null, store.snapshot()?.snapshot ? "Nothing is waiting on you" : "Reading your communities…") : null,
+        total > rows.length ? h(ui.RailRow, { key: "all", label: `See all ${total}`, onClick: () => seeAll(open) }) : null,
+        notCounted ? h(ui.CardNote, null, `${notCounted} ${notCounted === 1 ? "community isn't" : "communities aren't"} counted`) : null);
+    },
   });
 }
 
@@ -7088,7 +7154,7 @@ function fleetSlot(ctx, bridge = {}) {
   };
 }
 
-export { fleetCommunityRows, fleetJoins, fleetReceipts, fleetDesiredEdits, fleetEverywhere, fleetAutoAdd, fleetRevisionReceipts, fleetEffectiveReceipts, fleetReconcilePendingEdits, fleetPins, fleetDeploy, fleetDeployHost, fleetReadHostInstructions, fleetSaveHostEdit, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, FLEET_PAGE, FLEET_TITLE };
+export { fleetCommunityRows, fleetWaitingRows, fleetWaitingCard, fleetCommunitiesCard, fleetJoins, fleetReceipts, fleetDesiredEdits, fleetEverywhere, fleetAutoAdd, fleetRevisionReceipts, fleetEffectiveReceipts, fleetReconcilePendingEdits, fleetPins, fleetDeploy, fleetDeployHost, fleetReadHostInstructions, fleetSaveHostEdit, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, FLEET_PAGE, FLEET_TITLE };
 
 function applyStaffRoadmap(ctx) {
 const PLUGIN = "ai.black4.staff";
