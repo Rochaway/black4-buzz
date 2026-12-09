@@ -7,10 +7,9 @@ it opens. Use a test computer or VM for the staging installer so it can own
 the `buzz://` protocol on that machine. Both channels use upstream Buzz.
 
 The managed policy installs and updates **Black 4** (Core) over HTTPS. The first
-install needs no Git or terminal. **Local AI Subscriptions** is recommended in
-**Settings → Plugins** and receives automatic updates once installed. Existing
-managed provider plugins keep receiving updates without being recommended for
-new installs. **Black 4 Staff** is installed from Black 4 Settings by staff and
+install needs no Git or terminal. **Black 4 Local Subscriptions** is recommended in
+**Settings → Plugins** and receives automatic updates once installed. The old
+per-provider plugins are gone; the policy carries only these two. **Black 4 Staff** is installed from Black 4 Settings by staff and
 uses Buzz’s Git-backed stable updates. It has its own machine-origin permission.
 
 Cloud users receive only Core on first install. Once someone removes a plugin,

@@ -20,10 +20,8 @@ const artifactBase = `https://raw.githubusercontent.com/joeyblack4/black4-buzz/$
 const plugins = [
   { directory: "black4", id: "ai.black4", install: "automatic" },
   { directory: "subscriptions", id: "ai.black4.subscriptions", install: "recommend" },
-  // Keep updating existing managed installations without advertising the old plugins.
-  ...["claude", "codex", "gemini", "grok"].map((provider) => ({
-    directory: `${provider}-subscription`, id: `black4.${provider}-subscription`, install: "manual",
-  })),
+  // Black 4 Staff stays on Buzz's Git-backed updates. The old per-provider
+  // plugins are deleted (#136), so the policy carries only these two.
 ];
 
 const policy = {
