@@ -7,6 +7,7 @@ import test from "node:test";
 import { fakeAuthKit, fakeMcp, fakeReviews, https, freshPlugin, settle } from "./fakes.mjs";
 
 const LINK = "https://app.black4.ai/r/rv_bakery?v=1&item=hero"; // no business: as agents post them
+const PRESENTED_LINK = `${LINK}&card=1`;
 
 async function app(t, options = {}) {
   const { apply, signInStore } = await freshPlugin();
@@ -64,7 +65,11 @@ async function app(t, options = {}) {
     react: React,
     agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.set(tool.name, tool); return () => tools.delete(tool.name); }, register() {} },
     settingsCards: { register() {} }, pages: { register: (value) => { if (value.id === "reviews") registered.page = value; } }, panels: { register: (value) => { registered.panel = value; } },
-    conversation: { registerLink() {}, registerAccessory: (value) => { if (value.id === "review-decisions") registered.accessory = value; } },
+    conversation: {
+      registerLink: (value) => { if (value.id === "review-link") registered.link = value; },
+      registerLinkPreview: (value) => { registered[value.id] = value; },
+      ...(options.legacyConversation ? {} : { registerAccessory: (value) => { if (value.id === "review-decisions") registered.accessory = value; } }),
+    },
     browser: options.browser ?? { available: false },
     ...(options.navigation ? { reflect: { get: (name) => (name === "navigation" ? options.navigation : undefined) } } : {}),
     ...(options.relay ? { relay: options.relay } : {}),
@@ -232,7 +237,29 @@ test("the Goal filter: drawn only when the server counts goals; a goal is asked 
   assert.match(a.label(a.page()), /Change the price\?/, "No goal: the other one, opened at once");
 });
 
-test("the message card: 1-2 pending review links start expanded with inline Approve, Undo, Collapse, Full view, and deduplicated status", async (t) => {
+test("Review references stay clickable without rendering a decision card", async (t) => {
+  const a = await app(t);
+  const render = (content) => a.expand(a.registered.accessory.component({ message: { content } }));
+  assert.ok(a.registered.link.matches(LINK));
+  assert.equal(render(`For planning: [previous Review](${LINK}).`), null);
+  assert.equal(render(`Reference: ${LINK}&card=0.`), null);
+  assert.equal(render("https://example.test/r/rv_bakery?card=1"), null);
+  assert.ok(render(`Ready for a decision: [Open Review](${PRESENTED_LINK}).`));
+  const quiet = a.registered["review-reference"];
+  assert.equal(quiet.matches(LINK), true);
+  assert.equal(quiet.matches(PRESENTED_LINK), true, "the message accessory supplies the only card");
+  assert.equal(quiet.matches("https://app.black4.ai/settings"), false);
+  assert.equal(quiet.status(), "checking", "the host excludes quiet links from the preview fold count");
+  assert.equal(quiet.component(), null);
+
+  const older = await app(t, { legacyConversation: true });
+  const preview = older.registered["review-preview"];
+  assert.equal(preview.matches(LINK), false);
+  assert.equal(preview.matches(PRESENTED_LINK), true);
+  assert.ok(preview.order < older.registered["review-reference"].order, "the explicit card wins over the quiet preview on older Buzz");
+});
+
+test("the message card: 1-2 presented review links start expanded with inline Approve, Undo, Collapse, Full view, and deduplicated status", async (t) => {
   const SPRING = { path: "goals/spring-orders.md", title: "More spring orders" };
   const a = await app(t, {
     reviews: {
@@ -244,7 +271,7 @@ test("the message card: 1-2 pending review links start expanded with inline Appr
   const [hero] = a.reviews.review.items;
   Object.assign(hero, { change: { method: "PUT", endpoint: "/admin/api/2025-01/pages/7.json", connector: "shopify", connection: "crumb-shop", lines: [], more: 0 } });
   const opened = [];
-  const message = { content: `Two for you: ${LINK} and https://app.black4.ai/r/rv_bakery?v=1&item=price, plus https://example.test/r/x.` };
+  const message = { content: `Two for you: ${PRESENTED_LINK} and https://app.black4.ai/r/rv_bakery?v=1&item=price&card=1, with ${LINK} for reference.` };
   const renderCard = () => a.expand(a.registered.accessory.component({ message, open: (url) => { opened.push(url); return true; } }));
   renderCard();
   await settle();
@@ -266,7 +293,7 @@ test("the message card: 1-2 pending review links start expanded with inline Appr
   assert.ok(a.button(card, "Collapse"), "expanded card offers inline Collapse");
   assert.ok(a.button(card, "Full view"), "Full view button opens full review");
   a.button(card, "Full view").props.onClick();
-  assert.deepEqual(opened, [LINK], "Full view falls back to side panel when navigation is absent");
+  assert.deepEqual(opened, [PRESENTED_LINK], "Full view falls back to side panel when navigation is absent");
   assert.ok(a.button(card, "Approve"), "inline Approve button");
   assert.ok(a.button(card, "Ask for changes"), "inline Ask for changes button");
   assert.ok(a.button(card, "Reject"), "inline Reject button");
@@ -310,7 +337,7 @@ test("the message card: 3+ links and already-decided reviews start collapsed, ex
   a.reviews.review.items.push(footer);
   const openedFallback = [];
   const threeLinks = {
-    content: `Three reviews: ${LINK} https://app.black4.ai/r/rv_bakery?v=1&item=price https://app.black4.ai/r/rv_bakery?v=1&item=footer`,
+    content: `Three reviews: ${PRESENTED_LINK} https://app.black4.ai/r/rv_bakery?v=1&item=price&card=1 https://app.black4.ai/r/rv_bakery?v=1&item=footer&card=1`,
   };
   const renderThree = () => a.expand(a.registered.accessory.component({ message: threeLinks, open: (url) => { openedFallback.push(url); return true; } }));
   renderThree();
@@ -344,7 +371,7 @@ test("the message card: 3+ links and already-decided reviews start collapsed, ex
   navResult = { status: "failed", reason: "unavailable" };
   a.button(view, "Full view").props.onClick();
   await settle();
-  assert.deepEqual(openedFallback, [LINK], "falls back to side panel if navigation.open declines");
+  assert.deepEqual(openedFallback, [PRESENTED_LINK], "falls back to side panel if navigation.open declines");
   navResult = { status: "opened" };
 
   // Clicking Expand expands only that card inline into the full DecisionCard.
@@ -374,7 +401,7 @@ test("the message card: 3+ links and already-decided reviews start collapsed, ex
     status: "decided",
     decision: { id: "dec_old", verdict: "approved", reviewer: "Sam Rivera", executionStatus: "completed", feedback: null },
   });
-  const renderOneDecided = () => b.expand(b.registered.accessory.component({ message: { content: LINK }, open: () => true }));
+  const renderOneDecided = () => b.expand(b.registered.accessory.component({ message: { content: PRESENTED_LINK }, open: () => true }));
   renderOneDecided();
   await settle();
   await settle();
