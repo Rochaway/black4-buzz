@@ -2219,6 +2219,20 @@ function antigravityQuotaData(reply) {
   return providerQuota("antigravity", null, null, windows);
 }
 
+/** Grok's `_x.ai/billing` answer: the share of the current period's credits used, and when the period ends. */
+async function grokQuotaData(billing, meta) {
+  const config = billing?.config;
+  const used = config?.creditUsagePercent;
+  if (typeof used !== "number" || !Number.isFinite(used) || used < 0 || used > 100) return null;
+  const period = { USAGE_PERIOD_TYPE_WEEKLY: "Weekly", USAGE_PERIOD_TYPE_MONTHLY: "Monthly", USAGE_PERIOD_TYPE_DAILY: "Daily" }[config.currentPeriod?.type] ?? "Plan";
+  let accountKey = null;
+  if (typeof meta?.team_id === "string" && meta.team_id) {
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`grok\n${meta.team_id}`));
+    accountKey = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+  return providerQuota("grok", billing.subscription_tier, accountKey, quotaWindow("grok/credits", period, Math.round((100 - used) * 10) / 10, config.currentPeriod?.end));
+}
+
 function claudeQuotaData(report, plan) {
   const limits = report?.rate_limits?.limits;
   if (!Array.isArray(limits)) return null;
@@ -2278,7 +2292,7 @@ async function readCodexQuota(spawn) {
     await proc?.kill();
   }
 }
-export { subscriptionUsageStore, codexQuotaData, antigravityQuotaData, claudeQuotaData };
+export { subscriptionUsageStore, codexQuotaData, antigravityQuotaData, claudeQuotaData, grokQuotaData };
 const providers = [
   {
     "provider": "claude",
@@ -2357,13 +2371,22 @@ async function command(args, timeout=30000) {
 }
 function refreshQuota(){
  if(readingQuota)return readingQuota;
- // Only Codex's read can refresh a sign-in a running turn holds; Antigravity's and Claude's readers just read.
+ // Only Codex's read can refresh a sign-in a running turn holds; the other readers just read.
  if(spec.provider==='codex'&&[...runtimes.values()].some(runtime=>runtime.active.size))return Promise.resolve(null);
  readingQuota=Promise.resolve().then(async()=>{
   try{
    let next;
    if(spec.provider==='codex') next=await readCodexQuota(spawn);
    if(spec.provider==='gemini') next=antigravityQuotaData(JSON.parse(await command(['usage','--json'],12000)));
+   if(spec.provider==='grok'){
+    // Grok's own agent protocol: the cached sign-in, then its billing call. No session, no model.
+    const client=await rpc();
+    try{
+     await client.request('initialize',{protocolVersion:1,clientCapabilities:{}});
+     const signed=await client.request('authenticate',{methodId:'cached_token',_meta:{headless:true}});
+     if(signed?._meta?.auth_mode==='Oidc')next=await grokQuotaData(await client.request('_x.ai/billing',{}),signed._meta);
+    }finally{await client.close();}
+   }
    if(spec.provider==='claude'){
     const version=(await command(['--version'],5000)).match(/^(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number);
     if(!version||version[0]<2||(version[0]===2&&(version[1]<1||(version[1]===1&&version[2]<337))))return null;

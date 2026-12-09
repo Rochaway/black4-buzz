@@ -501,6 +501,14 @@ class SubscriptionQuota(Base):
             {"id": "Claude and GPT models/5h", "label": "Claude and GPT · 5 hours", "remainingPercent": 100, "resetsAt": None}])
         self.assertEqual(self.a.antigravity_quota_windows({"command": None}), [])
 
+    def test_grok_meter_comes_from_its_billing_call(self):
+        billing = {"subscription_tier": "SuperGrok Heavy", "config": {"creditUsagePercent": 3,
+                   "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2026-12-11T04:35:55.964+00:00"}}}
+        self.assertEqual(self.a.grok_quota_windows(billing), [
+            {"id": "grok/credits", "label": "Weekly", "remainingPercent": 97, "resetsAt": "2026-12-11T04:35:55Z"}])
+        for bad in (None, {}, {"config": {"creditUsagePercent": "3"}}, {"config": {"creditUsagePercent": 140}}, {"config": {"creditUsagePercent": True}}):
+            self.assertEqual(self.a.grok_quota_windows(bad), [])
+
     def test_antigravity_quota_reads_a_copy_of_the_sign_in_and_leaves_no_trace(self):
         self.a.use_account(OWNER)
         home = self.a.HOMES / "antigravity"

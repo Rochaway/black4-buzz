@@ -28,7 +28,7 @@ function fleetUntil(ts, now = Date.now()) {
 }
 
 // agentctl's quota.read answers for these (Antigravity through the quota reader setup.sh installs beside agy).
-const FLEET_HOST_QUOTA_PROVIDERS = ["codex", "claude", "antigravity"];
+const FLEET_HOST_QUOTA_PROVIDERS = ["codex", "claude", "antigravity", "grok"];
 const FLEET_QUOTA_EVERY = 5 * 60_000;
 
 function fleetAgo(ts, now = Date.now()) {
@@ -666,7 +666,7 @@ function fleetScreens(React, store, bridge) {
         return 1;
       });
       try {
-        const eligible = local.filter(provider => ["codex", "claude", "antigravity"].includes(provider));
+        const eligible = local.filter(provider => ["codex", "claude", "antigravity", "grok"].includes(provider));
         const localCheck = Promise.resolve().then(() => eligible.length ? bridge.refreshLocalQuotas?.(eligible) : []).catch(() => []);
         for (let index = 0; index < checks.length; index += 4) await Promise.allSettled(checks.slice(index, index + 4).map(check => check()));
         await localCheck;
@@ -696,7 +696,8 @@ function fleetScreens(React, store, bridge) {
       { id: account.id, kind: "account", account, usage, lowest },
       ...(expanded.has(account.id) ? usage.agents.map(agent => ({ id: JSON.stringify([account.id, agent.id]), kind: "agent", account, agent })) : []),
     ]);
-    const noReading = account => ["grok", "qwen", "muse"].includes(account.provider) ? "No meter"
+    const noReading = account => account.provider === "qwen" ? "Qwen shows no meter until the limit is hit"
+      : account.provider === "muse" ? "No meter"
       : refreshingQuotas ? "Reading…" : "No reading yet";
     // The window closest to running out is the subscription's state: fresh readings first, else the latest stale one.
     const binding = account => fleetAccountLowest(account, now)

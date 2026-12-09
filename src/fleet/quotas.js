@@ -54,7 +54,19 @@ function fleetQuotaAccounts({ rows, devices = [], localId, local = [], hosted = 
   }
   // One sign-in owner on one provider is one subscription wherever it runs. A provider reading
   // that names a different account splits it; a machine with no reading joins the owner's only proven account.
-  const canonicalOf = (entry) => FLEET_KEY.test(entry.quota?.accountKey ?? "") ? entry.quota.accountKey : null;
+  // Reset times are per account, to the second: a reading without an account key whose windows reset exactly when
+  // a keyed reading's do is that account (this Mac's Antigravity names no account; the hosts' does).
+  const resets = (quota) => {
+    const marks = (quota?.windows ?? []).filter(window => window.resetsAt).map(window => `${window.id}@${window.resetsAt}`).sort();
+    return marks.length ? JSON.stringify(marks) : null;
+  };
+  const byResets = new Map();
+  for (const entry of sources.values()) {
+    const key = entry.quota?.accountKey, mark = resets(entry.quota);
+    if (FLEET_KEY.test(key ?? "") && mark) byResets.set(`${entry.provider}\n${mark}`, key);
+  }
+  const canonicalOf = (entry) => FLEET_KEY.test(entry.quota?.accountKey ?? "") ? entry.quota.accountKey
+    : resets(entry.quota) ? byResets.get(`${entry.provider}\n${resets(entry.quota)}`) ?? null : null;
   const ownerKey = (entry) => entry.owner ? JSON.stringify(["owner", entry.provider, entry.owner.toLowerCase()]) : null;
   const proven = new Map();
   for (const entry of sources.values()) {
