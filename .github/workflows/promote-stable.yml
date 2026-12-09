@@ -63,13 +63,10 @@ jobs:
           persist-credentials: false
       - name: Pack checksum-pinned Buzz plugins
         if: steps.resolve.outputs.noop != 'true' && inputs.channel == 'stable' && inputs.create_release
-        env:
-          TARGET_SHA: ${{ inputs.ref }}
         run: |
           cargo build --locked --manifest-path buzz-app/Cargo.toml -p buzzodz-plugins --bin buzzodz
-          node scripts/package-managed-policy.mjs stable "$TARGET_SHA" "$RUNNER_TEMP/stock-buzz" "$PWD/buzz-app/target/debug/buzzodz"
-          mv "$RUNNER_TEMP/stock-buzz/artifacts/$TARGET_SHA/black4.json" "$RUNNER_TEMP/stock-buzz/black4-core.json"
-          mv "$RUNNER_TEMP/stock-buzz/artifacts/$TARGET_SHA/subscriptions.json" "$RUNNER_TEMP/stock-buzz/black4-local-subscriptions.json"
+          git show "$GITHUB_SHA:scripts/pack-stock-plugins.mjs" > "$RUNNER_TEMP/pack-stock-plugins.mjs"
+          node "$RUNNER_TEMP/pack-stock-plugins.mjs" "$RUNNER_TEMP/stock-buzz" "$PWD/buzz-app/target/debug/buzzodz"
       - name: Fast-forward the release channel
         if: steps.resolve.outputs.noop != 'true'
         env:

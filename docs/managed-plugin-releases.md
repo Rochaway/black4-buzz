@@ -61,9 +61,11 @@ SHA-256 in the release asset metadata.
 On stock Buzz 1.0.14 and later, a browser link in the form
 `buzz://plugin-install?id=…&url=…&sha256=…` opens the normal install review.
 Use the versioned release asset URL and its exact digest. Existing URL
-installs can use a new pinned link to open the update review. Stock Buzz's Git
-update check does not track a URL install. Managed policy handles automatic
-updates on builds configured to trust its signer.
+installs can use a new pinned link to open the update review. The stock Core
+download also checks for stable releases and offers that review from Buzz.
+For copies installed before the reminder shipped, open the install page once
+to update Core. Managed policy handles automatic updates on builds configured
+to trust its signer.
 
 ## Release a plugin change
 
