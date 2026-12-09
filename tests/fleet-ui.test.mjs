@@ -68,7 +68,7 @@ test("the page renders the live fleet: Needs you lists the incident with its com
   assert.match(text, /Command Center · 2 in 3 communities/);
 });
 
-test("Subscriptions renders reported activity and access gaps without treating them as zeros", () => {
+test("Subscriptions opens with accounts and preserves agent activity and access gaps", () => {
   const fleet = buildFleet(fleetReviewInput());
   fleet.subscriptions = {
     deviceLive: true,
@@ -76,15 +76,16 @@ test("Subscriptions renders reported activity and access gaps without treating t
     rows: [{
       id: "agent", name: "Planner", location: "First cloud", locationId: "first-cloud", owner: "staff@example.test", provider: "codex",
       billing: "subscription", companies: ["Garden Works"], live: true, running: true, turns: 3, tokens: null, limited: 0,
+      quotaSource: JSON.stringify(["host", "first-cloud", "staff@example.test", "codex"]),
     }],
   };
   const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {} };
   const { CommandCenterPage } = fleetScreens(stubReact(), store, { memory: { view: "subscriptions" } });
   const result = walkText(CommandCenterPage()).join(" ");
   assert.match(result, /Codex · First cloud · staff@example.test/);
-  assert.match(result, /Planner Garden Works Running 3 — 0/);
+  assert.match(result, /Sign-in unverified Unknown Quota unavailable 1/);
   assert.match(result, /Second cloud needs browser approval/);
-  assert.match(result, /Device sharing.*1 reported.*Agent Runtime/);
+  assert.match(result, /Device sharing.*1 reported.*Subscription Pays Quota and reset Agents/);
   assert.doesNotMatch(result, /Share this device/);
 });
 

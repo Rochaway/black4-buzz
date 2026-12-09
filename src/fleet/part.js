@@ -692,6 +692,15 @@ function fleetPart(child, bridge = {}) {
   const screens = fleetScreens(React, store, {
     memory,
     deviceReporting: bridge.deviceReporting,
+    readLocalQuotas: bridge.readLocalQuotas,
+    async refreshLocalQuotas(providers) {
+      const result = await bridge.readLocalProviderQuotas?.(providers);
+      void bridge.deviceReporting?.publish?.();
+      return result ?? [];
+    },
+    canSaveSubscriptionAccount: bridge.canSaveSubscriptionAccount,
+    saveSubscriptionAccount: (input) => bridge.deviceReporting?.saveAccount(input),
+    readHostQuota: (hostId, owner, provider, cached) => bridge.askMachine?.(hostId, { op: "quota.read", owner, provider, cached }, { timeoutMs: 22_000 }),
     pins: bridge.pins ?? fleetPins(viewer),
     openTarget: (target) => fleetOpen(ctx, fleetOpenTarget(target, viewer())),
     editAgent: (agent, communityId) => fleetEdit(ctx, bridge, agent, communityId),

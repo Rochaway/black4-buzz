@@ -91,6 +91,7 @@ gets it as buzz-acp's MCP server. It signs each request with the agent's own key
 and owner attestation, so there is nothing to sign in to and no per-agent setting.
 """
 import calendar, contextlib, fcntl, hashlib, json, os, re, secrets, shutil, signal, socket, statistics, subprocess, sys, time
+from datetime import datetime, timezone
 from pathlib import Path
 
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -871,13 +872,14 @@ def device_cred(harness):
     return hashlib.sha256(data).hexdigest()[:16] if data.strip() else None
 
 
-def run_codex_check():
+def call_codex_account(read_quota=False):
     """Ask Codex's own app-server (what codex-acp runs) which account its
     auth.json holds, with refreshToken false. Nothing else is asked: a request
     to OpenAI may refresh the sign-in, and Codex's refresh token is used once,
     so a check refreshing beside a running agent could sign that agent out. A
     revoked sign-in therefore shows when an agent uses it. No model is called.
-    Returns (True/False/None, account)."""
+    Only a person opening the quota view requests the additional quota read.
+    Returns the account and an optional rate-limit response without exposing credentials."""
     cli = device_cli("codex")
     if not cli: return None, None
     try:
@@ -886,7 +888,7 @@ def run_codex_check():
     except OSError:
         return None, None
     import select
-    deadline = time.time() + 45
+    deadline = time.time() + (10 if read_quota else 45)
 
     def call(i, method, params):
         proc.stdin.write(json.dumps({"id": i, "method": method, "params": params}) + "\n"); proc.stdin.flush()
@@ -904,10 +906,12 @@ def run_codex_check():
         proc.stdin.write(json.dumps({"method": "initialized"}) + "\n"); proc.stdin.flush()
         read = call(1, "account/read", {"refreshToken": False})
         if not read or "result" not in read: return None, None
-        account = (read["result"] or {}).get("account")
-        if not account: return False, None
-        if account.get("type") != "chatgpt": return False, None  # an API key is not a subscription
-        return True, account.get("email") or None
+        identity = read["result"] or {}
+        account = identity.get("account") or {}
+        if read_quota and account.get("type") == "chatgpt":
+            limits = call(2, "account/rateLimits/read", {})
+            return identity, (limits or {}).get("result")
+        return identity, None
     except (OSError, ValueError):
         return None, None
     finally:
@@ -916,6 +920,14 @@ def run_codex_check():
         for f in (proc.stdin, proc.stdout):
             try: f.close()
             except Exception: pass
+
+
+def run_codex_check():
+    identity, _ = call_codex_account()
+    if identity is None: return None, None
+    account = identity.get("account") or {}
+    if account.get("type") != "chatgpt": return False, None
+    return True, account.get("email") or None
 
 
 def run_grok_check():
@@ -1254,6 +1266,111 @@ class agy_signin_lock:
 def save_agy_account(account):
     private_dir(SECRETS)
     write_private(SECRETS / "antigravity.json", json.dumps({"account": account, "savedAt": int(time.time())}))
+
+
+def quota_timestamp(value):
+    try:
+        stamp = datetime.fromtimestamp(value, timezone.utc) if isinstance(value, (int, float)) else datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if stamp.year < 2000 or stamp.tzinfo is None: return None
+        return stamp.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    except (AttributeError, OverflowError, OSError, TypeError, ValueError):
+        return None
+
+
+def codex_quota():
+    identity, limits = call_codex_account(read_quota=True)
+    if not isinstance(limits, dict): return None
+    account = identity.get("account") or {}
+    workspace = limits.get("accountId") or (identity.get("workspaceRouting") or {}).get("chatgptAccountId")
+    user = identity.get("userId")
+    key = hashlib.sha256(f"codex\n{workspace}\n{user}".encode()).hexdigest() if workspace and user else None
+    groups = limits.get("rateLimitsByLimitId") or {"codex": limits.get("rateLimits")}
+    windows = []
+    for pool, group in groups.items():
+        if not isinstance(group, dict): continue
+        for slot in ("primary", "secondary"):
+            window = group.get(slot)
+            if not isinstance(window, dict): continue
+            used, minutes = window.get("usedPercent"), window.get("windowDurationMins")
+            if not isinstance(used, (int, float)) or not 0 <= used <= 100: continue
+            period = {300: "5 hours", 10080: "Weekly"}.get(minutes) or (f"{minutes} minutes" if minutes else slot.title())
+            label = f"{group.get('limitName') or pool} · {period}" if len(groups) > 1 else period
+            windows.append({"id": f"{pool}/{slot}"[:120], "label": label[:120],
+                            "remainingPercent": 100 - used, "resetsAt": quota_timestamp(window.get("resetsAt"))})
+    return {"accountKey": key, "plan": account.get("planType"), "windows": windows}
+
+
+def claude_quota():
+    cli, token = claude_cli(), claude_token()
+    if not cli or not token: return None
+    env = base_env()
+    env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    cwd = private_dir(RUN / "check")
+    try:
+        version = subprocess.run([cli, "--version"], env=env, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=4, text=True)
+        match = re.match(r"(\d+)\.(\d+)\.(\d+)", version.stdout)
+        if not match or tuple(map(int, match.groups())) < (2, 1, 337): return None
+        done = subprocess.run([cli, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
+                               "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--tools", "",
+                               "--setting-sources", "", "/usage"],
+                              env=env, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=15, text=True)
+        if done.returncode: return None
+        lines = [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
+        report = next((row.get("usage_report") for row in lines if row.get("usage_report")), None)
+        meters = ((report or {}).get("rate_limits") or {}).get("limits") or []
+    except (KeyError, OSError, TypeError, ValueError, subprocess.TimeoutExpired):
+        return None
+    windows = []
+    for index, row in enumerate(meters):
+        kind, used = row.get("kind"), row.get("percent")
+        if not isinstance(kind, str) or not isinstance(used, (int, float)) or not 0 <= used <= 100: continue
+        scope = row.get("scope") or {}
+        model = (scope.get("model") or scope.get("surface") or {}).get("display_name")
+        period = {"weekly": "Weekly", "session": "Session"}.get(row.get("group"), kind)
+        windows.append({"id": f"{kind}/{model or index}"[:120], "label": (f"{model} · {period}" if model else period)[:120],
+                        "remainingPercent": 100 - used, "resetsAt": quota_timestamp(row.get("resets_at"))})
+    return {"accountKey": None, "plan": None, "windows": windows}
+
+
+def read_subscription_quota(req):
+    owner, provider = req.get("owner"), req.get("provider")
+    if not isinstance(owner, str) or not ACCOUNT_NAME.fullmatch(owner) or provider not in ("codex", "claude"):
+        fail("Unknown subscription sign-in")
+    settings = [read_settings(d) for d in agent_dirs()]
+    if not any(s.get("createdBy") == owner and s.get("harness") == provider and pays_of(s) == "subscription" for s in settings):
+        if any(row.get("createdBy") == owner and row.get("harness") == provider and row.get("pays") == "subscription"
+               for row in platform_rows("list")):
+            return forward(req)
+        fail("This subscription has no agents on this host")
+    use_account(owner)
+    # One explicit staff read per sign-in at a time. The cache is tied to the
+    # configured sign-in version so a new login cannot surface the old quota.
+    def quota_fingerprint():
+        if provider == "codex": return device_cred("codex")
+        token = claude_token()
+        return token_hash(token) if token else None
+
+    fingerprint = quota_fingerprint()
+    if not fingerprint: return {"ok": True, "quota": None}
+    cache_path = private_dir(CRED_RUN) / f"{provider}-quota.json"
+    with open(cache_path.with_suffix(".lock"), "a") as lock:
+        try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError: return {"ok": True, "quota": None}
+        cached = read_json(cache_path, {}) or {}
+        matching = cached.get("fingerprint") == fingerprint
+        if req.get("cached") is True:
+            return {"ok": True, "quota": cached.get("quota") if matching else None}
+        if matching and time.time() - cached.get("at", 0) < 120:
+            return {"ok": True, "quota": cached.get("quota")}
+        try: result = codex_quota() if provider == "codex" else claude_quota()
+        except (AttributeError, TypeError, ValueError): result = None
+        current = quota_fingerprint()
+        if current != fingerprint: return {"ok": True, "quota": None}
+        stamp = time.time()
+        quota = {**result, "provider": provider, "observedAt": quota_timestamp(stamp), "windows": result["windows"][:24]} if result and result["windows"] else None
+        if quota or not matching or not cached.get("quota"):
+            write_private(cache_path, json.dumps({"fingerprint": fingerprint, "at": stamp, "quota": quota}))
+        return {"ok": True, "quota": quota}
 
 
 def forget_agy():
@@ -5261,6 +5378,9 @@ def handle(req):
         return {"ok": True, "agents": [
             {"pubkey": d.name, "name": read_settings(d).get("name"),
              "owner": owner_of(read_settings(d))} for d in agent_dirs()] + platform_rows("identity")}
+
+    if op == "quota.read":
+        return read_subscription_quota(req)
 
     if op == "list":
         rows, cache = [], {}

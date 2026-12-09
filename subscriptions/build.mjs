@@ -38,6 +38,7 @@ const PROVIDERS = [
 const check = process.argv.includes("--check");
 const common = read("src/common.js");
 const usage = read("src/usage.js");
+const quotas = read("src/quotas.js");
 const conversations = read("src/conversations.js");
 const kitStart = common.indexOf("// ---- buzz-ui kit:");
 const kitEnd = common.indexOf("// ---- end buzz-ui kit ----") + "// ---- end buzz-ui kit ----".length;
@@ -75,7 +76,7 @@ function writeBundle(directory, files) {
 for (const { provider, title, defaultModel, cli, program = provider, install, installWindows, windowsInstall, description } of PROVIDERS) {
   const name = provider[0].toUpperCase() + provider.slice(1);
   const spec = JSON.stringify({ provider, title, defaultModel, ...(windowsInstall ? { windowsInstall } : {}) }).replace(/":/g, '": ').replace(/,"/g, ', "');
-  const plugin = `export const inject = ["agents", "host", "react"];\nexport function apply(ctx) {\nconst spec = ${spec};\n${usage}\nconst usageStore = subscriptionUsageStore();\n${common}\n${conversations}\n${read(`src/${provider}.js`)}\n}\n`;
+  const plugin = `export const inject = ["agents", "host", "react"];\nexport function apply(ctx) {\nconst spec = ${spec};\n${usage}\n${quotas}\nconst usageStore = subscriptionUsageStore();\n${common}\n${conversations}\n${read(`src/${provider}.js`)}\n}\n`;
   const manifest = `${JSON.stringify({
     id: `black4.${provider}-subscription`,
     name: title,
@@ -112,14 +113,15 @@ const plugin = [
   kit,
   read("../src/updates/watch.js").trimEnd(),
   usage.trimEnd(),
-  "export { subscriptionUsageStore };",
+  quotas.trimEnd(),
+  "export { subscriptionUsageStore, codexQuotaData, antigravityQuotaData, claudeQuotaData };",
   `const providers = ${JSON.stringify(combinedProviders.map(({ spec }) => spec), null, 2)};`,
   "function registerSubscription(ctx, spec, usageStore) {",
   commonRuntime.trimEnd(),
   conversations.trimEnd(),
   "switch (spec.provider) {",
   ...combinedProviders.map(({ spec, source }) => `case "${spec.provider}": {\n${source}\nbreak;\n}`),
-  "}\nreturn { providerName, SignInRow };\n}",
+  "}\nreturn { providerName, provider: spec.provider, SignInRow, refreshQuota, quota: () => observedQuota };\n}",
   read("src/unified.js").trimEnd() + "\n",
 ].join("\n");
 const manifest = {

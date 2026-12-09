@@ -111,6 +111,7 @@ export function collect() {
       // Fleet / Command Center parts
       h(ui.StatusDot, { tone: "ok", label: "Ok" }), h(ui.StatusDot, { tone: "unknown" }),
       h(ui.StatusBadge, { tone: "down" }, "Down"), h(ui.StatusBadge, { tone: "unknown" }, "Unknown"),
+      h(ui.QuotaMeters, null, h(ui.QuotaMeter, { label: "Weekly", percent: 40, detail: "Resets tomorrow" })),
       h(ui.Kbd, null, "⌘K"),
       h(ui.ActivityStrip, { segments: [{ id: "ok", label: "Healthy", count: 3, tone: "ok" }, { id: "u", label: "Unknown", count: 1, tone: "unknown" }], activeId: "ok", onSelect() {}, sparkline: [{ id: "c1", label: "Alpha", value: 3, tone: "working" }] }),
       h(ui.AttentionLane, { items: [{ id: "i1", severity: "down", title: "Host down", detail: "Mini offline", jump: { communityId: "c1" } }], onSelect() {}, onJump() {}, onToggle() {} }),

@@ -1,6 +1,25 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { subscriptionUsageStore } from "../../plugins/subscriptions/plugin.js";
+import { antigravityQuotaData, claudeQuotaData, codexQuotaData, subscriptionUsageStore } from "../../plugins/subscriptions/plugin.js";
+
+test("provider quota reads preserve real reset windows and scoped model allowances", async () => {
+  const reset = "2026-12-04T12:00:00.000Z";
+  const epoch = Date.parse(reset) / 1000;
+  const identity = { account: { type: "chatgpt", planType: "pro" }, userId: "example", workspaceRouting: { chatgptAccountId: "workspace" } };
+  const codex = await codexQuotaData(identity, { rateLimits: { secondary: { usedPercent: 100, windowDurationMins: 10080, resetsAt: epoch } } });
+  assert.match(codex.accountKey, /^[0-9a-f]{64}$/);
+  assert.deepEqual(codex.windows, [{ id: "codex/secondary", label: "Weekly", remainingPercent: 0, resetsAt: reset }]);
+  assert.equal(await codexQuotaData({ account: { type: "apiKey" } }, { rateLimits: {} }), null);
+  const claude = claudeQuotaData({ rate_limits: { limits: [
+    { kind: "weekly_all", group: "weekly", percent: 30, resets_at: reset },
+    { kind: "weekly_scoped", group: "weekly", percent: 75, resets_at: reset, scope: { model: { display_name: "Fable" } } },
+  ] } }, "max");
+  assert.deepEqual(claude.windows.map(window => [window.label, window.remainingPercent]), [["Weekly", 70], ["Fable · Weekly", 25]]);
+  const google = antigravityQuotaData({ command: { data: { groups: [
+    { name: "Gemini", buckets: [{ window: "weekly", remaining_fraction: 0.33, reset_time: reset }, { window: "5h", remaining_fraction: 0, reset_time: reset }] },
+  ] } } });
+  assert.deepEqual(google.windows.map(window => window.remainingPercent), [33, 0]);
+});
 
 test("completed turns count per device owner, agent and provider without double counting cached Codex input", () => {
   const data = new Map();

@@ -455,6 +455,28 @@ class Base(unittest.TestCase):
         return False
 
 
+class SubscriptionQuota(Base):
+    def test_cache_reads_never_contact_provider_and_do_not_cross_sign_ins(self):
+        self.make_agent("codex")
+        fingerprint = ["original"]
+        self.a.device_cred = lambda provider: fingerprint[0]
+        calls = []
+        result = {"accountKey": "a" * 64, "plan": "pro", "windows": [
+            {"id": "codex/secondary", "label": "Weekly", "remainingPercent": 0, "resetsAt": "2026-12-14T00:00:00Z"},
+        ]}
+        self.a.codex_quota = lambda: calls.append("read") or result
+        self.assertIsNone(self.req(op="quota.read", owner=OWNER, provider="codex", cached=True)["quota"])
+        self.assertEqual(calls, [])
+        actual = self.req(op="quota.read", owner=OWNER, provider="codex")["quota"]
+        self.assertEqual(actual["windows"], result["windows"])
+        self.assertEqual(self.req(op="quota.read", owner=OWNER, provider="codex", cached=True)["quota"], actual)
+        self.assertEqual(calls, ["read"])
+        fingerprint[0] = "replacement"
+        self.assertIsNone(self.req(op="quota.read", owner=OWNER, provider="codex", cached=True)["quota"])
+        self.assertEqual(calls, ["read"])
+        self.assertFalse(self.req(op="quota.read", owner="another@example.net", provider="codex")["ok"])
+
+
 class PureLogic(unittest.TestCase):
     def setUp(self):
         self.a = load()

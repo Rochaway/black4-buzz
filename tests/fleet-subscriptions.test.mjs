@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { fleetDeviceReporting, fleetHostAgent, fleetLocalSubscription, fleetSeatGroups, fleetSharedSubscriptionRows, fleetSubscriptionUsage, fleetUnreportedUsage, fleetUsageGroups } from "../plugins/staff/plugin.js";
+import { fleetDeviceReporting, fleetHostAgent, fleetLocalSubscription, fleetQuotaAccounts, fleetQuotaWindowState, fleetSeatGroups, fleetSharedSubscriptionRows, fleetSubscriptionUsage, fleetUnreportedUsage, fleetUsageGroups } from "../plugins/staff/plugin.js";
 
 const pubkey = (char) => char.repeat(64);
 const agent = (over = {}) => fleetHostAgent({
@@ -9,6 +9,40 @@ const agent = (over = {}) => fleetHostAgent({
 });
 const host = (id, agents, over = {}) => ({ id, label: id, healthy: true, lastReadAt: "2026-12-01T10:00:00Z", agents, ...over });
 const device = (rows = []) => ({ device: rows, state: "live" });
+
+test("provider account keys join across hosts, preserve independent windows and outrank old manual links", () => {
+  const { rows } = fleetSubscriptionUsage([host("Cloud A", [agent()]), host("Cloud B", [agent()]), host("Cloud C", [agent()])], device(), new Map());
+  const accountKey = pubkey("b");
+  const snapshot = (observedAt, percent) => ({ accountKey, observedAt, provider: "codex", plan: "pro", windows: [
+    { id: "short", label: "5 hours", remainingPercent: percent, resetsAt: "2026-12-01T11:00:00Z" },
+    { id: "weekly", label: "Weekly", remainingPercent: 60, resetsAt: "2026-12-04T12:00:00Z" },
+  ] });
+  const account = { accountKey, provider: "codex", label: "Main", payer: "Black 4", sourceKeys: [], manualQuota: null };
+  const hosted = { [rows[0].quotaSource]: snapshot("2026-12-01T10:00:00Z", 15), [rows[1].quotaSource]: snapshot("2026-12-01T10:01:00Z", 0) };
+  const groups = fleetQuotaAccounts({ rows, hosted, records: [account] });
+  assert.equal(groups.length, 2);
+  const main = groups.find(group => group.id === accountKey);
+  assert.equal(main.rows.length, 2);
+  assert.equal(main.payer, "Black 4");
+  assert.deepEqual(main.windows.map(window => window.remainingPercent), [0, 60]);
+  assert.equal(fleetQuotaWindowState(main.windows[0], Date.parse("2026-12-01T10:20:00Z")), "Stale");
+  assert.equal(fleetQuotaWindowState(main.windows[0], Date.parse("2026-12-01T11:20:00Z")), "Reset passed");
+  const joined = fleetQuotaAccounts({ rows, hosted, records: [{ ...account, sourceKeys: [rows[2].quotaSource] }] });
+  assert.equal(joined[0].rows.length, 3);
+  hosted[rows[2].quotaSource] = { ...snapshot("2026-12-01T10:03:00Z", 80), accountKey: pubkey("c") };
+  assert.equal(fleetQuotaAccounts({ rows, hosted, records: [{ ...account, sourceKeys: [rows[2].quotaSource] }] }).length, 2);
+});
+
+test("a manually entered Muse window retains its own observation date", () => {
+  const observedAt = "2026-12-01T08:00:00Z";
+  const [account] = fleetQuotaAccounts({ rows: [], records: [{ accountKey: pubkey("a"), provider: "muse", label: "Muse", payer: null,
+    sourceKeys: [], manualQuota: { observedAt: "2026-12-01T10:00:00Z", windows: [
+      { id: "monthly", label: "Monthly", remainingPercent: 40, resetsAt: null, observedAt },
+    ] },
+  }] });
+  assert.equal(account.windows[0].observedAt, observedAt);
+  assert.equal(fleetQuotaWindowState(account.windows[0], Date.parse("2026-12-02T10:00:00Z")), "Entered");
+});
 
 test("agent processes count once per host and matching sign-in owners on different machines stay separate", () => {
   const planner = agent({ communities: [{ community: "example.org", businessId: "one" }, { community: "other.example.org", businessId: "two" }] });

@@ -20,6 +20,7 @@ export function apply(ctx) {
   let updates;
   const lookup = (name) => { try { return ctx.reflect?.get?.(name); } catch { return undefined; } };
   const readDevice = (viewer) => fleetDevice(ctx.agents, viewer, lookup("black4SubscriptionUsage")?.snapshot);
+  const readLocalQuotas = () => lookup("black4SubscriptionUsage")?.quotas?.() ?? [];
   const disposeRoadmap = () => {
     if (!roadmap) return;
     const scope = roadmap;
@@ -81,13 +82,16 @@ export function apply(ctx) {
     deviceReporting = fleetDeviceReporting({
       scope: () => bridge?.deviceReportingKey?.() ?? null,
       call: (name, args) => bridge.deviceReporting(name, args),
+      readQuotas: () => bridge?.canSaveSubscriptionAccount?.() ? readLocalQuotas() : [],
       readDevice: () => {
         const viewer = bridge?.viewerKey?.();
         const device = readDevice(viewer);
         return { ...device, device: device.device.filter((agent) => agent.owner?.pubkey === viewer) };
       },
     });
-    fleet = fleetSlot(ctx, { ...bridge, readDevice, deviceReporting, report: (error) => console.warn("[black4-staff] Command Center:", error) });
+    fleet = fleetSlot(ctx, { ...bridge, readDevice, deviceReporting, readLocalQuotas,
+      readLocalProviderQuotas: (providers) => lookup("black4SubscriptionUsage")?.refreshQuotas?.(providers) ?? [],
+      report: (error) => console.warn("[black4-staff] Command Center:", error) });
     unsubscribe = bridge.subscribe(refresh);
     refresh();
   };

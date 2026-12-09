@@ -22,6 +22,8 @@ function fleetSubscriptionUsage(hosts, device, businessNames) {
         id: JSON.stringify(["host", host.id, agent.pubkey]), pubkey: agent.pubkey, name: agent.name || `${agent.pubkey.slice(0, 8)}…`,
         location: host.label ?? host.id, locationId: host.id, provider, owner: seat?.owner ?? null,
         billing: seat?.slot?.endsWith("-key") ? "key" : seat?.slot && seat.owner ? "subscription" : "unknown",
+        quotaSource: seat?.owner && seat.slot && !seat.slot.endsWith("-key") ? fleetQuotaSource("host", host.id, seat.owner, provider) : null,
+        model: agent.model ?? null,
         companies: [...new Set([...businessIds].map((id) => businessNames.get(id)).filter(Boolean))].sort(),
         observedAt: host.lastReadAt ?? null, live: host.healthy === true,
         running: host.healthy === true ? agent.running : null,
@@ -36,6 +38,7 @@ function fleetSubscriptionUsage(hosts, device, businessNames) {
       id: JSON.stringify(["device", agent.pubkey]), pubkey: agent.pubkey, name: agent.name || `${agent.pubkey.slice(0, 8)}…`,
       location: "This device", locationId: null, provider: agent.subscriptionProvider ?? agent.harness ?? null,
       owner: null, billing: agent.subscriptionProvider ? "subscription" : "unknown", companies: [],
+      model: agent.model ?? null,
       observedAt: null, live: device.state === "live",
       running: device.state === "live" && agent.configProblem ? false : null,
       turns: fleetUsageCount(agent.usage?.turns), tokens: fleetUsageCount(agent.usage?.tokens), limited: null,
@@ -102,7 +105,7 @@ function fleetOwnSubscriptionAgents(device) {
 }
 
 /** The staff member opts this device in. An opted-out device stops sending immediately, even if removal must retry. */
-function fleetDeviceReporting({ scope, call, readDevice, storage = () => globalThis.localStorage, makeId = () => crypto.randomUUID(),
+function fleetDeviceReporting({ scope, call, readDevice, readQuotas = () => [], storage = () => globalThis.localStorage, makeId = () => crypto.randomUUID(),
   repeat = setInterval, clear = clearInterval } = {}) {
   let identity = null;
   let prefs = null;
@@ -133,7 +136,8 @@ function fleetDeviceReporting({ scope, call, readDevice, storage = () => globalT
     if (!who || !config || scope() !== who) return Promise.resolve();
     const agents = config.enabled ? fleetOwnSubscriptionAgents(readDevice()) : null;
     if (config.enabled && agents === null) return Promise.resolve();
-    const inventory = config.enabled ? { label: config.label, agents } : null;
+    const quotas = config.enabled ? readQuotas() : [];
+    const inventory = config.enabled ? { label: config.label, agents, ...(quotas.length ? { quotas } : {}) } : null;
     reporting = (async () => {
       try {
         const answer = await Promise.resolve().then(() => {
@@ -172,6 +176,7 @@ function fleetDeviceReporting({ scope, call, readDevice, storage = () => globalT
   }
   return {
     sync,
+    publish,
     snapshot: () => ({ available: !!identity, prefs, ...result, sending: !!reporting }),
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     async set(label) {
@@ -194,6 +199,7 @@ function fleetDeviceReporting({ scope, call, readDevice, storage = () => globalT
       const answer = await call("list_staff_fleet_devices");
       return identity === who && scope() === who ? answer : null;
     },
+    saveAccount: (input) => call("save_staff_subscription_account", input),
     dispose() {
       if (timer !== null) clear(timer);
       timer = null;
@@ -216,6 +222,7 @@ function fleetSharedSubscriptionRows(devices, myDeviceId, now) {
         id: JSON.stringify(["reported-device", device.id, agent.pubkey]), pubkey: agent.pubkey, name: agent.name,
         location: device.label, locationId: device.id, provider: agent.provider, owner: device.owner,
         billing: "subscription", companies: [], observedAt: device.reportedAt, live, running: null,
+        quotaSource: fleetQuotaSource("device", device.id, null, agent.provider),
         turns: fleetUsageCount(agent.turns), tokens: fleetUsageCount(agent.tokens), limited: null,
       });
     }
