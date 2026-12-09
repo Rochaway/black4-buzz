@@ -1235,4 +1235,37 @@ test("collectCommunityRoster merges customer and Black 4 humans and agents for d
   assert.deepEqual(resolveAgentAssignee({ agentPubkey: outsideKey, agentName: "Helper" }, collected.byPubkey), {
     pubkey: outsideKey, name: "Helper", picture: undefined,
   });
+
+  // Killed or removed agents gracefully fall off and become unassigned while keeping the human owner intact.
+  const killedAgent = hex("f");
+  const removedAgent = hex("e");
+  const archivedProfiles = new Map([
+    [custHuman, { name: "Taylor", picture: "https://cdn.example/taylor.png" }],
+    [custAgent, { name: "Atlas", isAgent: true }],
+    [killedAgent, { name: "Retired Bot", isAgent: true, archived: true }],
+  ]);
+  const liveRoster = collectCommunityRoster({
+    target: {
+      session: { profiles: { snapshot: () => archivedProfiles } },
+      origin: "https://meadowlark.communities.buzz.xyz",
+      viewer: custHuman,
+    },
+    targetBusiness: { id: "business-meadowlark", name: "Meadowlark", host: "meadowlark.communities.buzz.xyz" },
+  });
+  // Archived/killed agent falls off to null; human owner remains intact.
+  const killedCard = { ownerPubkey: custHuman, ownerName: "Taylor", agentPubkey: killedAgent, agentName: "Retired Bot" };
+  assert.equal(resolveAgentAssignee(killedCard, liveRoster, "meadowlark.communities.buzz.xyz"), null);
+  assert.equal(resolveAssignee(killedCard, liveRoster, custHuman).name, "Taylor");
+  // Completely removed agent (no longer in hydrated community profiles) also falls off to null.
+  const removedCard = { ownerPubkey: custHuman, ownerName: "Taylor", agentPubkey: removedAgent, agentName: "Gone Bot" };
+  assert.equal(resolveAgentAssignee(removedCard, liveRoster, "meadowlark.communities.buzz.xyz"), null);
+  // Active agent still resolves normally.
+  const activeCard = { ownerPubkey: custHuman, ownerName: "Taylor", agentPubkey: custAgent, agentName: "Atlas" };
+  assert.equal(resolveAgentAssignee(activeCard, liveRoster, "meadowlark.communities.buzz.xyz").name, "Atlas");
+  // Dropdown with dropMissing=true resets a dead/removed agent cleanly to "" ("No agent").
+  const droppedOpts = buildAssigneeOptions(liveRoster.agents, "", "", { emptyLabel: "No agent", dropMissing: true });
+  assert.equal(droppedOpts.value, "");
+  assert.equal(droppedOpts.options.some((o) => o.id === killedAgent || o.id === removedAgent), false);
+  // For an unopened customer community in staff portfolio view, cached agent name is preserved until hydrated.
+  assert.equal(resolveAgentAssignee(removedCard, liveRoster, "northwind.communities.buzz.xyz").name, "Gone Bot");
 });
