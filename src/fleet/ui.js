@@ -696,7 +696,7 @@ function fleetScreens(React, store, bridge) {
       { id: account.id, kind: "account", account, usage, lowest },
       ...(expanded.has(account.id) ? usage.agents.map(agent => ({ id: JSON.stringify([account.id, agent.id]), kind: "agent", account, agent })) : []),
     ]);
-    const noReading = account => account.provider === "qwen" ? "Qwen shows no meter until the limit is hit"
+    const noReading = account => account.provider === "qwen" ? "Untrackable"
       : account.provider === "muse" ? "No meter"
       : refreshingQuotas ? "Reading…" : "No reading yet";
     // The window closest to running out is the subscription's state: fresh readings first, else the latest stale one.
