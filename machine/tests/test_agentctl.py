@@ -1553,7 +1553,7 @@ class DeviceLogin(DeviceBase):
     def test_logout_forgets_and_stops(self):
         agent = self.make_agent("grok")
         self.assertTrue(self.sign_in_device("grok")["signedIn"])
-        self.assertTrue(self.a.running(agent))
+        self.assertTrue(self.wait_running(agent))
         self.assertEqual(self.req(op="logout", harness="grok"), {"ok": True})
         self.assertFalse((self.a.HOMES / "grok" / "auth.json").exists())
         self.assertIsNone(self.a.running(agent))
