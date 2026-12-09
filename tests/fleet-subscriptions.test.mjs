@@ -58,6 +58,21 @@ test("one Claude account across machines: heaviest agent first, and a share only
   assert.equal(partial.agents.at(-1).name, "Silent");
 });
 
+test("this device's Antigravity joins the host account whose windows reset at the same instants", () => {
+  const gemini = (name) => agent({ pubkey: pubkey(name[0].toLowerCase()), name, harness: "antigravity", seat: { owner: "staff@example.org", slot: "antigravity" } });
+  const { rows } = fleetSubscriptionUsage([host("Cloud A", [gemini("Scout")])], { state: "live", device: [
+    { pubkey: pubkey("l"), name: "Local", place: "here", subscriptionProvider: "gemini", usage: {} }] }, new Map());
+  const windows = (left) => [{ id: "Gemini Models/weekly", label: "Gemini · Weekly", remainingPercent: left, resetsAt: "2026-12-12T22:05:39Z" }];
+  const hosted = { [rows[0].quotaSource]: { provider: "antigravity", accountKey: pubkey("e"), observedAt: "2026-12-01T10:00:00Z", windows: windows(66) } };
+  const local = [{ provider: "antigravity", accountKey: null, observedAt: "2026-12-01T10:01:00Z", windows: windows(65) }];
+  const accounts = fleetQuotaAccounts({ rows, hosted, local, localId: "this-device" });
+  assert.equal(accounts.length, 1);
+  assert.equal(accounts[0].label, "Antigravity · staff@example.org");
+  assert.equal(accounts[0].rows.length, 2);
+  local[0].windows[0].resetsAt = "2026-12-13T01:00:00Z";
+  assert.equal(fleetQuotaAccounts({ rows, hosted, local, localId: "this-device" }).length, 2, "a different reset is a different account");
+});
+
 test("a manually entered Muse window retains its own observation date", () => {
   const observedAt = "2026-12-01T08:00:00Z";
   const [account] = fleetQuotaAccounts({ rows: [], records: [{ accountKey: pubkey("a"), provider: "muse", label: "Muse", payer: null,

@@ -114,7 +114,7 @@ const plugin = [
   read("../src/updates/watch.js").trimEnd(),
   usage.trimEnd(),
   quotas.trimEnd(),
-  "export { subscriptionUsageStore, codexQuotaData, antigravityQuotaData, claudeQuotaData };",
+  "export { subscriptionUsageStore, codexQuotaData, antigravityQuotaData, claudeQuotaData, grokQuotaData };",
   `const providers = ${JSON.stringify(combinedProviders.map(({ spec }) => spec), null, 2)};`,
   "function registerSubscription(ctx, spec, usageStore) {",
   commonRuntime.trimEnd(),

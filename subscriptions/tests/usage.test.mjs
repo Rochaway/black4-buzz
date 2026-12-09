@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { antigravityQuotaData, claudeQuotaData, codexQuotaData, subscriptionUsageStore } from "../../plugins/subscriptions/plugin.js";
+import { antigravityQuotaData, claudeQuotaData, codexQuotaData, grokQuotaData, subscriptionUsageStore } from "../../plugins/subscriptions/plugin.js";
 
 test("provider quota reads preserve real reset windows and scoped model allowances", async () => {
   const reset = "2026-12-04T12:00:00.000Z";
@@ -19,6 +19,15 @@ test("provider quota reads preserve real reset windows and scoped model allowanc
     { name: "Gemini", buckets: [{ window: "weekly", remaining_fraction: 0.33, reset_time: reset }, { window: "5h", remaining_fraction: 0, reset_time: reset }] },
   ] } } });
   assert.deepEqual(google.windows.map(window => window.remainingPercent), [33, 0]);
+});
+
+test("Grok's billing call reads as its weekly credits, keyed by its team", async () => {
+  const grok = await grokQuotaData({ subscription_tier: "SuperGrok Heavy", config: { creditUsagePercent: 3,
+    currentPeriod: { type: "USAGE_PERIOD_TYPE_WEEKLY", end: "2026-12-11T04:35:55.964+00:00" } } }, { team_id: "team-1" });
+  assert.deepEqual(grok.windows, [{ id: "grok/credits", label: "Weekly", remainingPercent: 97, resetsAt: "2026-12-11T04:35:55.964Z" }]);
+  assert.equal(grok.plan, "SuperGrok Heavy");
+  assert.match(grok.accountKey, /^[0-9a-f]{64}$/);
+  assert.equal(await grokQuotaData({ config: { creditUsagePercent: "3" } }, {}), null);
 });
 
 test("completed turns count per device owner, agent and provider without double counting cached Codex input", () => {

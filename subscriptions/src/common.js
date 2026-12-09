@@ -41,13 +41,22 @@ async function command(args, timeout=30000) {
 }
 function refreshQuota(){
  if(readingQuota)return readingQuota;
- // Only Codex's read can refresh a sign-in a running turn holds; Antigravity's and Claude's readers just read.
+ // Only Codex's read can refresh a sign-in a running turn holds; the other readers just read.
  if(spec.provider==='codex'&&[...runtimes.values()].some(runtime=>runtime.active.size))return Promise.resolve(null);
  readingQuota=Promise.resolve().then(async()=>{
   try{
    let next;
    if(spec.provider==='codex') next=await readCodexQuota(spawn);
    if(spec.provider==='gemini') next=antigravityQuotaData(JSON.parse(await command(['usage','--json'],12000)));
+   if(spec.provider==='grok'){
+    // Grok's own agent protocol: the cached sign-in, then its billing call. No session, no model.
+    const client=await rpc();
+    try{
+     await client.request('initialize',{protocolVersion:1,clientCapabilities:{}});
+     const signed=await client.request('authenticate',{methodId:'cached_token',_meta:{headless:true}});
+     if(signed?._meta?.auth_mode==='Oidc')next=await grokQuotaData(await client.request('_x.ai/billing',{}),signed._meta);
+    }finally{await client.close();}
+   }
    if(spec.provider==='claude'){
     const version=(await command(['--version'],5000)).match(/^(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number);
     if(!version||version[0]<2||(version[0]===2&&(version[1]<1||(version[1]===1&&version[2]<337))))return null;

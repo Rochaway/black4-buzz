@@ -1421,12 +1421,75 @@ def tempfile_dir(parent, prefix):
     return tempfile.mkdtemp(prefix=prefix, dir=parent)
 
 
+def grok_quota_windows(billing):
+    """Grok's plan meter from its `_x.ai/billing` answer: the share of the
+    current period's credits used, and when that period ends."""
+    config = (billing or {}).get("config") if isinstance(billing, dict) else None
+    if not isinstance(config, dict): return []
+    used, period = config.get("creditUsagePercent"), config.get("currentPeriod") or {}
+    if not isinstance(used, (int, float)) or isinstance(used, bool) or not 0 <= used <= 100: return []
+    label = {"USAGE_PERIOD_TYPE_WEEKLY": "Weekly", "USAGE_PERIOD_TYPE_MONTHLY": "Monthly",
+             "USAGE_PERIOD_TYPE_DAILY": "Daily"}.get(period.get("type") if isinstance(period, dict) else None, "Plan")
+    end = period.get("end") if isinstance(period, dict) else None
+    return [{"id": "grok/credits", "label": label, "remainingPercent": round(100 - used, 1),
+             "resetsAt": quota_timestamp(end) if isinstance(end, str) else None}]
+
+
+def grok_quota():
+    """Grok's own agent protocol (`grok agent stdio`, what agents run): sign in
+    with the cached token, then its `_x.ai/billing` call, which reads the plan's
+    usage. No session is opened and no model is called. The sign-in's team id,
+    hashed, names the subscription."""
+    cli = device_cli("grok")
+    if not cli: return None
+    try:
+        proc = subprocess.Popen([cli, "agent", "stdio"], cwd=private_dir(RUN / "check"), env=device_env("grok"),
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+    except OSError:
+        return None
+    import select
+    deadline = time.time() + 20
+
+    def call(i, method, params):
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n"); proc.stdin.flush()
+        while time.time() < deadline:
+            ready, _, _ = select.select([proc.stdout], [], [], max(0.1, deadline - time.time()))
+            if not ready: break
+            line = proc.stdout.readline()
+            if not line: break
+            try: message = json.loads(line)
+            except ValueError: continue
+            if message.get("id") == i: return message
+        return None
+
+    try:
+        init = call(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        methods = [m.get("id") for m in ((init or {}).get("result") or {}).get("authMethods") or [] if isinstance(m, dict)]
+        if "cached_token" not in methods: return None
+        signed = call(2, "authenticate", {"methodId": "cached_token"})
+        meta = ((signed or {}).get("result") or {}).get("_meta") or {}
+        billing = ((call(3, "_x.ai/billing", {}) or {}).get("result"))
+    except (OSError, ValueError):
+        return None
+    finally:
+        try: proc.kill()
+        except Exception: pass
+        try: proc.wait(timeout=5)
+        except Exception: pass
+    windows = grok_quota_windows(billing)
+    if not windows: return None
+    team = meta.get("team_id") if isinstance(meta, dict) else None
+    key = hashlib.sha256(f"grok\n{team}".encode()).hexdigest() if isinstance(team, str) and team else None
+    tier = billing.get("subscription_tier") if isinstance(billing, dict) else None
+    return {"accountKey": key, "plan": tier[:80] if isinstance(tier, str) else None, "windows": windows}
+
+
 QUOTA_FRESH = 5 * 60  # a reading this recent answers a fresh read: opening the view twice asks the provider once
 
 
 def read_subscription_quota(req):
     owner, provider = req.get("owner"), req.get("provider")
-    if not isinstance(owner, str) or not ACCOUNT_NAME.fullmatch(owner) or provider not in ("codex", "claude", "antigravity"):
+    if not isinstance(owner, str) or not ACCOUNT_NAME.fullmatch(owner) or provider not in ("codex", "claude", "antigravity", "grok"):
         fail("Unknown subscription sign-in")
     settings = [read_settings(d) for d in agent_dirs()]
     if not any(s.get("createdBy") == owner and s.get("harness") == provider and pays_of(s) == "subscription" for s in settings):
@@ -1438,7 +1501,7 @@ def read_subscription_quota(req):
     # One explicit staff read per sign-in at a time. The cache is tied to the
     # configured sign-in version so a new login cannot surface the old quota.
     def quota_fingerprint():
-        if provider == "codex": return device_cred("codex")
+        if provider in ("codex", "grok"): return device_cred(provider)
         if provider == "antigravity": return agy_cred()
         token = claude_token()
         return token_hash(token) if token else None
@@ -1455,7 +1518,7 @@ def read_subscription_quota(req):
             return {"ok": True, "quota": cached.get("quota") if matching else None}
         if matching and time.time() - cached.get("at", 0) < QUOTA_FRESH:
             return {"ok": True, "quota": cached.get("quota")}
-        try: result = {"codex": codex_quota, "claude": claude_quota, "antigravity": antigravity_quota}[provider]()
+        try: result = {"codex": codex_quota, "claude": claude_quota, "antigravity": antigravity_quota, "grok": grok_quota}[provider]()
         except (AttributeError, TypeError, ValueError): result = None
         current = quota_fingerprint()
         if current != fingerprint: return {"ok": True, "quota": None}
