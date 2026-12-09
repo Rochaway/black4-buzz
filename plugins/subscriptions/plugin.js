@@ -1547,8 +1547,45 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     role: "meter", "aria-label": label, "aria-valuenow": percent, "aria-valuemin": 0, "aria-valuemax": 100,
     style: { height: 4, overflow: "hidden", borderRadius: "var(--radius-pill)", background: "var(--border-standard)" },
   }, h("div", { style: { width: `${percent}%`, height: "100%", background: muted ? "var(--text-secondary)"
-    : percent <= 15 ? "var(--text-danger)" : "var(--text-navigation-unread)" } })),
+    : percent <= 10 ? "var(--text-danger)" : percent <= 30 ? "var(--text-categorical-amber)" : "var(--text-navigation-unread)" } })),
   Caption(detail));
+
+  /** One subscription's meter on one line: a bar, then what is left (`text`); `detail` underneath. `color` is the bar's
+   * color (a provider's brand); it turns red at 15% or less unless `muted`. */
+  const LeftMeter = ({ percent, text, detail, muted = false, label, color = null }) => {
+    const tone = muted ? "var(--text-secondary)" : percent <= 15 ? "var(--text-danger)" : color ?? "var(--text-navigation-unread)";
+    return h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", maxWidth: "24rem", minWidth: 0 } },
+      h("div", { style: { display: "flex", alignItems: "center", gap: "var(--space-3)" } },
+        h("div", { role: "meter", "aria-label": label, "aria-valuenow": percent, "aria-valuemin": 0, "aria-valuemax": 100,
+          style: { flex: 1, height: 6, overflow: "hidden", borderRadius: "var(--radius-pill)", background: "var(--border-standard)" } },
+        h("div", { style: { width: `${Math.max(0, Math.min(100, percent))}%`, height: "100%", borderRadius: "var(--radius-pill)", background: tone } })),
+        h("span", { className: "text-label-sm tabular-nums", style: { flex: "none", minWidth: "4.5rem", textAlign: "right",
+          color: percent <= 15 && !muted ? "var(--text-danger)" : undefined } }, text)),
+      detail ? Caption(detail) : null);
+  };
+
+  /** A brand mark (an image URL) on a small white tile, so dark marks read in dark mode too. */
+  const LogoTile = ({ src, size = 20 }) => h("span", { "aria-hidden": true, style: { display: "inline-flex", alignItems: "center",
+    justifyContent: "center", flex: "none", width: size, height: size, borderRadius: Math.round(size * 0.3), background: "#fff",
+    boxShadow: "inset 0 0 0 1px var(--border-standard)" } },
+  h("img", { src, alt: "", width: Math.round(size * 0.7), height: Math.round(size * 0.7), style: { display: "block" } }));
+
+  /** A small square for a place without its own icon: its first letter in a categorical color (blue, green, purple, amber),
+   * or its image when `src` is given. */
+  const TILE_TEXT = { blue: "var(--text-categorical-blue)", green: "var(--text-categorical-green)", purple: "var(--text-categorical-purple)", amber: "var(--text-categorical-amber)" };
+  const TILE_SURFACE = { blue: "var(--surface-categorical-blue)", green: "var(--surface-categorical-green)", purple: "var(--surface-categorical-purple)", amber: "var(--surface-categorical-amber)" };
+  const InitialTile = ({ label = "", color = "blue", src = null, size = 16 }) => src
+    ? h("img", { src, alt: "", width: size, height: size, style: { borderRadius: 4, objectFit: "cover", flex: "none" } })
+    : h("span", { "aria-hidden": true, style: { display: "inline-flex", alignItems: "center", justifyContent: "center", width: size, height: size,
+      flex: "none", borderRadius: 4, fontSize: Math.round(size * 0.56), fontWeight: 600,
+      color: TILE_TEXT[color] ?? TILE_TEXT.blue, background: TILE_SURFACE[color] ?? TILE_SURFACE.blue } },
+    ((String(label).match(/[A-Za-z0-9]/g) ?? ["?"])[0]).toUpperCase());
+
+  /** A mark beside a label, as a section heading shows a provider: [logo] Claude. */
+  const IconLabel = ({ icon: mark, children }) => h("span", { style: { display: "inline-flex", alignItems: "center", gap: "var(--space-2)" } }, mark, children);
+
+  /** A line of small print where a host card has no row: "Loading…". */
+  const CardNote = ({ children }) => h("div", { className: "text-caption text-subtle", style: { padding: "var(--space-1) var(--space-2)" } }, children);
 
   const QuotaMeters = ({ children }) => h("div", {
     style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 9rem), 1fr))", gap: "var(--space-3)" },
@@ -1937,7 +1974,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(17.5rem, 1fr))", gap: "var(--space-3)", padding: "var(--space-3)", alignContent: "start" } },
       ...each(children).map((child, i) => h("div", { role: "listitem", key: child?.key ?? i, style: { minWidth: 0 } }, child)));
 
-  return { VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+  return { LeftMeter, LogoTile, InitialTile, CardNote, IconLabel, VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
