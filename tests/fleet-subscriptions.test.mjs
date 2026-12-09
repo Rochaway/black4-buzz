@@ -20,9 +20,9 @@ test("provider account keys join across hosts, preserve independent windows and 
   const account = { accountKey, provider: "codex", label: "Main", payer: "Black 4", sourceKeys: [], manualQuota: null };
   const hosted = { [rows[0].quotaSource]: snapshot("2026-12-01T10:00:00Z", 15), [rows[1].quotaSource]: snapshot("2026-12-01T10:01:00Z", 0) };
   const groups = fleetQuotaAccounts({ rows, hosted, records: [account] });
-  assert.equal(groups.length, 2);
+  assert.equal(groups.length, 1, "a machine with no reading joins its sign-in owner's only proven account");
   const main = groups.find(group => group.id === accountKey);
-  assert.equal(main.rows.length, 2);
+  assert.equal(main.rows.length, 3);
   assert.equal(main.payer, "Black 4");
   assert.deepEqual(main.windows.map(window => window.remainingPercent), [0, 60]);
   assert.equal(fleetQuotaWindowState(main.windows[0], Date.parse("2026-12-01T10:20:00Z")), "Stale");
