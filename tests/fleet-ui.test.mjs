@@ -84,7 +84,8 @@ test("Subscriptions renders reported activity and access gaps without treating t
   assert.match(result, /Codex · First cloud · staff@example.test/);
   assert.match(result, /Planner Garden Works Running 3 — 0/);
   assert.match(result, /Second cloud needs browser approval/);
-  assert.match(result, /Provider balances and reset times are unavailable/);
+  assert.match(result, /Device sharing.*1 reported.*Agent Runtime/);
+  assert.doesNotMatch(result, /Share this device/);
 });
 
 function deployCtx({ switches = true, joinable = true, listed = true, visit = { status: "opened" } } = {}) {

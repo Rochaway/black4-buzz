@@ -458,10 +458,11 @@ function fleetScreens(React, store, bridge) {
     return store.snapshot();
   }
 
-  function SubscriptionUsage({ inventory, agents, communities, now, approve, busy }) {
+  function useSubscriptionUsage({ active, inventory, agents, communities, now, approve, busy, viewTabs }) {
     const [query, setQuery] = React.useState("");
     const [billing, setBilling] = React.useState("all");
     const [location, setLocation] = React.useState("all");
+    const [deviceOpen, setDeviceOpen] = React.useState(false);
     const deviceReporting = bridge.deviceReporting;
     const [sharing, setSharing] = React.useState(() => deviceReporting?.snapshot());
     const [devices, setDevices] = React.useState(null);
@@ -471,7 +472,7 @@ function fleetScreens(React, store, bridge) {
     const [saveError, setSaveError] = React.useState(null);
     React.useEffect(() => deviceReporting?.subscribe(() => setSharing(deviceReporting.snapshot())), [deviceReporting]);
     React.useEffect(() => {
-      if (!sharing?.available) return;
+      if (!active || !sharing?.available) return;
       let mounted = true;
       let pending = false;
       async function read() {
@@ -486,7 +487,8 @@ function fleetScreens(React, store, bridge) {
       void read();
       const timer = setInterval(read, FLEET_SLOW_MS);
       return () => { mounted = false; clearInterval(timer); };
-    }, [deviceReporting, sharing?.available, sharing?.prefs?.id, sharing?.prefs?.enabled]);
+    }, [active, deviceReporting, sharing?.available, sharing?.prefs?.id, sharing?.prefs?.enabled]);
+    if (!active) return null;
     async function changeSharing(label) {
       setSaving(true);
       setSaveError(null);
@@ -509,16 +511,17 @@ function fleetScreens(React, store, bridge) {
     const cloud = hosts.filter((host) => host.kind === "cloud");
     const hardware = hosts.filter((host) => host.kind === "hardware");
     const coverage = [
-      cloud.length ? `${cloud.filter((host) => host.live).length}/${cloud.length} cloud hosts` : null,
-      hardware.length ? `${hardware.filter((host) => host.live).length}/${hardware.length} managed hardware` : null,
+      cloud.length ? `${cloud.filter((host) => host.live).length}/${cloud.length} cloud` : null,
+      hardware.length ? `${hardware.filter((host) => host.live).length}/${hardware.length} hardware` : null,
     ].filter(Boolean).join(" · ");
     const stale = (row) => !row.live && row.observedAt ? `Last report ${fleetAgo(fleetMs(row.observedAt), now)}` : null;
     const count = (row, field) => row.live && row[field] != null ? String(row[field]) : "—";
     const columns = [
       { key: "agent", label: "Agent", width: "32%", render: (row) => h(AvatarCell, { avatar: h(Avatar, { name: row.name, size: "tiny", shape: "squircle" }) },
         Strong(row.name), row.companies.length ? Caption(row.companies.join(" · ")) : null) },
-      { key: "runtime", label: "Runtime", render: (row) => row.unreported ? "Awaiting a report"
-        : row.running === true ? "Running" : row.running === false ? "Stopped" : stale(row) ?? "Unknown" },
+      { key: "runtime", label: "Runtime", render: (row) => h(StatusBadge, {
+        tone: row.running === true ? "ok" : row.running === false ? "stopped" : "unknown",
+      }, row.unreported ? "Awaiting a report" : row.running === true ? "Running" : row.running === false ? "Stopped" : stale(row) ?? "Unknown") },
       { key: "turns", label: "Turns (24h)", numeric: true, render: (row) => count(row, "turns") },
       { key: "tokens", label: "Tokens (24h)", numeric: true, render: (row) => row.live ? fleetTokens(row.tokens) : "—" },
       { key: "limits", label: "Rate limits (1h)", numeric: true, render: (row) => count(row, "limited") },
@@ -531,43 +534,53 @@ function fleetScreens(React, store, bridge) {
         fleetPlural(group.rows.length, "agent", "agents"), group.reporting ? `${group.reporting} reporting` : null].filter(Boolean).join(" · "),
       rows: group.rows,
     }));
-    return h(Stack, { gap: 3 },
-      h(Toolbar, { label: "Subscription filters" },
-        h(SearchField, { value: query, onChange: setQuery, label: "Search subscriptions", placeholder: "Search agent, provider, host, company…", width: "18rem" }),
+    const sharingError = saveError || (sharing?.error ? "Couldn’t send the device report. Buzz will retry." : null);
+    const needsApproval = unavailable.some((host) => host.needsApproval);
+    const sourceNotes = [
+      inventory?.directoryUnavailable ? "Host directory unavailable" : null,
+      inventory && !inventory.deviceLive ? "Local agent list unavailable" : null,
+      readFailed ? "Shared device reports unavailable" : null,
+      devices?.truncated ? "Showing the 50 latest devices" : null,
+      ...unavailable.map((host) => `${host.label} ${host.needsApproval ? "needs browser approval" : "is unavailable"}`),
+    ].filter(Boolean);
+    const reportedCount = new Set(reported.map((row) => row.pubkey)).size;
+    const header = h(Fragment, null,
+      h(Toolbar, { trailing: [
+        h(Button, { key: "device", size: "sm", variant: deviceOpen ? "outline" : "ghost", "aria-expanded": deviceOpen,
+          onClick: () => setDeviceOpen(!deviceOpen) }, sharingError ? h(StatusDot, { tone: "down", label: "Report failed", size: 6 }) : null, "Device sharing"),
+      ] },
+        viewTabs,
+        h(SearchField, { value: query, onChange: setQuery, label: "Search subscriptions", placeholder: "Search usage…", width: "12rem" }),
         h(Pill, { value: selectedLocation, onChange: setLocation, label: "Location",
           options: [{ id: "all", label: "All locations" }, ...locationOptions] }),
         h(Pill, { value: billing, onChange: setBilling, label: "Billing", options: [
           { id: "all", label: "All billing" }, { id: "subscription", label: "Subscriptions" }, { id: "key", label: "API keys" }, { id: "unknown", label: "Unknown billing" },
         ] })),
-      h(Notice, { title: "Coverage" },
-        h(Stack, { gap: 1 },
-          coverage ? Strong(`Managed hosts online · ${coverage}`) : Caption("Managed host inventory is still loading or unavailable."),
-          inventory?.directoryUnavailable ? Caption("The managed host directory failed to refresh. Additional hosts may be missing.") : null,
-          Caption(`${fleetPlural(new Set(reported.map((row) => row.pubkey)).size, "agent", "agents")} in host and device reports · ${unreported.length} more known to Black 4 or Buzz`),
-          Caption("Separate sign-ins can share a provider account. Provider balances and reset times are unavailable.")),
-        inventory && !inventory.deviceLive ? Caption("This device’s agent list is unavailable or still loading.") : null,
-        readFailed ? Caption("Shared device reports are unavailable. Any rows already loaded may be out of date.") : null,
-        devices?.truncated ? Caption("Showing the 50 most recently reported devices.") : null,
-        ...unavailable.map((host) => h(Fragment, { key: host.id }, Caption(`${host.label} ${host.needsApproval ? "needs browser approval" : "is unavailable"}.`))),
-        unavailable.some((host) => host.needsApproval) ? h(Button, { size: "sm", variant: "outline", disabled: !!busy, onClick: approve }, "Approve in browser") : null),
-      h(Notice, { title: "This device" },
-        !sharing?.available ? Caption("Sharing with other staff devices is unavailable for this connection.")
-          : sharing.prefs ? h(ChipRow, null,
-            Caption(sharing.prefs.enabled
-              ? `${sharing.prefs.label} · ${sharing.reportedAt ? `Last report ${fleetAgo(fleetMs(sharing.reportedAt), now)}` : "Waiting for its first report"}`
-              : `${sharing.prefs.label} · Removal pending`),
-            h(Button, { size: "sm", variant: "outline", disabled: saving, onClick: () => void changeSharing(null) }, sharing.prefs.enabled ? "Stop sharing" : "Retry removal"))
-            : h(Stack, { as: "form", gap: 2, onSubmit: (event) => { event.preventDefault(); if (deviceName.trim() && !saving) void changeSharing(deviceName); } },
-              Caption("Share agent names, providers and usage counts from Local Subscriptions with Black 4 staff."),
-              h(ChipRow, null,
-                h(Input, { value: deviceName, onChange: (event) => setDeviceName(event.target.value), maxLength: 80, "aria-label": "Device name", placeholder: "Device name" }),
-                h(Button, { type: "submit", size: "sm", variant: "outline", disabled: saving || !deviceName.trim() }, "Share this device"))),
-        saveError || sharing?.error ? Alert(saveError || sharing.error) : null),
-      h(DataTable, { label: "Subscription usage", columns, groups, rows: [], empty: h(EmptyState, {
+      h(Toolbar, { transparent: true, trailing: Caption(`${reportedCount} reported · ${unreported.length} awaiting reports`) },
+        h(StatusBadge, { tone: sourceNotes.length ? "warning" : coverage ? "ok" : "unknown", title: "Managed hosts online" }, coverage || "Checking hosts"),
+        ...sourceNotes.map((note) => h(Fragment, { key: note }, Caption(note))),
+        needsApproval ? h(Button, { size: "sm", variant: "outline", disabled: !!busy, onClick: approve }, "Approve in browser") : null));
+    const drawer = deviceOpen ? h(Subview, {
+      header: h(PanelHeader, { title: "Device sharing", actions: h(IconButton, { label: "Close device sharing", glyph: "x", onClick: () => setDeviceOpen(false) }) }),
+    }, h(PanelBody, null,
+      Caption("This Mac’s usage is visible here. Sharing makes it available on other devices signed in as Black 4 staff."),
+      !sharing?.available ? Caption("Device sharing is unavailable for this connection.")
+        : sharing.prefs ? h(Group, null, h(Row, {
+          title: sharing.prefs.label,
+          description: !sharing.prefs.enabled ? "Removal pending" : sharingError ? "Report failed" : sharing.reportedAt
+            ? `Last report ${fleetAgo(fleetMs(sharing.reportedAt), now)}` : "Waiting for its first report",
+          trailing: h(Button, { size: "sm", variant: "outline", disabled: saving, onClick: () => void changeSharing(null) },
+            sharing.prefs.enabled ? "Stop sharing" : "Retry removal"),
+        })) : h(Stack, { as: "form", gap: 2, onSubmit: (event) => { event.preventDefault(); if (deviceName.trim() && !saving) void changeSharing(deviceName); } },
+          h(Input, { value: deviceName, onChange: (event) => setDeviceName(event.target.value), maxLength: 80, "aria-label": "Device name", placeholder: "Device name" }),
+          h(Actions, null, h(Button, { type: "submit", size: "sm", variant: "prominent", disabled: saving || !deviceName.trim() }, "Share this device"))),
+      sharingError ? Alert(sharingError) : null,
+      Caption("Shares names, providers and usage counts. Provider balances and reset times are unavailable."))) : null;
+    return { header, drawer, table: h(DataTable, { label: "Subscription usage", columns, groups, rows: [], empty: h(EmptyState, {
         title: rows.length ? "No agents match these filters" : "No agents found yet",
         description: rows.length ? "Try a different search or billing filter." : "Agents appear when this device or an authorized host reports them.",
         frame: "none",
-      }) }));
+      }) }) };
   }
 
   function CommandCenterPage() {
@@ -1538,7 +1551,14 @@ function fleetScreens(React, store, bridge) {
           { id: "other", label: "Marked unread" },
         ],
       }));
-    const mainHeader = view === "subscriptions" ? h(Toolbar, { label: "Subscriptions" }, viewTabs)
+    const subscriptions = useSubscriptionUsage({
+      active: view === "subscriptions" && !!snap, inventory: snap?.subscriptions, agents: data.snapshot?.agents ?? [], communities: snap?.communities ?? [], now, busy, viewTabs,
+      approve: () => runAction("approve", () => store.approve?.(), (ok) => {
+        store.refresh?.({ remote: true });
+        return ok ? "Approved. Checking the hosts again." : "Nothing is waiting for approval any more.";
+      }),
+    });
+    const mainHeader = view === "subscriptions" ? subscriptions?.header
       : view === "communities" ? communitiesHeader : view === "waiting" ? waitingHeader : h(Toolbar, {
       trailing: [
         h(Fragment, { key: "count" }, Caption(`Showing ${sortedAgents.length} of ${scopeAgents.length}${scopeName ? ` in ${scopeName}` : ""}${issueFocus ? ` · ${issueFocus.label}` : ""}`)),
@@ -1695,15 +1715,10 @@ function fleetScreens(React, store, bridge) {
           ? (tileCommunities.length ? h(TileGrid, { label: "Communities" }, ...tileCommunities.map(tileFor))
             : h(EmptyState, { glyph: "robot", title: "No communities match", description: "Clear the filter or search to see every community.", frame: "none",
               action: hasFilters ? h(Button, { variant: "outline", size: "sm", onClick: clearFilters }, "Clear filters") : null }))
-          : view === "waiting" ? waitingTable : view === "subscriptions" ? h(SubscriptionUsage, {
-            inventory: snap.subscriptions, agents: data.snapshot?.agents ?? [], communities: snap.communities, now, busy,
-            approve: () => runAction("approve", () => store.approve?.(), (ok) => {
-              store.refresh?.({ remote: true });
-              return ok ? "Approved. Checking the hosts again." : "Nothing is waiting for approval any more.";
-            }),
-          }) : table,
+          : view === "waiting" ? waitingTable : view === "subscriptions" ? subscriptions?.table : table,
         mainHeader,
-        drawer,
+        drawer: view === "subscriptions" ? subscriptions?.drawer : drawer,
+        drawerLabel: view === "subscriptions" ? "Device sharing" : "Agent details",
       });
     }
 
