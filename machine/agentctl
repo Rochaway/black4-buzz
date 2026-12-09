@@ -1300,36 +1300,67 @@ def codex_quota():
     return {"accountKey": key, "plan": account.get("planType"), "windows": windows}
 
 
-def claude_quota():
-    cli, token = claude_cli(), claude_token()
-    if not cli or not token: return None
-    env = base_env()
-    env["CLAUDE_CODE_OAUTH_TOKEN"] = token
-    cwd = private_dir(RUN / "check")
-    try:
-        version = subprocess.run([cli, "--version"], env=env, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=4, text=True)
-        match = re.match(r"(\d+)\.(\d+)\.(\d+)", version.stdout)
-        if not match or tuple(map(int, match.groups())) < (2, 1, 337): return None
-        done = subprocess.run([cli, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
-                               "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--tools", "",
-                               "--setting-sources", "", "/usage"],
-                              env=env, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=15, text=True)
-        if done.returncode: return None
-        lines = [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
-        report = next((row.get("usage_report") for row in lines if row.get("usage_report")), None)
-        meters = ((report or {}).get("rate_limits") or {}).get("limits") or []
-    except (KeyError, OSError, TypeError, ValueError, subprocess.TimeoutExpired):
-        return None
+CLAUDE_QUOTA_PERIODS = {"5h": "5 hours", "7d": "Weekly", "7d_opus": "Weekly · Opus", "7d_sonnet": "Weekly · Sonnet"}
+CLAUDE_QUOTA_HEADER = re.compile(r"^anthropic-ratelimit-unified-([a-z0-9_]{1,40})-utilization$")
+
+
+def claude_quota_windows(headers):
+    """Claude's subscription meters from one response's headers: each
+    anthropic-ratelimit-unified-<claim>-utilization (0..1 used) with its
+    -<claim>-reset (epoch seconds), and the account's organization id, which
+    names the subscription (hashed, never shown). The overage meter is not a
+    quota window."""
+    headers = {str(k).lower(): str(v) for k, v in headers.items()}
     windows = []
-    for index, row in enumerate(meters):
-        kind, used = row.get("kind"), row.get("percent")
-        if not isinstance(kind, str) or not isinstance(used, (int, float)) or not 0 <= used <= 100: continue
-        scope = row.get("scope") or {}
-        model = (scope.get("model") or scope.get("surface") or {}).get("display_name")
-        period = {"weekly": "Weekly", "session": "Session"}.get(row.get("group"), kind)
-        windows.append({"id": f"{kind}/{model or index}"[:120], "label": (f"{model} · {period}" if model else period)[:120],
-                        "remainingPercent": 100 - used, "resetsAt": quota_timestamp(row.get("resets_at"))})
-    return {"accountKey": None, "plan": None, "windows": windows}
+    for name, value in sorted(headers.items()):
+        m = CLAUDE_QUOTA_HEADER.match(name)
+        if not m or m.group(1) == "overage": continue
+        claim = m.group(1)
+        try: used = float(value)
+        except ValueError: continue
+        if not 0 <= used <= 1: continue
+        try: reset = quota_timestamp(int(headers.get(f"anthropic-ratelimit-unified-{claim}-reset", "")))
+        except ValueError: reset = None
+        windows.append({"id": f"claude/{claim}", "label": CLAUDE_QUOTA_PERIODS.get(claim, claim.replace("_", " ")),
+                        "remainingPercent": round(100 - used * 100, 1), "resetsAt": reset})
+    org = headers.get("anthropic-organization-id", "")
+    key = hashlib.sha256(f"claude\n{org}".encode()).hexdigest() if re.fullmatch(r"[0-9a-f-]{36}", org) else None
+    return key, windows
+
+
+def claude_quota():
+    """Claude Code's own start-up check: one 1-token Haiku request on the
+    stored sign-in, whose response headers carry the subscription's meters.
+    Claude Code's /usage needs a profile scope a setup-token does not have, so
+    this is the one read that works for the tokens agents run on. No agent
+    session or tool is involved; the reply (one token) is discarded."""
+    token = claude_token()
+    if not token: return None
+    import urllib.error, urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs): return None
+
+    body = json.dumps({"model": "claude-haiku-4-5", "max_tokens": 1,
+                       "system": "You are Claude Code, Anthropic's official CLI for Claude.",
+                       "messages": [{"role": "user", "content": "quota"}]}).encode()
+    req = urllib.request.Request("https://api.anthropic.com/v1/messages", data=body, method="POST", headers={
+        "Authorization": f"Bearer {token}", "anthropic-version": "2023-06-01", "anthropic-beta": "oauth-2025-04-20",
+        "content-type": "application/json", "User-Agent": "black4-agentctl"})
+    try:
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=15) as r:
+            headers = dict(r.headers.items())
+    except urllib.error.HTTPError as e:
+        # A limited account answers 429 with the same meters.
+        if e.code != 429: return None
+        headers = dict(e.headers.items())
+    except (OSError, ValueError):
+        return None
+    key, windows = claude_quota_windows(headers)
+    return {"accountKey": key, "plan": None, "windows": windows}
+
+
+QUOTA_FRESH = 5 * 60  # a reading this recent answers a fresh read: opening the view twice asks the provider once
 
 
 def read_subscription_quota(req):
@@ -1360,7 +1391,7 @@ def read_subscription_quota(req):
         matching = cached.get("fingerprint") == fingerprint
         if req.get("cached") is True:
             return {"ok": True, "quota": cached.get("quota") if matching else None}
-        if matching and time.time() - cached.get("at", 0) < 120:
+        if matching and time.time() - cached.get("at", 0) < QUOTA_FRESH:
             return {"ok": True, "quota": cached.get("quota")}
         try: result = codex_quota() if provider == "codex" else claude_quota()
         except (AttributeError, TypeError, ValueError): result = None

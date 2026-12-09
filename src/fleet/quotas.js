@@ -2,6 +2,10 @@ const FLEET_QUOTA_PROVIDERS = ["codex", "claude", "antigravity", "grok", "qwen",
 const FLEET_QUOTA_FRESH_MS = 15 * 60_000;
 const fleetQuotaProvider = (provider) => provider === "gemini" ? "antigravity" : provider;
 const fleetQuotaSource = (kind, id, owner, provider) => JSON.stringify([kind, id, owner, fleetQuotaProvider(provider)]);
+/** Readings from other staff devices and the account registry arrive over the network: draw only well-formed windows. */
+const fleetQuotaWindowOk = (window) => typeof window?.id === "string" && typeof window.label === "string"
+  && Number.isFinite(window.remainingPercent) && window.remainingPercent >= 0 && window.remainingPercent <= 100
+  && (window.resetsAt == null || typeof window.resetsAt === "string");
 
 /** A provider account key proves a match. A slot, device or creator name alone never does. */
 function fleetQuotaAccounts({ rows, devices = [], localId, local = [], hosted = {}, records = [] }) {
@@ -21,7 +25,9 @@ function fleetQuotaAccounts({ rows, devices = [], localId, local = [], hosted = 
   }
   function observe(key, quota) {
     const entry = source(key);
-    if (quota?.provider !== entry.provider || !quota.windows?.length || !fleetMs(quota.observedAt)) return;
+    if (quota?.provider !== entry.provider || !Array.isArray(quota.windows) || !fleetMs(quota.observedAt)) return;
+    quota = { ...quota, windows: quota.windows.filter(fleetQuotaWindowOk) };
+    if (!quota.windows.length) return;
     if (!entry.quota || fleetMs(quota.observedAt) >= fleetMs(entry.quota.observedAt)) entry.quota = quota;
   }
   for (const record of records) {
@@ -58,12 +64,15 @@ function fleetQuotaAccounts({ rows, devices = [], localId, local = [], hosted = 
   return [...accounts.values()].map((entry) => {
     const [first] = entry.sources;
     const windows = new Map();
-    for (const window of entry.record?.manualQuota?.windows ?? []) {
+    const manual = entry.record?.manualQuota?.windows;
+    for (const window of Array.isArray(manual) ? manual.filter(fleetQuotaWindowOk) : []) {
       windows.set(window.id, { ...window, observedAt: window.observedAt ?? entry.record.manualQuota.observedAt, manual: true });
     }
     for (const window of entry.quota?.windows ?? []) windows.set(window.id, { ...window, observedAt: entry.quota.observedAt });
-    const label = entry.record?.label ?? [fleetSlotLabel(entry.provider), entry.quota?.plan, first?.location, first?.owner].filter(Boolean).join(" · ");
-    return { ...entry, windows: [...windows.values()], label, payer: entry.record?.payer ?? null };
+    const owner = entry.sources.find(source => source.owner)?.owner;
+    const locations = [...new Set(entry.sources.filter(source => source.rows.length || source.quota).map(source => source.location))].sort();
+    const label = entry.record?.label ?? [fleetSlotLabel(entry.provider), owner ?? first?.location].filter(Boolean).join(" · ");
+    return { ...entry, windows: [...windows.values()], label, payer: entry.record?.payer ?? null, plan: entry.quota?.plan ?? null, locations };
   }).sort((a, b) => a.provider.localeCompare(b.provider) || a.label.localeCompare(b.label));
 }
 
@@ -74,4 +83,25 @@ function fleetQuotaWindowState(window, now) {
   return now - fleetMs(window.observedAt) > FLEET_QUOTA_FRESH_MS ? "Stale" : "Provider";
 }
 
-export { fleetQuotaAccounts, fleetQuotaWindowState };
+/** The account's agents, heaviest first. A share is only given when every agent on the account reported its tokens,
+ * so an agent that didn't report can never make another look like the whole subscription. */
+function fleetAccountAgents(account) {
+  const agents = [...new Map(account.rows.map(row => [row.id, row])).values()];
+  const known = agents.filter(row => row.live && row.tokens != null);
+  const total = known.reduce((sum, row) => sum + row.tokens, 0);
+  const complete = known.length === agents.length && total > 0;
+  return {
+    tokens: known.length ? total : null,
+    complete,
+    agents: agents.map(row => ({ ...row, share: complete ? row.tokens / total : null }))
+      .sort((a, b) => ((b.live && b.tokens != null ? b.tokens : -1) - (a.live && a.tokens != null ? a.tokens : -1)) || a.name.localeCompare(b.name)),
+  };
+}
+
+/** The window closest to running out, among fresh provider readings and entered ones. */
+function fleetAccountLowest(account, now) {
+  return account.windows.filter(window => ["Provider", "Entered"].includes(fleetQuotaWindowState(window, now)))
+    .reduce((low, window) => !low || window.remainingPercent < low.remainingPercent ? window : low, null);
+}
+
+export { fleetQuotaAccounts, fleetQuotaWindowState, fleetAccountAgents, fleetAccountLowest };

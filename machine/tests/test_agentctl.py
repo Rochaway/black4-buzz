@@ -476,6 +476,19 @@ class SubscriptionQuota(Base):
         self.assertEqual(calls, ["read"])
         self.assertFalse(self.req(op="quota.read", owner="another@example.net", provider="codex")["ok"])
 
+    def test_claude_meters_come_from_response_headers(self):
+        key, windows = self.a.claude_quota_windows({
+            "Anthropic-Ratelimit-Unified-7d-Utilization": "0.19", "anthropic-ratelimit-unified-7d-reset": "1797289200",
+            "anthropic-ratelimit-unified-5h-utilization": "0.5", "anthropic-ratelimit-unified-overage-utilization": "0.0",
+            "anthropic-ratelimit-unified-7d_opus-utilization": "nope",
+            "anthropic-organization-id": "00000000-0000-4000-8000-000000000001"})
+        self.assertEqual([(w["id"], w["label"], w["remainingPercent"]) for w in windows],
+                         [("claude/5h", "5 hours", 50.0), ("claude/7d", "Weekly", 81.0)])
+        self.assertEqual(windows[1]["resetsAt"], "2026-12-14T23:00:00Z")
+        self.assertIsNone(windows[0]["resetsAt"])
+        self.assertRegex(key, r"^[0-9a-f]{64}$")
+        self.assertIsNone(self.a.claude_quota_windows({"anthropic-organization-id": "not an id"})[0])
+
 
 class PureLogic(unittest.TestCase):
     def setUp(self):

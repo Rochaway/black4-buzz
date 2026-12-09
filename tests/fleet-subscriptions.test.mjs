@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { fleetDeviceReporting, fleetHostAgent, fleetLocalSubscription, fleetQuotaAccounts, fleetQuotaWindowState, fleetSeatGroups, fleetSharedSubscriptionRows, fleetSubscriptionUsage, fleetUnreportedUsage, fleetUsageGroups } from "../plugins/staff/plugin.js";
+import { fleetAccountAgents, fleetAccountLowest, fleetDeviceReporting, fleetHostAgent, fleetLocalSubscription, fleetQuotaAccounts, fleetQuotaWindowState, fleetSeatGroups, fleetSharedSubscriptionRows, fleetSubscriptionUsage, fleetUnreportedUsage, fleetUsageGroups } from "../plugins/staff/plugin.js";
 
 const pubkey = (char) => char.repeat(64);
 const agent = (over = {}) => fleetHostAgent({
@@ -31,6 +31,31 @@ test("provider account keys join across hosts, preserve independent windows and 
   assert.equal(joined[0].rows.length, 3);
   hosted[rows[2].quotaSource] = { ...snapshot("2026-12-01T10:03:00Z", 80), accountKey: pubkey("c") };
   assert.equal(fleetQuotaAccounts({ rows, hosted, records: [{ ...account, sourceKeys: [rows[2].quotaSource] }] }).length, 2);
+});
+
+test("one Claude account across machines: heaviest agent first, and a share only when every agent reported", () => {
+  const claude = (name, tokens) => agent({ pubkey: pubkey(name[0].toLowerCase()), name, harness: "claude", seat: { owner: "staff@example.org", slot: "claude" },
+    health: { turns: 1, tokens, lastHour: { rateLimited: 0 } } });
+  const { rows } = fleetSubscriptionUsage([host("Cloud A", [claude("Writer", 300)]), host("Cloud B", [claude("Enricher", 900)])], device(), new Map());
+  const accountKey = pubkey("d");
+  const reading = (observedAt, weekly) => ({ accountKey, observedAt, provider: "claude", plan: null, windows: [
+    { id: "claude/7d", label: "Weekly", remainingPercent: weekly, resetsAt: "2026-12-07T00:00:00Z" }, { id: "broken", label: "Bad", remainingPercent: "50" },
+  ] });
+  const hosted = { [rows[0].quotaSource]: reading("2026-12-01T10:00:00Z", 81), [rows[1].quotaSource]: reading("2026-12-01T10:01:00Z", 80) };
+  const [account, ...rest] = fleetQuotaAccounts({ rows, hosted });
+  assert.equal(rest.length, 0);
+  assert.equal(account.label, "Claude · staff@example.org");
+  assert.deepEqual(account.locations, ["Cloud A", "Cloud B"]);
+  assert.deepEqual(account.windows.map(window => window.id), ["claude/7d"], "a malformed window from the network is never drawn");
+  const usage = fleetAccountAgents(account);
+  assert.deepEqual(usage.agents.map(row => [row.name, row.share]), [["Enricher", 0.75], ["Writer", 0.25]]);
+  assert.equal(usage.tokens, 1200);
+  assert.equal(fleetAccountLowest(account, Date.parse("2026-12-01T10:05:00Z")).remainingPercent, 80);
+  assert.equal(fleetAccountLowest(account, Date.parse("2026-12-01T12:00:00Z")), null, "a stale reading is not the account's state");
+  const partial = fleetAccountAgents({ ...account, rows: [...account.rows, { ...account.rows[0], id: "silent", name: "Silent", tokens: null }] });
+  assert.equal(partial.complete, false);
+  assert.ok(partial.agents.every(row => row.share === null));
+  assert.equal(partial.agents.at(-1).name, "Silent");
 });
 
 test("a manually entered Muse window retains its own observation date", () => {
