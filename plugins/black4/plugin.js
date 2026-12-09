@@ -4260,22 +4260,33 @@ export function agentDirectory(ask, hosts = MACHINES) {
     known.set(pubkey, { ...(known.get(pubkey) ?? {}), ...row });
     notify();
   };
+  // Hosts whose last list failed, with why: an agent no host has answered
+  // for is never guessed onto the default machine while one is unheard.
+  const failed = new Map(); // machine id -> error code ("approval", "door", ...)
   const refresh = () => {
     scan ??= Promise.all(list.map((machine) =>
       askMachine(ask, machine, { op: "list" }, { timeoutMs: STATUS_TIMEOUT_MS, hosts: list })
         .then((reply) => {
+          failed.delete(machine.id);
           for (const row of reply.agents ?? []) {
             if (row?.pubkey) known.set(row.pubkey, { machine: machine.id, harness: row.harness, respondTo: audienceValue(row.respondTo, row.audience?.businessId),
               owner: typeof row.owner === "string" ? row.owner : undefined, signin: row.signin && typeof row.signin === "object" ? row.signin : undefined });
           }
         })
-        .catch(() => {})))
+        .catch((error) => { failed.set(machine.id, typeof error?.code === "string" ? error.code : "door"); })))
       .then(() => { notify(); })
       .finally(() => { scan = null; });
     return scan;
   };
+  /** Why some host could not list its agents: "approval" when the person's
+   * Black 4 sign-in needs approving again, else another code; null when all answered. */
+  const unheard = () => {
+    const codes = [...failed.values()];
+    return codes.length ? (codes.includes("approval") ? "approval" : codes[0]) : null;
+  };
   return {
     remember,
+    unheard,
     peek: (pubkey) => known.get(pubkey),
     /** Every agent seen, as [pubkey, { machine, owner, signin, … }]. */
     entries: () => [...known.entries()],
@@ -4284,6 +4295,11 @@ export function agentDirectory(ask, hosts = MACHINES) {
     async machine(pubkey) {
       if (known.has(pubkey)) return machineOf(known.get(pubkey).machine, list);
       if (list.length > 1) await refresh();
+      if (!known.has(pubkey) && list.length > 1) {
+        const why = unheard();
+        if (why === "approval") throw Object.assign(new Error(APPROVAL_TEXT), { code: "approval" });
+        if (why) throw Object.assign(new Error("Black 4 could not find which machine holds this agent: a machine did not answer. Try again shortly."), { code: why });
+      }
       return machineOf(known.get(pubkey)?.machine, list);
     },
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
@@ -4291,11 +4307,14 @@ export function agentDirectory(ask, hosts = MACHINES) {
 }
 
 /** One short line under the agent's name: "Claude Code · Commerce Mac". */
-export function summaryOf(agent, directory, hosts = MACHINES) {
+export function summaryOf(agent, directory, hosts = MACHINES, home = null) {
   const seen = directory?.peek?.(agent?.pubkey);
-  const machine = machineOf(agent?.config?.machine ?? seen?.machine, hosts);
+  const named = agent?.config?.machine ?? seen?.machine;
+  // An agent of a cloud host's own type lives on that host, even before any host has listed it.
+  const machine = named === undefined && home ? home : machineOf(named, hosts);
   const harness = harnessLabel(agent?.config?.harness ?? seen?.harness);
   const line = harness ? `${harness} · ${machine.label}` : machine.label;
+  if (!seen && directory?.unheard?.() === "approval") return `${line} · Approve your Black 4 sign-in (Settings → Black 4)`;
   return signinNeed(seen?.signin) === "connect" ? `${line} · Needs Builderlab sign-in` : line;
 }
 
@@ -15088,7 +15107,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       }),
       adopt: (carry, saved) => ({ ...saved, instructions: carry.instructions ?? saved.instructions }),
       summary: (agent) => {
-        try { return summaryOf(agent, directory, activeHosts); } catch (error) { report(error); return host.label; }
+        try { return summaryOf(agent, directory, activeHosts, host); } catch (error) { report(error); return host.label; }
       },
       Create: guarded(Create, "instructions"),
       CreateConfiguration: guarded(CloudConfiguration, "form"),
