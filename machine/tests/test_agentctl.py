@@ -4237,6 +4237,24 @@ class Platform(Base):
         self.assertIn("outside this customer VM's allowlist", bad_multi["error"])
 
         # 6. Once scoped strictly inside host allowlist, both business and owner-only start cleanly.
+        # Live Platform Control returns business summary objects, not bare ID strings.
+        write_whoami({"kind": "customer", "businesses": [{"businessId": "biz_a", "name": "Business A", "admin": False, "permissions": ["business:view"]}]})
+        ok_obj = self.req(op="start", pubkey=d.name)
+        self.assertTrue(ok_obj.get("ok"), ok_obj)
+
+        # 7. Malformed business objects fail closed.
+        write_whoami({"kind": "customer", "businesses": [{"name": "Business A"}]})
+        bad_obj = self.req(op="start", pubkey=d.name)
+        self.assertFalse(bad_obj.get("ok"))
+        self.assertIn("no customer businesses", bad_obj["error"])
+
+        # 8. Multi-business objects crossing host allowlist are rejected.
+        write_whoami({"kind": "customer", "businesses": [{"businessId": "biz_a"}, {"businessId": "biz_b"}]})
+        bad_multi_obj = self.req(op="start", pubkey=d.name)
+        self.assertFalse(bad_multi_obj.get("ok"))
+        self.assertIn("outside this customer VM's allowlist", bad_multi_obj["error"])
+
+        # 9. Legacy bare-string whoami fixtures continue to pass for business and owner-only.
         write_whoami({"kind": "customer", "businesses": ["biz_a"]})
         ok = self.req(op="start", pubkey=d.name)
         self.assertTrue(ok.get("ok"), ok)
