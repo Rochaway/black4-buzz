@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { buildFleet, fleetView, fleetScreens, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetOpenTarget, fleetDeploy, fleetDeployHost, fleetSaveHostEdit, fleetDesiredEdits, fleetRevisionReceipts, fleetEffectiveReceipts, fleetReconcilePendingEdits, fleetJoins, fleetReceipts, fleetMember, fleetPart, fleetCreateAskHandoff, fleetMatchesAskTarget, fleetPins, fleetCommunityRows, FLEET_PAGE, FLEET_TITLE } from "../plugins/staff/plugin.js";
+import { buildFleet, fleetView, fleetScreens, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetOpenTarget, fleetDeploy, fleetDeployHost, fleetSaveHostEdit, fleetDesiredEdits, fleetRevisionReceipts, fleetEffectiveReceipts, fleetReconcilePendingEdits, fleetJoins, fleetReceipts, fleetMember, fleetPart, fleetCreateAskHandoff, fleetMatchesAskTarget, fleetPins, fleetCommunityRows, fleetWaitingRows, FLEET_PAGE, FLEET_TITLE } from "../plugins/staff/plugin.js";
 import { fleetReviewInput } from "../src/fleet/fixtures.js";
 
 const VIEWER = "1".repeat(64);
@@ -99,6 +99,24 @@ test("the sidebar's Communities card opens each community and says what is wrong
   assert.deepEqual(alpha.destination, { version: 1, kind: "page", pluginId: "buzz.channels", pageId: "channels", scope: { viewer: VIEWER, communityOrigin: A } });
   assert.equal(rows.find((row) => row.id === B).trailing, "1 down", "an agent down outranks waiting");
   assert.deepEqual(fleetCommunityRows(fleet, null), [], "no rows until Buzz says who is signed in");
+});
+
+test("the sidebar's Waiting on you card lists every community's conversations newest first, each opening its conversation", () => {
+  const now = Date.parse("2026-12-09T08:00:00Z");
+  const item = (id, communityId, communityName, minutesAgo, extra = {}) => ({ id, communityId, communityName, kind: "dm", channelId: `ch-${id}`,
+    createdAt: new Date(now - minutesAgo * 60000).toISOString(), preview: `hello ${id}`, sender: { name: `Sender ${id}` }, open: { channelId: `ch-${id}` }, ...extra });
+  const fleet = { agents: [], waiting: { items: [item("old", A, "Alpha Supply", 90), item("new", B, "Bravo Goods", 2, { open: { channelId: "ch-new", threadId: "root-1" } }),
+    ...Array.from({ length: 8 }, (_, i) => item(`x${i}`, A, "Alpha Supply", 30 + i))], notCounted: [{ id: "c", reason: "not-open" }] } };
+  const { rows, total, notCounted } = fleetWaitingRows(fleet, VIEWER, now);
+  assert.equal(total, 10);
+  assert.equal(rows.length, 8, "the card shows eight; See all opens the rest");
+  assert.equal(rows[0].sender, "Sender new", "newest first");
+  assert.equal(rows[0].meta, "2m");
+  assert.equal(rows[0].preview, "Bravo Goods · hello new");
+  assert.deepEqual(rows[0].destination, { version: 1, kind: "conversation", scope: { viewer: VIEWER, communityOrigin: B }, channelId: "ch-new", messageId: "root-1", threadRootId: "root-1" });
+  assert.ok(!rows.some((row) => row.sender === "Sender old"), "the oldest falls past the eighth row");
+  assert.equal(notCounted, 1);
+  assert.deepEqual(fleetWaitingRows(fleet, null, now).rows, [], "no rows until Buzz says who is signed in");
 });
 
 function deployCtx({ switches = true, joinable = true, listed = true, visit = { status: "opened" } } = {}) {
@@ -342,7 +360,8 @@ test("Overview lands first: one line per community with who is working and what 
   assert.match(text, /Overview Agents Waiting on you Subscriptions/);
   assert.match(text, /Black 4 Black 4 Ops: Stopped on the Mac 1 down 1 working 2 agents/);
   assert.match(text, /Cedar Goods Cedar Goods Inc 1 agent/);
-  assert.match(text, /Nothing needs you/, "no alerts and nothing waiting reads plainly");
+  assert.match(text, /Waiting on you Nothing waiting Nothing is waiting on you/, "nothing waiting reads plainly, first");
+  assert.doesNotMatch(text, /Needs you/, "no alerts, no alerts section");
   assert.doesNotMatch(text, /in Needs you|Healthy/, "the status chips live on Agents, not the landing view");
 });
 

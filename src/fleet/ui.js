@@ -889,6 +889,13 @@ function fleetScreens(React, store, bridge) {
     // Overview first: what needs you, every community, every subscription (Joey, 2026-12-08). "communities" was the old landing.
     const [view, setViewState] = React.useState(!memory.view || memory.view === "communities" ? "overview" : memory.view);
     const setView = (value) => { memory.view = value; setViewState(value); };
+    React.useEffect(() => {
+      const requests = bridge.viewRequests;
+      if (!requests) return undefined;
+      const listener = (value) => setViewState(value);
+      requests.listeners.add(listener);
+      return () => requests.listeners.delete(listener);
+    }, []);
     const [selectedPubkey, setSelectedPubkeyState] = React.useState(memory.selectedPubkey ?? null);
     const [addingFor, setAddingFor] = React.useState(memory.addingFor ?? null);
     const [deployHostId, setDeployHostId] = React.useState(null);
@@ -1881,7 +1888,22 @@ function fleetScreens(React, store, bridge) {
 
       // Overview: what needs you, every community as one quiet line, a line per subscription provider.
       const needsItems = snap.attention ?? [];
-      const needsSection = h(ListSection, { title: "Needs you", meta: needsItems.length || waiting.items.length ? null : "All clear" },
+      // Waiting on you leads: the conversations themselves, newest first, each one click from opening (Joey, 2026-12-09).
+      const newestWaiting = [...waiting.items].sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+      const waitingSection = h(ListSection, { title: "Waiting on you", meta: waiting.items.length ? String(waiting.items.length) : waitingNote ? null : "Nothing waiting",
+        action: waiting.items.length ? h(Button, { size: "sm", variant: "ghost", onClick: () => setView("waiting") }, "See all") : null },
+        ...newestWaiting.slice(0, 6).map((item) => {
+          const agent = item.authorId ? agentsByKey.get(item.authorId) ?? null : null;
+          const name = item.sender?.name ?? agent?.name ?? (item.authorId ? fleetShortKey(item.authorId) : "Someone");
+          return h(ListRow, { key: `${item.communityId}|${item.id}`,
+            leading: h(Avatar, { name, picture: item.sender?.picture ?? agent?.picture, size: "tiny", shape: agent || item.sender?.agent ? "squircle" : "circle" }),
+            title: name, subtitle: fleetPreviewText(item.preview, 120),
+            figures: [item.communityName, item.createdAt ? fleetFormatAge(item.createdAt, now) : null],
+            onClick: () => jumpTo(waitingTarget(item)) });
+        }),
+        waiting.items.length > 6 ? h(ListRow, { key: "more", title: `${waiting.items.length - 6} more`, onClick: () => setView("waiting") }) : null,
+        !waiting.items.length ? h(ListRow, { key: "none", tone: "ok", title: "Nothing is waiting on you", subtitle: waitingNote ?? "DMs, mentions and replies from every community show up here." }) : null);
+      const needsSection = !needsItems.length ? null : h(ListSection, { title: "Needs you" },
         ...needsItems.slice(0, 8).map((issue, index) => {
           const action = issueAction(issue);
           return h(ListRow, { key: issue.id ?? `${issue.title}-${index}`, tone: issue.severity === "down" ? "down" : "warning", title: issue.title, subtitle: issue.detail,
@@ -1890,10 +1912,7 @@ function fleetScreens(React, store, bridge) {
               issue.jump ? h(IconButton, { key: "open", label: `Open ${issue.title}`, glyph: "external", onClick: () => jumpTo(issue.jump) }) : null].filter(Boolean) });
         }),
         needsItems.length > 8 ? h(ListRow, { key: "more", title: `${needsItems.length - 8} more`, onClick: () => setView("agents") }) : null,
-        waiting.items.length ? h(ListRow, { key: "waiting", tone: "working", title: `${fleetPlural(waiting.items.length, "conversation", "conversations")} waiting on you`,
-          subtitle: [...new Set(waiting.items.map((item) => item.communityName).filter(Boolean))].join(", "), onClick: () => setView("waiting"),
-          trailing: h(Button, { size: "sm", variant: "outline", onClick: () => setView("waiting") }, "Open") }) : null,
-        !needsItems.length && !waiting.items.length ? h(ListRow, { key: "clear", tone: "ok", title: "Nothing needs you", subtitle: "Every agent Buzz can see is healthy, and nothing is waiting on you." }) : null);
+        null);
       const overviewCommunities = [...visibleCommunities.pinned, ...visibleCommunities.rest];
       const communitiesSection = h(ListSection, { title: "Communities", meta: fleetPlural(overviewCommunities.length, "community", "communities") },
         ...overviewCommunities.map((c) => {
@@ -1910,7 +1929,7 @@ function fleetScreens(React, store, bridge) {
             onClick: () => { setSelectedCommunity(c.id); setView("agents"); },
             trailing: h(IconButton, { label: `Open ${c.name} in Buzz`, glyph: "external", onClick: () => jumpTo({ communityId: c.id }) }) });
         }));
-      const overviewMain = h(CenteredScroll, { maxWidth: "60rem" }, needsSection, communitiesSection, subscriptions?.overview ?? null);
+      const overviewMain = h(CenteredScroll, { maxWidth: "60rem" }, waitingSection, needsSection, communitiesSection, subscriptions?.overview ?? null);
 
       const table = h(DataTable, {
         label: "Fleet agents",
