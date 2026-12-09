@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { apply, createStore, createWorkStarter, findSimilarCards, parseFeedbackDraft } from "../src/roadmap/plugin.js";
+import { apply, createStore, createWorkStarter } from "../src/roadmap/plugin.js";
 
 const hex = (char) => char.repeat(64);
 const viewer = hex("a");
@@ -453,30 +453,6 @@ test("Board UI renders native Buzz board cards, search, list split, and inline c
   assert.match(panelUi.text(panelTree), /Ship native Buzz Roadmap UI/);
 });
 
-test("parseFeedbackDraft and findSimilarCards extract structured drafts and spot duplicates", () => {
-  const draft = parseFeedbackDraft("Black 4 feedback draft\nHubSpot OAuth stalls\nCategory: connector\nImpact: blocking\n\nReconnecting hangs after 1 hour.");
-  assert.deepEqual(draft, {
-    title: "HubSpot OAuth stalls",
-    details: "Reconnecting hangs after 1 hour.",
-    kind: "connector",
-    impact: "blocking",
-  });
-  const plain = parseFeedbackDraft("Black 4 feedback draft\nDark mode contrast\n\nHeader text looks faint.");
-  assert.deepEqual(plain, {
-    title: "Dark mode contrast",
-    details: "Header text looks faint.",
-    kind: "feature",
-    impact: "annoying",
-  });
-  assert.equal(parseFeedbackDraft("Regular chat message"), null);
-  const similar = findSimilarCards([
-    { id: "1", title: "Fix HubSpot OAuth token refresh", details: "Connector refresh loop", column: "now", upvotes: 4 },
-    { id: "2", title: "Ship weekly digest", details: "Email summary", column: "later", upvotes: 1 },
-  ], draft.title, draft.details);
-  assert.equal(similar.length, 1);
-  assert.equal(similar[0].id, "1");
-});
-
 test("store.move reorders cards within a column and moves cards across columns", async () => {
   const f = fixture();
   const a = await f.store.add({ title: "First item", details: "", column: "now" });
@@ -493,14 +469,13 @@ test("store.move reorders cards within a column and moves cards across columns",
   assert.equal(cards.find((x) => x.id === b.id).column, "done");
 });
 
-test("Slice 1 + 2: roadmap_search_product, FeedbackDraftCard accessory, +1 voting, Shipped, My reports, DocumentEditor, and shortcuts", async (t) => {
+test("Public roadmap: roadmap_search_product, +1 voting, Shipped view, DocumentEditor, and shortcuts", async (t) => {
   const { settle } = await import("./fakes.mjs");
   const f = fixture();
   const ui = createMiniReact();
   t.after(() => { ui.cleanup(); f._stopUi?.(); });
   f.session.channels.subscribeList = () => () => {};
   const tools = new Map();
-  const accessories = new Map();
   const registeredPages = [];
   const shortcuts = new Map();
   const editorCalls = [];
@@ -509,18 +484,11 @@ test("Slice 1 + 2: roadmap_search_product, FeedbackDraftCard accessory, +1 votin
     { id: hex("1"), title: "HubSpot OAuth refresh fix", details: "Fixes hourly token drop.", column: "now", upvotes: 3, upvoted: false, shippedAt: null },
     { id: hex("2"), title: "Native Buzz Roadmap UI", details: "Kanban board and inspector.", column: "done", upvotes: 5, upvoted: true, shippedAt: "2026-11-30T10:00:00.000Z" },
   ];
-  const myReports = [
-    {
-      id: "11111111-1111-4111-8111-111111111111", receivedAt: "2026-11-29T12:00:00.000Z",
-      title: "HubSpot drops connection", details: "Stalls hourly.", kind: "connector", impact: "blocking",
-      state: "on_roadmap", card: { id: hex("1"), title: "HubSpot OAuth refresh fix", column: "now", shippedAt: null },
-    },
-  ];
   const identity = Object.freeze({ generation: 1, staff: false });
   const bridge = {
     snapshot: () => identity,
     subscribe: () => () => {},
-    supports: (name) => ["read_product_roadmap", "vote_product_roadmap_card", "submit_product_feedback", "read_my_product_feedback", "read_product_feedback", "triage_product_feedback"].includes(name),
+    supports: (name) => ["read_product_roadmap", "vote_product_roadmap_card"].includes(name),
     SignInPrompt: () => ui.React.createElement("div", null, "Sign in"),
     async call(_id, name, args) {
       bridgeCalls.push({ name, args });
@@ -530,7 +498,6 @@ test("Slice 1 + 2: roadmap_search_product, FeedbackDraftCard accessory, +1 votin
         const updated = publishedCards.find((c) => c.id === args.cardId);
         return { cardId: args.cardId, voted: updated.upvoted, upvotes: updated.upvotes };
       }
-      if (name === "read_my_product_feedback") return { reports: myReports };
       return {};
     },
   };
@@ -550,7 +517,7 @@ test("Slice 1 + 2: roadmap_search_product, FeedbackDraftCard accessory, +1 votin
     panels: { register() {} },
     conversation: {
       registerMessageAction() {},
-      registerAccessory: (entry) => accessories.set(entry.id, entry),
+      registerAccessory() {},
       ui: {
         Markdown: (props) => ui.React.createElement("div", null, props.content),
         DocumentEditor: (props) => { editorCalls.push(props); return ui.React.createElement("div", { "data-test-doc-editor": "" }, props.value); },
@@ -577,30 +544,23 @@ test("Slice 1 + 2: roadmap_search_product, FeedbackDraftCard accessory, +1 votin
   assert.equal(found.cards[0].title, "HubSpot OAuth refresh fix");
   assert.equal(found.cards[0].upvotes, 3);
 
-  // 2. Inline FeedbackDraftCard renders under formatted drafts, spots matching card, and upvotes inline.
-  const DraftCard = accessories.get("feedback-draft").component;
-  const draftMessage = { content: "Black 4 feedback draft\nHubSpot OAuth stalls\nCategory: connector\nImpact: blocking\n\nStalls after 1 hour." };
-  let draftTree = ui.expand(ui.React.createElement(DraftCard, { message: draftMessage }));
-  await settle();
-  draftTree = ui.expand(ui.React.createElement(DraftCard, { message: draftMessage }));
-  assert.match(ui.text(draftTree), /Already on roadmap · Now/);
-  assert.match(ui.text(draftTree), /Review & send to Black 4/);
-  const voteDraftBtn = ui.findAll(draftTree, (n) => n.type === "button" && ui.text(n).includes("+1 existing"))[0];
-  assert.ok(voteDraftBtn, "+1 existing button should render on matching draft card");
-  voteDraftBtn.props.onClick();
-  await settle();
-  assert.ok(bridgeCalls.some((c) => c.name === "vote_product_roadmap_card" && c.args.cardId === hex("1") && c.args.voted === true));
-
-  // 3. ProductBoard renders +1 buttons, Shipped changelog view, My reports tab, and registers shortcuts.
+  // 2. ProductBoard renders +1 buttons, Shipped changelog view, and registers shortcuts (no Send to Black 4 / My reports).
   const Board = registeredPages[0].component;
   const draw = () => ui.expand(ui.React.createElement(Board, {}));
   draw();
   await settle();
   let tree = draw();
   assert.match(ui.text(tree), /HubSpot OAuth refresh fix/);
-  assert.match(ui.text(tree), /My reports/);
   assert.match(ui.text(tree), /Shipped/);
+  assert.doesNotMatch(ui.text(tree), /My reports|Send to Black 4/);
   assert.ok(shortcuts.has("roadmap.next") && shortcuts.has("roadmap.search") && shortcuts.has("roadmap.col-now"));
+
+  // Upvote card directly from the board.
+  const voteBtn = ui.findAll(tree, (n) => n.type === "button" && ui.text(n).includes("+3"))[0];
+  assert.ok(voteBtn, "+3 upvote button should render");
+  voteBtn.props.onClick();
+  await settle();
+  assert.ok(bridgeCalls.some((c) => c.name === "vote_product_roadmap_card" && c.args.cardId === hex("1") && c.args.voted === true));
 
   // Switch to Shipped changelog view.
   const shippedTab = ui.findAll(tree, (n) => n.type === "button" && n.props?.role === "tab" && ui.text(n).trim() === "Shipped")[0];
@@ -609,17 +569,6 @@ test("Slice 1 + 2: roadmap_search_product, FeedbackDraftCard accessory, +1 votin
   tree = draw();
   assert.match(ui.text(tree), /Recently shipped/);
   assert.match(ui.text(tree), /Native Buzz Roadmap UI/);
-
-  // Switch to My reports tab and verify live linked card status.
-  const myReportsTab = ui.findAll(tree, (n) => n.type === "button" && n.props?.role === "tab" && ui.text(n).trim() === "My reports")[0];
-  assert.ok(myReportsTab, "My reports tab should render");
-  myReportsTab.props.onClick();
-  draw();
-  await settle();
-  tree = draw();
-  assert.match(ui.text(tree), /HubSpot drops connection/);
-  assert.match(ui.text(tree), /On roadmap · Now/);
-  assert.match(ui.text(tree), /Open on roadmap/);
 
   // Switch to Community roadmap and verify host DocumentEditor in card edit mode.
   await f.store.add({ title: "Local community card", details: "Editable context", column: "now" });
@@ -638,7 +587,7 @@ test("Slice 1 + 2: roadmap_search_product, FeedbackDraftCard accessory, +1 votin
   assert.equal(editorCalls[0].value, "Editable context");
 });
 
-test("Staff board shows unpublished indicator, customer demand counts, Feedback CountBadge, and Link to existing card", async (t) => {
+test("Staff board shows unpublished indicator and customer demand counts without standalone Feedback tab", async (t) => {
   const { settle } = await import("./fakes.mjs");
   const { createHash } = await import("node:crypto");
   const f = fixture();
@@ -651,31 +600,17 @@ test("Staff board shows unpublished indicator, customer demand counts, Feedback 
   f.session.channels.subscribeList = () => () => {};
   const localCard = await f.store.add({ title: "Fix HubSpot refresh", details: "Token rotation fix", column: "now" });
   const pubId = createHash("sha256").update("black4-product-roadmap-card:v1\0").update(localCard.id).digest("hex");
-  const triageCalls = [];
   const staffIdentity = Object.freeze({ generation: 7, staff: true });
   const bridge = {
     snapshot: () => staffIdentity,
     subscribe: () => () => {},
-    supports: (name) => name !== "list_roadmap_items" && name !== "save_roadmap_item",
+    supports: (name) => ["read_product_roadmap", "publish_product_roadmap", "vote_product_roadmap_card"].includes(name),
     SignInPrompt: () => ui.React.createElement("div", null, "Sign in"),
-    async call(_id, name, args) {
+    async call(_id, name) {
       if (name === "read_product_roadmap") return {
         publication: { revision: hex("1"), publishedAt: "2026-11-29T10:00:00.000Z" },
         cards: [{ id: pubId, title: "Fix HubSpot refresh", details: "", column: "now", upvotes: 4, upvoted: false, shippedAt: null }],
       };
-      if (name === "read_product_feedback") return {
-        totalUntriaged: 2,
-        more: false,
-        reports: [{
-          id: "22222222-2222-4222-8222-222222222222", receivedAt: "2026-11-30T08:00:00.000Z",
-          title: "HubSpot stalls again", details: "Happens every hour.", reporter: "owner@customer.test",
-          state: "new", kind: "connector", impact: "blocking", linkedCardId: null,
-        }],
-      };
-      if (name === "triage_product_feedback") {
-        triageCalls.push(args);
-        return { id: args.id, outcome: args.outcome, linkedCardId: pubId };
-      }
       return {};
     },
   };
@@ -694,7 +629,6 @@ test("Staff board shows unpublished indicator, customer demand counts, Feedback 
   apply(ctx);
 
   const Board = registeredPages[0].component;
-  const Badge = registeredPages[0].badge;
   const draw = () => ui.expand(ui.React.createElement(Board, {}));
   draw();
   await settle();
@@ -707,67 +641,12 @@ test("Staff board shows unpublished indicator, customer demand counts, Feedback 
     tree = draw();
   }
 
-  // Unpublished indicator + customer demand count + Feedback badge count.
   assert.match(ui.text(tree), /Publish · Unsaved/);
   assert.match(ui.text(tree), /4 customers/);
-  const badgeTree = ui.expand(ui.React.createElement(Badge, {}));
-  assert.match(ui.text(badgeTree), /2/);
-
-  // Open Feedback tab, click Link to existing card, and link report to localCard.
-  const fbTab = ui.findAll(tree, (n) => n.type === "button" && n.props?.role === "tab" && ui.text(n).includes("Feedback"))[0];
-  assert.ok(fbTab, "Feedback tab should render for staff");
-  fbTab.props.onClick();
-  draw();
-  await settle();
-  tree = draw();
-  assert.match(ui.text(tree), /HubSpot stalls again/);
-  assert.match(ui.text(tree), /Connector/);
-  assert.match(ui.text(tree), /Blocking/);
-  const linkBtn = ui.findAll(tree, (n) => n.type === "button" && ui.text(n).trim() === "Link to existing card")[0];
-  assert.ok(linkBtn, "Link to existing card button should render");
-  linkBtn.props.onClick();
-  tree = draw();
-  const confirmLinkBtn = ui.findAll(tree, (n) => n.type === "button" && ui.text(n).trim() === "Link")[0];
-  assert.ok(confirmLinkBtn, "Link action button should render in picker dialog");
-  confirmLinkBtn.props.onClick();
-  await settle();
-  assert.deepEqual(triageCalls, [{
-    id: "22222222-2222-4222-8222-222222222222",
-    outcome: "linked",
-    rawCardId: localCard.id,
-  }]);
+  assert.doesNotMatch(ui.text(tree), /\bFeedback\b/);
 });
 
-test("Roadmap defers Send to Black 4 message action and agent instructions when ai.black4 handles feedback", () => {
-  const f = fixture();
-  const actions = [];
-  const instructions = [];
-  let bridge = { handlesFeedback: true, snapshot: () => ({ generation: 1, staff: false }), subscribe: () => () => {} };
-  let stop;
-  const ctx = {
-    react: {},
-    effect(setup) { stop = setup(); },
-    reflect: { get: (name) => (name === "black4Roadmap" ? bridge : undefined) },
-    relay: { snapshot: () => ({ origin, viewer, session: f.session, status: "ready" }), subscribe: () => () => {} },
-    pages: { register() {} },
-    panels: { register() {} },
-    conversation: { registerMessageAction: (entry) => actions.push(entry), registerAccessory() {} },
-    agents: { addTool() {}, addInstructions: (entry) => instructions.push(entry), snapshot: () => ({ running: [] }) },
-  };
-  apply(ctx);
-  const sendAction = actions.find((entry) => entry.id === "send-product-feedback");
-  const feedbackInstr = instructions.find((entry) => entry.id === "product-feedback");
-  assert.ok(sendAction && feedbackInstr);
-  assert.equal(sendAction.matches({ content: "Need a feature", delivery: "seen" }, f.session), false);
-  assert.equal(feedbackInstr.when({ relay: origin }), false);
-  // Older ai.black4 without handlesFeedback falls back cleanly to Roadmap.
-  bridge = { snapshot: () => ({ generation: 1, staff: false }), subscribe: () => () => {} };
-  assert.equal(sendAction.matches({ content: "Need a feature", delivery: "seen" }, f.session), true);
-  assert.equal(feedbackInstr.when({ relay: origin }), true);
-  stop?.();
-});
-
-test("Buzz-native Roadmap renders aurora status pill, quick filter pills, private capture styling, and inspector demand/linked-report details", async (t) => {
+test("Buzz-native Roadmap renders aurora status pill, quick filter pills, private capture styling, and inspector demand details", async (t) => {
   const { settle } = await import("./fakes.mjs");
   const { createHash } = await import("node:crypto");
   const f = fixture();
@@ -797,15 +676,6 @@ test("Buzz-native Roadmap renders aurora status pill, quick filter pills, privat
       if (name === "read_product_roadmap") return {
         publication: { revision: f.relay.head.id, publishedAt: "2026-12-05T10:00:00.000Z" },
         cards: [{ id: pubId, title: card.title, details: card.details, column: "now", upvotes: 14, upvoted: false, shippedAt: null }],
-      };
-      if (name === "read_product_feedback") return {
-        totalUntriaged: 1,
-        more: false,
-        reports: [{
-          id: "33333333-3333-4333-8333-333333333333", receivedAt: "2026-12-04T08:00:00.000Z",
-          title: "Analysts stuck editing MCP JSON", details: "Single button after verification would save hours.",
-          reporter: "ops@acme.test", state: "new", kind: "feature", impact: "blocking", linkedCardId: pubId,
-        }],
       };
       return {};
     },
@@ -852,7 +722,7 @@ test("Buzz-native Roadmap renders aurora status pill, quick filter pills, privat
   assert.match(ui.text(tree), /Idea from a private chat/);
   assert.doesNotMatch(ui.text(tree), /One-click MCP onboarding/);
 
-  // Reset to All and open the published card inspector to verify demand strip + linked feedback.
+  // Reset to All and open the published card inspector to verify demand strip.
   const allBtn = ui.findAll(tree, (n) => n.type === "button" && ui.text(n).trim() === "All")[0];
   allBtn.props.onClick();
   tree = draw();
@@ -860,10 +730,7 @@ test("Buzz-native Roadmap renders aurora status pill, quick filter pills, privat
   cardBtn.props.onClick();
   tree = draw();
   assert.match(ui.text(tree), /\+14 customer requests/);
-  assert.match(ui.text(tree), /1 linked report/);
   assert.match(ui.text(tree), /Published to customers/);
-  assert.match(ui.text(tree), /Linked customer feedback/);
-  assert.match(ui.text(tree), /Analysts stuck editing MCP JSON/);
   assert.match(ui.text(tree), /Open thread →/);
   assert.match(ui.text(tree), /J\/K navigate/);
 });
@@ -1107,9 +974,11 @@ test("Black 4 Core embeds Roadmap without colliding on any messageAction, instru
   assert.equal(seen.pages.has("board"), true, "ai.black4 should register Roadmap board page");
   assert.equal(seen.panels.has("board"), true, "ai.black4 should register Roadmap board panel");
   assert.equal(seen.messageActions.has("save-to-roadmap"), true);
-  assert.equal(seen.messageActions.has("send-product-feedback"), true);
-  assert.equal(seen.instructions.has("product-feedback"), true);
+  assert.equal(seen.messageActions.has("send-product-feedback"), false);
+  assert.equal(seen.instructions.has("product-feedback"), false);
   assert.equal(seen.instructions.has("roadmap-capture"), true);
+  assert.equal(seen.accessories.has("feedback-draft"), false);
+  assert.equal(seen.accessories.has("typed-feedback-receipt"), false);
   assert.equal(seen.tools.has("roadmap_search"), true);
   assert.equal(seen.tools.has("roadmap_capture"), true);
 });

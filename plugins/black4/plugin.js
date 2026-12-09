@@ -656,102 +656,6 @@ export function reviewUrl(target) {
   } catch { return null; }
 }
 
-const BLACK4_COMMUNITY_HOST = "black4.communities.buzz.xyz";
-const FEEDBACK_DRAFT_PATTERN = /^Black 4 feedback draft\r?\n([^\r\n]+)\r?\n([\s\S]+)$/;
-const cleanFeedbackTitle = (value) => String(value ?? "").replace(/\s+/g, " ").trim().slice(0, 160);
-const cleanFeedbackDetails = (value) => String(value ?? "").replace(/\r\n?/g, "\n").trim().slice(0, 1600);
-/** Only a deliberately formatted agent draft pre-fills the Send to Black 4 form. */
-export function parseFeedbackDraft(content) {
-  const match = String(content ?? "").slice(0, 4096).trim().match(FEEDBACK_DRAFT_PATTERN);
-  if (!match) return undefined;
-  const title = cleanFeedbackTitle(match[1]);
-  let rest = match[2].replace(/^\r?\n/, "");
-  let kind;
-  let impact;
-  for (let i = 0; i < 2; i++) {
-    const kindMatch = rest.match(/^(?:Category|Kind|Type)\s*:\s*(bug|feature|connector)\r?\n+/i);
-    if (kindMatch) { kind = kindMatch[1].toLowerCase(); rest = rest.slice(kindMatch[0].length); continue; }
-    const impactMatch = rest.match(/^(?:Impact|Severity|Priority)\s*:\s*(blocking|annoying|idea)\r?\n+/i);
-    if (impactMatch) { impact = impactMatch[1].toLowerCase(); rest = rest.slice(impactMatch[0].length); continue; }
-    break;
-  }
-  const details = cleanFeedbackDetails(rest);
-  if (!title && !details) return undefined;
-  return { title, details, ...(kind ? { kind } : {}), ...(impact ? { impact } : {}) };
-}
-
-// ---- “Send to Black 4” typed under a draft -----------------------------------
-// The person's own whole-message reply is the same consent as choosing Send to
-// Black 4 on the draft: their Buzz sends the newest draft above it, as written,
-// with their own sign-in. Text that only discusses sending never matches.
-const FEEDBACK_HEX = /^[0-9a-f]{64}$/;
-const FEEDBACK_KINDS = [9, 40002];
-export const FEEDBACK_COMMAND_WINDOW_S = 900;
-const feedbackChannel = (event) => {
-  const tags = (event?.tags ?? []).filter(([name]) => name === "h");
-  return tags.length === 1 && typeof tags[0][1] === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(tags[0][1]) ? tags[0][1] : undefined;
-};
-const feedbackThread = (event) => {
-  const refs = (event?.tags ?? []).filter(([name, id]) => name === "e" && FEEDBACK_HEX.test(id));
-  const root = refs.find((ref) => ref[3] === "root")?.[1];
-  const parent = refs.find((ref) => ref[3] === "reply")?.[1];
-  if (root || parent) return { root: root || parent, parent: parent || root };
-  const unmarked = refs.filter((ref) => !ref[3]);
-  return { root: unmarked[0]?.[1], parent: unmarked.at(-1)?.[1] };
-};
-const feedbackMs = (event) => {
-  const ms = Number((event.tags ?? []).find(([name]) => name === "ms")?.[1]);
-  return Number.isSafeInteger(ms) && Math.floor(ms / 1000) === event.created_at ? ms : event.created_at * 1000;
-};
-export function feedbackEventText(event) {
-  if (event?.kind === 9) return String(event.content ?? "");
-  try {
-    const content = JSON.parse(event?.content)?.content;
-    return typeof content === "string" ? content : "";
-  } catch { return ""; }
-}
-
-export function feedbackCommandOf(event) {
-  if (event?.kind !== 9 || !FEEDBACK_HEX.test(event.id ?? "") || !feedbackChannel(event)
-    || typeof event.content !== "string" || event.content.length > 400) return null;
-  const command = event.content.trim().match(
-    /^(@[^\r\n]{1,160}?(?:[,:]\s*|\s+))?(?:(?:ok(?:ay)?|yes|yep|sure|great|perfect|looks good)[,.!]?\s+)?(?:please\s+)?(?:go\s+ahead\s+(?:and\s+)?)?send\s+(?:(?:it|that|this|the\s+draft|the\s+feedback|my\s+feedback)\s+)?to\s+black\s?4(?:\s+please)?[.!]*$/i,
-  );
-  if (!command) return null;
-  if (command[1] && !event.tags.some(([type, id]) => type === "p" && FEEDBACK_HEX.test(id))) return null;
-  return {};
-}
-
-/** The draft the command answers: the message it replies to when that is a draft,
- * otherwise the newest draft before it in the same thread (or, outside a thread,
- * among the conversation's recent top-level messages). */
-export async function findFeedbackDraft(session, command, signal) {
-  const channel = feedbackChannel(command);
-  const { root, parent } = feedbackThread(command);
-  const filters = [];
-  if (parent && parent !== root) filters.push({ kinds: FEEDBACK_KINDS, ids: [parent], "#h": [channel], limit: 1 });
-  if (root) filters.push({ kinds: FEEDBACK_KINDS, ids: [root], "#h": [channel], limit: 1 });
-  filters.push({ kinds: FEEDBACK_KINDS, "#h": [channel], ...(root ? { "#e": [root] } : { top_level: true }), until: command.created_at, limit: 50 });
-  const drafts = (await session.readRemote(filters, { signal })).filter((event) =>
-    event && event.id !== command.id && FEEDBACK_KINDS.includes(event.kind) && feedbackChannel(event) === channel
-    && feedbackMs(event) <= feedbackMs(command) && parseFeedbackDraft(feedbackEventText(event))?.details);
-  const replied = drafts.find((event) => event.id === parent && parent !== root);
-  if (replied) return replied;
-  return drafts.filter((event) => event.id === root || (root ? feedbackThread(event).root === root : !feedbackThread(event).root))
-    .sort((a, b) => feedbackMs(b) - feedbackMs(a) || a.id.localeCompare(b.id))[0];
-}
-
-/** One report per person and draft: a retry, a second device or the agent's tool
- * all send the same ID, and Black 4 answers a repeated ID with the first receipt. */
-export async function feedbackReportId(viewer, draftId) {
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256",
-    new TextEncoder().encode(`black4.feedback.v1:${viewer}:${draftId}`)));
-  digest[6] = (digest[6] & 0x0f) | 0x40;
-  digest[8] = (digest[8] & 0x3f) | 0x80;
-  const hex = [...digest.slice(0, 16)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
-}
-
 // ---- updates: stamped from src/updates/ by `npm run build`; edit it there ----
 // ---- Updates nobody can miss ---------------------------------------------------
 // Everyone works on the released plugin (Joey, 2026-11-28: "We can't have
@@ -1070,7 +974,6 @@ export function apply(ctx) {
   let generation = 0;
   let linkOnConnect = false; // set by an interactive sign-in: link this Buzz's key once connected
   const registered = new Map(); // tool name -> disposer (if the host returns one)
-  let feedbackToolSpec = null; // black4_send_feedback_draft, offered only while feedback can be sent
   const clearTools = () => {
     for (const dispose of registered.values()) {
       try {
@@ -1828,12 +1731,6 @@ export function apply(ctx) {
       clearTools();
       listedNames = new Set((listed?.tools ?? []).map((tool) => tool.name));
       register(listed?.tools ?? [], init?.instructions ?? "");
-      if (feedbackToolSpec && listedNames.has("submit_product_feedback") && !registered.has(feedbackToolSpec.name)) {
-        try {
-          const handle = ctx.agents.addTool(feedbackToolSpec);
-          registered.set(feedbackToolSpec.name, typeof handle === "function" ? handle : handle?.dispose?.bind(handle) ?? null);
-        } catch (error) { note(`Buzz refused ${feedbackToolSpec.name}: ${error?.message ?? error}`); }
-      }
       let account = null;
       try {
         // whoami answers { data: { kind, email, … } }; older servers answered the fields bare.
@@ -2199,168 +2096,6 @@ export function apply(ctx) {
 
   // Every Black 4 screen draws in Buzz's own parts.
   const ui = buzzUi(React);
-  const canSendFeedback = () => state.status === "connected" && listedNames.has("submit_product_feedback");
-
-  function FeedbackModal({ title, close, children }) {
-    let HostDialog;
-    try { HostDialog = ctx.reflect?.get?.("ui")?.Dialog; } catch {}
-    if (HostDialog) return h(HostDialog, {
-      open: true, title, onOpenChange: (open) => { if (!open) close(); }, dismissOnOutsideClick: false,
-    }, children);
-    return h(ui.Notice, { title }, children, h(ui.Button, { onClick: close }, "Close"));
-  }
-
-  function FeedbackDialog({ close, initial = { title: "", details: "" } }) {
-    const current = useBridgeState();
-    const available = current.status === "connected" && listedNames.has("submit_product_feedback");
-    const [title, setTitle] = React.useState(initial.title);
-    const [details, setDetails] = React.useState(initial.details);
-    const [sending, setSending] = React.useState(false);
-    const [error, setError] = React.useState("");
-    const [sent, setSent] = React.useState(null);
-    const pending = React.useRef(null);
-    const busy = React.useRef(false);
-    if (!available && !sent) {
-      return h(FeedbackModal, { title: "Send to Black 4", close },
-        h(ui.Stack, null,
-          ui.Note(current.status === "connected" ? "Sending feedback is unavailable for this account." : "Sign in to Black 4 to send feedback."),
-          current.status !== "connected" ? h(SignInPrompt) : null));
-    }
-    async function send(event) {
-      event.preventDefault();
-      if (busy.current || sent) return;
-      const fields = { title: cleanFeedbackTitle(title), details: cleanFeedbackDetails(details) };
-      if (!fields.title || !fields.details) { setError("Enter a title and details."); return; }
-      if (!canSendFeedback()) { setError("Reconnect to Black 4 and try again."); return; }
-      busy.current = true;
-      setSending(true);
-      setError("");
-      pending.current ??= {
-        id: crypto.randomUUID(),
-        ...fields,
-        ...(listedNames.has("vote_product_roadmap_card") && initial?.kind ? { kind: initial.kind } : {}),
-        ...(listedNames.has("vote_product_roadmap_card") && initial?.impact ? { impact: initial.impact } : {}),
-      };
-      try {
-        const receipt = readAnswer(await request("tools/call", { name: "submit_product_feedback", arguments: pending.current }, { timeoutMs: CALL_TIMEOUT_MS }));
-        setSent(receipt);
-      } catch (reason) {
-        setError(String(reason?.message ?? reason));
-      } finally {
-        busy.current = false;
-        setSending(false);
-      }
-    }
-    return h(FeedbackModal, { title: "Send to Black 4", close: () => { if (!busy.current) close(); } },
-      sent ? h(ui.Stack, null,
-        ui.Line("Black 4 received your feedback.", { role: "status" }),
-        sent?.id ? ui.Caption(`Report ${sent.id}`) : null,
-        h(ui.Actions, null, h(ui.Button, { variant: "prominent", onClick: close }, "Done")))
-        : h(ui.Stack, { as: "form", gap: 4, onSubmit: send },
-          ui.Note("Share a roadmap request or product issue. Black 4 staff will receive the title and details shown here."),
-          h(ui.Input, {
-            "aria-label": "Title", placeholder: "Title", value: title, maxLength: 160,
-            disabled: !!pending.current, onChange: (event) => setTitle(event.target.value), autoFocus: true,
-          }),
-          h(ui.TextField, {
-            label: "Details", value: details, maxLength: 1600, rows: 4,
-            disabled: !!pending.current, onChange: setDetails,
-          }),
-          error ? ui.ErrorLine(error) : null,
-          h(ui.Actions, null,
-            h(ui.Button, { variant: "prominent", type: "submit", loading: sending }, pending.current && error ? "Retry send" : "Send to Black 4"),
-            h(ui.Button, { variant: "outline", onClick: close, disabled: sending }, "Close"))));
-  }
-
-  function FeedbackFromMessage({ message, close }) {
-    const initial = parseFeedbackDraft(message?.content);
-    return h(FeedbackDialog, { key: generation, close, initial });
-  }
-
-  // ---- “Send to Black 4” typed under a draft: sent by the person's own Buzz ----
-  const typedFeedback = new Map();
-  const typedSends = new Map();
-  const typedListeners = new Set();
-  const noteTyped = (id, value) => {
-    typedFeedback.set(id, value);
-    if (typedFeedback.size > 100) typedFeedback.delete(typedFeedback.keys().next().value);
-    for (const listener of [...typedListeners]) { try { listener(); } catch {} }
-  };
-  const sendTypedFeedback = (session, viewer, command, signal) => {
-    if (!session || command?.pubkey !== viewer || !feedbackCommandOf(command)) return null;
-    if (typedSends.has(command.id)) return typedSends.get(command.id);
-    noteTyped(command.id, { pending: true });
-    const run = (async () => {
-      if (Math.abs(Date.now() / 1000 - command.created_at) > FEEDBACK_COMMAND_WINDOW_S)
-        throw new Error("This request is too old to send. Choose Send to Black 4 on the draft instead.");
-      const message = await findFeedbackDraft(session, command, signal);
-      const draft = message ? parseFeedbackDraft(feedbackEventText(message)) : undefined;
-      if (!draft?.title || !draft.details) throw new Error("There is no Black 4 feedback draft above this message to send.");
-      if (!canSendFeedback()) throw Object.assign(new Error(state.status === "connected"
-        ? "Sending feedback is unavailable for this account." : "Sign in to Black 4 to send this feedback."), { draft });
-      const engaged = listedNames.has("vote_product_roadmap_card");
-      const receipt = readAnswer(await request("tools/call", { name: "submit_product_feedback", arguments: {
-        id: await feedbackReportId(viewer, message.id), title: draft.title, details: draft.details,
-        ...(engaged && draft.kind ? { kind: draft.kind } : {}), ...(engaged && draft.impact ? { impact: draft.impact } : {}),
-      } }, { timeoutMs: CALL_TIMEOUT_MS }));
-      return { receipt, draft };
-    })().then((sent) => {
-      noteTyped(command.id, sent);
-      return sent;
-    }, (error) => {
-      noteTyped(command.id, { error: String(error?.message ?? error), ...(error?.draft ? { draft: error.draft } : {}) });
-      typedSends.delete(command.id);
-      throw error;
-    });
-    typedSends.set(command.id, run);
-    return run;
-  };
-  const relayNow = () => { try { const snap = ctx.relay?.snapshot?.(); return snap?.status === "ready" && snap.session && snap.viewer ? snap : null; } catch { return null; } };
-  if (ctx.relay?.subscribe) ctx.effect(() => {
-    let watched = null;
-    let stopWatching = () => {};
-    const watch = () => {
-      const snap = relayNow();
-      if ((snap?.session ?? null) === watched) return;
-      stopWatching();
-      stopWatching = () => {};
-      watched = snap?.session ?? null;
-      if (!snap) return;
-      const { session, viewer } = snap;
-      // The outbox calls back after the relay accepts the person's message, in any chat.
-      const stopSend = session.outbox?.observeSend?.((event) => feedbackCommandOf(event)
-        ? () => { sendTypedFeedback(session, viewer, event)?.catch(() => {}); } : undefined);
-      // The same person on another of their devices: the shared report ID keeps it one report.
-      const stopLive = session.subscribeLive?.(({ events } = {}) => {
-        for (const event of events ?? []) {
-          if (event?.pubkey === viewer && !typedFeedback.has(event.id) && feedbackCommandOf(event))
-            sendTypedFeedback(session, viewer, event)?.catch(() => {});
-        }
-      });
-      stopWatching = () => { try { stopSend?.(); } catch {} try { stopLive?.(); } catch {} };
-    };
-    const stop = ctx.relay.subscribe(watch);
-    watch();
-    return () => { try { stop?.(); } catch {} stopWatching(); };
-  });
-
-  function TypedFeedbackReceipt({ message }) {
-    const [, setTick] = React.useState(0);
-    const [editing, setEditing] = React.useState(false);
-    React.useEffect(() => {
-      const listener = () => setTick((tick) => tick + 1);
-      typedListeners.add(listener);
-      return () => typedListeners.delete(listener);
-    }, []);
-    const notice = message?.id ? typedFeedback.get(message.id) : undefined;
-    if (!notice) return null;
-    if (notice.pending) return ui.Status("Sending to Black 4");
-    if (notice.receipt) return ui.Line(`Sent to Black 4 · ${notice.draft.title}${notice.receipt?.id ? ` · Report ${String(notice.receipt.id).slice(0, 8)}` : ""}`, { role: "status" });
-    return h(ui.Actions, null,
-      ui.Line(notice.error, { role: "status" }),
-      notice.draft ? h(ui.Button, { size: "sm", onClick: () => setEditing(true) }, "Review & send") : null,
-      editing ? h(FeedbackDialog, { key: generation, close: () => setEditing(false), initial: notice.draft }) : null);
-  }
 
   // ---- One-click Black 4 web app launcher in Buzz's top bar ----------------
   // Always one click away beside the community picker and profile menu; opens
@@ -2430,7 +2165,6 @@ export function apply(ctx) {
     // Every status change: Reviews forgets the last connection's data when it ends.
     status: { subscribe: (listener) => { const each = () => listener(state.status); listeners.add(each); each(); return () => listeners.delete(each); } },
     SignInPrompt,
-    feedback: { available: canSendFeedback, Dialog: FeedbackDialog },
     browser: ctx.browser?.available ? ctx.browser.View : null,
     // A maker's name and picture from the community's profiles, as Buzz shows a member.
     profile: (pubkey) => {
@@ -2516,13 +2250,11 @@ export function apply(ctx) {
   // cross this bridge. The OAuth session and generic MCP client stay here.
   const roadmapNames = new Set([
     "read_product_roadmap", "publish_product_roadmap", "vote_product_roadmap_card",
-    "submit_product_feedback", "read_my_product_feedback", "read_product_feedback", "triage_product_feedback",
     "list_roadmap_items", "save_roadmap_item", "list_businesses",
   ]);
   let roadmapIdentity = null;
   if (ctx.pluginOwner?.id === "ai.black4") {
     ctx.provide?.("black4Roadmap", Object.freeze({
-      handlesFeedback: true,
       inCore: true,
       snapshot() {
         if (state.status !== "connected" || (!listedNames.has("read_product_roadmap") && !listedNames.has("list_roadmap_items"))) return null;
@@ -2935,10 +2667,8 @@ export function apply(ctx) {
     const current = useBridgeState();
     const welcome = useWelcomeView();
     const appTarget = useAppLaunchTarget();
-    const [feedbackOpen, setFeedbackOpen] = React.useState(false);
     const out = ["signed-out", "signing-in", "idle"].includes(current.status);
     const connected = current.status === "connected";
-    const feedbackReady = connected && canSendFeedback();
     const canNavigate = typeof navigation()?.open === "function";
     return h("section", { "aria-labelledby": "b4-settings-title" },
       h(ui.Header, {
@@ -3012,17 +2742,9 @@ export function apply(ctx) {
             description: "Local vs. cloud agents, who they respond to, linked Black 4 identities, and human Reviews.",
             trailing: h(ui.Button, { size: "sm", variant: "subtle", onClick: openGuide }, "Open guide"),
           }))),
-        feedbackReady ? h("section", { "aria-label": "Product feedback" },
-          h(ui.SectionTitle, { title: "Product feedback" }),
-          h(ui.Group, null, h(ui.Row, {
-            title: "Send to Black 4",
-            description: "Request a roadmap item or report a Black 4 product issue.",
-            trailing: h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setFeedbackOpen(true) }, "Send to Black 4"),
-          }))) : null,
         current.hardwareError ? ui.ErrorLine(current.hardwareError) : null,
         current.reviewsError ? ui.ErrorLine(current.reviewsError) : null,
-        current.log.length ? h(ui.Disclosure, { title: "Connection log" }, ui.Pre(current.log.join("\n"))) : null),
-      feedbackOpen ? h(FeedbackDialog, { key: "feedback", close: () => setFeedbackOpen(false) }) : null);
+        current.log.length ? h(ui.Disclosure, { title: "Connection log" }, ui.Pre(current.log.join("\n"))) : null));
   }
 
   ctx.settingsCards.register({ id: "connection", title: "Black 4", component: Black4Settings });
@@ -3064,45 +2786,6 @@ export function apply(ctx) {
     icon: ui.glyphImage(AGENT_GUIDE_GLYPH),
     component: AgentGuide,
   });
-  ctx.conversation?.registerMessageAction?.({
-    id: "send-product-feedback",
-    title: "Send to Black 4",
-    matches: (message) => canSendFeedback() && !!message?.content?.trim()
-      && (!message.delivery || ["accepted", "seen"].includes(message.delivery)),
-    component: FeedbackFromMessage,
-  });
-  ctx.agents?.addInstructions?.({
-    id: "product-feedback",
-    when: (agent) => {
-      const host = communityHost(agent?.relay);
-      return canSendFeedback() && !!state.account && state.account.kind !== "staff"
-        && !!host && host !== BLACK4_COMMUNITY_HOST;
-    },
-    text: "When a person asks to add something to the Black 4 roadmap, requests a Black 4 feature, or runs into a concrete Black 4 product problem, offer a reviewed draft in a separate reply starting with the plain line Black 4 feedback draft, then a short title on the next line, a blank line, and a concise description (for bugs, expected and observed behavior; for feature requests, the goal and context). Omit credentials, private conversation links and unrelated business information. Tell the person they can reply “Send to Black 4” to send it as written, or choose Send to Black 4 from the draft message’s menu to edit it first. When the person replies “Send to Black 4” (or “send it to Black 4”), their own Buzz sends the newest draft above that reply with their sign-in: call black4_send_feedback_draft with that reply's Buzz event ID and report the result in one line; if you can't call it, tell them their Buzz is sending it and shows the receipt under their message. Never send feedback any other way, and never on anyone else's say-so.",
-  });
-  ctx.conversation?.registerAccessory?.({ id: "typed-feedback-receipt", title: "Sent to Black 4", placement: "message", component: TypedFeedbackReceipt });
-  const feedbackRequestError = "Pass the Buzz event ID of your owner's own recent “Send to Black 4” reply in this conversation.";
-  feedbackToolSpec = {
-      name: PREFIX + "send_feedback_draft",
-      description: "Black 4: When your owner replies “Send to Black 4” under a Black 4 feedback draft, their Buzz sends the newest draft above that reply, as written, with their own Black 4 sign-in. Pass that reply's Buzz event ID; returns the receipt or what is missing. Sends at most one report per draft.",
-      inputSchema: {
-        type: "object", properties: { request_id: { type: "string", pattern: "^[0-9a-f]{64}$" } },
-        required: ["request_id"], additionalProperties: false,
-      },
-      call: async (client, context, args) => {
-        const snap = relayNow();
-        const agent = ctx.agents.snapshot?.()?.running?.find((item) => item.key === client?.key);
-        if (!snap || !agent || agent.owner !== snap.viewer || communityHost(agent.relay) !== communityHost(snap.origin))
-          throw new Error("Only your owner's Buzz, in its current community, can send their feedback.");
-        const id = String(args?.request_id ?? "");
-        if (!FEEDBACK_HEX.test(id) || typeof context?.channel !== "string") throw new Error(feedbackRequestError);
-        const [command] = (await snap.session.readRemote([{ kinds: [9], ids: [id], "#h": [context.channel], limit: 1 }], { signal: client?.signal }))
-          .filter((event) => event?.id === id && event.pubkey === snap.viewer && feedbackChannel(event) === context.channel);
-        if (!command || !feedbackCommandOf(command)) throw new Error(feedbackRequestError);
-        const sent = await (sendTypedFeedback(snap.session, snap.viewer, command, client?.signal) ?? Promise.reject(new Error(feedbackRequestError)));
-        return `Sent to Black 4: ${sent.draft.title}${sent.receipt?.id ? ` (report ${sent.receipt.id})` : ""}.`;
-      },
-  };
   // Who the owner's agents may answer when someone else @mentions them: the
   // linked Buzz keys Black 4 lists for the owner (get_buzz_audience), read at
   // most every 5 minutes. Not connected, the agent has no Black 4 tools, so
@@ -8609,7 +8292,6 @@ function reviewsPart(ctx, bridge, services = {}) {
     const [bulk, setBulk] = React.useState(null);
     // Reject N asks why first: one reason, sent with each.
     const [bulkReject, setBulkReject] = React.useState(null); // null, or the reason typed so far
-    const [feedbackOpen, setFeedbackOpen] = React.useState(false);
     const setEntry = (entry) => setView({ entry });
     // The first waiting item is open from the start: one less click per session.
     const work = useWorked(current.filter, link.status === "connected", current.assignee);
@@ -8694,7 +8376,6 @@ function reviewsPart(ctx, bridge, services = {}) {
     const detail = current.entry
       ? h(ReviewItem, { key: "item", entry: current.entry, step, onCommand, bar: bulkBar })
       : link.status === "connected" && queue ? (bulkBar ? h(ui.Subview, { header: null, footer: bulkBar }, h(ui.PanelBody, null, empty)) : empty) : null;
-    const feedbackAvailable = Boolean(bridge.feedback?.available?.() && link.status === "connected");
     const waitingCount = current.assignee === REVIEW_ASSIGNEE_ALL && work.exact ? (work.queue?.total ?? order.length) : order.length;
     const headerBadge = link.status === "connected" && queue
       ? (waitingCount > 0
@@ -8705,13 +8386,11 @@ function reviewsPart(ctx, bridge, services = {}) {
       ? ui.Caption("J / K step · A approve · C changes")
       : null;
     return h(ui.Page, { label: "Reviews", fill: true, aurora: true, header: h(ui.PanelHeader, { title: "Reviews", glyph: "decisions", transparent: true, meta: headerBadge, actions: [
-      ...(feedbackAvailable ? [h(ui.Button, { key: "feedback", size: "sm", variant: "subtle", shape: "capsule", onClick: () => setFeedbackOpen(true) }, "Send to Black 4")] : []),
       ...accountActions(link, true),
       h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() }),
     ] }),
       onFocus: focusIn, onBlur: focusOut },
-      h(ui.Split, { key: "split", label: "Decisions waiting", list, listHeader, listFooter, detail }),
-      feedbackOpen && bridge.feedback?.Dialog ? h(bridge.feedback.Dialog, { key: "feedback-dialog", close: () => setFeedbackOpen(false) }) : null);
+      h(ui.Split, { key: "split", label: "Decisions waiting", list, listHeader, listFooter, detail }));
   }
 
   // ---- the side panel: one item, stepping through the queue -------------------
@@ -10751,16 +10430,6 @@ const COLUMNS = [
   { id: "later", label: "Later", glyph: "clock", tone: "violet" },
   { id: "done", label: "Done", glyph: "circleCheck", tone: "teal" },
 ];
-const FEEDBACK_KINDS = [
-  { id: "bug", label: "Bug" },
-  { id: "feature", label: "Feature" },
-  { id: "connector", label: "Connector" },
-];
-const FEEDBACK_IMPACTS = [
-  { id: "blocking", label: "Blocking" },
-  { id: "annoying", label: "Annoying" },
-  { id: "idea", label: "Idea" },
-];
 const STAFF_FILTERS = [
   { value: "all", label: "All" },
   { value: "work", label: "With chat" },
@@ -10807,12 +10476,6 @@ const parseBuzzMessageUrl = (url) => {
   } catch { return null; }
 };
 const cleanItemDetails = (value) => String(value ?? "").replace(/\r\n?/g, "\n").trim().slice(0, 4000).trimEnd().toWellFormed();
-const STOP_WORDS = new Set([
-  "the", "and", "for", "with", "that", "this", "from", "when", "into", "have", "has", "was", "are",
-  "not", "but", "you", "your", "our", "can", "cant", "could", "should", "would", "will", "just",
-  "more", "some", "also", "then", "than", "them", "they", "their", "what", "which", "about", "after",
-  "before", "still", "only", "been", "does", "dont", "cant", "black", "roadmap", "feedback",
-]);
 const BEGIN = "<!-- black4.roadmap v1 -->";
 const END = "<!-- /black4.roadmap -->";
 const ENTRY = "<!-- roadmap-card ";
@@ -10824,9 +10487,6 @@ const PRIVATE_TITLE = "Idea from a private chat";
 const errorText = (error) => error instanceof Error ? error.message : String(error);
 const columnName = (id) => COLUMNS.find((column) => column.id === id)?.label;
 const columnTone = (id) => COLUMNS.find((column) => column.id === id)?.tone ?? "neutral";
-const kindLabel = (id) => FEEDBACK_KINDS.find((item) => item.id === id)?.label ?? "Feature";
-const impactLabel = (id) => FEEDBACK_IMPACTS.find((item) => item.id === id)?.label ?? "Annoying";
-const impactTone = (id) => (id === "blocking" ? "magenta" : id === "annoying" ? "amber" : "neutral");
 const tag = (event, key) => event.tags.find(([name]) => name === key)?.[1];
 const messageChannel = (event) => {
   const tags = event.tags.filter(([name]) => name === "h");
@@ -10839,58 +10499,6 @@ const messageLink = ({ channel, id, root }) => `buzz://message?${new URLSearchPa
 })}`;
 const cleanTitle = (value) => value.trim().replace(/\s+/g, " ").slice(0, 160).trimEnd().toWellFormed();
 const lookupText = (value) => value.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
-
-function parseFeedbackDraft(content) {
-  const raw = String(content ?? "").slice(0, 4096).trim();
-  const match = raw.match(/^Black 4 feedback draft\r?\n([^\r\n]+)\r?\n([\s\S]+)$/);
-  if (!match) return null;
-  const title = cleanTitle(match[1]);
-  let rest = match[2].replace(/^\r?\n/, "");
-  let kind = "feature";
-  let impact = "annoying";
-  for (let i = 0; i < 2; i++) {
-    const kindMatch = rest.match(/^(?:Category|Kind|Type)\s*:\s*(bug|feature|connector)\r?\n+/i);
-    if (kindMatch) { kind = kindMatch[1].toLowerCase(); rest = rest.slice(kindMatch[0].length); continue; }
-    const impactMatch = rest.match(/^(?:Impact|Severity|Priority)\s*:\s*(blocking|annoying|idea)\r?\n+/i);
-    if (impactMatch) { impact = impactMatch[1].toLowerCase(); rest = rest.slice(impactMatch[0].length); continue; }
-    break;
-  }
-  const details = cleanDetails(rest);
-  if (!title || !details) return null;
-  return { title, details, kind, impact };
-}
-
-function similarityTerms(value) {
-  return [...new Set(
-    lookupText(value).replace(/[^a-z0-9\s]+/g, " ").split(" ")
-      .filter((term) => term.length >= 3 && !STOP_WORDS.has(term)),
-  )];
-}
-
-function findSimilarCards(cards, title, details = "", limit = 3) {
-  if (!Array.isArray(cards) || !cards.length) return [];
-  const normTitle = lookupText(title ?? "");
-  const titleTerms = similarityTerms(title ?? "");
-  const detailTerms = similarityTerms(details ?? "").slice(0, 16);
-  const terms = [...new Set([...titleTerms, ...detailTerms])];
-  if (!normTitle && !terms.length) return [];
-  return cards.flatMap((card) => {
-    const cardTitle = lookupText(card.title);
-    const cardText = `${cardTitle} ${lookupText(card.details ?? "")}`;
-    let score = 0;
-    if (normTitle.length >= 4 && (cardTitle === normTitle || cardTitle.includes(normTitle) || normTitle.includes(cardTitle))) score += 6;
-    for (const term of titleTerms) {
-      if (cardTitle.includes(term)) score += 2.5;
-      else if (cardText.includes(term)) score += 1;
-    }
-    for (const term of detailTerms) {
-      if (titleTerms.includes(term)) continue;
-      if (cardTitle.includes(term)) score += 1.5;
-      else if (cardText.includes(term)) score += 0.5;
-    }
-    return score >= 2 ? [{ card, score }] : [];
-  }).sort((a, b) => b.score - a.score || (b.card.upvotes ?? 0) - (a.card.upvotes ?? 0)).slice(0, limit).map(({ card }) => card);
-}
 
 async function hashPublicCardId(rawId) {
   if (!globalThis.crypto?.subtle) return null;
@@ -11147,8 +10755,8 @@ function createStore(session, active, lifetime) {
     queue = work.catch(() => {});
     return work;
   };
-  const add = ({ title, details, column = "later", source, command, privateSource, feedbackId }, signal, preflight) => {
-    const card = { id: feedbackId ?? command ?? source?.id ?? crypto.randomUUID(), title: cleanTitle(title),
+  const add = ({ title, details, column = "later", source, command, privateSource }, signal, preflight) => {
+    const card = { id: command ?? source?.id ?? crypto.randomUUID(), title: cleanTitle(title),
       details: cleanDetails(details), column, ...(source && { source }), ...(command && { command }),
       ...(privateSource && { privateSource: true }) };
     if (!card.title || !columnName(card.column)) throw new Error("Enter a title and choose a column.");
@@ -11519,8 +11127,7 @@ function apply(ctx) {
     return null;
   };
 
-  // Shared published-board cache so MessageCard accessories, FeedbackForm duplicate
-  // detection, ProductBoard, and Staff demand counts stay synchronized cleanly.
+  // Shared published-board cache so ProductBoard and Staff demand counts stay synchronized cleanly.
   let productCache = { generation: null, data: null, loadedAt: 0 };
   const productListeners = new Set();
   const subscribeProduct = (listener) => { productListeners.add(listener); return () => productListeners.delete(listener); };
@@ -11553,18 +11160,8 @@ function apply(ctx) {
     return promise;
   };
 
-  // Live untriaged feedback count for staff dock badge & Feedback tab CountBadge.
-  let feedbackBadge = { generation: null, count: 0 };
-  const feedbackBadgeListeners = new Set();
-  const subscribeFeedbackBadge = (listener) => { feedbackBadgeListeners.add(listener); return () => feedbackBadgeListeners.delete(listener); };
-  const setFeedbackBadgeCount = (generation, count) => {
-    if (feedbackBadge.generation === generation && feedbackBadge.count === count) return;
-    feedbackBadge = { generation, count: Math.max(0, Number(count) || 0) };
-    for (const listener of [...feedbackBadgeListeners]) listener();
-  };
-
-  // Closed-loop shipped notifications via Buzz OS notifications when a followed or
-  // reported card moves into Done on a subsequent refresh.
+  // Closed-loop shipped notifications via Buzz OS notifications when a followed
+  // card moves into Done on a subsequent refresh.
   let shippedCategory = null;
   try {
     shippedCategory = notificationsService?.register?.({ id: "roadmap-shipped", label: "Black 4 Roadmap shipped" }) ?? null;
@@ -11624,206 +11221,6 @@ function apply(ctx) {
   registerShortcut("col-done", "Move card to Done", { key: "4" }, () => boardCommands.moveSelected?.("done"), () => !!boardCommands.moveSelected);
   registerShortcut("close", "Close card inspector", { key: "Escape" }, () => boardCommands.closeInspector?.(), () => !!boardCommands.closeInspector);
 
-  function FeedbackForm({ bridge, identity, close, initial = { title: "", details: "" }, onSubmitted }) {
-    const engagement = hasEngagement(bridge);
-    const [title, setTitle] = useState(initial.title ?? "");
-    const [details, setDetails] = useState(initial.details ?? "");
-    const [kind, setKind] = useState(initial.kind ?? "feature");
-    const [impact, setImpact] = useState(initial.impact ?? "annoying");
-    const [linkedCard, setLinkedCard] = useState(initial.card ?? null);
-    const [votingId, setVotingId] = useState(null);
-    const [sending, setSending] = useState(false);
-    const [error, setError] = useState("");
-    const [sent, setSent] = useState(null);
-    const request = React.useRef(null);
-    const busy = React.useRef(false);
-    const cached = useSyncExternalStore(subscribeProduct, readProductCache, readProductCache);
-
-    useEffect(() => {
-      if (!identity) return;
-      void loadProductBoard(bridge, identity).catch(() => {});
-    }, [bridge, identity]);
-
-    const publishedCards = cached.generation === identity?.generation ? (cached.data?.cards ?? []) : [];
-    const similar = !linkedCard ? findSimilarCards(publishedCards, title, details, 3) : [];
-
-    async function voteCard(card) {
-      if (!engagement || votingId) return;
-      const nextVoted = !card.upvoted;
-      setVotingId(card.id);
-      setError("");
-      try {
-        const res = await bridge.call(identity, "vote_product_roadmap_card", { cardId: card.id, voted: nextVoted });
-        patchCachedVote(identity.generation, card.id, res.voted, res.upvotes);
-      } catch (reason) {
-        setError(errorText(reason));
-      } finally {
-        setVotingId(null);
-      }
-    }
-
-    async function send(event) {
-      event.preventDefault();
-      if (busy.current || sent) return;
-      const fields = { title: cleanTitle(title), details: cleanDetails(details) };
-      if (!fields.title || !fields.details) { setError("Enter a title and describe the issue."); return; }
-      busy.current = true;
-      setSending(true);
-      setError("");
-      request.current ??= {
-        id: crypto.randomUUID(),
-        ...fields,
-        ...(engagement ? { kind, impact, ...(linkedCard ? { cardId: linkedCard.id } : {}) } : {}),
-      };
-      try {
-        const receipt = await bridge.call(identity, "submit_product_feedback", request.current);
-        if (linkedCard && engagement) {
-          const updated = publishedCards.find((c) => c.id === linkedCard.id);
-          if (updated && !updated.upvoted) {
-            patchCachedVote(identity.generation, linkedCard.id, true, (updated.upvotes ?? 0) + 1);
-          }
-        }
-        setSent(receipt);
-        onSubmitted?.(receipt);
-      } catch (reason) { setError(errorText(reason)); }
-      finally { busy.current = false; setSending(false); }
-    }
-
-    const locked = !!request.current;
-    return h(Dialog, { title: "Send to Black 4", close: () => { if (!busy.current) close(); } },
-      sent ? h(ui.Stack, { gap: 4 },
-        h("p", { role: "status" }, "Black 4 received your feedback."),
-        ui.Caption(`Report ${sent.id}`),
-        engagement && ui.Note("Track its progress anytime under Black 4 Roadmap → My reports."),
-        h(ui.Actions, null,
-          h(ui.Button, { variant: "prominent", onClick: () => { close(); void openBoard(); } }, "Open Black 4 Roadmap"),
-          h(ui.Button, { variant: "outline", onClick: close }, "Done")))
-        : h(ui.Stack, { as: "form", gap: 4, onSubmit: send },
-          ui.Note("Black 4 staff will receive only the title, details, and tags shown here. Private chats and credentials are never included."),
-          engagement && h(ui.Stack, { gap: 2 },
-            h(ui.Tabs, {
-              variant: "segmented", label: "Feedback category", value: kind,
-              items: FEEDBACK_KINDS.map((item) => ({ value: item.id, label: item.label })),
-              onChange: (next) => { if (!locked) setKind(next); },
-            }),
-            h(ui.Tabs, {
-              variant: "segmented", label: "Impact", value: impact,
-              items: FEEDBACK_IMPACTS.map((item) => ({ value: item.id, label: item.label })),
-              onChange: (next) => { if (!locked) setImpact(next); },
-            })),
-          linkedCard && h(ui.Notice, { title: `Adding context to: ${linkedCard.title}` },
-            h(ui.Actions, null,
-              h(ui.Badge, { tone: linkedCard.column === "done" ? "success" : "neutral" }, columnName(linkedCard.column)),
-              !locked && h(ui.Button, { size: "sm", variant: "outline", onClick: () => setLinkedCard(null) }, "Detach"))),
-          h(ui.Input, { "aria-label": "Title", placeholder: "Short summary of the bug or request", value: title, maxLength: 160,
-            disabled: locked, onChange: (event) => setTitle(event.target.value), autoFocus: true }),
-          h(ui.TextField, { label: "What happened?", value: details, maxLength: 1600, rows: 4,
-            placeholder: "Expected vs. observed behavior (no credentials or private links)",
-            disabled: locked, onChange: setDetails }),
-          similar.length > 0 && h(ui.Stack, { gap: 2 },
-            h(ui.SectionTitle, { title: "Already on Black 4's roadmap?", subtitle: "Upvote an existing item or attach your details instead of filing a duplicate." }),
-            h(ui.Group, null, ...similar.map((card) => h(ui.Row, {
-              key: card.id,
-              title: card.title,
-              description: `${columnName(card.column)}${card.upvotes ? ` · ${card.upvotes} ${card.upvotes === 1 ? "supporter" : "supporters"}` : ""}`,
-              trailing: h(ui.Actions, null,
-                engagement && h(ui.Button, {
-                  size: "sm",
-                  variant: card.upvoted ? "prominent" : "outline",
-                  loading: votingId === card.id,
-                  onClick: () => voteCard(card),
-                }, card.upvoted ? `Following · ${card.upvotes}` : `+1${card.upvotes ? ` · ${card.upvotes}` : ""}`),
-                engagement && !locked && h(ui.Button, {
-                  size: "sm", variant: "subtle", onClick: () => setLinkedCard(card),
-                }, "Attach details")),
-            })))),
-          error && ui.ErrorLine(error),
-          h(ui.Actions, null, h(ui.Button, { variant: "prominent", type: "submit", loading: sending },
-            request.current && error ? "Retry send" : linkedCard ? "Send & attach to card" : "Send to Black 4"),
-          h(ui.Button, { onClick: close, disabled: sending }, "Close"))));
-  }
-
-  function FeedbackFromMessage({ message, close }) {
-    const bridge = useSyncExternalStore(observeBridge, connection, connection);
-    const identity = useSyncExternalStore(bridge?.subscribe ?? idleSubscribe, bridge?.snapshot ?? noIdentity, noIdentity);
-    const draft = parseFeedbackDraft(message.content);
-    const initial = draft ? { title: draft.title, details: draft.details, kind: draft.kind, impact: draft.impact } : undefined;
-    return identity ? h(FeedbackForm, { key: identity.generation, bridge, identity, close, initial })
-      : h(Dialog, { title: "Send to Black 4", close }, ui.Note("Sign in to Black 4 to send feedback."),
-        bridge && h(bridge.SignInPrompt));
-  }
-
-  function FeedbackDraftCard({ message }) {
-    const draft = parseFeedbackDraft(message?.content);
-    const bridge = useSyncExternalStore(observeBridge, connection, connection);
-    const identity = useSyncExternalStore(bridge?.subscribe ?? idleSubscribe, bridge?.snapshot ?? noIdentity, noIdentity);
-    const cached = useSyncExternalStore(subscribeProduct, readProductCache, readProductCache);
-    const [open, setOpen] = useState(false);
-    const [voting, setVoting] = useState(false);
-    const [error, setError] = useState("");
-    const [submittedId, setSubmittedId] = useState(null);
-
-    useEffect(() => {
-      if (!draft || !bridge || !identity) return;
-      void loadProductBoard(bridge, identity).catch(() => {});
-    }, [bridge, identity, Boolean(draft)]);
-
-    if (!draft || !bridge) return null;
-    const engagement = hasEngagement(bridge);
-    const publishedCards = identity && cached.generation === identity.generation ? (cached.data?.cards ?? []) : [];
-    const match = findSimilarCards(publishedCards, draft.title, draft.details, 1)[0] ?? null;
-
-    async function quickVote() {
-      if (!match || !identity || !engagement || voting) return;
-      setVoting(true);
-      setError("");
-      try {
-        const res = await bridge.call(identity, "vote_product_roadmap_card", { cardId: match.id, voted: !match.upvoted });
-        patchCachedVote(identity.generation, match.id, res.voted, res.upvotes);
-      } catch (reason) {
-        setError(errorText(reason));
-      } finally {
-        setVoting(false);
-      }
-    }
-
-    const subtitle = submittedId
-      ? `Sent to Black 4 · Report ${submittedId.slice(0, 8)}`
-      : match
-        ? `Already on roadmap · ${columnName(match.column)}${match.upvotes ? ` · ${match.upvotes} ${match.upvotes === 1 ? "supporter" : "supporters"}` : ""}`
-        : `${kindLabel(draft.kind)} · ${impactLabel(draft.impact)} · ${previewText(draft.details)}`;
-
-    return h(React.Fragment, null,
-      h(ui.MessageCard, { label: "Black 4 feedback draft" },
-        identity
-          ? h(ui.MessageRow, {
-              title: draft.title,
-              subtitle,
-              actions: [
-                match && engagement && h(ui.Button, {
-                  key: "vote", size: "sm", variant: match.upvoted ? "subtle" : "outline", loading: voting, onClick: quickVote,
-                }, match.upvoted ? "Following" : "+1 existing"),
-                h(ui.Button, {
-                  key: "send", size: "sm", variant: submittedId ? "outline" : "prominent",
-                  onClick: () => setOpen(true),
-                }, submittedId ? "Send again" : "Review & send to Black 4"),
-              ].filter(Boolean),
-            })
-          : h(ui.MessageRow, {
-              title: draft.title,
-              subtitle: "Sign in to Black 4 to review and send this feedback.",
-              actions: h(bridge.SignInPrompt),
-            }),
-        error && ui.ErrorLine(error)),
-      open && identity && h(FeedbackForm, {
-        key: `${identity.generation}:${match?.id ?? ""}`,
-        bridge, identity,
-        initial: { title: draft.title, details: draft.details, kind: draft.kind, impact: draft.impact, card: match ?? undefined },
-        onSubmitted: (receipt) => setSubmittedId(receipt.id),
-        close: () => setOpen(false),
-      }));
-  }
-
   function cardMeta(card, session, demandCount = 0) {
     const items = [];
     if (card.shippedAt) items.push(h(ui.TonePill, { key: "shipped", tone: "teal" }, `Shipped ${formatShortDate(card.shippedAt)}`));
@@ -11860,8 +11257,8 @@ function apply(ctx) {
   }
 
   function CardInspector({
-    card, target, roadmapName, canWrite, step, onBack, onClose, refresh, onFeedback,
-    demandCount = 0, publishedState = null, linkedReports = [], onVote, voting = false,
+    card, target, roadmapName, canWrite, step, onBack, onClose, refresh,
+    demandCount = 0, publishedState = null, onVote, voting = false,
   }) {
     const [section, setSection] = useState("overview");
     const [editing, setEditing] = useState(false);
@@ -11989,7 +11386,7 @@ function apply(ctx) {
             await target.open(destination);
           }),
         }, card.work ? "Open work chat" : "Start work chat"))
-      : (onFeedback || onVote)
+      : onVote
         ? h(ui.DecisionBar, {
             status: ui.Caption(
               card.upvotes > 0
@@ -11997,11 +11394,10 @@ function apply(ctx) {
                 : "Published Black 4 roadmap",
             ),
           },
-          onVote && h(ui.TonePill, {
+          h(ui.TonePill, {
             key: "vote", tone: "cyan", size: "md", active: !!card.upvoted, loading: voting,
             onClick: () => onVote(card),
-          }, card.upvoted ? `Following · ${card.upvotes ?? 1}` : `+1 · Follow${card.upvotes ? ` (${card.upvotes})` : ""}`),
-          onFeedback && h(ui.Button, { key: "feedback", size: "sm", variant: "prominent", onClick: () => onFeedback(card) }, "Add context"))
+          }, card.upvoted ? `Following · ${card.upvotes ?? 1}` : `+1 · Follow${card.upvotes ? ` (${card.upvotes})` : ""}`))
         : null;
 
     if (section === "work" && canEmbedThread) {
@@ -12019,7 +11415,6 @@ function apply(ctx) {
 
     const demandPills = [
       totalRequests > 0 && h(ui.TonePill, { key: "req", tone: "cyan" }, `+${totalRequests} ${totalRequests === 1 ? "customer request" : "customer requests"}`),
-      linkedReports.length > 0 && h(ui.TonePill, { key: "rep", tone: "magenta" }, `${linkedReports.length} linked ${linkedReports.length === 1 ? "report" : "reports"}`),
       publishedState === "published" && h(ui.TonePill, { key: "pub", tone: "teal" }, "Published to customers"),
       publishedState === "draft" && h(ui.TonePill, { key: "draft", tone: "amber" }, "Draft · Not published"),
       card.shippedAt && h(ui.TonePill, { key: "ship", tone: "teal" }, `Shipped ${formatShortDate(card.shippedAt)}`),
@@ -12060,15 +11455,7 @@ function apply(ctx) {
               trailing: card.work && canEmbedThread
                 ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setSection("work") }, "View chat")
                 : null,
-            }))),
-        linkedReports.length > 0 && h(ui.ContextBox, {
-          label: "Linked customer feedback", trailing: linkedReports.length, inset: false, padded: false,
-        }, h(ui.Group, null, ...linkedReports.map((item) => h(ui.Row, {
-          key: item.id,
-          title: item.title,
-          description: previewText(item.details),
-          trailing: h(ui.TonePill, { tone: impactTone(item.impact) }, `${kindLabel(item.kind)} · ${impactLabel(item.impact)}`),
-        }))))));
+            })))));
 
     return h(ui.Subview, { header, footer: workFooter }, subbar, overviewBody);
   }
@@ -12261,281 +11648,6 @@ function apply(ctx) {
         }));
 
     return h(ui.BoardWorkspace, { label, board, detail, showing: !!detail });
-  }
-
-  function LinkCardDialog({ cards, report, onLink, close }) {
-    const [query, setQuery] = useState("");
-    const [linkingId, setLinkingId] = useState(null);
-    const [error, setError] = useState("");
-    const allCards = cards ?? [];
-    const matches = query.trim()
-      ? searchCards(allCards, query).slice(0, 12)
-      : (() => {
-          const suggested = report ? findSimilarCards(allCards, report.title, report.details, 5) : [];
-          const seen = new Set(suggested.map((card) => card.id));
-          return [...suggested, ...allCards.filter((card) => !seen.has(card.id))].slice(0, 12);
-        })();
-
-    async function pick(card) {
-      if (linkingId) return;
-      setLinkingId(card.id);
-      setError("");
-      try {
-        await onLink(card);
-        close();
-      } catch (reason) {
-        setError(errorText(reason));
-      } finally {
-        setLinkingId(null);
-      }
-    }
-
-    return h(Dialog, { title: "Link report to existing card", close: () => { if (!linkingId) close(); } },
-      h(ui.Stack, { gap: 4 },
-        ui.Note("Links this customer report to the chosen card, increments its demand count, and keeps the customer updated in My reports."),
-        h(ui.SearchField, { label: "Search roadmap cards", placeholder: "Search cards…", value: query, onChange: setQuery, width: "100%" }),
-        matches.length > 0
-          ? h(ui.Group, null, ...matches.map((card) => h(ui.Row, {
-              key: card.id,
-              title: card.title,
-              description: `${columnName(card.column)}${card.details ? ` · ${previewText(card.details).slice(0, 90)}` : ""}`,
-              trailing: h(ui.Button, {
-                size: "sm", variant: "prominent", loading: linkingId === card.id, disabled: !!linkingId && linkingId !== card.id,
-                onClick: () => pick(card),
-              }, "Link"),
-            })))
-          : h(ui.EmptyState, { glyph: "route", title: "No matching cards", description: "Try a shorter keyword or clear the search.", frame: "none" }),
-        error && ui.ErrorLine(error),
-        h(ui.Actions, null, h(ui.Button, { variant: "outline", disabled: !!linkingId, onClick: close }, "Cancel"))));
-  }
-
-  function StaffFeedbackWorkspace({ bridge, identity, target, cards, onAdded }) {
-    const engagement = hasEngagement(bridge);
-    const [data, setData] = useState(null);
-    const [error, setError] = useState("");
-    const [selected, setSelected] = useState(null);
-    const [adding, setAdding] = useState(false);
-    const [linking, setLinking] = useState(false);
-    const [dismissing, setDismissing] = useState(false);
-    const alive = React.useRef(true);
-    const refresh = React.useCallback(async () => {
-      try {
-        const inbox = await bridge.call(identity, "read_product_feedback");
-        if (alive.current) {
-          setData(inbox);
-          setError("");
-          setFeedbackBadgeCount(identity.generation, inbox.totalUntriaged ?? inbox.reports?.length ?? 0);
-        }
-      } catch (reason) {
-        if (alive.current) setError(errorText(reason));
-      }
-    }, [bridge, identity]);
-    useEffect(() => { alive.current = true; void refresh(); return () => { alive.current = false; }; }, [refresh]);
-
-    const reports = data?.reports ?? [];
-    const activeId = selected && reports.some((item) => item.id === selected) ? selected : reports[0]?.id ?? null;
-    const report = reports.find((item) => item.id === activeId);
-
-    async function dismiss() {
-      if (!report) return;
-      setDismissing(true);
-      try {
-        await bridge.call(identity, "triage_product_feedback", { id: report.id, outcome: "dismissed" });
-        setSelected(null);
-        await refresh();
-      } catch (reason) { setError(errorText(reason)); }
-      finally { setDismissing(false); }
-    }
-
-    let list;
-    if (error && !data) list = h(ui.Failure, { message: error, retry: refresh });
-    else if (!data) list = h(ui.Skeleton, { layout: "list" });
-    else if (!reports.length) list = h(ui.EmptyState, {
-      glyph: "inbox", title: "No customer reports",
-      description: "Reports customers send from their Buzz communities will appear here for triage.",
-      frame: "none",
-    });
-    else list = h(ui.Stack, { gap: 4 },
-      h(ui.ListGroup, { label: "Customer reports", count: data.totalUntriaged ?? reports.length, spaced: true },
-        ...reports.map((item) => h(ui.BoardCard, {
-          key: item.id,
-          eyebrow: [
-            h(ui.TonePill, { key: "tag", tone: impactTone(item.impact) }, `${kindLabel(item.kind)} · ${impactLabel(item.impact)}`),
-            item.receivedAt ? ui.Caption(formatShortDate(item.receivedAt)) : null,
-          ].filter(Boolean),
-          title: item.title,
-          summary: previewText(item.details),
-          meta: [
-            item.reporter && h(ui.TonePill, { key: "who", tone: "neutral" }, item.reporter),
-            item.linkedCardId && h(ui.TonePill, { key: "att", tone: "teal" }, "Attached"),
-          ].filter(Boolean),
-          selected: item.id === activeId,
-          onOpen: () => setSelected(item.id),
-        }))),
-      data.more && ui.Note("More reports will appear as you triage these."));
-
-    const detail = (narrow) => report
-      ? h(ui.Subview, {
-          header: h(ui.PanelHeader, {
-            title: "Customer report",
-            lead: h(ui.TonePill, { tone: impactTone(report.impact), dot: true }, `${kindLabel(report.kind)} · ${impactLabel(report.impact)}`),
-            navigation: narrow && selected ? h(ui.IconButton, { label: "Back to reports", glyph: "back", large: true, onClick: () => setSelected(null) }) : null,
-            actions: [h(ui.IconButton, { key: "refresh", label: "Refresh feedback", glyph: "refresh", onClick: refresh })],
-          }),
-          footer: h(ui.DecisionBar, {
-            status: error ? ui.Line(error, { role: "alert", danger: true }) : ui.Caption(`Reported by ${report.reporter}`),
-          },
-          h(ui.Button, { key: "add", size: "sm", variant: "prominent", disabled: dismissing, onClick: () => setAdding(true) }, "Add to roadmap"),
-          engagement && h(ui.Button, { key: "link", size: "sm", variant: "outline", disabled: dismissing, onClick: () => setLinking(true) }, "Link to existing card"),
-          report.state === "new" && h(ui.Button, { key: "dismiss", size: "sm", variant: "subtle", loading: dismissing, onClick: dismiss }, "Dismiss")),
-        },
-        h(ui.PanelBody, null,
-          h(ui.Stack, { gap: 4 },
-            ui.Title(report.title),
-            h(ui.ChipRow, null,
-              h(ui.TonePill, { tone: impactTone(report.impact) }, `${kindLabel(report.kind)} · ${impactLabel(report.impact)}`),
-              h(ui.TonePill, { tone: "neutral" }, report.reporter),
-              report.receivedAt && h(ui.TonePill, { tone: "neutral" }, formatShortDate(report.receivedAt)),
-              report.linkedCardId && h(ui.TonePill, { tone: "teal" }, "Customer attached to card")),
-            h(ui.ContextBox, { label: "Report details" },
-              h(CardMarkdown, { content: report.details, session: target?.session })))))
-      : h(ui.EmptyState, { glyph: "inbox", title: reports.length ? "Choose a report" : "Inbox clear", frame: "none" });
-
-    return h(React.Fragment, null,
-      h(ui.Split, { key: "split", label: "Customer feedback", list, detail, showing: !!selected }),
-      linking && report && h(LinkCardDialog, {
-        key: "link-dialog",
-        cards: cards ?? [],
-        report,
-        close: () => setLinking(false),
-        onLink: async (pickedCard) => {
-          if (!staffBoard(target, identity)) throw new Error("Open the Black 4 roadmap again.");
-          await bridge.call(identity, "triage_product_feedback", {
-            id: report.id, outcome: "linked", rawCardId: pickedCard.id,
-          });
-          setSelected(null);
-          await refresh();
-          await onAdded?.();
-        },
-      }),
-      adding && report && h(CardForm, {
-        key: "add-form",
-        title: "Add feedback to roadmap", initial: { title: report.title, details: report.details },
-        note: "Edit the title and context customers can see when the board is published.",
-        submitLabel: "Add card", close: () => setAdding(false),
-        save: async (fields) => {
-          if (!staffBoard(target, identity)) throw new Error("Open the Black 4 roadmap again.");
-          const held = await bridge.call(identity, "triage_product_feedback", { id: report.id, outcome: "adding" });
-          if (held.outcome === "added") return;
-          const created = await target.store.add({ ...fields, feedbackId: report.id });
-          await bridge.call(identity, "triage_product_feedback", {
-            id: report.id, outcome: "added",
-            ...(engagement && created?.id ? { rawCardId: created.id } : {}),
-          });
-        },
-        onDone: async () => { setAdding(false); setSelected(null); await refresh(); await onAdded?.(); },
-      }));
-  }
-
-  function MyReportsWorkspace({ bridge, identity, onOpenCard, onNewFeedback }) {
-    const [data, setData] = useState(null);
-    const [error, setError] = useState("");
-    const [selected, setSelected] = useState(null);
-    const alive = React.useRef(true);
-    const refresh = React.useCallback(async () => {
-      if (!identity) return;
-      try {
-        const res = await bridge.call(identity, "read_my_product_feedback");
-        if (alive.current) {
-          setData(res);
-          setError("");
-          const shippedCards = (res.reports ?? []).map((r) => r.card).filter((c) => c && c.column === "done");
-          notifyShippedItems(identity.generation, shippedCards);
-        }
-      } catch (reason) {
-        if (alive.current) setError(errorText(reason));
-      }
-    }, [bridge, identity]);
-    useEffect(() => { alive.current = true; void refresh(); return () => { alive.current = false; }; }, [refresh]);
-
-    const reports = data?.reports ?? [];
-    const activeId = selected && reports.some((item) => item.id === selected) ? selected : reports[0]?.id ?? null;
-    const report = reports.find((item) => item.id === activeId);
-
-    const stateLabel = (item) => {
-      if (item.state === "shipped") return "Shipped";
-      if (item.state === "on_roadmap") return item.card ? `On roadmap · ${columnName(item.card.column)}` : "On roadmap";
-      if (item.state === "dismissed") return "Closed";
-      return "Sent";
-    };
-
-    const stateTone = (item) => {
-      if (item.state === "shipped") return "teal";
-      if (item.state === "on_roadmap" && item.card) return columnTone(item.card.column);
-      if (item.state === "on_roadmap") return "cyan";
-      return "neutral";
-    };
-
-    let list;
-    if (error && !data) list = h(ui.Failure, { message: error, retry: refresh });
-    else if (!data) list = h(ui.Skeleton, { layout: "list" });
-    else if (!reports.length) list = h(ui.EmptyState, {
-      glyph: "inbox", title: "No reports sent yet",
-      description: "Send a bug or feature request from here or from any message in Buzz to track it as Black 4 builds and ships it.",
-      action: onNewFeedback && h(ui.Button, { variant: "prominent", onClick: onNewFeedback }, "Send to Black 4"),
-      frame: "none",
-    });
-    else list = h(ui.ListGroup, { label: "Your reports", count: reports.length, spaced: true },
-      ...reports.map((item) => h(ui.BoardCard, {
-        key: item.id,
-        eyebrow: [
-          h(ui.TonePill, { key: "st", tone: stateTone(item), dot: true }, stateLabel(item)),
-          item.receivedAt ? ui.Caption(formatShortDate(item.receivedAt)) : null,
-        ].filter(Boolean),
-        title: item.title,
-        summary: previewText(item.details),
-        meta: [
-          item.kind && h(ui.TonePill, { key: "k", tone: "neutral" }, kindLabel(item.kind)),
-          item.impact && h(ui.TonePill, { key: "i", tone: impactTone(item.impact) }, impactLabel(item.impact)),
-        ].filter(Boolean),
-        selected: item.id === activeId,
-        onOpen: () => setSelected(item.id),
-      })));
-
-    const detail = (narrow) => report
-      ? h(ui.Subview, {
-          header: h(ui.PanelHeader, {
-            title: stateLabel(report),
-            lead: h(ui.TonePill, { tone: stateTone(report), dot: true }, stateLabel(report)),
-            navigation: narrow && selected ? h(ui.IconButton, { label: "Back to reports", glyph: "back", large: true, onClick: () => setSelected(null) }) : null,
-            actions: [h(ui.IconButton, { key: "refresh", label: "Refresh my reports", glyph: "refresh", onClick: refresh })],
-          }),
-          footer: report.card && onOpenCard
-            ? h(ui.DecisionBar, {
-                status: ui.Caption(report.card.shippedAt ? `Shipped ${formatShortDate(report.card.shippedAt)}` : `Stage: ${columnName(report.card.column)}`),
-              }, h(ui.Button, { size: "sm", variant: "prominent", onClick: () => onOpenCard(report.card.id) }, "Open on roadmap"))
-            : null,
-        },
-        h(ui.PanelBody, null,
-          h(ui.Stack, { gap: 4 },
-            ui.Title(report.title),
-            h(ui.ChipRow, null,
-              h(ui.TonePill, { tone: stateTone(report), dot: true }, stateLabel(report)),
-              h(ui.TonePill, { tone: "neutral" }, kindLabel(report.kind)),
-              h(ui.TonePill, { tone: impactTone(report.impact) }, impactLabel(report.impact)),
-              report.receivedAt && h(ui.TonePill, { tone: "neutral" }, formatShortDate(report.receivedAt))),
-            h(ui.ContextBox, { label: "Submitted details" },
-              h(CardMarkdown, { content: report.details })),
-            report.card && h(ui.ContextBox, { label: "Linked roadmap item", inset: false, padded: false },
-              h(ui.Group, null,
-                h(ui.Row, {
-                  title: report.card.title,
-                  description: `Tracked in ${columnName(report.card.column)}${report.card.shippedAt ? ` · Shipped ${formatShortDate(report.card.shippedAt)}` : ""}`,
-                  trailing: onOpenCard && h(ui.Button, { size: "sm", variant: "subtle", onClick: () => onOpenCard(report.card.id) }, "View card →"),
-                }))))))
-      : h(ui.EmptyState, { glyph: "inbox", title: reports.length ? "Choose a report" : "No reports yet", frame: "none" });
-
-    return h(ui.Split, { label: "My reports", list, detail, showing: !!selected });
   }
 
   function ShippedWorkspace({ cards, selected, onSelect, detail }) {
@@ -13255,7 +12367,6 @@ function apply(ctx) {
     const [query, setQuery] = useState("");
     const [columnFilter, setColumnFilter] = useState("all");
     const [selected, setSelected] = useState(null);
-    const [reporting, setReporting] = useState(null);
     const [votingId, setVotingId] = useState(null);
     const searchRef = React.useRef(null);
     const sequence = React.useRef(0);
@@ -13277,7 +12388,6 @@ function apply(ctx) {
     useEffect(() => { void refresh(); return () => { ++sequence.current; }; }, [refresh]);
 
     const cards = data?.cards ?? [];
-    const showingMyReports = tab === "my-reports" || layout === "my-reports";
     const matched = searchCards(cards, query, layout === "list" && columnFilter !== "all" ? columnFilter : undefined);
     const ordered = layout === "shipped"
       ? [...matched].filter((card) => card.column === "done").sort((a, b) => (b.shippedAt ?? "").localeCompare(a.shippedAt ?? ""))
@@ -13314,16 +12424,16 @@ function apply(ctx) {
 
     useEffect(() => {
       boardCommands = {
-        modalOpen: !!reporting,
-        next: !showingMyReports && ordered.length ? () => {
+        modalOpen: false,
+        next: ordered.length ? () => {
           const idx = ordered.findIndex((c) => c.id === effectiveSelected);
           setSelected(ordered[Math.min(idx + 1, ordered.length - 1)].id);
         } : undefined,
-        previous: !showingMyReports && ordered.length ? () => {
+        previous: ordered.length ? () => {
           const idx = ordered.findIndex((c) => c.id === effectiveSelected);
           setSelected(ordered[idx <= 0 ? 0 : idx - 1].id);
         } : undefined,
-        focusSearch: !showingMyReports ? () => searchRef.current?.focus?.() : undefined,
+        focusSearch: () => searchRef.current?.focus?.(),
         closeInspector: layout === "board" && selected ? () => setSelected(null) : undefined,
       };
       return () => { boardCommands = {}; };
@@ -13333,7 +12443,6 @@ function apply(ctx) {
       { value: "board", label: "Board" },
       { value: "list", label: "List" },
       { value: "shipped", label: "Shipped" },
-      ...(engagement && identity ? [{ value: "my-reports", label: "My reports" }] : []),
     ];
 
     const header = h(ui.PanelHeader, {
@@ -13342,22 +12451,18 @@ function apply(ctx) {
         ? h(ui.TonePill, { tone: "teal", dot: true }, `${cards.length} ${cards.length === 1 ? "item" : "items"}`)
         : null,
       actions: [
-        identity && (data?.publication || showingMyReports) && h(ui.Tabs, {
-          key: "layout", variant: "segmented", label: "View layout", value: showingMyReports ? "my-reports" : layout,
-          items: layoutItems, onChange: (next) => {
-            if (tab === "my-reports" && next !== "my-reports") onTab("product");
-            setLayout(next);
-          },
+        identity && data?.publication && h(ui.Tabs, {
+          key: "layout", variant: "segmented", label: "View layout", value: layout,
+          items: layoutItems, onChange: setLayout,
         }),
         identity && h(ui.IconButton, { key: "refresh", label: "Refresh Black 4 Roadmap", glyph: "refresh", onClick: refresh }),
-        identity && h(ui.Button, { key: "feedback", size: "sm", variant: "prominent", onClick: () => setReporting({ title: "", details: "" }) }, "Send to Black 4"),
       ].filter(Boolean),
     });
 
-    const toolbar = (navTabs || (identity && data?.publication && !showingMyReports))
+    const toolbar = (navTabs || (identity && data?.publication))
       ? h(ui.Toolbar, {
           flush: true, transparent: true,
-          trailing: identity && data?.publication && !showingMyReports ? [
+          trailing: identity && data?.publication ? [
             query && ui.Caption(`${matched.length} of ${cards.length}`),
             h(ui.SearchField, { key: "search", inputRef: searchRef, label: "Search Black 4 Roadmap", placeholder: "Search roadmap…", value: query, onChange: setQuery, shortcut: "/" }),
           ].filter(Boolean) : undefined,
@@ -13374,7 +12479,6 @@ function apply(ctx) {
       voting: votingId === current.id,
       onBack: narrow ? () => setSelected(null) : undefined,
       onClose: !narrow && layout === "board" ? () => setSelected(null) : undefined,
-      onFeedback: (item) => setReporting({ title: cleanTitle(`Feedback: ${item.title}`), details: "", card: item }),
     }) : null;
 
     let body;
@@ -13383,15 +12487,6 @@ function apply(ctx) {
       description: "The product board is available through your Black 4 account.",
       frame: "none", action: h(bridge.SignInPrompt),
     }));
-    else if (showingMyReports) body = h(MyReportsWorkspace, {
-      bridge, identity,
-      onNewFeedback: () => setReporting({ title: "", details: "" }),
-      onOpenCard: (cardId) => {
-        setSelected(cardId);
-        if (tab === "my-reports") onTab("product");
-        if (layout === "my-reports") setLayout("board");
-      },
-    });
     else if (error && !data) body = h(ui.PanelBody, null, h(ui.Failure, { message: error, retry: refresh }));
     else if (!data) body = h(ui.Skeleton, { layout: layout === "board" ? "board" : "list" });
     else if (!data.publication) body = h(ui.PanelBody, null, h(ui.EmptyState, {
@@ -13421,8 +12516,7 @@ function apply(ctx) {
       onBlur: (event) => { if (!event.currentTarget.contains(event.relatedTarget)) boardFocused = false; },
     },
       toolbar,
-      body,
-      identity && reporting && h(FeedbackForm, { bridge, identity, initial: reporting, close: () => setReporting(null) }));
+      body);
   }
 
   function PublishBoard({ bridge, identity, target, close, onPublished }) {
@@ -13593,10 +12687,8 @@ function apply(ctx) {
     const [addingColumn, setAddingColumn] = useState(null);
     const [publishing, setPublishing] = useState(false);
     const [publishedMeta, setPublishedMeta] = useState(null);
-    const [feedbackReports, setFeedbackReports] = useState([]);
     const [demandByRawId, setDemandByRawId] = useState(() => new Map());
     const [publishedRawIds, setPublishedRawIds] = useState(null);
-    const [reportsByRawId, setReportsByRawId] = useState(() => new Map());
     const searchRef = React.useRef(null);
     const generation = React.useRef(0);
     let roadmap, channelError;
@@ -13623,15 +12715,8 @@ function apply(ctx) {
     const refreshStaffMeta = React.useCallback(async (force = false) => {
       if (!canTriage || !bridge || !identity) return;
       try {
-        const [published, inbox] = await Promise.all([
-          loadProductBoard(bridge, identity, { force }),
-          bridge.call(identity, "read_product_feedback").catch(() => null),
-        ]);
+        const published = await loadProductBoard(bridge, identity, { force });
         if (published) setPublishedMeta(published);
-        if (inbox) {
-          setFeedbackReports(inbox.reports ?? []);
-          setFeedbackBadgeCount(identity.generation, inbox.totalUntriaged ?? inbox.reports?.length ?? 0);
-        }
       } catch {}
     }, [canTriage, bridge, identity]);
 
@@ -13658,42 +12743,30 @@ function apply(ctx) {
 
     const cards = channelId && data?.channelId === channelId ? data.cards : undefined;
 
-    // Map published card demand counts, publication status, and linked reports back to local #roadmap cards via SHA-256(rawId).
+    // Map published card demand counts and publication status back to local #roadmap cards via SHA-256(rawId).
     useEffect(() => {
       if (!cards?.length || !publishedMeta?.cards?.length) {
         setDemandByRawId(new Map());
         setPublishedRawIds(publishedMeta ? new Set() : null);
-        setReportsByRawId(new Map());
         return;
       }
       let cancelled = false;
       const byPublic = new Map(publishedMeta.cards.map((item) => [item.id, item.upvotes ?? 0]));
-      const byLinked = new Map();
-      for (const report of feedbackReports) {
-        if (!report.linkedCardId) continue;
-        const bucket = byLinked.get(report.linkedCardId) ?? [];
-        bucket.push(report);
-        byLinked.set(report.linkedCardId, bucket);
-      }
       Promise.all(cards.map(async (card) => [card.id, await hashPublicCardId(card.id)])).then((pairs) => {
         if (cancelled) return;
         const map = new Map();
         const pubSet = new Set();
-        const linkedMap = new Map();
         for (const [rawId, pubId] of pairs) {
           if (!pubId) continue;
           if (byPublic.has(pubId)) pubSet.add(rawId);
           const count = byPublic.get(pubId) ?? 0;
           if (count > 0) map.set(rawId, count);
-          const linkedList = byLinked.get(pubId);
-          if (linkedList?.length) linkedMap.set(rawId, linkedList);
         }
         setDemandByRawId(map);
         setPublishedRawIds(pubSet);
-        setReportsByRawId(linkedMap);
       }).catch(() => {});
       return () => { cancelled = true; };
-    }, [cards, publishedMeta, feedbackReports]);
+    }, [cards, publishedMeta]);
 
     const filteredCards = React.useMemo ? cards : cards;
     const applyQuickFilter = (listCards) => {
@@ -13723,22 +12796,21 @@ function apply(ctx) {
       }
     }, [canWrite, target, refresh]);
 
-    const showingFeedback = !panel && canTriage && tab === "feedback";
     useEffect(() => {
       if (panel) return;
       boardCommands = {
         modalOpen: !!addingColumn || publishing,
-        next: !showingFeedback && ordered.length ? () => {
+        next: ordered.length ? () => {
           const idx = ordered.findIndex((c) => c.id === effectiveSelected);
           setSelected(ordered[Math.min(idx + 1, ordered.length - 1)].id);
         } : undefined,
-        previous: !showingFeedback && ordered.length ? () => {
+        previous: ordered.length ? () => {
           const idx = ordered.findIndex((c) => c.id === effectiveSelected);
           setSelected(ordered[idx <= 0 ? 0 : idx - 1].id);
         } : undefined,
-        focusSearch: !showingFeedback ? () => searchRef.current?.focus?.() : undefined,
-        newCard: !showingFeedback && canWrite ? () => setAddingColumn("later") : undefined,
-        moveSelected: !showingFeedback && canWrite && current ? (col) => {
+        focusSearch: () => searchRef.current?.focus?.(),
+        newCard: canWrite ? () => setAddingColumn("later") : undefined,
+        moveSelected: canWrite && current ? (col) => {
           if (current.column !== col) void handleMoveCard(current.id, col, null);
         } : undefined,
         closeInspector: layout === "board" && selected ? () => setSelected(undefined) : undefined,
@@ -13754,7 +12826,6 @@ function apply(ctx) {
             key: current.id, card: current, target, roadmapName, canWrite, step, refresh,
             demandCount: demandByRawId.get(current.id) ?? 0,
             publishedState: publishedRawIds ? (publishedRawIds.has(current.id) ? "published" : "draft") : null,
-            linkedReports: reportsByRawId.get(current.id) ?? [],
             onBack: () => setSelected(undefined),
           }));
       }
@@ -13816,24 +12887,24 @@ function apply(ctx) {
       title: "Roadmap", glyph: "route", transparent: true,
       meta: cards ? h(ui.TonePill, { tone: "teal", dot: true }, `${roadmapName} · ${cards.length} ${cards.length === 1 ? "card" : "cards"}`) : null,
       actions: [
-        !showingFeedback && cards && h(ui.Tabs, {
+        cards && h(ui.Tabs, {
           key: "layout", variant: "segmented", label: "View layout", value: layout,
           items: [{ value: "board", label: "Board" }, { value: "list", label: "List" }],
           onChange: setLayout,
         }),
-        !showingFeedback && canTriage && h(ui.TonePill, {
+        canTriage && h(ui.TonePill, {
           key: "publish", tone: publishTone, dot: true, size: "md",
           onClick: () => setPublishing(true),
         }, publishText),
-        !showingFeedback && channelId && h(ui.IconButton, { key: "refresh", label: "Refresh roadmap", glyph: "refresh", onClick: () => { void refresh(); void refreshStaffMeta(true); } }),
-        !showingFeedback && canWrite && h(ui.Button, { key: "add", size: "sm", variant: "prominent", onClick: () => setAddingColumn("later") }, "+ New card"),
+        channelId && h(ui.IconButton, { key: "refresh", label: "Refresh roadmap", glyph: "refresh", onClick: () => { void refresh(); void refreshStaffMeta(true); } }),
+        canWrite && h(ui.Button, { key: "add", size: "sm", variant: "prominent", onClick: () => setAddingColumn("later") }, "+ New card"),
       ].filter(Boolean),
     });
 
-    const toolbar = (navTabs || (!showingFeedback && cards))
+    const toolbar = (navTabs || cards)
       ? h(ui.Toolbar, {
           flush: true, transparent: true,
-          trailing: !showingFeedback && cards ? [
+          trailing: cards ? [
             h(ui.FilterPills, {
               key: "filter", label: "Quick filter", value: quickFilter,
               items: STAFF_FILTERS, onChange: setQuickFilter,
@@ -13847,9 +12918,7 @@ function apply(ctx) {
       : null;
 
     let body;
-    if (showingFeedback) {
-      body = h(StaffFeedbackWorkspace, { bridge, identity, target, cards, onAdded: async () => { await refresh(); await refreshStaffMeta(true); } });
-    } else if (channelError || error) {
+    if (channelError || error) {
       body = h(ui.PanelBody, null, h(ui.Failure, { message: channelError || error, retry: channelError ? undefined : refresh }));
     } else if (!channelId) {
       body = list.status === "ready"
@@ -13886,7 +12955,6 @@ function apply(ctx) {
           step,
           demandCount: demandByRawId.get(current.id) ?? 0,
           publishedState: publishedRawIds ? (publishedRawIds.has(current.id) ? "published" : "draft") : null,
-          linkedReports: reportsByRawId.get(current.id) ?? [],
           refresh,
           onBack: narrow ? () => setSelected(undefined) : undefined,
           onClose: !narrow && layout === "board" ? () => setSelected(undefined) : undefined,
@@ -13912,19 +12980,10 @@ function apply(ctx) {
       }));
   }
 
-  function RoadmapBadge() {
-    const bridge = useSyncExternalStore(observeBridge, connection, connection);
-    const identity = useSyncExternalStore(bridge?.subscribe ?? idleSubscribe, bridge?.snapshot ?? noIdentity, noIdentity);
-    const badge = useSyncExternalStore(subscribeFeedbackBadge, () => feedbackBadge, () => feedbackBadge);
-    if (!identity?.staff || badge.generation !== identity.generation || badge.count <= 0) return null;
-    return h(ui.CountBadge, { count: badge.count, label: `${badge.count} customer feedback reports waiting` });
-  }
-
   function Board({ panel = false }) {
     const snapshot = useSyncExternalStore(relayService.subscribe, relayService.snapshot, relayService.snapshot);
     const bridge = useSyncExternalStore(observeBridge, connection, connection);
     const identity = useSyncExternalStore(bridge?.subscribe ?? idleSubscribe, bridge?.snapshot ?? noIdentity, noIdentity);
-    const badge = useSyncExternalStore(subscribeFeedbackBadge, () => feedbackBadge, () => feedbackBadge);
     const bizCache = useSyncExternalStore(subscribeBusinesses, readBusinessCache, readBusinessCache);
     const [view, setView] = useState(null);
     const select = (tab) => setView({ scope: snapshot.scope, tab });
@@ -13941,9 +13000,6 @@ function apply(ctx) {
       : null;
     const target = runtime;
     const connected = snapshot.status === "ready" && snapshot.session === target?.session;
-    const canTriage = connected && !!bridge && staffBoard(target, identity);
-    const engagement = hasEngagement(bridge);
-    const untriagedCount = identity && badge.generation === identity.generation ? badge.count : 0;
 
     const showCustomerDefault = customerCapable && (
       (!isBlack4Community) || (isBlack4Community && !!identity?.staff)
@@ -13961,12 +13017,10 @@ function apply(ctx) {
               ...(customerCapable && identity?.staff ? [{ value: "customer", label: customerTabLabel }] : []),
               { value: "local", label: "Black 4 roadmap" },
               { value: "product", label: "Public view" },
-              ...(canTriage ? [{ value: "feedback", label: "Feedback", count: untriagedCount }] : []),
             ]
           : [
               ...(customerCapable ? [{ value: "customer", label: customerTabLabel }] : []),
               { value: "product", label: "Black 4 public roadmap" },
-              ...(!customerCapable && engagement && identity ? [{ value: "my-reports", label: "My reports" }] : []),
               ...(!customerCapable && connected ? [{ value: "local", label: "Community roadmap" }] : []),
             ])
       : null;
@@ -13985,11 +13039,11 @@ function apply(ctx) {
         isBlack4Community, activeBusiness, businesses, navTabs, tab, onTab: select,
       });
     }
-    if (!panel && bridge && (tab === "product" || tab === "my-reports")) {
+    if (!panel && bridge && tab === "product") {
       return h(ProductBoard, { key: viewKey, bridge, identity, navTabs, tab, onTab: select });
     }
     if (connected) {
-      return h(ConnectedBoard, { key: viewKey, target, panel, bridge, identity, navTabs, tab: tab === "feedback" && !canTriage ? "local" : tab, onTab: select });
+      return h(ConnectedBoard, { key: viewKey, target, panel, bridge, identity, navTabs, tab, onTab: select });
     }
     return h(ui.Page, { label: "Roadmap", header: h(ui.PanelHeader, { title: "Roadmap", glyph: "route" }) },
       h(ui.EmptyState, { glyph: "route", title: "Open a Buzz community", frame: "none" }));
@@ -13997,7 +13051,7 @@ function apply(ctx) {
 
   ctx.pages.register({
     id: "board", title: "Roadmap", primary: true, placement: "dock", layout: "workspace",
-    icon: ui.glyphImage("route"), badge: RoadmapBadge, component: Board,
+    icon: ui.glyphImage("route"), component: Board,
   });
   ctx.panels.register({
     id: "board", title: "Roadmap", matches: (target) => target === PANEL,
@@ -14014,22 +13068,7 @@ function apply(ctx) {
       && (!message.delivery || ["accepted", "seen"].includes(message.delivery)) && message.audience !== "agents",
     component: CaptureForm,
   });
-  if (PLUGIN !== "ai.black4") {
-    ctx.conversation.registerMessageAction({
-      id: "send-product-feedback", title: "Send to Black 4",
-      matches: (message, session) => !connection()?.handlesFeedback && runtime?.session === session && !!connection()?.snapshot()
-        && !!message.content.trim() && (!message.delivery || ["accepted", "seen"].includes(message.delivery)),
-      component: FeedbackFromMessage,
-    });
-    ctx.agents.addInstructions({
-      id: "product-feedback",
-      when: (agent) => !connection()?.handlesFeedback && runtime?.active() && originKey(agent.relay) === originKey(runtime.origin)
-        && originKey(runtime.origin) !== BLACK4_ORIGIN && connection()?.snapshot()?.staff === false,
-      text: "When a person runs into a concrete Black 4 product problem or feature gap, first call roadmap_search_product with their message's Buzz event ID to see if Black 4 already tracks or shipped it. If it is already on the roadmap, tell them its current stage (Now, Next, Later, or Done) and offer to let them +1 or add their context. Otherwise offer a reviewed draft in a separate reply, starting with the plain line Black 4 feedback draft, then a short title on the next line, optional Category: bug|feature|connector and Impact: blocking|annoying|idea lines, a blank line, and a concise description with expected and observed behavior. Omit credentials, private conversation links and unrelated business information. Tell the person they can click Review & send to Black 4 right below the draft (or choose Send to Black 4 from the draft message’s menu). Never send feedback on their behalf.",
-    });
-  }
   ctx.conversation.registerAccessory({ id: "roadmap-receipt", title: "Roadmap receipt", placement: "message", component: CommandReceipt });
-  ctx.conversation.registerAccessory({ id: "feedback-draft", title: "Black 4 feedback draft", placement: "message", component: FeedbackDraftCard });
   const currentAgentTarget = (client, context) => {
     const target = runtime;
     const agent = agentsService.snapshot().running.find((item) => item.key === client.key);
@@ -14084,7 +13123,7 @@ function apply(ctx) {
 
   ctx.agents.addTool({
     name: "roadmap_search_product",
-    description: "Search Black 4's published product roadmap (Now, Next, Later, Done) before drafting product feedback or bug reports. Pass the ID of the owner's recent message in this conversation.",
+    description: "Search Black 4's published public roadmap (Now, Next, Later, Done). Pass the ID of the owner's recent message in this conversation.",
     inputSchema: {
       type: "object",
       properties: {
@@ -14140,7 +13179,7 @@ function apply(ctx) {
   });
   ctx.agents.addInstructions({
     id: "roadmap-capture",
-    text: "Two roadmaps exist: each business's Customer Roadmap (list_roadmap_items / save_roadmap_item in Black 4 MCP) and the Black 4 Public Roadmap (roadmap_search_product). Whenever a person asks to add, update, or track an item, decision, blocker, onboarding step, or request on their business's roadmap (for example “add that to the roadmap”), first call list_roadmap_items (including Done) to avoid duplicates, then call save_roadmap_item with that business's businessId, a concise title, details, stage (now/next/later/done), kind (decision/blocker/onboarding/request/task), waitingOn (black4/customer/none), and sourceUrl (buzz://message?channel=...&id=...) when from a public channel. Never copy private conversation text into a shared ticket. When in Black 4's #roadmap channel, call roadmap_search before adding a card, or roadmap_capture when your owner says “Add that to the roadmap”.",
+    text: "Two roadmaps exist: each business's Customer Roadmap (list_roadmap_items / save_roadmap_item in Black 4 MCP) and the Black 4 Public Roadmap (roadmap_search_product). Whenever a person shares product feedback, a feature request, bug, decision, blocker, or onboarding step to track (for example “add that to the roadmap”), first call list_roadmap_items (including Done) to avoid duplicates, then call save_roadmap_item with that business's businessId, a concise title, details, stage (now/next/later/done), kind (decision/blocker/onboarding/request/task), waitingOn (black4/customer/none), and sourceUrl (buzz://message?channel=...&id=...) when from a public channel. Never copy private conversation text into a shared ticket. When in Black 4's #roadmap channel, call roadmap_search before adding a card, or roadmap_capture when your owner says “Add that to the roadmap”.",
   });
 }
 apply(ctx);
