@@ -3826,6 +3826,8 @@ def _start(d):
         env["BUZZ_ACP_PERMISSION_MODE"] = "default"
     else:
         env.update(FULL_ACCESS[harness])
+    # Without an executable Black 4 connector the agent has zero Black 4 MCP access,
+    # so the customer-VM principal check applies whenever BLACK4_MCP is present.
     if customer_vm_runner() and os.access(BLACK4_MCP, os.X_OK):
         problem = customer_vm_principal_problem(d, s)
         if problem: fail(problem)
@@ -5619,6 +5621,25 @@ def _whoami_data(result):
     return (data or {}).get("data", data) if isinstance(data, dict) else {}
 
 
+def _whoami_business_ids(data):
+    """Extract normalized business IDs from whoami's `businesses` field, or None
+    if malformed or non-list (for example staff `"all"`). Live Platform Control
+    returns business objects (`{"businessId": "...", ...}`), while older test
+    fixtures pass bare ID strings; accept both and fail closed on any other shape."""
+    raw = data.get("businesses")
+    if not isinstance(raw, list):
+        return None
+    ids = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            ids.append(item.strip())
+        elif isinstance(item, dict) and isinstance(item.get("businessId"), str) and item["businessId"].strip():
+            ids.append(item["businessId"].strip())
+        else:
+            return None
+    return ids
+
+
 def seated_problem(d, s):
     """Why this customer-facing agent may not start, or None. Black 4 acts as
     an agent's owner unless the agent is seated in a business (Platform
@@ -5628,39 +5649,60 @@ def seated_problem(d, s):
     if status != "ok": return f"Black 4 could not confirm this agent's seat ({result}), so it does not start."
     data = _whoami_data(result)
     business = s.get("businessId")
-    if data.get("kind") == "customer" and data.get("businesses") == [business]: return None
+    businesses = _whoami_business_ids(data)
+    if data.get("kind") == "customer" and businesses == [business]: return None
     return (f"This customer-facing agent is not seated in {business}: Black 4 would let it act as its owner ({data.get('kind') or 'unknown'}). "
             "Black 4 staff seat it first (seat_agent with this agent's key and that business).")
+
+
+def customer_vm_allowed_businesses():
+    """The non-empty set of business IDs this customer cloud VM is allowed to
+    serve, read from runner.json (`allowedBusinessIds` and/or `businessId`)."""
+    cfg = runner()
+    allowed = []
+    raw_list = cfg.get("allowedBusinessIds")
+    if isinstance(raw_list, list):
+        for item in raw_list:
+            if isinstance(item, str) and item.strip() and item.strip() not in allowed:
+                allowed.append(item.strip())
+    single = cfg.get("businessId")
+    if isinstance(single, str) and single.strip() and single.strip() not in allowed:
+        allowed.append(single.strip())
+    return allowed
 
 
 def customer_vm_principal_problem(d, s):
     """Why an agent on a dedicated customer cloud VM may not start, or None.
     Customer VMs run full-capability agents (`access: "full"`), so they must
     never start an agent whose Black 4 MCP identity resolves to Black 4 staff
-    (cross-business access). Every agent must resolve to `kind == "customer"`,
-    and when bound to a business (`businessId`), its businesses list must match
-    that single business (via a customer owner link or a staff-created seat)."""
+    or reaches any business outside this host's declared `allowedBusinessIds`
+    in runner.json (including for `owner-only` agents)."""
+    business = s.get("businessId")
+    # A VM provisioned before allowedBusinessIds existed has only {"profile":"customer-vm"}: it falls back to the
+    # agent's own business rather than refusing every agent (the staff check below still applies).
+    allowed = customer_vm_allowed_businesses() or ([business] if business else [])
     status, result = ask_black4(d, s, "whoami")
     if status != "ok":
         return f"Black 4 could not confirm this agent's customer scope ({result}), so it does not start."
     data = _whoami_data(result)
     kind = data.get("kind")
-    businesses = data.get("businesses")
-    business = s.get("businessId")
+    businesses = _whoami_business_ids(data)
     if kind != "customer":
-        target = business or runner().get("businessId") or "its business"
+        target = business or (allowed[0] if allowed else "its business")
         return (f"This agent on a customer cloud VM would act as {kind or 'unknown'} (cross-business access), not a customer. "
-                f"Black 4 staff must seat it in {target} first (seat_agent with this agent's key and businessId) before starting it.")
+                f"Black 4 staff must bind/seat it in {target} first before starting it.")
+    if not businesses:
+        return "Black 4 returned no customer businesses for this agent, so it does not start on a customer cloud VM."
+    if allowed and not set(businesses).issubset(set(allowed)):
+        return (f"This agent reaches businesses outside this customer VM's allowlist "
+                f"(whoami: {businesses!r}, host allows: {allowed!r}). Bind/seat it strictly inside {allowed!r} first.")
     if business:
-        if businesses == [business]: return None
-        return (f"This agent on a customer cloud VM is not scoped strictly to {business}: Black 4 reports {businesses!r}. "
-                f"Black 4 staff must seat it in {business} first (seat_agent with this agent's key and that business).")
-    runner_biz = runner().get("businessId")
-    if isinstance(businesses, list) and len(businesses) > 0:
-        if runner_biz and runner_biz not in businesses:
-            return f"This agent's customer account does not belong to {runner_biz}, so it does not start on this customer cloud VM."
-        return None
-    return "Black 4 returned no customer businesses for this agent, so it does not start on a customer cloud VM."
+        if allowed and business not in allowed:
+            return f"This agent targets {business}, which is outside this customer VM's allowlist ({allowed!r})."
+        if businesses != [business]:
+            return (f"This agent on a customer cloud VM is not scoped strictly to {business}: Black 4 reports {businesses!r}. "
+                    f"Bind/seat it in {business} first.")
+    return None
 
 
 def tool_allowed(name):
