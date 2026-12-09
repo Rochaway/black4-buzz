@@ -2921,14 +2921,20 @@ def alert_text(incident, known=None):
     """The line(s) for an incident's state. `known` is what alerts.json holds
     for it: a close with no started_at of its own takes the start the open
     came with."""
-    policy = _plain(incident.get("policy_name")) or _plain(incident.get("condition_name")) or "Alert"
-    summary = _plain(incident.get("summary"), 600)
+    doc = incident.get("documentation") if isinstance(incident.get("documentation"), dict) else {}
+    condition = incident.get("condition") if isinstance(incident.get("condition"), dict) else {}
+    # A log-match alert has no recovery: Monitoring closes it on a timer (autoClose).
+    # Its policy's documentation subject carries what the log line said.
+    log_match = "conditionMatchedLog" in condition
+    policy = _plain(doc.get("subject")) or _plain(incident.get("policy_name")) or _plain(incident.get("condition_name")) or "Alert"
+    summary = "" if log_match and doc.get("subject") else _plain(incident.get("summary"), 600)
     url = incident.get("url") if isinstance(incident.get("url"), str) and incident["url"].startswith("https://") else None
     state = incident.get("state") if isinstance(incident.get("state"), str) else "unknown"
     started = epoch_of(incident.get("started_at")) or (known or {}).get("startedAt")
     if state == "closed":
         ended = epoch_of(incident.get("ended_at")) or time.time()
         after = f" (after {max(1, round((ended - started) / 60))} min)" if started else ""
+        if log_match: return f"Closed after {max(1, round((ended - started) / 60))} min: {policy}. Log alerts close on a timer, so check it is really fixed." if started else f"Closed: {policy}. Log alerts close on a timer, so check it is really fixed."
         return f"✅ Recovered: {policy}{after}"
     dot = "🔴" if state == "open" else "ℹ️"
     head = f"{dot} {policy}: {summary}" if summary else f"{dot} {policy}"
