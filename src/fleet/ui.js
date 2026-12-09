@@ -468,7 +468,7 @@ function fleetScreens(React, store, bridge) {
     Group, Row, Stack, Actions, CountBadge, ChipRow, Avatar, Notice, Failure, Input, TextField,
     EmptyState, Skeleton, Lines, Line, Strong, Caption, Value, Alert,
     StatusDot, StatusBadge, Menu, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow,
-    AvatarStack, Tabs, AvatarCell, SwitchRow, LeftMeter, LogoTile, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, InitialTile,
+    AvatarStack, Tabs, AvatarCell, SwitchRow, LeftMeter, LogoTile, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, InitialTile, DotLabel,
   } = ui;
 
   /** A provider's own mark; a letter when we carry no mark. */
@@ -1218,28 +1218,28 @@ function fleetScreens(React, store, bridge) {
         render: ({ agent }) => h(AvatarCell, { avatar: h(Avatar, { name: agent.name, picture: agent.picture, size: "tiny", shape: "squircle" }) },
           Strong(agent.name),
           h(FleetTeamBadge, { team: agent.team }),
-          Caption(agent.owner?.name ?? agent.owner?.email ?? "Unknown owner")),
+          agent.owner?.name || agent.owner?.email ? Caption(agent.owner.name ?? agent.owner.email) : null),
       },
       {
         key: "health", label: "Health", sortable: true, width: "12%",
         render: ({ agent }) => agent.retired ? Lines(
           h(StatusBadge, { tone: "stopped", title: "Nothing runs it and nothing has been heard from it in 30 days" }, "Retired"),
           Caption(agent.retired.since ? `Last heard ${fleetFormatAge(Date.parse(agent.retired.since), now)} ago` : "No activity on record")) : Lines(
-          h(StatusBadge, { tone: fleetHealthTone(agent.health), title: agent.reasons?.join(" · ") || fleetHealthLabel(agent.health) }, fleetHealthLabel(agent.health)),
+          h(DotLabel, { tone: fleetHealthTone(agent.health), title: agent.reasons?.join(" · ") || fleetHealthLabel(agent.health) }, fleetHealthLabel(agent.health)),
           agent.reasons?.[0] ? Caption(agent.reasons[0]) : null),
       },
       {
         key: "state", label: "Activity", sortable: true, width: "15%",
         render: ({ agent }) => Lines(
-          h(StatusBadge, { tone: fleetStateTone(agent.state) }, fleetStateLabel(agent.state)),
+          h(DotLabel, { tone: fleetStateTone(agent.state) }, fleetStateLabel(agent.state)),
           agent.current?.summary ? Caption(agent.current.summary) : null),
       },
       {
         key: "runs", label: "Runs on", sortable: true, width: "13%",
         // One label, like the other columns: where it runs, and only a problem with that place as a second word.
-        render: ({ agent }) => agent.host?.healthy === false ? h(StatusBadge, { tone: "down", title: `${fleetRunsOn(agent)} isn't answering` }, fleetRunsOn(agent))
-          : agent.host?.needsApproval ? h(StatusBadge, { tone: "warning", title: "Waiting for you to approve your Black 4 sign-in" }, fleetRunsOn(agent))
-          : h(Badge, null, fleetRunsOn(agent)),
+        render: ({ agent }) => agent.host?.healthy === false ? h(DotLabel, { tone: "down", title: `${fleetRunsOn(agent)} isn't answering` }, fleetRunsOn(agent))
+          : agent.host?.needsApproval ? h(DotLabel, { tone: "warning", title: "Waiting for you to approve your Black 4 sign-in" }, fleetRunsOn(agent))
+          : Caption(fleetRunsOn(agent)),
       },
       {
         key: "communities", label: "Communities", sortable: true, width: "14%",
@@ -1247,12 +1247,11 @@ function fleetScreens(React, store, bridge) {
           const list = agent.deployments ?? [];
           if (!list.length) return Caption(agent.black4 ? "Black 4 only" : "None");
           // Worst first: "Bravo Goods · Needs a look" before "Alpha Supply · Working".
-          return h(ChipRow, null, ...list.slice(0, 2).map((d) => h(StatusBadge, {
-            key: `${d.agentPubkey ?? agent.pubkey}@${d.communityId}`,
-            tone: d.health === "ok" ? fleetStateTone(d.state) : fleetHealthTone(d.health),
-            title: `${d.name}: ${d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text ?? "needs a look" : fleetStateLabel(d.state)}`,
-          }, d.name)),
-            list.length > 2 ? Caption(`+${list.length - 2}`) : null);
+          const first = list[0];
+          return Lines(h(DotLabel, {
+            tone: first.health === "ok" ? fleetStateTone(first.state) : fleetHealthTone(first.health),
+            title: list.map((d) => `${d.name}: ${d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text ?? "needs a look" : fleetStateLabel(d.state)}`).join("\n"),
+          }, first.name), list.length > 1 ? Caption(list.length === 2 ? `and ${list[1].name}` : `and ${list.length - 1} more`) : null);
         },
       },
       {
@@ -1265,7 +1264,7 @@ function fleetScreens(React, store, bridge) {
           const caption = compactions ? Caption(fleetPlural(compactions, "reset", "resets")) : null;
           if (!full) return compactions ? Lines(Strong("—"), caption) : Caption("—");
           return Lines(
-            h(StatusBadge, { tone: full.context.percent >= FLEET_CONTEXT_WARN ? "warning" : "ok", title: fleetVitalsLine({ health: full }) ?? "" }, `${Math.round(full.context.percent)}%`),
+            h(DotLabel, { tone: full.context.percent >= FLEET_CONTEXT_WARN ? "warning" : "ok", title: fleetVitalsLine({ health: full }) ?? "" }, `${Math.round(full.context.percent)}%`),
             caption);
         },
       },
