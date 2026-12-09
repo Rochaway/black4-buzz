@@ -82,7 +82,8 @@ test("Subscriptions opens with one row per subscription and keeps access gaps vi
   const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {} };
   const { CommandCenterPage } = fleetScreens(stubReact(), store, { memory: { view: "subscriptions" } });
   const result = walkText(CommandCenterPage()).join(" ");
-  assert.match(result, /Subscription Quota left Tokens \(24h\) +Codex · staff@example.test 1 agent · First cloud No quota reading/);
+  assert.match(result, /Subscription Left Resets in +Codex · staff@example.test 1 agent No reading yet —/);
+  assert.doesNotMatch(result, /Tokens|cloud ·|Add subscription/, "the landing view is subscriptions, what is left and when it resets");
   assert.match(result, /Second cloud needs browser approval/);
   assert.doesNotMatch(result, /Planner/, "agents stay folded under their subscription until it is opened");
   assert.doesNotMatch(result, /Share this device/);
