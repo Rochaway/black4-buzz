@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: Release channel (test on staging before promoting the same commit to stable)
+        description: Release channel (staging, stable, or staging-and-stable to promote both in one run)
         type: choice
-        options: [staging, stable]
+        options: [staging, stable, staging-and-stable]
         default: staging
         required: true
       ref:
@@ -18,6 +18,7 @@ on:
         default: true
 permissions:
   contents: write
+  checks: read
 concurrency:
   group: plugin-release
   cancel-in-progress: false
@@ -25,6 +26,9 @@ jobs:
   promote:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    env:
+      # Pinned block/buzz-app commit (v1.0.14) used to build the buzzodz packer.
+      BUZZ_APP_REF: 0920b7b29addbaefa1a961c2d3220c69a4dd80e1
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,53 +38,109 @@ jobs:
         env:
           CHANNEL: ${{ inputs.channel }}
           TARGET_SHA: ${{ inputs.ref }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          previous_sha=$(bash scripts/check-plugin-promotion.sh "$CHANNEL" "$TARGET_SHA")
-          if [ "$previous_sha" = "$TARGET_SHA" ]; then
-            echo "::notice::$CHANNEL is already at $TARGET_SHA"
-            echo "noop=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          if [ "$CHANNEL" = "staging-and-stable" ]; then
+            previous_staging=$(bash scripts/check-plugin-promotion.sh staging "$TARGET_SHA")
+            previous_stable=$(git rev-parse refs/remotes/origin/stable)
+            if [ "$previous_stable" = "$TARGET_SHA" ] && [ "$previous_staging" = "$TARGET_SHA" ]; then
+              echo "::notice::staging and stable are already at $TARGET_SHA"
+              echo "noop=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "previous_staging=$previous_staging" >> "$GITHUB_OUTPUT"
+            echo "previous_sha=$previous_stable" >> "$GITHUB_OUTPUT"
+          else
+            previous_sha=$(bash scripts/check-plugin-promotion.sh "$CHANNEL" "$TARGET_SHA")
+            if [ "$previous_sha" = "$TARGET_SHA" ]; then
+              echo "::notice::$CHANNEL is already at $TARGET_SHA"
+              echo "noop=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "previous_sha=$previous_sha" >> "$GITHUB_OUTPUT"
           fi
 
-          echo "previous_sha=$previous_sha" >> "$GITHUB_OUTPUT"
+          # Skip re-running the full test suite when GitHub CI already passed on this exact commit.
+          ci_verified=false
+          ok_count=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TARGET_SHA}/check-runs?per_page=100" \
+            --jq '[.check_runs[] | select(.status == "completed" and .conclusion == "success" and (.name == "check" or .name == "check-windows")) | .name] | unique | length' \
+            2>/dev/null || echo 0)
+          if [ "$ok_count" = "2" ]; then
+            ci_verified=true
+            echo "::notice::Exact commit $TARGET_SHA already passed CI (check + check-windows); running fast parity check only."
+          fi
+          echo "ci_verified=$ci_verified" >> "$GITHUB_OUTPUT"
           git checkout --detach "$TARGET_SHA"
       - uses: actions/setup-node@v4
         if: steps.resolve.outputs.noop != 'true'
         with:
           node-version: 22
+      - name: Fast bundle parity check
+        if: steps.resolve.outputs.noop != 'true' && steps.resolve.outputs.ci_verified == 'true'
+        run: |
+          node scripts/check-build-folder.mjs
+          node kit/build.mjs --check
+          node src/build.mjs --check
+          node subscriptions/build.mjs --check
       - name: Verify the candidate
-        if: steps.resolve.outputs.noop != 'true'
+        if: steps.resolve.outputs.noop != 'true' && steps.resolve.outputs.ci_verified != 'true'
         run: |
           npm run setup
           npm run check
           npm run test:subscriptions
+      - name: Restore cached buzzodz packer
+        id: buzzodz-cache
+        if: steps.resolve.outputs.noop != 'true' && (inputs.channel == 'stable' || inputs.channel == 'staging-and-stable') && inputs.create_release
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/buzzodz-bin
+          key: buzzodz-v1-linux-${{ env.BUZZ_APP_REF }}
       - uses: actions/checkout@v4
-        if: steps.resolve.outputs.noop != 'true' && inputs.channel == 'stable' && inputs.create_release
+        if: steps.resolve.outputs.noop != 'true' && (inputs.channel == 'stable' || inputs.channel == 'staging-and-stable') && inputs.create_release && steps.buzzodz-cache.outputs.cache-hit != 'true'
         with:
           repository: block/buzz-app
-          ref: 0920b7b29addbaefa1a961c2d3220c69a4dd80e1 # v1.0.14
+          ref: ${{ env.BUZZ_APP_REF }}
           path: buzz-app
           persist-credentials: false
-      - name: Pack checksum-pinned Buzz plugins
-        if: steps.resolve.outputs.noop != 'true' && inputs.channel == 'stable' && inputs.create_release
+      - name: Build buzzodz packer (cache miss)
+        if: steps.resolve.outputs.noop != 'true' && (inputs.channel == 'stable' || inputs.channel == 'staging-and-stable') && inputs.create_release && steps.buzzodz-cache.outputs.cache-hit != 'true'
         run: |
           cargo build --locked --manifest-path buzz-app/Cargo.toml -p buzzodz-plugins --bin buzzodz
+          mkdir -p "$RUNNER_TEMP/buzzodz-bin"
+          cp buzz-app/target/debug/buzzodz "$RUNNER_TEMP/buzzodz-bin/buzzodz"
+          chmod +x "$RUNNER_TEMP/buzzodz-bin/buzzodz"
+      - name: Pack checksum-pinned Buzz plugins
+        if: steps.resolve.outputs.noop != 'true' && (inputs.channel == 'stable' || inputs.channel == 'staging-and-stable') && inputs.create_release
+        run: |
           git show "$GITHUB_SHA:scripts/pack-stock-plugins.mjs" > "$RUNNER_TEMP/pack-stock-plugins.mjs"
-          node "$RUNNER_TEMP/pack-stock-plugins.mjs" "$RUNNER_TEMP/stock-buzz" "$PWD/buzz-app/target/debug/buzzodz"
+          node "$RUNNER_TEMP/pack-stock-plugins.mjs" "$RUNNER_TEMP/stock-buzz" "$RUNNER_TEMP/buzzodz-bin/buzzodz"
       - name: Fast-forward the release channel
         if: steps.resolve.outputs.noop != 'true'
         env:
           CHANNEL: ${{ inputs.channel }}
           TARGET_SHA: ${{ inputs.ref }}
           PREVIOUS_SHA: ${{ steps.resolve.outputs.previous_sha }}
+          PREVIOUS_STAGING: ${{ steps.resolve.outputs.previous_staging }}
         run: |
-          git push origin "$TARGET_SHA:refs/heads/$CHANNEL"
-          {
-            printf '### Plugin release to %s\n\n' "$CHANNEL"
-            printf -- '- Previous: %s\n- Now: %s\n' "${PREVIOUS_SHA:-new channel}" "$TARGET_SHA"
-          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$CHANNEL" = "staging-and-stable" ]; then
+            if [ "$PREVIOUS_STAGING" != "$TARGET_SHA" ]; then
+              git push origin "$TARGET_SHA:refs/heads/staging"
+            fi
+            bash scripts/check-plugin-promotion.sh stable "$TARGET_SHA" >/dev/null
+            git push origin "$TARGET_SHA:refs/heads/stable"
+            {
+              printf '### Plugin release to staging + stable\n\n'
+              printf -- '- Previous stable: %s\n- Now: %s\n' "${PREVIOUS_SHA:-new channel}" "$TARGET_SHA"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            git push origin "$TARGET_SHA:refs/heads/$CHANNEL"
+            {
+              printf '### Plugin release to %s\n\n' "$CHANNEL"
+              printf -- '- Previous: %s\n- Now: %s\n' "${PREVIOUS_SHA:-new channel}" "$TARGET_SHA"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Create GitHub Release
-        if: steps.resolve.outputs.noop != 'true' && inputs.channel == 'stable' && inputs.create_release
+        if: steps.resolve.outputs.noop != 'true' && (inputs.channel == 'stable' || inputs.channel == 'staging-and-stable') && inputs.create_release
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_SHA: ${{ inputs.ref }}
