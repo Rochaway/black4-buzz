@@ -146,7 +146,7 @@ if os.path.exists(os.path.join(home, "turn.txt")):
     while not os.path.exists(os.path.join(home, "finish.txt")): time.sleep(0.1)
     print('2026-11-17T00:00:00.000000Z DEBUG acp::wire: \u2190 {{"jsonrpc": "2.0", "id": 2, "result": {{"stopReason": "end_turn"}}}}', flush=True)
 with open("env.json", "w") as f:
-    json.dump({{k: v for k, v in os.environ.items() if k.startswith(("BUZZ_ACP", "BUZZ_RELAY", "BLACK4_", "RUST_LOG", "CLAUDE_CODE", "CLAUDE_CONFIG_DIR", "PATH", "CODEX", "GROK", "QWEN", "NO_BROWSER", "OPENAI", "XAI", "INITIAL_AGENT_MODE", "GOOSE", "ANTHROPIC", "AGY_", "GEMINI"))}}, f)
+    json.dump({{k: v for k, v in os.environ.items() if k.startswith(("BUZZ_ACP", "BUZZ_ASKER_", "BUZZ_RELAY", "BLACK4_", "RUST_LOG", "CLAUDE_CODE", "CLAUDE_CONFIG_DIR", "PATH", "CODEX", "GROK", "QWEN", "NO_BROWSER", "OPENAI", "XAI", "INITIAL_AGENT_MODE", "GOOSE", "ANTHROPIC", "AGY_", "GEMINI"))}}, f)
 while True: time.sleep(1)
 """
 
@@ -4156,9 +4156,12 @@ class Platform(Base):
 
         # Activation and settings.set allow business <-> owner-only, refuse staff.
         (self.home / "audience-reply.json").write_text(json.dumps(platform_answer((CUSTOMER_A, "biz_a"))))
+        (self.home / "whoami-reply.json").write_text(json.dumps({"ok": True, "result": {"content": [{"type": "text", "text": json.dumps({"kind": "customer", "businesses": ["biz_a"]})}]}}))
         act = self.req(op="activate", pubkey=d.name, community="wss://relay.example.com", auth=["auth", "a" * 64, "", "b" * 128],
                        config={"respondTo": "business", "businessId": "biz_a"})
         self.assertTrue(act.get("ok"), act)
+        env = self.wait_env(d)
+        self.assertEqual(env.get("BUZZ_ASKER_STRIP_MODEL_META"), "1")
         self.assertIn("customer cloud VM", self.req(op="settings.set", pubkey=d.name, respondTo="staff")["error"])
         sw = self.req(op="settings.set", pubkey=d.name, respondTo="owner-only")
         self.assertTrue(sw.get("ok"), sw)
@@ -4177,6 +4180,46 @@ class Platform(Base):
         finally:
             self.a.ask_black4 = orig
         self.assertEqual(captured, [("get_buzz_audience", {"businessId": "biz_a"})])
+
+    def test_customer_vm_runner_refuses_unseated_staff_and_wrong_business_agents(self):
+        self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm"}))
+        (self.home / "audience-reply.json").write_text(json.dumps(platform_answer((CUSTOMER_A, "biz_a"))))
+        made = self.req(op="provision", name="Customer Helper", community="wss://relay.example.com",
+                        config={"access": "full", "respondTo": "business", "businessId": "biz_a", "pays": "subscription"})
+        self.assertTrue(made.get("ok"), made)
+        d = self.a.AGENTS / made["pubkey"]
+
+        def write_whoami(payload):
+            (self.home / "whoami-reply.json").write_text(json.dumps({"ok": True, "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}}))
+
+        # 1. Fail closed when whoami cannot verify customer scope (offline / unlinked).
+        (self.home / "whoami-reply.json").unlink(missing_ok=True)
+        bad_offline = self.req(op="activate", pubkey=d.name, community="wss://relay.example.com",
+                               auth=["auth", "a" * 64, "", "b" * 128], config={"respondTo": "business", "businessId": "biz_a"})
+        self.assertFalse(bad_offline.get("ok"))
+        self.assertIn("customer scope", bad_offline["error"])
+
+        # 2. Refuse unseated staff agent on a customer VM (even with full access).
+        write_whoami({"kind": "staff", "businesses": ["biz_a", "biz_b"]})
+        bad_staff = self.req(op="start", pubkey=d.name)
+        self.assertFalse(bad_staff.get("ok"))
+        self.assertIn("seat_agent", bad_staff["error"])
+
+        # 3. Refuse staff agent even when switched to owner-only on a customer VM.
+        bad_staff_private = self.req(op="settings.set", pubkey=d.name, respondTo="owner-only")
+        self.assertFalse(bad_staff_private.get("ok"))
+        self.assertIn("seat_agent", bad_staff_private["error"])
+
+        # 4. Refuse customer agent whose whoami spans multiple businesses or wrong business for a business-scoped agent.
+        write_whoami({"kind": "customer", "businesses": ["biz_a", "biz_b"]})
+        bad_multi = self.req(op="settings.set", pubkey=d.name, respondTo="business", businessId="biz_a")
+        self.assertFalse(bad_multi.get("ok"))
+        self.assertIn("not scoped strictly to biz_a", bad_multi["error"])
+
+        # 5. Once seated strictly to biz_a (or owned by a single-business customer), start succeeds.
+        write_whoami({"kind": "customer", "businesses": ["biz_a"]})
+        ok = self.req(op="start", pubkey=d.name)
+        self.assertTrue(ok.get("ok"), ok)
 
 
 # ---------------------------------------------------------------- a mention the gate drops

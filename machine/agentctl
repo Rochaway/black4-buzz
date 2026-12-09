@@ -3826,6 +3826,9 @@ def _start(d):
         env["BUZZ_ACP_PERMISSION_MODE"] = "default"
     else:
         env.update(FULL_ACCESS[harness])
+    if customer_vm_runner() and os.access(BLACK4_MCP, os.X_OK):
+        problem = customer_vm_principal_problem(d, s)
+        if problem: fail(problem)
     # buzz-acp declares one MCP server per session and hands it the agent's key
     # (nsec) and BUZZ_AUTH_TAG. Buzz's own tools are the agent's shell and the
     # buzz CLI, so the slot is free for Black 4. Missing connector: no MCP.
@@ -3835,6 +3838,10 @@ def _start(d):
         # rest) so machine agents do not load the full catalog into every turn
         # or hit harness tool caps. An explicit caller/config value still wins.
         env.setdefault("BLACK4_MCP_TOOLS", os.environ["BLACK4_MCP_TOOLS"] if "BLACK4_MCP_TOOLS" in os.environ else "core")
+        # Never allow the model to spoof _meta["ai.black4/asker"] when the host
+        # does not supply a verified asker event.
+        if not env.get("BUZZ_ASKER_EVENT_FILE") and not env.get("BUZZ_ASKER_EVENT"):
+            env.setdefault("BUZZ_ASKER_STRIP_MODEL_META", "1")
     # Whom it answers (see "whom an agent answers"): a staff or business agent
     # asks for its list now unless it just did, and starts owner-only when
     # it has never had one. `allow` is not used: no key outside the list.
@@ -5602,6 +5609,16 @@ def platform_target():
     return target
 
 
+def _whoami_data(result):
+    data = None
+    for part in (result or {}).get("content") or []:
+        if isinstance(part, dict) and part.get("type") == "text":
+            try: data = json.loads(part.get("text") or "")
+            except ValueError: pass
+            break
+    return (data or {}).get("data", data) if isinstance(data, dict) else {}
+
+
 def seated_problem(d, s):
     """Why this customer-facing agent may not start, or None. Black 4 acts as
     an agent's owner unless the agent is seated in a business (Platform
@@ -5609,17 +5626,41 @@ def seated_problem(d, s):
     when its own whoami says so: kind customer, businesses exactly its own."""
     status, result = ask_black4(d, s, "whoami")
     if status != "ok": return f"Black 4 could not confirm this agent's seat ({result}), so it does not start."
-    data = None
-    for part in (result or {}).get("content") or []:
-        if isinstance(part, dict) and part.get("type") == "text":
-            try: data = json.loads(part.get("text") or "")
-            except ValueError: pass
-            break
-    data = (data or {}).get("data", data) if isinstance(data, dict) else {}
+    data = _whoami_data(result)
     business = s.get("businessId")
     if data.get("kind") == "customer" and data.get("businesses") == [business]: return None
     return (f"This customer-facing agent is not seated in {business}: Black 4 would let it act as its owner ({data.get('kind') or 'unknown'}). "
             "Black 4 staff seat it first (seat_agent with this agent's key and that business).")
+
+
+def customer_vm_principal_problem(d, s):
+    """Why an agent on a dedicated customer cloud VM may not start, or None.
+    Customer VMs run full-capability agents (`access: "full"`), so they must
+    never start an agent whose Black 4 MCP identity resolves to Black 4 staff
+    (cross-business access). Every agent must resolve to `kind == "customer"`,
+    and when bound to a business (`businessId`), its businesses list must match
+    that single business (via a customer owner link or a staff-created seat)."""
+    status, result = ask_black4(d, s, "whoami")
+    if status != "ok":
+        return f"Black 4 could not confirm this agent's customer scope ({result}), so it does not start."
+    data = _whoami_data(result)
+    kind = data.get("kind")
+    businesses = data.get("businesses")
+    business = s.get("businessId")
+    if kind != "customer":
+        target = business or runner().get("businessId") or "its business"
+        return (f"This agent on a customer cloud VM would act as {kind or 'unknown'} (cross-business access), not a customer. "
+                f"Black 4 staff must seat it in {target} first (seat_agent with this agent's key and businessId) before starting it.")
+    if business:
+        if businesses == [business]: return None
+        return (f"This agent on a customer cloud VM is not scoped strictly to {business}: Black 4 reports {businesses!r}. "
+                f"Black 4 staff must seat it in {business} first (seat_agent with this agent's key and that business).")
+    runner_biz = runner().get("businessId")
+    if isinstance(businesses, list) and len(businesses) > 0:
+        if runner_biz and runner_biz not in businesses:
+            return f"This agent's customer account does not belong to {runner_biz}, so it does not start on this customer cloud VM."
+        return None
+    return "Black 4 returned no customer businesses for this agent, so it does not start on a customer cloud VM."
 
 
 def tool_allowed(name):
