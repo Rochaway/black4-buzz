@@ -9,9 +9,10 @@ agent.log.1 past 5 MB), and one buzz-acp process.
 Requests: {"op": ...} with op one of
   provision, activate, profile, instructions.get, instructions.set,
   settings.set (model, effort, pays, compactAt, respondTo and businessId
-               (see "whom an agent answers"), and buzz-acp's own levers:
+               (see "whom an agent answers"), buzz-acp's own levers:
                agents, sessionPolicy, multipleEventHandling, maxTurnsPerSession,
-               maxTurnDuration, contextMessageLimit), remove, start, status, list   (one agent)
+               maxTurnDuration, contextMessageLimit, and alerts (see "alerts")),
+               remove, start, status, list   (one agent)
   identity                                (each agent's key and the owner it attests)
   machine.status                          (what this machine can run, and each
                                            harness's subscription and key sign-in)
@@ -33,6 +34,8 @@ Not requests (run from cron or by agentctl itself):
   agentctl audience <pubkey>  asks Platform Control for an agent's audience again
   agentctl dropped <pubkey>   handles the mentions an agent's gate dropped (see
                               "a mention the gate drops")
+  agentctl alerts <pubkey>    relays an agent's Cloud Monitoring alerts into its
+                              Buzz channel, one pass (see "alerts")
   agentctl self-update [--now | --detach | --manual <label>]
                               installs the machine's release channel when it
                               has moved (see "self-update"); the door starts it
@@ -2671,6 +2674,282 @@ def controls_schema():
             for name, (_, allowed, default) in CONTROLS.items()}
 
 
+# ---------------------------------------------------------------- alerts
+# A machine's own alarms reach staff where they already look: Google Cloud
+# Monitoring sends each incident to a Pub/Sub topic, and one agent on the VM
+# relays the topic's subscription into one Buzz channel, as itself. No model
+# runs for this; agentctl posts the lines. The setting is per agent
+# (`alerts`: {channel, subscription}, null for none; settings.set checks the
+# shapes), so an agent relays at most one subscription and a machine without
+# the setting makes no call at all.
+#
+# About every minute the supervisor starts `agentctl alerts <pubkey>`
+# detached for each activated agent with the setting (like `audience` and
+# `dropped`: a slow network call never holds the supervisor's pass). One pass
+# takes a token from the VM's metadata server (the service account's; it is
+# never logged or kept), pulls up to 20 messages from the subscription, posts
+# each to the channel, and acknowledges exactly those that were posted. An
+# open incident is a new message (red dot, policy, summary, when it started
+# in Pacific time, the console link); its close is a reply in that message's
+# thread (green check, how long it lasted), or a message of its own when the
+# open one is not known here. A payload that is not Monitoring's JSON is
+# posted as it came, cut short, so nothing is dropped unseen.
+#
+# Pub/Sub delivers at least once, so alerts.json in the agent's folder keeps
+# each incident's message id and the states already posted, 14 days; a
+# repeated (incident, state) is acknowledged without a second post. The state
+# is written after a post succeeds and before the ack, so an ack that fails
+# does not post again, and a post that fails (or times out) stays
+# unacknowledged and comes round again on a later pass: one failure holds up
+# none of the other messages. A pass stops posting after ALERTS_BUDGET
+# seconds (the rest comes next time), and alerts.lock keeps two passes for
+# one agent from running at once.
+
+ALERT_CHANNEL = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+ALERT_SUBSCRIPTION = re.compile(r"^projects/[a-z0-9][a-z0-9.:_-]{4,}/subscriptions/[A-Za-z][A-Za-z0-9._~%+-]{2,254}$")
+ALERTS_EVERY = 60           # seconds between passes for one agent
+ALERTS_KEEP = 14 * 86400    # how long alerts.json remembers an incident
+ALERTS_BATCH = 20           # messages one pull asks for
+ALERTS_TIMEOUT = 20         # seconds one Google call may take
+ALERTS_SEND_TIMEOUT = 15    # seconds one post may take
+ALERTS_BUDGET = 40          # seconds into a pass after which no more is posted
+ALERTS_RAW_MAX = 1500       # characters of an unreadable payload that are posted
+METADATA_TOKEN_URL = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+PUBSUB_URL = "https://pubsub.googleapis.com/v1/"
+ALERTS_ZONE = "America/Los_Angeles"
+ALERTS_SPAWNED = {}         # pubkey -> when this supervisor last started `agentctl alerts`
+
+
+def checked_alerts(value):
+    """{channel, subscription} from a request, or None for none."""
+    if value in (None, ""): return None
+    if not isinstance(value, dict): fail("alerts is {channel, subscription}, or null for none")
+    channel, subscription = value.get("channel"), value.get("subscription")
+    if not isinstance(channel, str) or not ALERT_CHANNEL.match(channel.lower()): fail("alerts.channel is a Buzz channel id (a UUID)")
+    if not isinstance(subscription, str) or not ALERT_SUBSCRIPTION.match(subscription):
+        fail("alerts.subscription is projects/<project>/subscriptions/<name>")
+    return {"channel": channel.lower(), "subscription": subscription}
+
+
+def alerts_of(s):
+    """The saved setting, or None."""
+    value = s.get("alerts")
+    return value if isinstance(value, dict) and isinstance(value.get("channel"), str) and isinstance(value.get("subscription"), str) else None
+
+
+def alerts_state(d):
+    state = read_json(d / "alerts.json", {})
+    return state if isinstance(state, dict) else {}
+
+
+def alerts_due(d, now=None):
+    now = now or time.time()
+    return now - (alerts_state(d).get("at") or 0) >= ALERTS_EVERY
+
+
+def spawn_alerts(d):
+    """Starts `agentctl alerts <pubkey>` detached; it outlives the supervisor's pass."""
+    env = {**base_env(), **root_env()}
+    if os.environ.get("AGENTCTL_NO_CRON"): env["AGENTCTL_NO_CRON"] = "1"
+    try:
+        subprocess.Popen([PYTHON, str(SELF), "alerts", d.name], env=env, cwd=str(private_dir(RUN)),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def google_json(url, headers=None, body=None, timeout=ALERTS_TIMEOUT):
+    """One call to Google: (HTTP status, the JSON body or None), or (None,
+    None) when nothing answered. POST when a body is given. The token in the
+    headers goes nowhere else: nothing here is logged."""
+    import urllib.error, urllib.request
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method="POST" if data is not None else "GET",
+                                 headers={"Accept": "application/json", **({"Content-Type": "application/json"} if data is not None else {}),
+                                          **(headers or {}), "User-Agent": "black4-agentctl"})
+    try:
+        # Both hosts are Google's own and fixed (the link-local metadata
+        # server, pubsub.googleapis.com); neither redirects. urlopen itself,
+        # so a test can stand in for the network at one place.
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            status, raw = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, e.read()
+    except (OSError, ValueError):
+        return None, None
+    try: return status, json.loads(raw or b"null")
+    except ValueError: return status, None
+
+
+def gce_token():
+    """The VM's service-account access token, from the metadata server; None off GCE."""
+    status, body = google_json(METADATA_TOKEN_URL, headers={"Metadata-Flavor": "Google"}, timeout=10)
+    token = body.get("access_token") if status == 200 and isinstance(body, dict) else None
+    return token if isinstance(token, str) and token else None
+
+
+def pull_alerts(token, subscription):
+    """The subscription's waiting messages, up to ALERTS_BATCH: a list of
+    {ackId, message}, or None when the pull failed."""
+    status, body = google_json(f"{PUBSUB_URL}{subscription}:pull", headers=BEARER(token), body={"maxMessages": ALERTS_BATCH})
+    if status != 200 or not isinstance(body, dict): return None
+    return [m for m in body.get("receivedMessages") or [] if isinstance(m, dict) and isinstance(m.get("ackId"), str)]
+
+
+def ack_alerts(token, subscription, ack_ids):
+    if not ack_ids: return True
+    status, _ = google_json(f"{PUBSUB_URL}{subscription}:acknowledge", headers=BEARER(token), body={"ackIds": list(ack_ids)})
+    return status == 200
+
+
+def pacific(when):
+    """An epoch or ISO time as a person in Pacific time reads it ("2:03 PM
+    PST, Dec 8"); the text itself when it is neither."""
+    epoch = epoch_of(when)
+    if epoch is None: return str(when) if when is not None else ""
+    try:
+        from zoneinfo import ZoneInfo
+        dt = datetime.fromtimestamp(epoch, ZoneInfo(ALERTS_ZONE))
+    except Exception:  # no zoneinfo data on this machine: UTC, said so
+        dt = datetime.fromtimestamp(epoch, timezone.utc)
+    return f"{dt.hour % 12 or 12}:{dt.minute:02d} {'AM' if dt.hour < 12 else 'PM'} {dt.tzname()}, {dt.strftime('%b')} {dt.day}"
+
+
+def epoch_of(when):
+    """An epoch from Monitoring's started_at/ended_at (seconds, or an ISO string), or None."""
+    if isinstance(when, bool) or when is None: return None
+    if isinstance(when, (int, float)): return float(when) if 0 < when < 1 << 40 else None
+    if isinstance(when, str):
+        try: return datetime.fromisoformat(when.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            try: return float(when) if 0 < float(when) < 1 << 40 else None
+            except ValueError: return None
+    return None
+
+
+def parse_alert(message):
+    """A Pub/Sub message's data as Monitoring's notification (its `incident`
+    with an incident_id), or None when it is anything else."""
+    import base64
+    try: raw = base64.b64decode(message.get("data") or "", validate=True)
+    except (ValueError, TypeError): return None
+    try: payload = json.loads(raw)
+    except ValueError: return None
+    incident = payload.get("incident") if isinstance(payload, dict) else None
+    if not isinstance(incident, dict) or not isinstance(incident.get("incident_id"), str) or not incident["incident_id"]: return None
+    return incident
+
+
+def raw_alert_text(message):
+    """What is posted for a payload that is not Monitoring's: its data decoded
+    when it is text, else as it came, cut to ALERTS_RAW_MAX characters."""
+    import base64
+    data = message.get("data") if isinstance(message, dict) else None
+    text = data if isinstance(data, str) else json.dumps(message)[:ALERTS_RAW_MAX]
+    try: text = base64.b64decode(text, validate=True).decode()
+    except (ValueError, TypeError, UnicodeDecodeError): pass
+    text = text.strip() or "(empty)"
+    return "⚠️ Alert (not Monitoring's shape): " + (text[:ALERTS_RAW_MAX] + ("…" if len(text) > ALERTS_RAW_MAX else ""))
+
+
+def _plain(value, limit=300):
+    text = value if isinstance(value, str) else ("" if value is None else json.dumps(value))
+    text = " ".join(text.split())
+    return text[:limit] + ("…" if len(text) > limit else "")
+
+
+def alert_text(incident, known=None):
+    """The line(s) for an incident's state. `known` is what alerts.json holds
+    for it: a close with no started_at of its own takes the start the open
+    came with."""
+    policy = _plain(incident.get("policy_name")) or _plain(incident.get("condition_name")) or "Alert"
+    summary = _plain(incident.get("summary"), 600)
+    url = incident.get("url") if isinstance(incident.get("url"), str) and incident["url"].startswith("https://") else None
+    state = incident.get("state") if isinstance(incident.get("state"), str) else "unknown"
+    started = epoch_of(incident.get("started_at")) or (known or {}).get("startedAt")
+    if state == "closed":
+        ended = epoch_of(incident.get("ended_at")) or time.time()
+        after = f" (after {max(1, round((ended - started) / 60))} min)" if started else ""
+        return f"✅ Recovered: {policy}{after}"
+    dot = "🔴" if state == "open" else "ℹ️"
+    head = f"{dot} {policy}: {summary}" if summary else f"{dot} {policy}"
+    if state not in ("open", "closed"): head += f" ({state})"
+    detail = " · ".join(part for part in (f"Started {pacific(started)}" if started else "", url or "") if part)
+    return head + ("\n" + detail if detail else "")
+
+
+def post_alert(d, channel, text, reply_to=None):
+    """Posts as the agent: the new message's event id, or None when it did not go."""
+    args = ["messages", "send", "--channel", channel, "--content", text] + (["--reply-to", reply_to] if reply_to else [])
+    try: done = buzz(d, *args, timeout=ALERTS_SEND_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired, KeyError): return None
+    if done.returncode != 0: return None
+    try: reply = json.loads(done.stdout or "null")
+    except ValueError: reply = None
+    event = (reply.get("event_id") or reply.get("id")) if isinstance(reply, dict) else None
+    return event if isinstance(event, str) and HEX64.match(event) else ""  # "" is sent, id unknown
+
+
+def relay_alerts(d, now=None):
+    """`agentctl alerts <pubkey>`: one pass over the agent's subscription (see
+    "alerts"). One at a time per agent. Returns what it did, for the log."""
+    now = now or time.time()
+    s = read_settings(d)
+    alerts = alerts_of(s)
+    if not alerts or not s.get("auth"): return {"skipped": "no alerts setting"}
+    lock = open(d / "alerts.lock", "a")
+    try:
+        try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError: return {"skipped": "a pass is running"}
+        state = alerts_state(d)
+        incidents = {k: v for k, v in (state.get("incidents") or {}).items()
+                     if isinstance(v, dict) and now - (v.get("at") or 0) < ALERTS_KEEP}
+        state = {"at": now, "incidents": incidents}
+        write_private(d / "alerts.json", json.dumps(state))  # the pass is counted from its start
+        token = gce_token()
+        if not token:
+            log_line("alerts", f"{d.name[:8]}: no token from the metadata server")
+            return {"error": "no token"}
+        received = pull_alerts(token, alerts["subscription"])
+        if received is None:
+            log_line("alerts", f"{d.name[:8]}: pull of {alerts['subscription']} failed")
+            return {"error": "pull failed"}
+        acks, posted, held = [], 0, 0
+        for item in received:
+            if time.time() - now > ALERTS_BUDGET: held += 1; continue  # next pass
+            message = item.get("message") if isinstance(item.get("message"), dict) else {}
+            incident = parse_alert(message)
+            if incident:
+                key, kind = incident["incident_id"], incident.get("state") if isinstance(incident.get("state"), str) else "unknown"
+            else:
+                key, kind = "raw:" + str(message.get("messageId") or item["ackId"])[:200], "raw"
+            known = incidents.get(key) or {}
+            if kind in (known.get("posted") or []):
+                acks.append(item["ackId"]); continue  # delivered again: acknowledged, not posted again
+            if incident:
+                text = alert_text(incident, known)
+                reply_to = known.get("event") if kind == "closed" and HEX64.match(str(known.get("event") or "")) else None
+            else:
+                text, reply_to = raw_alert_text(message), None
+            event = post_alert(d, alerts["channel"], text, reply_to)
+            if event is None:
+                held += 1
+                log_line("alerts", f"{d.name[:8]}: post of {key[:40]} {kind} failed; it comes round again")
+                continue
+            entry = {**known, "at": now, "posted": list(known.get("posted") or []) + [kind]}
+            if kind == "open" and event: entry["event"] = event
+            if incident and epoch_of(incident.get("started_at")): entry["startedAt"] = epoch_of(incident.get("started_at"))
+            incidents[key] = entry
+            write_private(d / "alerts.json", json.dumps(state))  # noted before the ack: an ack that fails never posts twice
+            acks.append(item["ackId"]); posted += 1
+        acked = ack_alerts(token, alerts["subscription"], acks)
+        if not acked: log_line("alerts", f"{d.name[:8]}: acknowledge of {len(acks)} failed; they come round again")
+        if received: log_line("alerts", f"{d.name[:8]}: {len(received)} received, {posted} posted, {len(acks)} acknowledged, {held} held")
+        return {"received": len(received), "posted": posted, "acked": len(acks) if acked else 0, "held": held}
+    finally:
+        lock.close()
+
+
 # ---------------------------------------------------------------- when an agent compacts its context
 # Black 4 tool results are large (a job list or a business's skills ~64k
 # characters, the review queue 93k) and sit in context, so on a 1M window a
@@ -4251,6 +4530,10 @@ def supervise_pass(now=None):
             spawn_dropped(d)
         # Its sign-in grant, renewed with the owner's kept session, out of band.
         if renew_due(d, s, now): spawn_renew(d, now)
+        # Its Cloud Monitoring alerts, about every minute, out of band (see "alerts").
+        if alerts_of(s) and alerts_due(d, now) and now - ALERTS_SPAWNED.get(d.name, 0) >= ALERTS_EVERY:
+            ALERTS_SPAWNED[d.name] = now
+            spawn_alerts(d)
         if applying(d): continue  # a self-change's waiter restarts it
         as_agent(d, s)
         r = restarts(d)
@@ -4955,11 +5238,11 @@ def logout(harness, pays="subscription"):
 
 # ---------------------------------------------------------------- Buzz profile
 
-def buzz(d, *args):
+def buzz(d, *args, timeout=30):
     s = read_settings(d)
     env = dict(base_env(), BUZZ_PRIVATE_KEY=(d / "key").read_text().strip(),
                BUZZ_RELAY_URL=relay_url(d, s, "https"), BUZZ_AUTH_TAG=json.dumps(s["auth"]))
-    return subprocess.run([str(BIN / "buzz"), *args], env=env, capture_output=True, text=True, timeout=30)
+    return subprocess.run([str(BIN / "buzz"), *args], env=env, capture_output=True, text=True, timeout=timeout)
 
 
 # ---------------------------------------------------------------- definitions
@@ -5273,7 +5556,7 @@ def model_fields(s, cache=None, d=None):
     harness = s.get("harness") or "claude"
     if harness not in DEFAULTS: return {"model": None, "effort": None}
     compact_at = s.get("compactAt") if isinstance(s.get("compactAt"), int) and not isinstance(s.get("compactAt"), bool) else None
-    chosen = {"modelChosen": bool(s.get("model")), "effortChosen": bool(s.get("effort")), "compactAt": compact_at, "controls": controls_of(s)}
+    chosen = {"modelChosen": bool(s.get("model")), "effortChosen": bool(s.get("effort")), "compactAt": compact_at, "controls": controls_of(s), "alerts": alerts_of(s)}
     slot = slot_of(harness, pays_of(s))
     if cache is None: cache = {}
     if slot not in cache: cache[slot] = offered(slot)
@@ -5608,6 +5891,10 @@ def handle(req):
             if "compactAt" in req: s["compactAt"] = checked_compact(harness, req["compactAt"], s["model"] or choice(harness, s).get("model"))
             for name in CONTROLS:
                 if name in req: s[name] = checked_control(name, req[name])
+            if "alerts" in req:
+                alerts = checked_alerts(req["alerts"])
+                if alerts: s["alerts"] = alerts
+                else: s.pop("alerts", None)
             if "respondTo" in req or "businessId" in req:
                 if (audience, business) != (respond_to(s), s.get("businessId")): (d / "audience.json").unlink(missing_ok=True)
                 s["respondTo"] = audience
@@ -5615,7 +5902,10 @@ def handle(req):
                 else: s.pop("businessId", None)
             if "allow" in req: s["allow"] = list(dict.fromkeys(str(k) for k in req["allow"]))
             write_settings(d, s)
-            applied = apply_change(d, me, locked=True) if s.get("auth") else {}
+            # The alerts relay is agentctl's own work, not buzz-acp's: changing
+            # it alone restarts nothing.
+            alerts_only = set(req) <= {"op", "pubkey", "alerts"}
+            applied = apply_change(d, me, locked=True) if s.get("auth") and not alerts_only else {}
         return {"ok": True, "pays": pays, "respondTo": respond_to(s), "audience": audience_view(d, s), "allow": s.get("allow") or [], **model_fields(s, d=d), **applied}
 
     if op == "signin.grant":
@@ -5959,6 +6249,8 @@ def main(argv=None):
         return None
     if argv[:1] == ["dropped"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
         return handle_dropped(AGENTS / argv[1])
+    if argv[:1] == ["alerts"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
+        return relay_alerts(AGENTS / argv[1]) and None
     if argv[:1] == ["list"] and len(argv) == 1: sys.exit(print_list())
     if argv == ["self-update"]: return print(json.dumps(self_update()))
     if argv == ["self-update", "--now"]: return print(json.dumps(self_update(force=True)))
