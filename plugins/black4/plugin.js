@@ -2479,6 +2479,79 @@ export function apply(ctx) {
         h(ui.Button, { variant: "outline", onClick: () => void signOut() }, "Use a different account")));
   }
 
+  function AssignedAssistants() {
+    const [items, setItems] = React.useState([]);
+    const [accepted, setAccepted] = React.useState({});
+    const [busyId, setBusyId] = React.useState("");
+    const [error, setError] = React.useState("");
+
+    React.useEffect(() => {
+      let alive = true;
+      void fetchAgentAssignments({ request: hostRequest, session, status: "pending" })
+        .then((rows) => { if (alive && Array.isArray(rows)) setItems(rows); })
+        .catch(() => {});
+      return () => { alive = false; };
+    }, []);
+
+    if (!items.length && !Object.keys(accepted).length) return null;
+    const openAgent = (pubkey) => {
+      try {
+        void navigation()?.open?.({ version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", route: { version: 1, params: pubkey ? { agent: pubkey } : {} } });
+      } catch {}
+    };
+    const accept = async (assignment) => {
+      setBusyId(assignment.assignmentId);
+      setError("");
+      try {
+        const result = await acceptAssignedCloudAgent({
+          agents: ctx.agents,
+          request: hostRequest,
+          session,
+          assignment,
+        });
+        setAccepted((prev) => ({ ...prev, [assignment.assignmentId]: { name: assignment.name, pubkey: result.pubkey } }));
+        setItems((prev) => prev.filter((item) => item.assignmentId !== assignment.assignmentId));
+      } catch (failure) {
+        setError(`Couldn't accept ${assignment.name}: ${failure?.message ?? failure}`);
+      } finally {
+        setBusyId("");
+      }
+    };
+
+    const acceptedList = Object.entries(accepted);
+    return h(ui.Column, null,
+      h(ui.SectionTitle, { title: "Assigned to you" }),
+      h(ui.Group, null,
+        ...items.map((assignment) => {
+          const funded = assignment.billingMode === "business_pool" ? "Funded by your company's cloud pool" : "Runs on your credentials";
+          const privacy = assignment.respondTo === "business" ? "Shared with your team" : "Private to you — ready for direct messages";
+          const working = busyId === assignment.assignmentId;
+          return h(ui.Row, {
+            key: assignment.assignmentId,
+            title: assignment.name,
+            description: `${funded}. ${privacy}.`,
+            trailing: h(ui.Button, {
+              size: "sm",
+              variant: "prominent",
+              disabled: Boolean(busyId),
+              loading: working,
+              onClick: () => void accept(assignment),
+            }, working ? "Accepting…" : "Accept assistant"),
+          });
+        }),
+        ...acceptedList.map(([id, entry]) => h(ui.Row, {
+          key: `accepted-${id}`,
+          title: entry.name,
+          description: "Ready in Buzz — open to message your assistant.",
+          trailing: h(ui.Button, {
+            size: "sm",
+            variant: "prominent",
+            onClick: () => openAgent(entry.pubkey),
+          }, "Message my assistant"),
+        }))),
+      error ? ui.ErrorLine(error) : null);
+  }
+
   function FirstAgent({ staff = false }) {
     const [, setTick] = React.useState(0);
     const [busy, setBusy] = React.useState("");
@@ -2720,6 +2793,7 @@ export function apply(ctx) {
               // Approve here too. The link step shows its own.
               connected && current.renewal && current.agentLink?.status !== "approval" ? h(SignInPrompt, { renewal: true }) : null)),
         connected ? h(AgentAccess, { link: current.agentLink, connected: true, hardware: current.hardware === "offered", staff: current.account?.kind === "staff" }) : null,
+        connected && typeof ctx.agents?.create === "function" ? h(AssignedAssistants) : null,
         connected && typeof ctx.agents?.create === "function" ? h(FirstAgent, { staff: current.account?.kind === "staff" }) : null,
         connected ? h("section", { "aria-label": "Welcome guide" },
           h(ui.SectionTitle, { title: "Welcome guide" }),
@@ -3188,6 +3262,15 @@ export function normalizeAgentHost(row) {
     businessName: typeof row.businessName === "string" && row.businessName.trim() ? row.businessName.trim() : null,
     communityHost: typeof row.communityHost === "string" && row.communityHost.trim() ? row.communityHost.trim().toLowerCase() : null,
     canManage: row.canManage !== false,
+    capabilities: row.capabilities && typeof row.capabilities === "object"
+      ? {
+          canUse: row.capabilities.canUse !== false,
+          canBuildSelf: row.capabilities.canBuildSelf === true,
+          canAssign: row.capabilities.canAssign === true,
+          canPublishTeam: row.capabilities.canPublishTeam === true,
+          canManagePool: row.capabilities.canManagePool === true,
+        }
+      : null,
   };
 }
 
@@ -3231,6 +3314,101 @@ export async function fetchAgentHosts({ request, session, apiOrigin = API_ORIGIN
     return list.map(normalizeAgentHost).filter(Boolean);
   };
   return ask(false);
+}
+
+/** Fetches pending or active 1:1 cloud agent assignments for the signed-in person
+ * (`GET /v1/agent-hosts/assignments`). Returns an array, or null when unsupported. */
+export async function fetchAgentAssignments({ request, session, apiOrigin = API_ORIGIN, status = "pending", timeoutMs = STATUS_TIMEOUT_MS } = {}) {
+  if (typeof request !== "function" || typeof session?.accessToken !== "function") return null;
+  const ask = async (retried = false) => {
+    let token;
+    try { token = await session.accessToken({ force: retried }); } catch { return null; }
+    const query = status ? `?status=${encodeURIComponent(status)}` : "";
+    let response;
+    try {
+      response = await request({
+        url: `${apiOrigin}/v1/agent-hosts/assignments${query}`,
+        method: "GET",
+        timeoutMs: clampTimeout(timeoutMs),
+        headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+      });
+    } catch { return null; }
+    if (response.status === 401 && !retried) return ask(true);
+    if (response.status !== 200) return null;
+    const body = jsonOf(response.body ?? "");
+    return Array.isArray(body?.assignments) ? body.assignments : null;
+  };
+  return ask(false);
+}
+
+/** Marks a pending cloud agent assignment accepted with the newly created agent's
+ * Buzz pubkey (`POST /v1/agent-hosts/:hostId/assignments/:assignmentId/accept`). */
+export async function acceptAgentAssignment({ request, session, hostId, assignmentId, agentPubkey, apiOrigin = API_ORIGIN, timeoutMs = STATUS_TIMEOUT_MS } = {}) {
+  if (typeof request !== "function" || typeof session?.accessToken !== "function") {
+    throw new Error("Sign in to Black 4 first.");
+  }
+  const run = async (retried = false) => {
+    const token = await session.accessToken({ force: retried });
+    const response = await request({
+      url: `${apiOrigin}/v1/agent-hosts/${encodeURIComponent(hostId)}/assignments/${encodeURIComponent(assignmentId)}/accept`,
+      method: "POST",
+      timeoutMs: clampTimeout(timeoutMs),
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ agentPubkey }),
+    });
+    if (response.status === 401 && !retried) return run(true);
+    const body = jsonOf(response.body ?? "");
+    if (response.status < 200 || response.status >= 300) {
+      throw new Error(body?.message || body?.error || `Could not accept assignment (HTTP ${response.status}).`);
+    }
+    return body?.assignment ?? body;
+  };
+  return run(false);
+}
+
+/** Accepts one assigned cloud assistant on behalf of the signed-in person:
+ * creates the agent under the person's verified Buzz identity (NIP-OA owner) on
+ * their business's cloud host with `assignmentId`, then records acceptance. */
+export async function acceptAssignedCloudAgent({ agents, request, session, assignment, apiOrigin = API_ORIGIN } = {}) {
+  if (!agents || typeof agents.create !== "function") {
+    throw new Error("This Buzz version cannot create cloud agents from settings.");
+  }
+  if (!assignment?.assignmentId || !assignment?.hostId) {
+    throw new Error("Assignment details are incomplete.");
+  }
+  const typeKey = `ai.black4/cloud-${assignment.hostId}`;
+  const types = (() => { try { return agents.types?.() ?? []; } catch { return []; } })();
+  const matched = types.find((entry) => entry?.key === typeKey || entry?.id === `cloud-${assignment.hostId}`);
+  const targetType = matched?.key ?? typeKey;
+  const usesPool = assignment.billingMode === "business_pool";
+  const created = await agents.create({
+    type: targetType,
+    name: assignment.name,
+    config: {
+      machine: assignment.hostId,
+      assignmentId: assignment.assignmentId,
+      harness: assignment.harness || "claude",
+      ...(assignment.model ? { model: assignment.model } : {}),
+      ...(assignment.effort ? { effort: assignment.effort } : {}),
+      instructions: assignment.instructions || "",
+      respondTo: assignment.respondTo || "owner-only",
+      dmRespondTo: assignment.dmRespondTo || "owner-only",
+      billingAccount: usesPool ? "business-pool" : "",
+      ...(usesPool ? { pays: "key" } : {}),
+      access: "full",
+    },
+  });
+  const pubkey = created?.pubkey;
+  if (!pubkey) throw new Error("Buzz created the assistant without a public key.");
+  await acceptAgentAssignment({
+    request,
+    session,
+    hostId: assignment.hostId,
+    assignmentId: assignment.assignmentId,
+    agentPubkey: pubkey,
+    apiOrigin,
+  });
+  return { pubkey, assignment };
 }
 // The first `models` after a new Claude sign-in lists its models and proves the
 // default answers, which takes the machine some seconds; then it is cached.
@@ -4110,11 +4288,13 @@ export function hardwareProvider(ask, requestId = () => crypto.randomUUID(), dir
   return {
     async provision({ name, picture, community, config, signal }) {
       const settled = clean(config);
+      const { assignmentId, ...restConfig } = settled;
       if (!pending.has(name)) pending.set(name, requestId());
       const target = machineOf(settled.machine, list);
       const reply = await askMachine(ask, target, {
         op: "provision", name, community, requestId: pending.get(name),
-        ...(picture ? { picture } : {}), config: settled,
+        ...(typeof assignmentId === "string" && assignmentId ? { assignmentId } : {}),
+        ...(picture ? { picture } : {}), config: restConfig,
       }, { signal, hosts: list, approve: true });
       directory.remember(reply.pubkey, { machine: settled.machine, harness: settled.harness, respondTo: audienceValue(settled.respondTo, settled.businessId) });
       // Conversation levers chosen in the form: provision does not take them,
@@ -4125,10 +4305,14 @@ export function hardwareProvider(ask, requestId = () => crypto.randomUUID(), dir
       return { pubkey: reply.pubkey, ...(picture ? { picture } : {}) };
     },
     async activate({ pubkey, name, community, auth, config, signal }) {
-      const machine = config === undefined ? await directory.machine(pubkey) : machineOf(clean(config).machine, list);
+      const cleaned = config === undefined ? undefined : clean(config);
+      const machine = cleaned === undefined ? await directory.machine(pubkey) : machineOf(cleaned.machine, list);
+      const assignmentId = cleaned?.assignmentId;
+      const restConfig = cleaned ? (({ assignmentId: _ignored, ...rest }) => rest)(cleaned) : undefined;
       const reply = await askMachine(ask, machine, {
         op: "activate", pubkey, community, auth: [...auth],
-        ...(config === undefined ? {} : { config: clean(config) }),
+        ...(typeof assignmentId === "string" && assignmentId ? { assignmentId } : {}),
+        ...(restConfig === undefined ? {} : { config: restConfig }),
       }, { signal, hosts: list, approve: true });
       directory.remember(pubkey, { machine: machine.id });
       if (reply?.needsSignin) {
@@ -13539,11 +13723,23 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
 
   const cloudAudienceOptions = (host) => {
     const teamLabel = host.businessName || host.label;
+    const caps = host.capabilities;
+    const allowTeam = !caps || caps.canPublishTeam !== false;
+    const allowSelf = !caps || caps.canBuildSelf !== false;
     return [
-      ...(host.businessId ? [{ id: `business:${host.businessId}`, label: teamLabel }] : []),
-      { id: "owner-only", label: "Only me" },
+      ...(host.businessId && allowTeam ? [{ id: `business:${host.businessId}`, label: teamLabel }] : []),
+      ...(allowSelf ? [{ id: "owner-only", label: "Only me" }] : []),
     ];
   };
+  const DM_POLICY_OPTIONS = [
+    { id: "owner-only", label: "Owner only" },
+    { id: "allowlist", label: "Approved teammates" },
+    { id: "nobody", label: "Disabled" },
+  ];
+  const BILLING_POOL_OPTIONS = [
+    { id: "business-pool", label: "Company model pool" },
+    { id: "", label: "My own credentials" },
+  ];
 
   const Configuration = ({ config, onChange, disabled, harnessControl, onReadyChange, fixedHost = null }) => {
     const baseDefaults = fixedHost
@@ -13600,9 +13796,32 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         h(Row, { title: "Audience", description: cloudMode ? "Shared team agent or personal cloud agent." : value.access === "platform" ? "Customer-facing: only the Black 4 tools." : "Who it answers in the community.", trailing: h(Pill, { label: "Audience", value: audience,
           options: audienceChoices, disabled, onChange: (next) => {
             const nextSettings = audienceSettings(next);
-            onChange({ ...value, ...nextSettings, ...(cloudMode ? { access: "full" } : {}) });
+            const nextDm = nextSettings.respondTo !== "business" && value.dmRespondTo === "allowlist" ? "owner-only" : (value.dmRespondTo || "owner-only");
+            onChange({ ...value, ...nextSettings, dmRespondTo: nextDm, ...(cloudMode ? { access: "full" } : {}) });
           } }) }),
-        ask && h(SignInRows, { machineId: machine.id, harness: value.harness, status, disabled, pays })),
+        cloudMode && (machine.capabilities?.canManagePool || machine.capabilities?.canPublishTeam) && h(Row, {
+          title: "Model billing",
+          description: "Company pool uses your business API key on this cloud host.",
+          trailing: h(Pill, {
+            label: "Model billing",
+            value: value.billingAccount === "business-pool" ? "business-pool" : "",
+            options: BILLING_POOL_OPTIONS,
+            disabled,
+            onChange: (billingAccount) => onChange({ ...value, billingAccount, ...(billingAccount === "business-pool" ? { pays: "key" } : {}) }),
+          }),
+        }),
+        cloudMode && audience.startsWith("business:") && (!machine.capabilities || machine.capabilities.canPublishTeam) && h(Row, {
+          title: "Direct messages",
+          description: "Who can DM this shared cloud agent directly (opt-in).",
+          trailing: h(Pill, {
+            label: "Direct messages",
+            value: value.dmRespondTo || "owner-only",
+            options: DM_POLICY_OPTIONS,
+            disabled,
+            onChange: (dmRespondTo) => onChange({ ...value, dmRespondTo }),
+          }),
+        }),
+        ask && value.billingAccount !== "business-pool" && h(SignInRows, { machineId: machine.id, harness: value.harness, status, disabled, pays })),
       !ask && (SignInPrompt ? h(SignInPrompt, null) : ErrorLine(`Sign in to Black 4 in Settings → Black 4 to reach ${machine.label}.`)),
       // The heartbeat is set with the agent (activate takes it, and what it does): empty is Black 4's standard.
       h("div", null,
@@ -13667,7 +13886,10 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           const audience = audienceValue(reply.respondTo, reply.audience?.businessId);
           directory.remember(pubkey, { machine: machine.id, harness: reply.harness, respondTo: audience });
           const pays = reply.pays === "key" ? "key" : "subscription";
-          setRun({ loading: false, running: !!reply.running, activated: !!reply.activated, harness: reply.harness, respondTo: audience, pays,
+          setRun({ loading: false, running: !!reply.running, activated: !!reply.activated, harness: reply.harness, respondTo: audience,
+            dmRespondTo: typeof reply.dmRespondTo === "string" ? reply.dmRespondTo : "owner-only",
+            billingAccount: typeof reply.billingAccount === "string" ? reply.billingAccount : "",
+            pays,
             access: reply.access === "platform" ? "platform" : "full",
             createdBy: typeof reply.createdBy === "string" ? reply.createdBy : null, yours: reply.yours !== false,
             owner: typeof reply.owner === "string" ? reply.owner : null, signin: reply.signin && typeof reply.signin === "object" ? reply.signin : null,
@@ -13803,11 +14025,13 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           // How it pays: a change restarts it on the other sign-in, with that one's default model.
           run.pays && takesKey(status, harness) && h(Row, { title: "Pays with", trailing: h(Pill, { label: "Pays with", shape, value: run.pays, options: PAYS, disabled: busy,
             onChange: (pays) => void pick({ pays, model: "", effort: "" }, "machine") }) }),
-          // It runs on its creator's own sign-in: yours shows here to manage;
-          // someone else's agent names whose it runs on.
-          harness && (run.yours === false
-            ? h(Row, { title: run.pays === "key" ? "API key" : "Sign-in", trailing: Value(run.createdBy ? `${run.createdBy}’s` : "No one’s") })
-            : h(SignInRows, { machineId: machine.id, harness, status, disabled: false, pays: run.pays ?? "subscription", shape })),
+          // It runs on its billing account (company pool or creator): yours shows here to manage;
+          // someone else's or company-pool agent names whose credentials it runs on.
+          harness && (run.billingAccount === "business-pool"
+            ? h(Row, { title: "Model billing", trailing: Value("Company model pool") })
+            : run.yours === false
+              ? h(Row, { title: run.pays === "key" ? "API key" : "Sign-in", trailing: Value(run.createdBy ? `${run.createdBy}’s` : "No one’s") })
+              : h(SignInRows, { machineId: machine.id, harness, status, disabled: false, pays: run.pays ?? "subscription", shape })),
           run.signin && h(SigninRow, { machine, pubkey, signin: run.signin, owner: run.owner, shape, onDone: () => setRevision((value) => value + 1) }),
           h(Row, { title: "Status", description: run.error ? Alert(run.error) : undefined, trailing: h(React.Fragment, null,
             run.loading ? Status("Checking…") : Value(run.running ? "Running" : run.activated === false ? "Not set up" : "Stopped"),
@@ -13824,6 +14048,18 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
                   : audienceOptions([], { settings: true, current: respondTo }),
               onChange: (next) => { const { respondTo: mode, businessId } = audienceSettings(next); void pick({ controls: mode === "business" ? { respondTo: mode, businessId } : { respondTo: mode } }, "machine"); } })
             : Value(run.loading ? "…" : "Unknown") }),
+          machine.kind === "cloud" && respondTo?.startsWith("business:") && (!machine.capabilities || machine.capabilities.canPublishTeam) && h(Row, {
+            title: "Direct messages",
+            description: "Who can DM this shared cloud agent directly (opt-in).",
+            trailing: h(Pill, {
+              label: "Direct messages",
+              shape,
+              value: run.dmRespondTo || "owner-only",
+              options: DM_POLICY_OPTIONS,
+              disabled: busy,
+              onChange: (dmRespondTo) => void pick({ controls: { dmRespondTo } }, "machine"),
+            }),
+          }),
           // What its gate dropped: silent to the sender, so said here.
           run.unheard && h(Row, { title: "Not heard", description: run.unheard })),
         picked("machine")),
@@ -14329,11 +14565,12 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
 
   const GuardedSettings = guarded(Settings, "settings", account?.kind === "customer" ? "This cloud agent" : "Black 4 hardware");
 
-  // Register each manageable customer cloud host as its own unmistakable type
-  // under "Installed in the Community" (e.g. "Northwind Cloud"), so teams can
-  // never confuse their shared cloud host with local harnesses.
+  // Register each customer cloud host under "Installed in the Community"
+  // (e.g. "Northwind Cloud"), so teams can create cloud agents or accept
+  // 1:1 assigned assistants. Platform Control enforces caller capabilities
+  // and assignment rules server-side.
   for (const host of cloudHosts) {
-    if (host.canManage === false) continue;
+    const canPublish = !host.capabilities || host.capabilities.canPublishTeam !== false;
     const CloudConfiguration = (props) => h(Configuration, { ...props, fixedHost: host });
     ctx.agents.register({
       id: `cloud-${host.id}`,
@@ -14343,8 +14580,8 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         config: {
           ...hardwareDefaults(),
           machine: host.id,
-          respondTo: host.businessId ? "business" : "owner-only",
-          businessId: host.businessId ?? "",
+          respondTo: host.businessId && canPublish ? "business" : "owner-only",
+          businessId: host.businessId && canPublish ? host.businessId : "",
           access: "full",
         },
       }),
