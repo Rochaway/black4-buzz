@@ -16,6 +16,13 @@ function fleetFormatAge(ts, now = Date.now()) {
 
 /** "just now", "6m ago": an age a person reads in a sentence. */
 /** How long until a future time, in the same short units as an age ("3h", "2d"). */
+/** Time until a reset, to the two largest units: "3d 4h", "2h 15m", "40m". */
+function fleetResetIn(ts, now = Date.now()) {
+  const mins = Math.max(0, Math.round((ts - now) / 60_000));
+  const d = Math.floor(mins / 1440), hr = Math.floor((mins % 1440) / 60), m = mins % 60;
+  return d ? `${d}d ${hr}h` : hr ? `${hr}h ${m}m` : `${m}m`;
+}
+
 function fleetUntil(ts, now = Date.now()) {
   return fleetFormatAge(now - (ts - now), now);
 }
@@ -452,7 +459,7 @@ function fleetScreens(React, store, bridge) {
     Page, PanelHeader, PanelBody, Subview, Toolbar, SearchField, Pill, Button, IconButton, Badge,
     Group, Row, Stack, Actions, CountBadge, ChipRow, Avatar, Notice, Failure, Input, TextField,
     EmptyState, Skeleton, Lines, Line, Strong, Caption, Value, Alert,
-    StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow,
+    StatusDot, StatusBadge, Menu, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow,
     AvatarStack, CommunityTile, TileGrid, Tabs, AvatarCell, SwitchRow,
   } = ui;
 
@@ -689,42 +696,52 @@ function fleetScreens(React, store, bridge) {
       { id: account.id, kind: "account", account, usage, lowest },
       ...(expanded.has(account.id) ? usage.agents.map(agent => ({ id: JSON.stringify([account.id, agent.id]), kind: "agent", account, agent })) : []),
     ]);
-    const noReading = account => ["grok", "qwen", "muse"].includes(account.provider) ? "No automatic meter. Enter a reading in details."
-      : account.sources.every(source => source.kind === "host") && !FLEET_HOST_QUOTA_PROVIDERS.includes(account.provider)
-        ? `This machine’s ${fleetSlotLabel(account.provider)} can’t report quota yet`
-        : refreshingQuotas ? "Reading quota…" : "No quota reading";
+    const noReading = account => ["grok", "qwen", "muse"].includes(account.provider) ? "No meter"
+      : refreshingQuotas ? "Reading…" : "No reading yet";
+    // The window closest to running out is the subscription's state: fresh readings first, else the latest stale one.
+    const binding = account => fleetAccountLowest(account, now)
+      ?? account.windows.reduce((low, window) => !low || window.remainingPercent < low.remainingPercent ? window : low, null);
+    const resetText = window => {
+      const reset = fleetMs(window?.resetsAt);
+      return !reset ? null : reset <= now ? "Reset since reading" : fleetResetIn(reset, now);
+    };
     const columns = [
-      { key: "subscription", label: "Subscription", width: "36%", wrap: true, render: row => row.kind === "account"
+      { key: "subscription", label: "Subscription", width: "38%", wrap: true, render: row => row.kind === "account"
         ? h(AvatarCell, { avatar: h(IconButton, { label: `${expanded.has(row.id) ? "Hide" : "Show"} agents on ${row.account.label}`,
           glyph: expanded.has(row.id) ? "down" : "right", "aria-expanded": expanded.has(row.id),
           onClick: event => { event.stopPropagation(); toggle(row.id); } }) },
           Strong(row.account.label),
-          Caption([row.account.plan, fleetPlural(row.usage.agents.length, "agent", "agents"), row.account.locations.join(", "),
-            row.account.payer ? `Paid by ${row.account.payer}` : null].filter(Boolean).join(" · ")))
+          Caption([fleetPlural(row.usage.agents.length, "agent", "agents"), row.account.payer].filter(Boolean).join(" · ")))
         : h(AvatarCell, { avatar: h(Avatar, { name: row.agent.name, size: "tiny", shape: "squircle" }) },
-          Strong(row.agent.name), Caption([row.agent.location, row.agent.model, ...row.agent.companies].filter(Boolean).join(" · "))) },
-      { key: "quota", label: "Quota left", wrap: true, render: row => row.kind === "account"
-        ? row.account.windows.length ? h(QuotaWindows, { compact: true, now,
-          windows: row.account.windows.toSorted((a, b) => a.remainingPercent - b.remainingPercent).slice(0, 3) })
-          : Caption(noReading(row.account))
-        : row.agent.share != null ? h(QuotaMeters, null, h(QuotaMeter, { label: "Share of use", percent: row.agent.share * 100, muted: true,
-          text: `${Math.round(row.agent.share * 100)}% of this subscription’s use`, detail: "Tokens, last 24 hours" }))
-          : Caption(row.agent.live ? "" : row.agent.observedAt ? `Last report ${fleetAgo(fleetMs(row.agent.observedAt), now)}` : "Not reporting") },
-      { key: "tokens", label: "Tokens (24h)", width: "12%", numeric: true, render: row => row.kind === "account"
-        ? (row.usage.tokens == null ? "—" : `${row.usage.complete ? "" : "≥ "}${fleetTokens(row.usage.tokens)}`)
-        : row.agent.live && row.agent.tokens != null ? fleetTokens(row.agent.tokens) : "—" },
+          Strong(row.agent.name), Caption(row.agent.location)) },
+      { key: "left", label: "Left", wrap: true, render: row => {
+        if (row.kind === "agent") return row.agent.share != null
+          ? h(QuotaMeter, { label: "Share of use", percent: row.agent.share * 100, muted: true,
+            text: `${Math.round(row.agent.share * 100)}% of this subscription’s use`, detail: `${fleetTokens(row.agent.tokens)} tokens today` })
+          : Caption(row.agent.live && row.agent.tokens != null ? `${fleetTokens(row.agent.tokens)} tokens today` : "Not reporting usage");
+        const window = binding(row.account);
+        if (!window) return Caption(noReading(row.account));
+        const state = fleetQuotaWindowState(window, now);
+        return h(QuotaMeter, { label: window.label, percent: window.remainingPercent, muted: !["Provider", "Entered"].includes(state),
+          text: `${Math.round(window.remainingPercent)}% left`,
+          detail: [window.label, state === "Stale" ? `as of ${fleetAgo(fleetMs(window.observedAt), now)}` : state === "Entered" ? "entered" : null]
+            .filter(Boolean).join(" · ") });
+      } },
+      { key: "reset", label: "Resets in", width: "18%", wrap: true, render: row => {
+        if (row.kind === "agent") return null;
+        const window = binding(row.account);
+        if (!window) return Caption("—");
+        const others = row.account.windows.filter(other => other !== window && other.id !== window.id)
+          .toSorted((a, b) => a.remainingPercent - b.remainingPercent).slice(0, 1);
+        return h(Stack, { gap: 1 }, Strong(resetText(window) ?? "—"),
+          ...others.map(other => Caption(`${other.label}: ${Math.round(other.remainingPercent)}% left${resetText(other) ? `, resets in ${resetText(other)}` : ""}`)));
+      } },
       { key: "open", label: "", width: "3rem", render: row => row.kind === "account"
         ? h(IconButton, { label: `Details for ${row.account.label}`, glyph: "dots", onClick: event => { event.stopPropagation(); openDetails(row.id); } })
         : knownAgents.has(row.agent.pubkey) ? h(IconButton, { label: `Open ${row.agent.name}`, glyph: "external",
           onClick: event => { event.stopPropagation(); openAgent(row.agent.pubkey); } }) : null },
     ];
     const unavailable = inventory?.unavailableHosts ?? [];
-    const cloud = hosts.filter((host) => host.kind === "cloud");
-    const hardware = hosts.filter((host) => host.kind === "hardware");
-    const coverage = [
-      cloud.length ? `${cloud.filter((host) => host.live).length}/${cloud.length} cloud` : null,
-      hardware.length ? `${hardware.filter((host) => host.live).length}/${hardware.length} hardware` : null,
-    ].filter(Boolean).join(" · ");
     const sharingError = saveError || (sharing?.error ? "Couldn’t send the device report. Buzz will retry." : null);
     const needsApproval = unavailable.some((host) => host.needsApproval);
     const sourceNotes = [
@@ -736,19 +753,19 @@ function fleetScreens(React, store, bridge) {
     ].filter(Boolean);
     const header = h(Fragment, null,
       h(Toolbar, { trailing: [
+        h(Fragment, { key: "read" }, Caption(refreshingQuotas ? "Reading…" : quotaRead ? `Read ${fleetAgo(quotaRead, now)}` : "")),
         h(IconButton, { key: "refresh", label: refreshingQuotas ? "Reading quotas…" : "Read quotas now", glyph: refreshingQuotas ? "loader" : "refresh",
           disabled: refreshingQuotas, onClick: () => void refreshQuotas() }),
-        canSaveAccounts ? h(Button, { key: "add", size: "sm", variant: "outline", onClick: () => openDetails("new") }, "Add subscription") : null,
-        h(Button, { key: "device", size: "sm", variant: deviceOpen ? "outline" : "ghost", "aria-expanded": deviceOpen,
-          onClick: () => { setSelected(null); setDeviceOpen(!deviceOpen); } }, sharingError ? h(StatusDot, { tone: "down", label: "Report failed", size: 6 }) : null, "Device sharing"),
-      ].filter(Boolean) },
+        h(Menu, { key: "more", label: "More subscription options", items: [
+          ...(canSaveAccounts ? [{ label: "Add subscription", onSelect: () => openDetails("new") }] : []),
+          { label: sharingError ? "Device sharing (report failed)" : "Device sharing", onSelect: () => { setSelected(null); setDeviceOpen(true); } },
+        ] }),
+      ] },
         viewTabs,
-        h(SearchField, { value: query, onChange: setQuery, label: "Search subscriptions", placeholder: "Search subscriptions or agents…", width: "14rem" })),
-      h(Toolbar, { transparent: true, trailing: Caption(refreshingQuotas ? "Reading quotas…" : quotaRead ? `Quotas read ${fleetAgo(quotaRead, now)}` : "") },
-        h(StatusBadge, { tone: sourceNotes.length ? "warning" : coverage ? "ok" : "unknown", title: "Managed hosts online" }, coverage || "Checking hosts"),
-        Caption(fleetPlural(accounts.length, "subscription", "subscriptions")),
+        accounts.length > 8 ? h(SearchField, { value: query, onChange: setQuery, label: "Search subscriptions", placeholder: "Search…", width: "10rem" }) : null),
+      sourceNotes.length ? h(Toolbar, { transparent: true },
         ...sourceNotes.map((note) => h(Fragment, { key: note }, Caption(note))),
-        needsApproval ? h(Button, { size: "sm", variant: "outline", disabled: !!busy, onClick: approve }, "Approve in browser") : null));
+        needsApproval ? h(Button, { size: "sm", variant: "outline", disabled: !!busy, onClick: approve }, "Approve in browser") : null) : null);
     const drawer = deviceOpen ? h(Subview, {
       header: h(PanelHeader, { title: "Device sharing", actions: h(IconButton, { label: "Close device sharing", glyph: "x", onClick: () => setDeviceOpen(false) }) }),
     }, h(PanelBody, null,
