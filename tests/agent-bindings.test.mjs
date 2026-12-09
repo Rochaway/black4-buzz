@@ -40,7 +40,11 @@ test("each Larkfield agent reads as the spec says: Working, waiting, after the p
   assert.equal(bindingStatus(by(f, "Dana's assistant"), c).label, "Waiting for Dana to accept");
   const helper = bindingStatus(by(f, "Maya's helper"), c);
   assert.equal(helper.label, "Starts after the pilot");
-  assert.equal(helper.detail, "Acts as Maya until then.");
+  assert.equal(helper.detail, "After the pilot: only Larkfield, only what Maya chose. Until then: acts as Maya everywhere Maya works.");
+  assert.equal(helper.rowNote, "until the pilot ends, it acts as Maya everywhere Maya works");
+  assert.ok(f.people.find((p) => p.name === "Maya Okafor").businessIds.length > 1, "Maya works somewhere besides Larkfield, so 'everywhere Maya works' is true");
+  // No copy guesses a pronoun from a name.
+  for (const screenText of [helper.detail, ...Object.values(bindingPersonalAccess(by(f, "Dana's assistant"), c))]) assert.doesNotMatch(String(screenText), /\b(her|his|she|he)\b/i);
   assert.equal(bindingStatus(by(f, "Coder"), c).label, "Working");
   assert.equal(bindingStatus(by(f, "Old intake bot"), c).label, "Revoked");
   // A wait is never a warning colour; red is only for broken.
@@ -65,7 +69,9 @@ test("accepting is not approving personal accounts: the two stay separate steps"
   const dana = by(f, "Dana's assistant");
   const before = bindingPersonalAccess(dana, { people: f.people, you: true });
   assert.equal(before.id, "none");
-  assert.match(before.line, /Your own email and calendar stay closed/);
+  assert.equal(before.line, "Your own accounts: not approved");
+  assert.equal(before.manage, "Manage in your profile");
+  assert.equal(bindingPersonalAccess(dana, { people: f.people, you: false }).line, "Dana's own accounts: not approved");
   const calls = [];
   const client = bindingsClient(async (name, args) => { calls.push([name, args]); return fixtureBindingsCall(f)(name, args); });
   return client.accept(dana).then(() => {
@@ -106,7 +112,7 @@ test("what happens next names the person and keeps personal accounts apart; the 
   const draft = { worksFor: "person", personEmail: "dana@larkfield.example", businessId: "biz_larkfield", label: "Stockroom", tools: ["shopify", "ga"], readOnly: true };
   const lines = bindingNextSteps(draft, context(f));
   assert.equal(lines[0], "Dana gets a request to accept.");
-  assert.equal(lines[2], "Her own email and calendar stay closed until Dana approves them in her profile.");
+  assert.equal(lines[2], "Dana's own email and calendar stay closed until Dana approves them in their profile.");
   assert.equal(bindingRunsOn(draft, "byo", context(f)).line, "Runs on Dana's own Claude subscription");
   assert.equal(bindingRunsOn({ ...draft, worksFor: "team" }, "byo", context(f)).line, "Runs on Larkfield's Claude subscription");
   assert.equal(bindingRunsOn(draft, "black4", context(f)).line, "Runs on Black 4, on Larkfield's monthly invoice");
@@ -145,7 +151,7 @@ test("the screens draw with the kit only and never say binding, principal, seat 
   const staffScreens = agentBuilderScreens(React, { ...source, viewer: f.viewers.staff });
   assert.ok(walkText(h(staffScreens.AgentBuilder, { agent, initial: { step: 1 } })).join(" ").includes("Black 4 staff only"));
   const list = walkText(screens.at(-1)).join(" ");
-  for (const expected of ["Working", "Waiting for Dana to accept", "Starts after the pilot", "Works for Maya at Larkfield — acts as Maya until then", "Revoked", "Answers Black 4 staff only · Built by Alex Park"]) assert.ok(list.includes(expected), expected);
+  for (const expected of ["Working", "Waiting for Dana to accept", "Starts after the pilot", "Works for Maya at Larkfield · until the pilot ends, it acts as Maya everywhere Maya works", "Revoked", "Answers Black 4 staff only · by Alex", "Shopify (read), Google Analytics (read) · by Maya"]) assert.ok(list.includes(expected), expected);
   const request = walkText(screens[4]).join(" ");
   assert.ok(request.includes("set up an assistant for you") && request.includes("Accept") && request.includes("Not now"));
   assert.match(request, /Your own accounts \(Gmail, Google Calendar\) stay closed/);

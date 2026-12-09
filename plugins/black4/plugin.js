@@ -10422,12 +10422,6 @@ function bindingsClient(call) {
   };
 }
 
-/** "her", "his" or "their", as the person's profile says; never guessed from a name. */
-const bindingPossessive = (person, { capital = false } = {}) => {
-  const word = ["her", "his", "their"].includes(person?.possessive) ? person.possessive : "their";
-  return capital ? word[0].toUpperCase() + word.slice(1) : word;
-};
-
 const bindingFirstName = (person) => {
   const name = person?.name?.trim();
   if (name) return name.split(/\s+/)[0];
@@ -10484,33 +10478,38 @@ function bindingCanUse(binding, { people = [], names = BINDING_TOOL_NAMES, seatT
 /** The agent's status, in Buzz's words. `tone` is a kit StatusBadge tone; a wait is never a warning colour.
  *  working — in effect. waiting — delegated, the person hasn't accepted. later — recorded but not in effect yet:
  *  `detail` says what is true today. revoked — refused from its next request. */
-function bindingStatus(binding, { people = [] } = {}) {
-  if (binding.revokedAt) return { id: "revoked", label: "Revoked", tone: "stopped", detail: "Refused from its next request." };
+function bindingStatus(binding, { people = [], businesses = [] } = {}) {
+  if (binding.revokedAt) return { id: "revoked", label: "Revoked", tone: "stopped", detail: "Refused from its next request.", rowNote: null };
   if (binding.worksFor === "person" && binding.delegated && !binding.acceptedAt) {
     const first = bindingFirstName(bindingPerson(binding.principal?.email, people));
-    return { id: "waiting", label: `Waiting for ${first} to accept`, tone: "unknown", detail: null };
+    return { id: "waiting", label: `Waiting for ${first} to accept`, tone: "unknown", detail: null, rowNote: null };
   }
   if (binding.inEffect === false) {
+    // Today the agent acts as whoever built it, everywhere that person works; after the pilot it
+    // works only where it was set up, with only what was chosen. `rowNote` is the short form for a list row.
     const builder = bindingFirstName(bindingPerson(binding.builtBy, people));
-    return { id: "later", label: "Starts after the pilot", tone: "unknown", detail: `Acts as ${builder} until then.` };
+    const person = binding.worksFor === "person" ? bindingFirstName(bindingPerson(binding.principal?.email, people)) : builder;
+    const places = (binding.businessIds ?? []).map((id) => businesses.find((b) => b.id === id)?.name).filter(Boolean);
+    const only = places.length === 1 ? `only ${places[0]}` : places.length > 1 ? `only ${places.join(" and ")}` : "only where it was set up";
+    return { id: "later", label: "Starts after the pilot", tone: "unknown",
+      detail: `After the pilot: ${only}, only what ${person} chose. Until then: acts as ${builder} everywhere ${builder} works.`,
+      rowNote: `until the pilot ends, it acts as ${builder} everywhere ${builder} works` };
   }
-  return { id: "working", label: "Working", tone: "ok", detail: null };
+  return { id: "working", label: "Working", tone: "ok", detail: null, rowNote: null };
 }
 
-/** The person's own accounts (Gmail, Calendar): a separate step from accepting the agent, approved in My profile → AI apps. */
+/** The person's own accounts (Gmail, Calendar): a separate step from accepting the agent, approved in My profile → AI apps.
+ *  `line` is the short status ("Your own accounts: approved"); `manage` says where it is managed (a link when it is you). */
 function bindingPersonalAccess(binding, { people = [], you = false } = {}) {
   if (binding.worksFor !== "person") return null;
-  const person = bindingPerson(binding.principal?.email, people);
-  const first = bindingFirstName(person);
-  const who = you ? "You" : first;
+  const first = bindingFirstName(bindingPerson(binding.principal?.email, people));
   const own = you ? "Your" : `${first}'s`;
-  const approve = you ? "You approve each one in your profile if it ever asks." : `${first} approves each one in ${bindingPossessive(person)} profile if it ever asks.`;
-  switch (binding.personalAccess) {
-    case "allowed": return { id: "allowed", label: "Personal accounts approved", line: `${who} approved ${own.toLowerCase()} own accounts for it.` };
-    case "pending": return { id: "pending", label: `Waiting for ${who.toLowerCase() === "you" ? "you" : first} to approve personal accounts`, line: `It asked for ${own.toLowerCase()} own accounts. ${approve}` };
-    case "revoked": return { id: "revoked", label: "Personal accounts closed", line: `${own} own accounts are closed to it.` };
-    default: return { id: "none", label: "Personal accounts stay closed", line: `${own} own email and calendar stay closed. ${approve}` };
-  }
+  const status = binding.personalAccess === "allowed" ? "approved"
+    : binding.personalAccess === "pending" ? `waiting for ${you ? "you" : first} to approve`
+    : binding.personalAccess === "revoked" ? "closed" : "not approved";
+  const id = binding.personalAccess === "allowed" || binding.personalAccess === "pending" || binding.personalAccess === "revoked" ? binding.personalAccess : "none";
+  return { id, status, line: `${own} own accounts: ${status}`,
+    manage: you ? "Manage in your profile" : `${first} manages them in their profile.`, you };
 }
 
 /** Everything one row or card shows about an agent, from its binding. */
@@ -10526,6 +10525,7 @@ function bindingView(binding, context = {}) {
     status,
     canUse,
     builtBy: builtBy ? `Built by ${builtBy.name ?? builtBy.email}` : null,
+    by: builtBy ? `by ${bindingFirstName(builtBy)}` : null,
     personal: bindingPersonalAccess(binding, { people: context.people, you: context.viewerEmail && binding.principal?.email && context.viewerEmail.toLowerCase() === binding.principal.email.toLowerCase() }),
     delegated: !!binding.delegated,
     revoked: !!binding.revokedAt,
@@ -10615,16 +10615,15 @@ function bindingNextSteps(draft, { people = [], businesses = [], viewerName = "y
   ];
   const person = bindingPerson(draft.personEmail, people);
   const first = bindingFirstName(person);
-  const theirs = bindingPossessive(person, { capital: true });
   const tools = (draft.tools ?? []).map((id) => bindingToolLabel(id, { readOnly: !!draft.readOnly }));
   return [
     `${first} gets a request to accept.`,
     tools.length ? `Once ${first} accepts, it can use ${tools.join(" and ")} within ${first}'s access.` : `Once ${first} accepts, it works within ${first}'s access.`,
-    `${theirs} own email and calendar stay closed until ${first} approves them in ${theirs.toLowerCase()} profile.`,
+    `${first}'s own email and calendar stay closed until ${first} approves them in their profile.`,
   ];
 }
 
-export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, bindingsClient, bindingPerson, bindingFirstName, bindingPossessive, bindingWorksFor, bindingToolLabel, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps };
+export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, bindingsClient, bindingPerson, bindingFirstName, bindingWorksFor, bindingToolLabel, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps };
 
 // ---- Who an agent works for: the screens -------------------------------------
 // Drawn only with the Buzz UI kit (kit/buzz-ui.js). Four screens around one
@@ -10657,9 +10656,9 @@ function agentBuilderScreens(React, source) {
   const names = () => Object.fromEntries((source.tools ?? []).map((t) => [t.id, t.name]));
 
   /** An agent's identity line: its portrait, name and where it was made. */
-  const Identity = ({ agent, under }) => h(ChipRow, null,
+  const Identity = ({ agent, under, badge }) => h(ChipRow, null,
     h(Avatar, { name: agent.name, picture: agent.picture, size: "compact", shape: "squircle" }),
-    Lines(Strong(agent.name), under ? Caption(under) : null));
+    Lines(badge ? h(ChipRow, null, Strong(agent.name), badge) : Strong(agent.name), under ? Caption(under) : null));
 
   const STEPS = ["Who it works for", "What it can use", "What happens next"];
 
@@ -10730,7 +10729,7 @@ function agentBuilderScreens(React, source) {
         h(Group, null, ...toolRows,
           h(SwitchRow, { label: "Read only", description: "It can look things up, never change them.", checked: !!draft.readOnly, disabled: busy, onCheckedChange: (readOnly) => patch({ readOnly }) })),
         h(QuietLine, { glyph: "people" }, `When anyone other than ${first ?? "them"} asks, it only uses what both of them can use.`),
-        h(QuietLine, { glyph: "lock" }, `${first ?? "Their"}'s own accounts (${personalTools().map((t) => t.name).join(", ") || "email, calendar"}) are a separate step. ${first ?? "They"} approves each one in ${bindingPossessive(person)} profile if it ever asks.`)) : null);
+        h(QuietLine, { glyph: "lock" }, `${first ?? "Their"}'s own accounts (${personalTools().map((t) => t.name).join(", ") || "email, calendar"}) are a separate step. ${first ?? "They"} approves each one in their profile if it ever asks.`)) : null);
 
     const summaryChips = draft.worksFor === "person" ? draft.tools.map((id) => bindingToolLabel(id, { readOnly: !!draft.readOnly, names: names() }))
       : draft.worksFor === "team" ? (source.seatTools ?? []).map((id) => names()[id] ?? id) : [];
@@ -10738,7 +10737,8 @@ function agentBuilderScreens(React, source) {
       : draft.worksFor === "person" ? `Works for ${first}${business ? ` at ${business.name}` : ""}` : `Works for the team${business ? ` at ${business.name}` : ""}`;
     const stepThree = h(Stack, { gap: 4 },
       Heading("What happens next"),
-      h(InfoCard, { glyph: "robot", title: agent.name, lead: worksForLine, badge: draft.worksFor === "person" ? h(Chip, { label: `Waiting for ${first} to accept`, glyph: "clock" }) : null },
+      h(InfoCard, null,
+        h(Identity, { agent, under: worksForLine, badge: draft.worksFor === "person" ? h(Chip, { label: `Waiting for ${first} to accept`, glyph: "clock" }) : null }),
         summaryChips.length ? h(ChipRow, null, ...summaryChips.map((label) => h(Chip, { key: label, label }))) : Caption(bindingCanUse({ worksFor: draft.worksFor, tools: null }, context()).line),
         Caption(runsOn.line)),
       h(Stack, { gap: 2 }, ...bindingNextSteps(draft, context()).map((text, i) => Line(text, { key: i })),
@@ -10816,10 +10816,11 @@ function agentBuilderScreens(React, source) {
    * badge; a status with more to say ("acts as Maya until then") adds it to the line under the name. */
   const WorksForRow = ({ agent, view, selected = false, onSelect, onOpen, action }) => {
     const status = view.status;
-    const summary = status.id === "later" ? `${view.worksFor.sentence} — ${status.detail.replace(/\.$/, "").replace(/^Acts/, "acts")}` : view.worksFor.sentence;
+    const summary = status.rowNote ? `${view.worksFor.sentence} · ${status.rowNote}` : view.worksFor.sentence;
+    const uses = view.canUse.chips.length ? view.canUse.chips.join(", ") : view.canUse.line?.replace(/\.$/, "");
     return h(AgentCard, { name: agent.name ?? view.label, picture: agent.picture, compact: true, selected, unavailable: view.revoked,
       badge: h(Chip, { label: view.worksFor.chip, glyph: view.worksFor.kind === "team" ? "people" : view.worksFor.kind === "staff" ? "lock" : "user" }),
-      summary, detail: [view.canUse.line?.replace(/\.$/, ""), view.builtBy].filter(Boolean).join(" · "),
+      summary, detail: [uses, view.by].filter(Boolean).join(" · "),
       action: action ?? h(StatusBadge, { tone: status.tone }, status.label),
       onSelect, onOpen });
   };
@@ -10856,13 +10857,17 @@ function agentBuilderScreens(React, source) {
       catch (failure) { setError(String(failure?.message ?? failure)); }
       finally { setBusy(null); }
     };
-    const actions = [];
-    if (view.status.id === "waiting" && you) actions.push(h(Button, { key: "accept", variant: "prominent", size: "sm", loading: busy === "accept",
-      onClick: () => act("accept", () => source.client.accept(current), () => ({ ...current, acceptedAt: new Date().toISOString(), inEffect: true })) }, "Accept"));
-    if (!view.revoked && (staff || isYou(current.builtBy) || you)) actions.push(h(Button, { key: "revoke", variant: "outline", size: "sm", loading: busy === "revoke", disabled: !!busy && busy !== "revoke",
-      onClick: () => act("revoke", () => source.client.revoke(current.agentKey), () => ({ ...current, revokedAt: new Date().toISOString(), inEffect: false })) }, "Revoke"));
-    if (view.revoked && staff) actions.push(h(Button, { key: "restore", variant: "outline", size: "sm", loading: busy === "restore",
-      onClick: () => act("restore", () => source.client.restore(current.agentKey), () => ({ ...current, revokedAt: null })) }, "Restore"));
+    const canStop = !view.revoked && (staff || isYou(current.builtBy) || you);
+    const accept = view.status.id === "waiting" && you ? h(Button, { key: "accept", variant: "prominent", size: "sm", loading: busy === "accept", disabled: !!busy && busy !== "accept",
+      onClick: () => act("accept", () => source.client.accept(current), () => ({ ...current, acceptedAt: new Date().toISOString(), inEffect: true })) }, "Accept") : null;
+    const stop = canStop ? h(Button, { key: "stop", variant: "outline", size: "sm", loading: busy === "stop", disabled: !!busy && busy !== "stop",
+      onClick: () => act("stop", () => source.client.revoke(current.agentKey), () => ({ ...current, revokedAt: new Date().toISOString(), inEffect: false })) }, "Stop this agent") : null;
+    const restore = view.revoked && staff ? h(Button, { key: "restore", variant: "outline", size: "sm", loading: busy === "restore",
+      onClick: () => act("restore", () => source.client.restore(current.agentKey), () => ({ ...current, revokedAt: null })) }, "Restore") : null;
+    const consequence = view.revoked ? (staff ? "Stopped. Restoring lets it answer again from its next request." : "Stopped. Black 4 staff can restore it.")
+      : accept ? "Accepting lets it use these company tools as you. Stopping refuses it from its next request; Black 4 staff can restore it."
+      : "It's refused from its next request. Black 4 staff can restore it.";
+    const footer = canStop || view.revoked ? h(DecisionBar, { status: error ? Alert(error) : Caption(consequence) }, accept, stop, restore) : null;
     const title = view.worksFor.kind === "staff" ? "Black 4 staff" : view.worksFor.kind === "team" ? `The team${view.worksFor.places[0] ? ` at ${view.worksFor.places[0]}` : ""}`
       : `${you ? "You" : view.worksFor.person?.name ?? view.worksFor.chip}${view.worksFor.places[0] ? ` at ${view.worksFor.places[0]}` : ""}`;
     return h(Stack, { gap: 4 },
@@ -10870,10 +10875,10 @@ function agentBuilderScreens(React, source) {
         eyebrow: "Works for", title, badge: h(StatusBadge, { tone: view.status.tone }, view.status.label), lead: view.status.detail ?? undefined },
         view.canUse.chips.length ? h(ChipRow, null, ...view.canUse.chips.map((label) => h(Chip, { key: label, label }))) : Caption(view.canUse.line),
         view.builtBy ? Caption(view.builtBy) : null),
-      view.personal ? h(QuietLine, { glyph: "lock" }, view.personal.line) : null,
-      view.personal && you && source.openProfile ? h(Actions, null, h(Button, { variant: "link", size: "text", onClick: () => source.openProfile(source.viewer?.email) }, "Personal accounts in my profile")) : null,
-      error ? Alert(error) : null,
-      actions.length ? h(Actions, null, ...actions) : null);
+      view.personal ? h(QuietLine, { glyph: "lock" }, view.personal.line, " · ",
+        view.personal.you && source.openProfile ? h(Button, { variant: "link", size: "text", onClick: () => source.openProfile(source.viewer?.email) }, `${view.personal.manage} →`) : view.personal.manage) : null,
+      error && !footer ? Alert(error) : null,
+      footer);
   };
 
   /** The agents page a business sees: the list, New agent, and the open agent's profile beside it. */

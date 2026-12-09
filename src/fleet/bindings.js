@@ -40,12 +40,6 @@ function bindingsClient(call) {
   };
 }
 
-/** "her", "his" or "their", as the person's profile says; never guessed from a name. */
-const bindingPossessive = (person, { capital = false } = {}) => {
-  const word = ["her", "his", "their"].includes(person?.possessive) ? person.possessive : "their";
-  return capital ? word[0].toUpperCase() + word.slice(1) : word;
-};
-
 const bindingFirstName = (person) => {
   const name = person?.name?.trim();
   if (name) return name.split(/\s+/)[0];
@@ -102,33 +96,38 @@ function bindingCanUse(binding, { people = [], names = BINDING_TOOL_NAMES, seatT
 /** The agent's status, in Buzz's words. `tone` is a kit StatusBadge tone; a wait is never a warning colour.
  *  working — in effect. waiting — delegated, the person hasn't accepted. later — recorded but not in effect yet:
  *  `detail` says what is true today. revoked — refused from its next request. */
-function bindingStatus(binding, { people = [] } = {}) {
-  if (binding.revokedAt) return { id: "revoked", label: "Revoked", tone: "stopped", detail: "Refused from its next request." };
+function bindingStatus(binding, { people = [], businesses = [] } = {}) {
+  if (binding.revokedAt) return { id: "revoked", label: "Revoked", tone: "stopped", detail: "Refused from its next request.", rowNote: null };
   if (binding.worksFor === "person" && binding.delegated && !binding.acceptedAt) {
     const first = bindingFirstName(bindingPerson(binding.principal?.email, people));
-    return { id: "waiting", label: `Waiting for ${first} to accept`, tone: "unknown", detail: null };
+    return { id: "waiting", label: `Waiting for ${first} to accept`, tone: "unknown", detail: null, rowNote: null };
   }
   if (binding.inEffect === false) {
+    // Today the agent acts as whoever built it, everywhere that person works; after the pilot it
+    // works only where it was set up, with only what was chosen. `rowNote` is the short form for a list row.
     const builder = bindingFirstName(bindingPerson(binding.builtBy, people));
-    return { id: "later", label: "Starts after the pilot", tone: "unknown", detail: `Acts as ${builder} until then.` };
+    const person = binding.worksFor === "person" ? bindingFirstName(bindingPerson(binding.principal?.email, people)) : builder;
+    const places = (binding.businessIds ?? []).map((id) => businesses.find((b) => b.id === id)?.name).filter(Boolean);
+    const only = places.length === 1 ? `only ${places[0]}` : places.length > 1 ? `only ${places.join(" and ")}` : "only where it was set up";
+    return { id: "later", label: "Starts after the pilot", tone: "unknown",
+      detail: `After the pilot: ${only}, only what ${person} chose. Until then: acts as ${builder} everywhere ${builder} works.`,
+      rowNote: `until the pilot ends, it acts as ${builder} everywhere ${builder} works` };
   }
-  return { id: "working", label: "Working", tone: "ok", detail: null };
+  return { id: "working", label: "Working", tone: "ok", detail: null, rowNote: null };
 }
 
-/** The person's own accounts (Gmail, Calendar): a separate step from accepting the agent, approved in My profile → AI apps. */
+/** The person's own accounts (Gmail, Calendar): a separate step from accepting the agent, approved in My profile → AI apps.
+ *  `line` is the short status ("Your own accounts: approved"); `manage` says where it is managed (a link when it is you). */
 function bindingPersonalAccess(binding, { people = [], you = false } = {}) {
   if (binding.worksFor !== "person") return null;
-  const person = bindingPerson(binding.principal?.email, people);
-  const first = bindingFirstName(person);
-  const who = you ? "You" : first;
+  const first = bindingFirstName(bindingPerson(binding.principal?.email, people));
   const own = you ? "Your" : `${first}'s`;
-  const approve = you ? "You approve each one in your profile if it ever asks." : `${first} approves each one in ${bindingPossessive(person)} profile if it ever asks.`;
-  switch (binding.personalAccess) {
-    case "allowed": return { id: "allowed", label: "Personal accounts approved", line: `${who} approved ${own.toLowerCase()} own accounts for it.` };
-    case "pending": return { id: "pending", label: `Waiting for ${who.toLowerCase() === "you" ? "you" : first} to approve personal accounts`, line: `It asked for ${own.toLowerCase()} own accounts. ${approve}` };
-    case "revoked": return { id: "revoked", label: "Personal accounts closed", line: `${own} own accounts are closed to it.` };
-    default: return { id: "none", label: "Personal accounts stay closed", line: `${own} own email and calendar stay closed. ${approve}` };
-  }
+  const status = binding.personalAccess === "allowed" ? "approved"
+    : binding.personalAccess === "pending" ? `waiting for ${you ? "you" : first} to approve`
+    : binding.personalAccess === "revoked" ? "closed" : "not approved";
+  const id = binding.personalAccess === "allowed" || binding.personalAccess === "pending" || binding.personalAccess === "revoked" ? binding.personalAccess : "none";
+  return { id, status, line: `${own} own accounts: ${status}`,
+    manage: you ? "Manage in your profile" : `${first} manages them in their profile.`, you };
 }
 
 /** Everything one row or card shows about an agent, from its binding. */
@@ -144,6 +143,7 @@ function bindingView(binding, context = {}) {
     status,
     canUse,
     builtBy: builtBy ? `Built by ${builtBy.name ?? builtBy.email}` : null,
+    by: builtBy ? `by ${bindingFirstName(builtBy)}` : null,
     personal: bindingPersonalAccess(binding, { people: context.people, you: context.viewerEmail && binding.principal?.email && context.viewerEmail.toLowerCase() === binding.principal.email.toLowerCase() }),
     delegated: !!binding.delegated,
     revoked: !!binding.revokedAt,
@@ -233,13 +233,12 @@ function bindingNextSteps(draft, { people = [], businesses = [], viewerName = "y
   ];
   const person = bindingPerson(draft.personEmail, people);
   const first = bindingFirstName(person);
-  const theirs = bindingPossessive(person, { capital: true });
   const tools = (draft.tools ?? []).map((id) => bindingToolLabel(id, { readOnly: !!draft.readOnly }));
   return [
     `${first} gets a request to accept.`,
     tools.length ? `Once ${first} accepts, it can use ${tools.join(" and ")} within ${first}'s access.` : `Once ${first} accepts, it works within ${first}'s access.`,
-    `${theirs} own email and calendar stay closed until ${first} approves them in ${theirs.toLowerCase()} profile.`,
+    `${first}'s own email and calendar stay closed until ${first} approves them in their profile.`,
   ];
 }
 
-export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, bindingsClient, bindingPerson, bindingFirstName, bindingPossessive, bindingWorksFor, bindingToolLabel, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps };
+export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, bindingsClient, bindingPerson, bindingFirstName, bindingWorksFor, bindingToolLabel, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps };

@@ -11,10 +11,12 @@ const ago = (minutes) => new Date(AT - minutes * 60000).toISOString();
 
 function larkfieldFixture({ policy = "black4" } = {}) {
   const business = { id: "biz_larkfield", name: "Larkfield" };
+  // Maya also runs a second company, so "acts as Maya everywhere Maya works" means more than Larkfield.
+  const second = { id: "biz_harborlane", name: "Harbor Lane" };
   const people = [
-    { email: "maya@larkfield.example", name: "Maya Okafor", role: "Admin", possessive: "her" },
-    { email: "dana@larkfield.example", name: "Dana Reyes", role: "Reviewer", possessive: "her" },
-    { email: "alex@black4.example", name: "Alex Park", role: "Black 4", possessive: "their", staff: true },
+    { email: "maya@larkfield.example", name: "Maya Okafor", role: "Admin", businessIds: [business.id, second.id] },
+    { email: "dana@larkfield.example", name: "Dana Reyes", role: "Reviewer", businessIds: [business.id] },
+    { email: "alex@black4.example", name: "Alex Park", role: "Black 4", businessIds: [], staff: true },
   ];
   const tools = [
     { id: "shopify", name: "Shopify", description: "Orders, products and customers" },
@@ -50,7 +52,7 @@ function larkfieldFixture({ policy = "black4" } = {}) {
     dana: { email: "dana@larkfield.example", name: "Dana Reyes", staff: false },
     staff: { email: "alex@black4.example", name: "Alex Park", staff: true },
   };
-  return { business, businesses: [business], people, tools, seatTools, agents, bindings, viewers, policy, newAgent: agents[KEY(0x16)], KEY };
+  return { business, businesses: [business, second], people, tools, seatTools, agents, bindings, viewers, policy, newAgent: agents[KEY(0x16)], KEY };
 }
 
 /** `call(name, args)` over the fixture's bindings, kept in memory and changed by set/revoke/restore. */
