@@ -1547,8 +1547,89 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     role: "meter", "aria-label": label, "aria-valuenow": percent, "aria-valuemin": 0, "aria-valuemax": 100,
     style: { height: 4, overflow: "hidden", borderRadius: "var(--radius-pill)", background: "var(--border-standard)" },
   }, h("div", { style: { width: `${percent}%`, height: "100%", background: muted ? "var(--text-secondary)"
-    : percent <= 15 ? "var(--text-danger)" : "var(--text-navigation-unread)" } })),
+    : percent <= 10 ? "var(--text-danger)" : percent <= 30 ? "var(--text-categorical-amber)" : "var(--text-navigation-unread)" } })),
   Caption(detail));
+
+  /** One subscription's meter on one line: a bar, then what is left (`text`); `detail` underneath. `color` is the bar's
+   * color (a provider's brand); it turns red at 15% or less unless `muted`. */
+  const LeftMeter = ({ percent, text, detail, muted = false, label, color = null, width = null }) => {
+    const tone = muted ? "var(--text-secondary)" : percent <= 15 ? "var(--text-danger)" : color ?? "var(--text-navigation-unread)";
+    return h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", maxWidth: "24rem", minWidth: 0, width: width ?? undefined } },
+      h("div", { style: { display: "flex", alignItems: "center", gap: "var(--space-3)" } },
+        h("div", { role: "meter", "aria-label": label, "aria-valuenow": percent, "aria-valuemin": 0, "aria-valuemax": 100,
+          style: { flex: 1, height: 6, overflow: "hidden", borderRadius: "var(--radius-pill)", background: "var(--border-standard)" } },
+        h("div", { style: { width: `${Math.max(0, Math.min(100, percent))}%`, height: "100%", borderRadius: "var(--radius-pill)", background: tone } })),
+        h("span", { className: "text-label-sm tabular-nums", style: { flex: "none", minWidth: "4.5rem", textAlign: "right",
+          color: percent <= 15 && !muted ? "var(--text-danger)" : undefined } }, text)),
+      detail ? Caption(detail) : null);
+  };
+
+  /** A brand mark (an image URL) on a small white tile, so dark marks read in dark mode too. */
+  const LogoTile = ({ src, size = 20 }) => h("span", { "aria-hidden": true, style: { display: "inline-flex", alignItems: "center",
+    justifyContent: "center", flex: "none", width: size, height: size, borderRadius: Math.round(size * 0.3), background: "#fff",
+    boxShadow: "inset 0 0 0 1px var(--border-standard)" } },
+  h("img", { src, alt: "", width: Math.round(size * 0.7), height: Math.round(size * 0.7), style: { display: "block" } }));
+
+  /** A small square for a place without its own icon: its first letter in a categorical color (blue, green, purple, amber),
+   * or its image when `src` is given. */
+  const TILE_TEXT = { blue: "var(--text-categorical-blue)", green: "var(--text-categorical-green)", purple: "var(--text-categorical-purple)", amber: "var(--text-categorical-amber)" };
+  const TILE_SURFACE = { blue: "var(--surface-categorical-blue)", green: "var(--surface-categorical-green)", purple: "var(--surface-categorical-purple)", amber: "var(--surface-categorical-amber)" };
+  const InitialTile = ({ label = "", color = "blue", src = null, size = 16 }) => src
+    ? h("img", { src, alt: "", width: size, height: size, style: { borderRadius: 4, objectFit: "cover", flex: "none" } })
+    : h("span", { "aria-hidden": true, style: { display: "inline-flex", alignItems: "center", justifyContent: "center", width: size, height: size,
+      flex: "none", borderRadius: 4, fontSize: Math.round(size * 0.56), fontWeight: 600,
+      color: TILE_TEXT[color] ?? TILE_TEXT.blue, background: TILE_SURFACE[color] ?? TILE_SURFACE.blue } },
+    ((String(label).match(/[A-Za-z0-9]/g) ?? ["?"])[0]).toUpperCase());
+
+  /** A mark beside a label, as a section heading shows a provider: [logo] Claude. */
+  const IconLabel = ({ icon: mark, children }) => h("span", { style: { display: "inline-flex", alignItems: "center", gap: "var(--space-2)" } }, mark, children);
+
+  /** A titled list on an overview page: a small heading with a count or note at its end, then hairline-separated rows. */
+  const ListSection = ({ title, meta = null, action = null, children }) => h("section", { "aria-label": title,
+    style: { display: "flex", flexDirection: "column", gap: "var(--space-2)" } },
+    h("div", { className: "flex items-center justify-between gap-2", style: { paddingInline: "var(--space-1)" } },
+      h("h3", { className: "text-label-sm text-subtle", style: { margin: 0 } }, title),
+      h("span", { className: "flex items-center gap-2" }, meta != null ? h("span", { className: "text-caption text-subtle tabular-nums" }, meta) : null, action)),
+    h("div", { role: "list", style: { display: "flex", flexDirection: "column", border: "1px solid var(--border-standard)",
+      borderRadius: "var(--radius-card)", overflow: "hidden", background: "var(--surface-panel)" } }, children));
+
+  /** One row of a ListSection: [leading] title, a muted subtitle beside it, figures at the end, then actions. The whole row
+   * is the button when `onClick` is given; actions stay their own buttons. */
+  const ListRow = ({ leading = null, title, subtitle = null, figures = [], trailing = null, onClick, tone = null }) => h("div", {
+    role: "listitem", "data-buzz-ui": "",
+    style: { display: "flex", alignItems: "center", gap: "var(--space-3)", minHeight: "2.75rem", padding: "var(--space-1) var(--space-3)",
+      borderTop: "1px solid var(--border-standard)", marginTop: -1 },
+  },
+    h("button", { type: "button", onClick, disabled: !onClick,
+      style: { flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: "var(--space-3)", background: "transparent", border: 0,
+        padding: "var(--space-1) 0", textAlign: "left", cursor: onClick ? "pointer" : "default", color: "inherit" } },
+      tone ? h(StatusDot, { tone, size: 7 }) : null,
+      leading,
+      h("span", { style: { display: "flex", alignItems: "baseline", gap: "var(--space-2)", minWidth: 0, flex: "1 1 auto" } },
+        h("span", { className: "text-label-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: "none", maxWidth: "60%" } }, title),
+        subtitle ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 } }, subtitle) : null),
+      ...figures.filter((f) => f != null && f !== false).map((figure, index) => typeof figure === "string" || typeof figure === "number"
+        ? h("span", { key: index, className: "text-caption text-subtle tabular-nums whitespace-nowrap", style: { flex: "none" } }, figure)
+        : h("span", { key: index, style: { flex: "none", display: "inline-flex", alignItems: "center" } }, figure))),
+    trailing ? h("span", { className: "flex items-center gap-1 shrink-0" }, ...each(trailing)) : null);
+
+  /** Short text in a tone: "1 down" in red, "3 working" beside a working dot. */
+  const ToneText = ({ tone = "unknown", dot = false, children }) => h("span", { className: "text-caption tabular-nums whitespace-nowrap",
+    style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1)", color: tone === "down" ? "var(--text-danger)" : "var(--text-secondary)" } },
+  dot ? h(StatusDot, { tone, size: 6 }) : null, children);
+
+  /** A status as Buzz lists draw it: a dot and plain words, no pill. `title` explains it on hover. */
+  const DotLabel = ({ tone = "unknown", title, children }) => h("span", { title, className: "text-label-sm text-standard",
+    style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1)", minWidth: 0, color: tone === "down" ? "var(--text-danger)" : undefined } },
+  h(StatusDot, { tone, size: 7 }), h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, children));
+
+  /** A scrolling page body whose content sits in a centered column (`maxWidth`), as Buzz's settings and notes pages read. */
+  const CenteredScroll = ({ maxWidth = "64rem", gap = 6, children }) => h("div", { style: { flex: 1, minHeight: 0, overflow: "auto" } },
+    h("div", { style: { maxWidth, margin: "0 auto", padding: "var(--space-5) var(--space-5) var(--space-8)", display: "flex", flexDirection: "column",
+      gap: `var(--space-${gap})` } }, children));
+
+  /** A line of small print where a host card has no row: "Loading…". */
+  const CardNote = ({ children }) => h("div", { className: "text-caption text-subtle", style: { padding: "var(--space-1) var(--space-2)" } }, children);
 
   const QuotaMeters = ({ children }) => h("div", {
     style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 9rem), 1fr))", gap: "var(--space-3)" },
@@ -1625,43 +1706,35 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     if (!items.length) return null;
     const shown = collapsed ? [] : all ? items : items.slice(0, limit);
     const overflow = items.length - shown.length;
+    // One quiet line per alert, as Buzz lists read: what happened, what to do, then its action. No cards on a tinted band.
     return h("section", {
       "aria-label": title,
-      style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-2) var(--space-3)",
-        borderBottom: "1px solid var(--border-standard)",
-        background: "color-mix(in srgb, var(--affordance-danger) 6%, var(--surface-panel))" },
+      style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", padding: "var(--space-2) var(--space-3)", borderBottom: "1px solid var(--border-standard)" },
     },
       h("div", { className: "flex items-center justify-between gap-2" },
         h("div", { className: "flex items-center gap-2" },
           h(StatusDot, { tone: items.some((i) => i.severity === "down") ? "down" : "warning", size: 8 }),
           h("span", { className: "text-label-sm text-standard" }, title),
           h("span", { className: "text-caption text-subtle tabular-nums" }, countLabel ? countLabel(items.length) : String(items.length))),
-        onToggle ? h(Button, { variant: "ghost", size: "sm", onClick: onToggle }, collapsed ? `Show (${items.length})` : "Hide") : null),
-      !collapsed ? h("div", {
-        style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(18rem, 1fr))", gap: "var(--space-2)" },
-      }, ...shown.map((item, idx) => h("div", {
+        h("span", { className: "flex items-center gap-1" },
+          !collapsed && (overflow > 0 || all) && items.length > limit
+            ? h(Button, { variant: "ghost", size: "sm", onClick: () => setAll((v) => !v) }, all ? "Show fewer" : `Show ${overflow} more`) : null,
+          onToggle ? h(Button, { variant: "ghost", size: "sm", onClick: onToggle }, collapsed ? `Show (${items.length})` : "Hide") : null)),
+      ...shown.map((item, idx) => h("div", {
         key: item.id ?? `${item.title}-${idx}`,
-        // What happened, what to do (it may wrap), then the action on its own line: the button never squeezes the words.
-        style: { display: "flex", flexDirection: "column", alignItems: "stretch", gap: "var(--space-2)",
-          padding: "var(--space-2) var(--space-3)", borderRadius: "var(--radius-control)",
-          background: "var(--surface-panel)", border: "1px solid var(--border-standard)", minWidth: 0 },
+        style: { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0, minHeight: "2.25rem",
+          borderTop: idx ? "1px solid var(--border-standard)" : undefined },
       },
         h("button", {
           type: "button", onClick: () => onSelect?.(item),
-          style: { display: "flex", flexDirection: "column", gap: "2px", minWidth: 0, flex: 1, textAlign: "left",
-            background: "transparent", border: 0, padding: 0, cursor: "pointer", color: "inherit" },
+          style: { display: "flex", alignItems: "baseline", gap: "var(--space-2)", minWidth: 0, flex: 1, textAlign: "left",
+            background: "transparent", border: 0, padding: "var(--space-1) 0", cursor: "pointer", color: "inherit" },
         },
-          h("span", { className: "flex items-center gap-1 text-label-sm text-standard", style: { minWidth: 0 } },
-            h(StatusDot, { tone: item.severity === "down" ? "down" : "warning", size: 7 }),
-            h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.title)),
-          item.detail ? h("span", { className: "text-caption text-subtle",
-            style: { overflow: "hidden", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, item.detail) : null),
-        (item.action && onAction) || (item.jump && onJump) ? h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-1)" } },
-          item.action && onAction ? h(Button, { size: "sm", variant: "outline", onClick: () => onAction(item) }, item.action) : null,
-          item.jump && onJump ? h(IconButton, { label: `Open ${item.title}`, glyph: "external", onClick: () => onJump(item) }) : null) : null))) : null,
-      !collapsed && (overflow > 0 || all) && items.length > limit
-        ? h("span", null, h(Button, { variant: "ghost", size: "sm", onClick: () => setAll((v) => !v) }, all ? "Show fewer" : `Show ${overflow} more`))
-        : null);
+          h("span", { style: { alignSelf: "center", display: "inline-flex" } }, h(StatusDot, { tone: item.severity === "down" ? "down" : "warning", size: 7 })),
+          h("span", { className: "text-label-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: "none", maxWidth: "45%" } }, item.title),
+          item.detail ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 } }, item.detail) : null),
+        item.action && onAction ? h(Button, { size: "sm", variant: "outline", onClick: () => onAction(item) }, item.action) : null,
+        item.jump && onJump ? h(IconButton, { label: `Open ${item.title}`, glyph: "external", onClick: () => onJump(item) }) : null)));
   };
 
   /** Dense sticky-header sortable & groupable DataTable for 100-500+ rows. */
@@ -1826,7 +1899,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   /** Responsive 3-pane Command Center workspace (top strip, attention lane, left community rail, center main, right agent drawer). */
-  const CommandWorkspace = ({ label = "Command Center", strip = null, lane = null, rail = null, railHeader = null, railLabel = "Communities", main = null, mainHeader = null, drawer = null, drawerLabel = "Agent details" }) => {
+  const CommandWorkspace = ({ label = "Command Center", strip = null, lane = null, rail = null, railHeader = null, railLabel = "Communities", main = null, mainHeader = null, drawer = null, drawerLabel = "Agent details", mainMaxWidth = null }) => {
     const box = React.useRef(null);
     const [width, setWidth] = React.useState(1280);
     React.useLayoutEffect(() => {
@@ -1853,7 +1926,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           h("div", { style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-2)" } }, rail)) : null,
         !(narrow && drawer) ? h("div", { style: { ...pane, flex: 1 } },
           mainHeader ? h("div", { style: { flex: "0 0 auto" } }, mainHeader) : null,
-          h("div", { style: { ...pane, flex: 1 } }, main)) : null,
+          h("div", { style: { ...pane, flex: 1, ...(mainMaxWidth ? { width: "100%", maxWidth: mainMaxWidth, margin: "0 auto" } : {}) } }, main)) : null,
         drawer ? h("aside", {
           "aria-label": drawerLabel,
           style: { ...pane, flex: narrow ? 1 : "0 0 min(25rem, 38%)", borderLeft: narrow ? undefined : "1px solid var(--border-standard)", background: "var(--surface-panel)" },
@@ -1937,7 +2010,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(17.5rem, 1fr))", gap: "var(--space-3)", padding: "var(--space-3)", alignContent: "start" } },
       ...each(children).map((child, i) => h("div", { role: "listitem", key: child?.key ?? i, style: { minWidth: 0 } }, child)));
 
-  return { VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+  return { LeftMeter, LogoTile, InitialTile, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
@@ -3296,10 +3369,33 @@ function fleetQuotaAccounts({ rows, devices = [], localId, local = [], hosted = 
   for (const [key, quota] of Object.entries(hosted)) {
     if (sources.has(key)) observe(key, quota);
   }
+  // One sign-in owner on one provider is one subscription wherever it runs. A provider reading
+  // that names a different account splits it; a machine with no reading joins the owner's only proven account.
+  // Reset times are per account, to the second: a reading without an account key whose windows reset exactly when
+  // a keyed reading's do is that account (this Mac's Antigravity names no account; the hosts' does).
+  const resets = (quota) => {
+    const marks = (quota?.windows ?? []).filter(window => window.resetsAt).map(window => `${window.id}@${window.resetsAt}`).sort();
+    return marks.length ? JSON.stringify(marks) : null;
+  };
+  const byResets = new Map();
   for (const entry of sources.values()) {
-    const canonical = FLEET_KEY.test(entry.quota?.accountKey ?? "") ? entry.quota.accountKey : null;
+    const key = entry.quota?.accountKey, mark = resets(entry.quota);
+    if (FLEET_KEY.test(key ?? "") && mark) byResets.set(`${entry.provider}\n${mark}`, key);
+  }
+  const canonicalOf = (entry) => FLEET_KEY.test(entry.quota?.accountKey ?? "") ? entry.quota.accountKey
+    : resets(entry.quota) ? byResets.get(`${entry.provider}\n${resets(entry.quota)}`) ?? null : null;
+  const ownerKey = (entry) => entry.owner ? JSON.stringify(["owner", entry.provider, entry.owner.toLowerCase()]) : null;
+  const proven = new Map();
+  for (const entry of sources.values()) {
+    const owner = ownerKey(entry);
+    if (owner && canonicalOf(entry)) proven.set(owner, new Set([...(proven.get(owner) ?? []), canonicalOf(entry)]));
+  }
+  for (const entry of sources.values()) {
+    const canonical = canonicalOf(entry);
     const alias = aliases.get(entry.key);
-    const id = canonical ?? (alias?.provider === entry.provider ? alias.accountKey : entry.key);
+    const owner = ownerKey(entry);
+    const only = owner && proven.get(owner)?.size === 1 ? [...proven.get(owner)][0] : null;
+    const id = canonical ?? (alias?.provider === entry.provider ? alias.accountKey : only ?? owner ?? entry.key);
     const target = account(id, entry.provider);
     target.sources.push(entry);
     target.rows.push(...entry.rows);
@@ -3316,7 +3412,9 @@ function fleetQuotaAccounts({ rows, devices = [], localId, local = [], hosted = 
     const owner = entry.sources.find(source => source.owner)?.owner;
     const locations = [...new Set(entry.sources.filter(source => source.rows.length || source.quota).map(source => source.location))].sort();
     const label = entry.record?.label ?? [fleetSlotLabel(entry.provider), owner ?? first?.location].filter(Boolean).join(" · ");
-    return { ...entry, windows: [...windows.values()], label, payer: entry.record?.payer ?? null, plan: entry.quota?.plan ?? null, locations };
+    // `name` is the subscription within its provider (the sign-in email, or the saved label): the view groups by provider.
+    const name = entry.record?.label ?? owner ?? first?.location ?? fleetSlotLabel(entry.provider);
+    return { ...entry, windows: [...windows.values()], label, name, payer: entry.record?.payer ?? null, plan: entry.quota?.plan ?? null, locations };
   }).sort((a, b) => a.provider.localeCompare(b.provider) || a.label.localeCompare(b.label));
 }
 
@@ -3349,6 +3447,20 @@ function fleetAccountLowest(account, now) {
 }
 
 export { fleetQuotaAccounts, fleetQuotaWindowState, fleetAccountAgents, fleetAccountLowest };
+
+// ---- Command Center: the marks of the model providers a subscription belongs to ----
+// From @lobehub/icons-static-svg 1.107.0 (MIT, https://github.com/lobehub/lobe-icons), embedded as data URLs so
+// nothing is fetched from a third party. Grok's mark is drawn in black (its source uses currentColor), so every mark
+// sits on a white tile. Brand marks remain the property of their respective owners.
+/** By Command Center provider id. */
+const FLEET_PROVIDER_LOGOS = Object.freeze({
+  claude: "data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMjQgMjQiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+PHBhdGggZD0iTTQuNzA5IDE1Ljk1NWw0LjcyLTIuNjQ3LjA4LS4yMy0uMDgtLjEyOEg5LjJsLS43OS0uMDQ4LTIuNjk4LS4wNzMtMi4zMzktLjA5Ny0yLjI2Ni0uMTIyLS41NzEtLjEyMUwwIDExLjc4NGwuMDU1LS4zNTIuNDgtLjMyMS42ODYuMDYgMS41Mi4xMDMgMi4yNzguMTU4IDEuNjUyLjA5NyAyLjQ0OS4yNTVoLjM4OWwuMDU1LS4xNTctLjEzNC0uMDk4LS4xMDMtLjA5Ny0yLjM1OC0xLjU5Ni0yLjU1Mi0xLjY4OC0xLjMzNi0uOTcyLS43MjQtLjQ5MS0uMzY0LS40NjItLjE1OC0xLjAwOC42NTYtLjcyMi44ODEuMDYuMjI1LjA2MS44OTMuNjg2IDEuOTA4IDEuNDc2IDIuNDkxIDEuODMzLjM2NS4zMDQuMTQ1LS4xMDMuMDE5LS4wNzMtLjE2NC0uMjc0LTEuMzU1LTIuNDQ2LTEuNDQ2LTIuNDktLjY0NC0xLjAzMi0uMTctLjYxOWEyLjk3IDIuOTcgMCAwMS0uMTA0LS43MjlMNi4yODMuMTM0IDYuNjk2IDBsLjk5Ni4xMzQuNDIuMzY0LjYyIDEuNDE0IDEuMDAyIDIuMjI5IDEuNTU1IDMuMDMuNDU2Ljg5OC4yNDMuODMyLjA5MS4yNTVoLjE1OFY5LjAxbC4xMjgtMS43MDYuMjM3LTIuMDk1LjIzLTIuNjk1LjA4LS43Ni4zNzYtLjkxLjc0Ny0uNDkyLjU4NC4yOC40OC42ODUtLjA2Ny40NDQtLjI4NiAxLjg1MS0uNTU5IDIuOTAzLS4zNjQgMS45NDJoLjIxMmwuMjQzLS4yNDIuOTg1LTEuMzA2IDEuNjUyLTIuMDY0LjczLS44Mi44NS0uOTA0LjU0Ny0uNDMxaDEuMDMzbC43NiAxLjEyOS0uMzQgMS4xNjYtMS4wNjQgMS4zNDctLjg4MSAxLjE0Mi0xLjI2NCAxLjctLjc5IDEuMzYuMDczLjExLjE4OC0uMDIgMi44NTYtLjYwNiAxLjU0My0uMjggMS44NDEtLjMxNS44MzMuMzg4LjA5MS4zOTUtLjMyOC44MDctMS45NjkuNDg2LTIuMzA5LjQ2Mi0zLjQzOS44MTMtLjA0Mi4wMy4wNDkuMDYxIDEuNTQ5LjE0Ni42NjIuMDM2aDEuNjIybDMuMDIuMjI1Ljc5LjUyMi40NzQuNjM4LS4wNzkuNDg1LTEuMjE1LjYyLTEuNjQtLjM4OS0zLjgyOS0uOTEtMS4zMTItLjMyOWgtLjE4MnYuMTFsMS4wOTMgMS4wNjggMi4wMDYgMS44MSAyLjUwOSAyLjMzLjEyNy41NzgtLjMyMi40NTUtLjM0LS4wNDktMi4yMDUtMS42NTctLjg1MS0uNzQ3LTEuOTI2LTEuNjJoLS4xMjh2LjE3bC40NDQuNjQ5IDIuMzQ1IDMuNTIxLjEyMiAxLjA4LS4xNy4zNTMtLjYwOC4yMTMtLjY2OC0uMTIyLTEuMzc0LTEuOTI1LTEuNDE1LTIuMTY3LTEuMTQzLTEuOTQzLS4xNC4wOC0uNjc0IDcuMjU0LS4zMTYuMzctLjcyOS4yOC0uNjA3LS40NjEtLjMyMi0uNzQ3LjMyMi0xLjQ3Ni4zODktMS45MjQuMzE1LTEuNTMuMjg2LTEuOS4xNy0uNjMyLS4wMTItLjA0Mi0uMTQuMDE4LTEuNDM0IDEuOTY3LTIuMTggMi45NDUtMS43MjYgMS44NDUtLjQxNC4xNjQtLjcxNy0uMzcuMDY3LS42NjIuNDAxLS41ODkgMi4zODgtMy4wMzYgMS40NC0xLjg4Mi45My0xLjA4Ni0uMDA2LS4xNThoLS4wNTVMNC4xMzIgMTguNTZsLTEuMTMuMTQ2LS40ODctLjQ1Ni4wNjEtLjc0Ni4yMzEtLjI0MyAxLjkwOC0xLjMxMi0uMDA2LjAwNnoiIGZpbGw9IiNEOTc3NTciIGZpbGwtcnVsZT0ibm9uemVybyI+PC9wYXRoPjwvc3ZnPg==",
+  codex: "data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMjQgMjQiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+PHBhdGggZD0iTTE5LjUwMyAwSDQuNDk2QTQuNDk2IDQuNDk2IDAgMDAwIDQuNDk2djE1LjAwN0E0LjQ5NiA0LjQ5NiAwIDAwNC40OTYgMjRoMTUuMDA3QTQuNDk2IDQuNDk2IDAgMDAyNCAxOS41MDNWNC40OTZBNC40OTYgNC40OTYgMCAwMDE5LjUwMyAweiIgZmlsbD0iI2ZmZiI+PC9wYXRoPjxwYXRoIGQ9Ik05LjA2NCAzLjM0NGE0LjU3OCA0LjU3OCAwIDAxMi4yODUtLjMxMmMxIC4xMTUgMS44OTEuNTQgMi42NzMgMS4yNzUuMDEuMDEuMDI0LjAxNy4wMzcuMDIxYS4wOS4wOSAwIDAwLjA0MyAwIDQuNTUgNC41NSAwIDAxMy4wNDYuMjc1bC4wNDcuMDIyLjExNi4wNTdhNC41ODEgNC41ODEgMCAwMTIuMTg4IDIuMzk5Yy4yMDkuNTEuMzEzIDEuMDQxLjMxNSAxLjU5NWE0LjI0IDQuMjQgMCAwMS0uMTM0IDEuMjIzLjEyMy4xMjMgMCAwMC4wMy4xMTVjLjU5NC42MDcuOTg4IDEuMzMgMS4xODMgMi4xNy4yODkgMS40MjUtLjAwNyAyLjcxLS44ODcgMy44NTRsLS4xMzYuMTY2YTQuNTQ4IDQuNTQ4IDAgMDEtMi4yMDEgMS4zODguMTIzLjEyMyAwIDAwLS4wODEuMDc2Yy0uMTkxLjU1MS0uMzgzIDEuMDIzLS43NCAxLjQ5NC0uOSAxLjE4Ny0yLjIyMiAxLjg0Ni0zLjcxMSAxLjgzOC0xLjE4Ny0uMDA2LTIuMjM5LS40NC0zLjE1Ny0xLjMwMmEuMTA3LjEwNyAwIDAwLS4xMDUtLjAyNGMtLjM4OC4xMjUtLjc4LjE0My0xLjIwNC4xMzhhNC40NDEgNC40NDEgMCAwMS0xLjk0NS0uNDY2IDQuNTQ0IDQuNTQ0IDAgMDEtMS42MS0xLjMzNWMtLjE1Mi0uMjAyLS4zMDMtLjM5Mi0uNDE0LS42MTdhNS44MSA1LjgxIDAgMDEtLjM3LS45NjEgNC41ODIgNC41ODIgMCAwMS0uMDE0LTIuMjk4LjEyNC4xMjQgMCAwMC4wMDYtLjA1Ni4wODUuMDg1IDAgMDAtLjAyNy0uMDQ4IDQuNDY3IDQuNDY3IDAgMDEtMS4wMzQtMS42NTEgMy44OTYgMy44OTYgMCAwMS0uMjUxLTEuMTkyIDUuMTg5IDUuMTg5IDAgMDEuMTQxLTEuNmMuMzM3LTEuMTEyLjk4Mi0xLjk4NSAxLjkzMy0yLjYxOC4yMTItLjE0MS40MTMtLjI1MS42MDEtLjMzLjIxNS0uMDg5LjQzLS4xNjQuNjQ2LS4yMjdhLjA5OC4wOTggMCAwMC4wNjUtLjA2NiA0LjUxIDQuNTEgMCAwMS44MjktMS42MTUgNC41MzUgNC41MzUgMCAwMTEuODM3LTEuMzg4em0zLjQ4MiAxMC41NjVhLjYzNy42MzcgMCAwMDAgMS4yNzJoMy42MzZhLjYzNy42MzcgMCAxMDAtMS4yNzJoLTMuNjM2ek04LjQ2MiA5LjIzYS42MzcuNjM3IDAgMDAtMS4xMDYuNjMxbDEuMjcyIDIuMjI0LTEuMjY2IDIuMTM2YS42MzYuNjM2IDAgMTAxLjA5NS42NDlsMS40NTQtMi40NTVhLjYzNi42MzYgMCAwMC4wMDUtLjY0TDguNDYyIDkuMjN6IiBmaWxsPSJ1cmwoI2xvYmUtaWNvbnMtY29kZXgtX1JfMF8pIj48L3BhdGg+PGRlZnM+PGxpbmVhckdyYWRpZW50IGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiBpZD0ibG9iZS1pY29ucy1jb2RleC1fUl8wXyIgeDE9IjEyIiB4Mj0iMTIiIHkxPSIzIiB5Mj0iMjEiPjxzdG9wIHN0b3AtY29sb3I9IiNCMUE3RkYiPjwvc3RvcD48c3RvcCBvZmZzZXQ9Ii41IiBzdG9wLWNvbG9yPSIjN0E5REZGIj48L3N0b3A+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMzk0MUZGIj48L3N0b3A+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PC9zdmc+",
+  antigravity: "data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMjQgMjQiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+PG1hc2sgaGVpZ2h0PSIyMyIgaWQ9ImxvYmUtaWNvbnMtYW50aWdyYXZpdHktMC1fUl8wXyIgbWFza1VuaXRzPSJ1c2VyU3BhY2VPblVzZSIgd2lkdGg9IjI0IiB4PSIwIiB5PSIxIj48cGF0aCBkPSJNMjEuNzUxIDIyLjYwN2MxLjM0IDEuMDA1IDMuMzUuMzM1IDEuNTA4LTEuNTA4QzE3LjczIDE1Ljc0IDE4LjkwNCAxIDEyLjAzNyAxIDUuMTcgMSA2LjM0MiAxNS43NC44MTUgMjEuMWMtMi4wMSAyLjAwOS4xNjcgMi41MTEgMS41MDcgMS41MDYgNS4xOTItMy41MTcgNC44NTctOS43MTQgOS43MTUtOS43MTQgNC44NTcgMCA0LjUyMiA2LjE5NyA5LjcxNCA5LjcxNXoiIGZpbGw9IiNmZmYiPjwvcGF0aD48L21hc2s+PGcgbWFzaz0idXJsKCNsb2JlLWljb25zLWFudGlncmF2aXR5LTAtX1JfMF8pIj48ZyBmaWx0ZXI9InVybCgjbG9iZS1pY29ucy1hbnRpZ3Jhdml0eS0xLV9SXzBfKSI+PHBhdGggZD0iTS0xLjAxOC0zLjk5MmMtLjQwOCAzLjU5MSAyLjY4NiA2Ljg5IDYuOTEgNy4zNyA0LjIyNS40OCA3Ljk4LTIuMDQzIDguMzg3LTUuNjMzLjQwOC0zLjU5LTIuNjg2LTYuODktNi45MS03LjM3LTQuMjI1LS40NzktNy45OCAyLjA0My04LjM4NyA1LjYzM3oiIGZpbGw9IiNGRkU0MzIiPjwvcGF0aD48L2c+PGcgZmlsdGVyPSJ1cmwoI2xvYmUtaWNvbnMtYW50aWdyYXZpdHktMi1fUl8wXykiPjxwYXRoIGQ9Ik0xNS4yNjkgNy43NDdjMS4wNTggNC41NTcgNS42OTEgNy4zNzQgMTAuMzQ4IDYuMjkzIDQuNjU3LTEuMDgyIDcuNTc1LTUuNjUzIDYuNTE2LTEwLjIxLTEuMDU4LTQuNTU2LTUuNjkxLTcuMzc0LTEwLjM0OC02LjI5Mi00LjY1NyAxLjA4Mi03LjU3NSA1LjY1My02LjUxNiAxMC4yMXoiIGZpbGw9IiNGQzQxM0QiPjwvcGF0aD48L2c+PGcgZmlsdGVyPSJ1cmwoI2xvYmUtaWNvbnMtYW50aWdyYXZpdHktMy1fUl8wXykiPjxwYXRoIGQ9Ik0tMTIuNDQzIDEwLjgwNGMxLjMzOCA0LjcwMyA3LjM2IDcuMTEgMTMuNDUzIDUuMzc4IDYuMDkyLTEuNzMzIDkuOTQ3LTYuOTUgOC42MS0xMS42NTJDOC4yODItLjE3MyAyLjI2LTIuNTgtMy44MzMtLjg0OC05LjkyNS44ODQtMTMuNzggNi4xLTEyLjQ0MyAxMC44MDR6IiBmaWxsPSIjMDBCOTVDIj48L3BhdGg+PC9nPjxnIGZpbHRlcj0idXJsKCNsb2JlLWljb25zLWFudGlncmF2aXR5LTQtX1JfMF8pIj48cGF0aCBkPSJNLTEyLjQ0MyAxMC44MDRjMS4zMzggNC43MDMgNy4zNiA3LjExIDEzLjQ1MyA1LjM3OCA2LjA5Mi0xLjczMyA5Ljk0Ny02Ljk1IDguNjEtMTEuNjUyQzguMjgyLS4xNzMgMi4yNi0yLjU4LTMuODMzLS44NDgtOS45MjUuODg0LTEzLjc4IDYuMS0xMi40NDMgMTAuODA0eiIgZmlsbD0iIzAwQjk1QyI+PC9wYXRoPjwvZz48ZyBmaWx0ZXI9InVybCgjbG9iZS1pY29ucy1hbnRpZ3Jhdml0eS01LV9SXzBfKSI+PHBhdGggZD0iTS03LjYwOCAxNC43MDNjMy4zNTIgMy40MjQgOS4xMjYgMy4yMDggMTIuODk2LS40ODMgMy43Ny0zLjY5IDQuMTA4LTkuNDU5Ljc1Ni0xMi44ODNDMi42OS0yLjA4Ny0zLjA4My0xLjg3MS02Ljg1MyAxLjgyYy0zLjc3IDMuNjktNC4xMDggOS40NTgtLjc1NSAxMi44ODN6IiBmaWxsPSIjMDBCOTVDIj48L3BhdGg+PC9nPjxnIGZpbHRlcj0idXJsKCNsb2JlLWljb25zLWFudGlncmF2aXR5LTYtX1JfMF8pIj48cGF0aCBkPSJNOS45MzIgMjcuNjE3YzEuMDQgNC40ODIgNS4zODQgNy4zMDMgOS43IDYuMyA0LjMxNi0xLjAwMiA2Ljk3MS01LjQ0OCA1LjkzLTkuOTMtMS4wNC00LjQ4My01LjM4NC03LjMwNC05LjctNi4zMDEtNC4zMTYgMS4wMDItNi45NzEgNS40NDgtNS45MyA5LjkzeiIgZmlsbD0iIzMxODZGRiI+PC9wYXRoPjwvZz48ZyBmaWx0ZXI9InVybCgjbG9iZS1pY29ucy1hbnRpZ3Jhdml0eS03LV9SXzBfKSI+PHBhdGggZD0iTTIuNTcyLTguMTg1Qy4zOTItMy4zMjkgMi43NzggMi40NzIgNy45IDQuNzcxYzUuMTIyIDIuMyAxMS4wNDIuMjI3IDEzLjIyMi00LjYzIDIuMTgtNC44NTUtLjIwNS0xMC42NTYtNS4zMjctMTIuOTU1LTUuMTIyLTIuMy0xMS4wNDItLjIyNy0xMy4yMjIgNC42M3oiIGZpbGw9IiNGQkJDMDQiPjwvcGF0aD48L2c+PGcgZmlsdGVyPSJ1cmwoI2xvYmUtaWNvbnMtYW50aWdyYXZpdHktOC1fUl8wXykiPjxwYXRoIGQ9Ik0tMy4yNjcgMzguNjg2Yy01LjI3Ny0yLjA3MiAzLjc0Mi0xOS4xMTcgNS45ODQtMjQuODMgMi4yNDMtNS43MTIgOC4zNC04LjY2NCAxMy42MTYtNi41OTIgNS4yNzggMi4wNzEgMTEuNTMzIDEzLjQ4MiA5LjI5IDE5LjE5NS0yLjI0MiA1LjcxMy0yMy42MTMgMTQuMjk4LTI4Ljg5IDEyLjIyN3oiIGZpbGw9IiMzMTg2RkYiPjwvcGF0aD48L2c+PGcgZmlsdGVyPSJ1cmwoI2xvYmUtaWNvbnMtYW50aWdyYXZpdHktOS1fUl8wXykiPjxwYXRoIGQ9Ik0yOC43MSAxNy40NzFjLTEuNDEzIDEuNjQ5LTUuMS44MDgtOC4yMzYtMS44NzgtMy4xMzUtMi42ODctNC41MzEtNi4yMDEtMy4xMTgtNy44NSAxLjQxMi0xLjY0OSA1LjEtLjgwOCA4LjIzNSAxLjg3OHM0LjUzMiA2LjIgMy4xMTkgNy44NXoiIGZpbGw9IiM3NDlCRkYiPjwvcGF0aD48L2c+PGcgZmlsdGVyPSJ1cmwoI2xvYmUtaWNvbnMtYW50aWdyYXZpdHktMTAtX1JfMF8pIj48cGF0aCBkPSJNMTguMTYzIDkuMDc3YzUuODEgMy45MyAxMi41MDIgNC4xOSAxNC45NDYuNTc3IDIuNDQzLTMuNjEyLS4yODctOS43MjctNi4wOTgtMTMuNjU4LTUuODEtMy45MzEtMTIuNTAyLTQuMTktMTQuOTQ2LS41NzctMi40NDMgMy42MTIuMjg3IDkuNzI3IDYuMDk4IDEzLjY1OHoiIGZpbGw9IiNGQzQxM0QiPjwvcGF0aD48L2c+PGcgZmlsdGVyPSJ1cmwoI2xvYmUtaWNvbnMtYW50aWdyYXZpdHktMTEtX1JfMF8pIj48cGF0aCBkPSJNLS45MTUgMi42ODRjLTEuNDQgMy40NzMtLjk3IDYuOTY3IDEuMDUgNy44MDQgMi4wMi44MzcgNC44MjQtMS4zIDYuMjY0LTQuNzcyIDEuNDQtMy40NzMuOTctNi45NjctMS4wNS03LjgwNC0yLjAyLS44MzctNC44MjQgMS4zLTYuMjY0IDQuNzcyeiIgZmlsbD0iI0ZGRUU0OCI+PC9wYXRoPjwvZz48L2c+PGRlZnM+PGZpbHRlciBjb2xvci1pbnRlcnBvbGF0aW9uLWZpbHRlcnM9InNSR0IiIGZpbHRlclVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgaGVpZ2h0PSIxNy41ODciIGlkPSJsb2JlLWljb25zLWFudGlncmF2aXR5LTEtX1JfMF8iIHdpZHRoPSIxOS44MzgiIHg9Ii0zLjI4OCIgeT0iLTExLjkxNyI+PGZlRmxvb2QgZmxvb2Qtb3BhY2l0eT0iMCIgcmVzdWx0PSJCYWNrZ3JvdW5kSW1hZ2VGaXgiPjwvZmVGbG9vZD48ZmVCbGVuZCBpbj0iU291cmNlR3JhcGhpYyIgaW4yPSJCYWNrZ3JvdW5kSW1hZ2VGaXgiIHJlc3VsdD0ic2hhcGUiPjwvZmVCbGVuZD48ZmVHYXVzc2lhbkJsdXIgcmVzdWx0PSJlZmZlY3QxX2ZvcmVncm91bmRCbHVyXzk3N18xMTUiIHN0ZERldmlhdGlvbj0iMS4xMTciPjwvZmVHYXVzc2lhbkJsdXI+PC9maWx0ZXI+PGZpbHRlciBjb2xvci1pbnRlcnBvbGF0aW9uLWZpbHRlcnM9InNSR0IiIGZpbHRlclVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgaGVpZ2h0PSIzOC41NjUiIGlkPSJsb2JlLWljb25zLWFudGlncmF2aXR5LTItX1JfMF8iIHdpZHRoPSIzOC45IiB4PSI0LjI1MSIgeT0iLTEzLjQ5MyI+PGZlRmxvb2QgZmxvb2Qtb3BhY2l0eT0iMCIgcmVzdWx0PSJCYWNrZ3JvdW5kSW1hZ2VGaXgiPjwvZmVGbG9vZD48ZmVCbGVuZCBpbj0iU291cmNlR3JhcGhpYyIgaW4yPSJCYWNrZ3JvdW5kSW1hZ2VGaXgiIHJlc3VsdD0ic2hhcGUiPjwvZmVCbGVuZD48ZmVHYXVzc2lhbkJsdXIgcmVzdWx0PSJlZmZlY3QxX2ZvcmVncm91bmRCbHVyXzk3N18xMTUiIHN0ZERldmlhdGlvbj0iNS40Ij48L2ZlR2F1c3NpYW5CbHVyPjwvZmlsdGVyPjxmaWx0ZXIgY29sb3ItaW50ZXJwb2xhdGlvbi1maWx0ZXJzPSJzUkdCIiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiIGhlaWdodD0iMzYuNTE3IiBpZD0ibG9iZS1pY29ucy1hbnRpZ3Jhdml0eS0zLV9SXzBfIiB3aWR0aD0iNDAuOTU1IiB4PSItMjEuODg5IiB5PSItMTAuNTkyIj48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCI+PC9mZUZsb29kPjxmZUJsZW5kIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSI+PC9mZUJsZW5kPjxmZUdhdXNzaWFuQmx1ciByZXN1bHQ9ImVmZmVjdDFfZm9yZWdyb3VuZEJsdXJfOTc3XzExNSIgc3RkRGV2aWF0aW9uPSI0LjU5MSI+PC9mZUdhdXNzaWFuQmx1cj48L2ZpbHRlcj48ZmlsdGVyIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiIgZmlsdGVyVW5pdHM9InVzZXJTcGFjZU9uVXNlIiBoZWlnaHQ9IjM2LjUxNyIgaWQ9ImxvYmUtaWNvbnMtYW50aWdyYXZpdHktNC1fUl8wXyIgd2lkdGg9IjQwLjk1NSIgeD0iLTIxLjg4OSIgeT0iLTEwLjU5MiI+PGZlRmxvb2QgZmxvb2Qtb3BhY2l0eT0iMCIgcmVzdWx0PSJCYWNrZ3JvdW5kSW1hZ2VGaXgiPjwvZmVGbG9vZD48ZmVCbGVuZCBpbj0iU291cmNlR3JhcGhpYyIgaW4yPSJCYWNrZ3JvdW5kSW1hZ2VGaXgiIHJlc3VsdD0ic2hhcGUiPjwvZmVCbGVuZD48ZmVHYXVzc2lhbkJsdXIgcmVzdWx0PSJlZmZlY3QxX2ZvcmVncm91bmRCbHVyXzk3N18xMTUiIHN0ZERldmlhdGlvbj0iNC41OTEiPjwvZmVHYXVzc2lhbkJsdXI+PC9maWx0ZXI+PGZpbHRlciBjb2xvci1pbnRlcnBvbGF0aW9uLWZpbHRlcnM9InNSR0IiIGZpbHRlclVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgaGVpZ2h0PSIzNi41OTUiIGlkPSJsb2JlLWljb25zLWFudGlncmF2aXR5LTUtX1JfMF8iIHdpZHRoPSIzNi42MzIiIHg9Ii0xOS4wOTkiIHk9Ii0xMC4yNzgiPjxmZUZsb29kIGZsb29kLW9wYWNpdHk9IjAiIHJlc3VsdD0iQmFja2dyb3VuZEltYWdlRml4Ij48L2ZlRmxvb2Q+PGZlQmxlbmQgaW49IlNvdXJjZUdyYXBoaWMiIGluMj0iQmFja2dyb3VuZEltYWdlRml4IiByZXN1bHQ9InNoYXBlIj48L2ZlQmxlbmQ+PGZlR2F1c3NpYW5CbHVyIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl85NzdfMTE1IiBzdGREZXZpYXRpb249IjQuNTkxIj48L2ZlR2F1c3NpYW5CbHVyPjwvZmlsdGVyPjxmaWx0ZXIgY29sb3ItaW50ZXJwb2xhdGlvbi1maWx0ZXJzPSJzUkdCIiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiIGhlaWdodD0iMzQuMDg3IiBpZD0ibG9iZS1pY29ucy1hbnRpZ3Jhdml0eS02LV9SXzBfIiB3aWR0aD0iMzMuNTMzIiB4PSIuOTgxIiB5PSI4Ljc1OCI+PGZlRmxvb2QgZmxvb2Qtb3BhY2l0eT0iMCIgcmVzdWx0PSJCYWNrZ3JvdW5kSW1hZ2VGaXgiPjwvZmVGbG9vZD48ZmVCbGVuZCBpbj0iU291cmNlR3JhcGhpYyIgaW4yPSJCYWNrZ3JvdW5kSW1hZ2VGaXgiIHJlc3VsdD0ic2hhcGUiPjwvZmVCbGVuZD48ZmVHYXVzc2lhbkJsdXIgcmVzdWx0PSJlZmZlY3QxX2ZvcmVncm91bmRCbHVyXzk3N18xMTUiIHN0ZERldmlhdGlvbj0iNC4zNjMiPjwvZmVHYXVzc2lhbkJsdXI+PC9maWx0ZXI+PGZpbHRlciBjb2xvci1pbnRlcnBvbGF0aW9uLWZpbHRlcnM9InNSR0IiIGZpbHRlclVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgaGVpZ2h0PSIzNS4yNzYiIGlkPSJsb2JlLWljb25zLWFudGlncmF2aXR5LTctX1JfMF8iIHdpZHRoPSIzNS45NzgiIHg9Ii02LjE0MyIgeT0iLTIxLjY1OSI+PGZlRmxvb2QgZmxvb2Qtb3BhY2l0eT0iMCIgcmVzdWx0PSJCYWNrZ3JvdW5kSW1hZ2VGaXgiPjwvZmVGbG9vZD48ZmVCbGVuZCBpbj0iU291cmNlR3JhcGhpYyIgaW4yPSJCYWNrZ3JvdW5kSW1hZ2VGaXgiIHJlc3VsdD0ic2hhcGUiPjwvZmVCbGVuZD48ZmVHYXVzc2lhbkJsdXIgcmVzdWx0PSJlZmZlY3QxX2ZvcmVncm91bmRCbHVyXzk3N18xMTUiIHN0ZERldmlhdGlvbj0iMy45NTQiPjwvZmVHYXVzc2lhbkJsdXI+PC9maWx0ZXI+PGZpbHRlciBjb2xvci1pbnRlcnBvbGF0aW9uLWZpbHRlcnM9InNSR0IiIGZpbHRlclVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgaGVpZ2h0PSI0Ni41MjMiIGlkPSJsb2JlLWljb25zLWFudGlncmF2aXR5LTgtX1JfMF8iIHdpZHRoPSI0NS4xMTQiIHg9Ii0xMS45NiIgeT0iLS40NiI+PGZlRmxvb2QgZmxvb2Qtb3BhY2l0eT0iMCIgcmVzdWx0PSJCYWNrZ3JvdW5kSW1hZ2VGaXgiPjwvZmVGbG9vZD48ZmVCbGVuZCBpbj0iU291cmNlR3JhcGhpYyIgaW4yPSJCYWNrZ3JvdW5kSW1hZ2VGaXgiIHJlc3VsdD0ic2hhcGUiPjwvZmVCbGVuZD48ZmVHYXVzc2lhbkJsdXIgcmVzdWx0PSJlZmZlY3QxX2ZvcmVncm91bmRCbHVyXzk3N18xMTUiIHN0ZERldmlhdGlvbj0iMy41MzEiPjwvZmVHYXVzc2lhbkJsdXI+PC9maWx0ZXI+PGZpbHRlciBjb2xvci1pbnRlcnBvbGF0aW9uLWZpbHRlcnM9InNSR0IiIGZpbHRlclVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgaGVpZ2h0PSIyNC4wNTQiIGlkPSJsb2JlLWljb25zLWFudGlncmF2aXR5LTktX1JfMF8iIHdpZHRoPSIyNS4wOTQiIHg9IjEwLjQ4NSIgeT0iLjU4Ij48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCI+PC9mZUZsb29kPjxmZUJsZW5kIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSI+PC9mZUJsZW5kPjxmZUdhdXNzaWFuQmx1ciByZXN1bHQ9ImVmZmVjdDFfZm9yZWdyb3VuZEJsdXJfOTc3XzExNSIgc3RkRGV2aWF0aW9uPSIzLjE1OSI+PC9mZUdhdXNzaWFuQmx1cj48L2ZpbHRlcj48ZmlsdGVyIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiIgZmlsdGVyVW5pdHM9InVzZXJTcGFjZU9uVXNlIiBoZWlnaHQ9IjMwLjAwNyIgaWQ9ImxvYmUtaWNvbnMtYW50aWdyYXZpdHktMTAtX1JfMF8iIHdpZHRoPSIzMy41MDgiIHg9IjUuODMzIiB5PSItMTIuNDY3Ij48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCI+PC9mZUZsb29kPjxmZUJsZW5kIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSI+PC9mZUJsZW5kPjxmZUdhdXNzaWFuQmx1ciByZXN1bHQ9ImVmZmVjdDFfZm9yZWdyb3VuZEJsdXJfOTc3XzExNSIgc3RkRGV2aWF0aW9uPSIyLjY2OSI+PC9mZUdhdXNzaWFuQmx1cj48L2ZpbHRlcj48ZmlsdGVyIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiIgZmlsdGVyVW5pdHM9InVzZXJTcGFjZU9uVXNlIiBoZWlnaHQ9IjI2LjE1MSIgaWQ9ImxvYmUtaWNvbnMtYW50aWdyYXZpdHktMTEtX1JfMF8iIHdpZHRoPSIyMi4xOTQiIHg9Ii04LjM1NSIgeT0iLTguODc2Ij48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCI+PC9mZUZsb29kPjxmZUJsZW5kIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSI+PC9mZUJsZW5kPjxmZUdhdXNzaWFuQmx1ciByZXN1bHQ9ImVmZmVjdDFfZm9yZWdyb3VuZEJsdXJfOTc3XzExNSIgc3RkRGV2aWF0aW9uPSIzLjMwMyI+PC9mZUdhdXNzaWFuQmx1cj48L2ZpbHRlcj48L2RlZnM+PC9zdmc+",
+  gemini: "data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMjQgMjQiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+PHBhdGggZD0iTTIwLjYxNiAxMC44MzVhMTQuMTQ3IDE0LjE0NyAwIDAxLTQuNDUtMy4wMDEgMTQuMTExIDE0LjExMSAwIDAxLTMuNjc4LTYuNDUyLjUwMy41MDMgMCAwMC0uOTc1IDAgMTQuMTM0IDE0LjEzNCAwIDAxLTMuNjc5IDYuNDUyIDE0LjE1NSAxNC4xNTUgMCAwMS00LjQ1IDMuMDAxYy0uNjUuMjgtMS4zMTguNTA1LTIuMDAyLjY3OGEuNTAyLjUwMiAwIDAwMCAuOTc1Yy42ODQuMTcyIDEuMzUuMzk3IDIuMDAyLjY3N2ExNC4xNDcgMTQuMTQ3IDAgMDE0LjQ1IDMuMDAxIDE0LjExMiAxNC4xMTIgMCAwMTMuNjc5IDYuNDUzLjUwMi41MDIgMCAwMC45NzUgMGMuMTcyLS42ODUuMzk3LTEuMzUxLjY3Ny0yLjAwM2ExNC4xNDUgMTQuMTQ1IDAgMDEzLjAwMS00LjQ1IDE0LjExMyAxNC4xMTMgMCAwMTYuNDUzLTMuNjc4LjUwMy41MDMgMCAwMDAtLjk3NSAxMy4yNDUgMTMuMjQ1IDAgMDEtMi4wMDMtLjY3OHoiIGZpbGw9IiMzMTg2RkYiPjwvcGF0aD48cGF0aCBkPSJNMjAuNjE2IDEwLjgzNWExNC4xNDcgMTQuMTQ3IDAgMDEtNC40NS0zLjAwMSAxNC4xMTEgMTQuMTExIDAgMDEtMy42NzgtNi40NTIuNTAzLjUwMyAwIDAwLS45NzUgMCAxNC4xMzQgMTQuMTM0IDAgMDEtMy42NzkgNi40NTIgMTQuMTU1IDE0LjE1NSAwIDAxLTQuNDUgMy4wMDFjLS42NS4yOC0xLjMxOC41MDUtMi4wMDIuNjc4YS41MDIuNTAyIDAgMDAwIC45NzVjLjY4NC4xNzIgMS4zNS4zOTcgMi4wMDIuNjc3YTE0LjE0NyAxNC4xNDcgMCAwMTQuNDUgMy4wMDEgMTQuMTEyIDE0LjExMiAwIDAxMy42NzkgNi40NTMuNTAyLjUwMiAwIDAwLjk3NSAwYy4xNzItLjY4NS4zOTctMS4zNTEuNjc3LTIuMDAzYTE0LjE0NSAxNC4xNDUgMCAwMTMuMDAxLTQuNDUgMTQuMTEzIDE0LjExMyAwIDAxNi40NTMtMy42NzguNTAzLjUwMyAwIDAwMC0uOTc1IDEzLjI0NSAxMy4yNDUgMCAwMS0yLjAwMy0uNjc4eiIgZmlsbD0idXJsKCNsb2JlLWljb25zLWdlbWluaS0wLV9SXzBfKSI+PC9wYXRoPjxwYXRoIGQ9Ik0yMC42MTYgMTAuODM1YTE0LjE0NyAxNC4xNDcgMCAwMS00LjQ1LTMuMDAxIDE0LjExMSAxNC4xMTEgMCAwMS0zLjY3OC02LjQ1Mi41MDMuNTAzIDAgMDAtLjk3NSAwIDE0LjEzNCAxNC4xMzQgMCAwMS0zLjY3OSA2LjQ1MiAxNC4xNTUgMTQuMTU1IDAgMDEtNC40NSAzLjAwMWMtLjY1LjI4LTEuMzE4LjUwNS0yLjAwMi42NzhhLjUwMi41MDIgMCAwMDAgLjk3NWMuNjg0LjE3MiAxLjM1LjM5NyAyLjAwMi42NzdhMTQuMTQ3IDE0LjE0NyAwIDAxNC40NSAzLjAwMSAxNC4xMTIgMTQuMTEyIDAgMDEzLjY3OSA2LjQ1My41MDIuNTAyIDAgMDAuOTc1IDBjLjE3Mi0uNjg1LjM5Ny0xLjM1MS42NzctMi4wMDNhMTQuMTQ1IDE0LjE0NSAwIDAxMy4wMDEtNC40NSAxNC4xMTMgMTQuMTEzIDAgMDE2LjQ1My0zLjY3OC41MDMuNTAzIDAgMDAwLS45NzUgMTMuMjQ1IDEzLjI0NSAwIDAxLTIuMDAzLS42Nzh6IiBmaWxsPSJ1cmwoI2xvYmUtaWNvbnMtZ2VtaW5pLTEtX1JfMF8pIj48L3BhdGg+PHBhdGggZD0iTTIwLjYxNiAxMC44MzVhMTQuMTQ3IDE0LjE0NyAwIDAxLTQuNDUtMy4wMDEgMTQuMTExIDE0LjExMSAwIDAxLTMuNjc4LTYuNDUyLjUwMy41MDMgMCAwMC0uOTc1IDAgMTQuMTM0IDE0LjEzNCAwIDAxLTMuNjc5IDYuNDUyIDE0LjE1NSAxNC4xNTUgMCAwMS00LjQ1IDMuMDAxYy0uNjUuMjgtMS4zMTguNTA1LTIuMDAyLjY3OGEuNTAyLjUwMiAwIDAwMCAuOTc1Yy42ODQuMTcyIDEuMzUuMzk3IDIuMDAyLjY3N2ExNC4xNDcgMTQuMTQ3IDAgMDE0LjQ1IDMuMDAxIDE0LjExMiAxNC4xMTIgMCAwMTMuNjc5IDYuNDUzLjUwMi41MDIgMCAwMC45NzUgMGMuMTcyLS42ODUuMzk3LTEuMzUxLjY3Ny0yLjAwM2ExNC4xNDUgMTQuMTQ1IDAgMDEzLjAwMS00LjQ1IDE0LjExMyAxNC4xMTMgMCAwMTYuNDUzLTMuNjc4LjUwMy41MDMgMCAwMDAtLjk3NSAxMy4yNDUgMTMuMjQ1IDAgMDEtMi4wMDMtLjY3OHoiIGZpbGw9InVybCgjbG9iZS1pY29ucy1nZW1pbmktMi1fUl8wXykiPjwvcGF0aD48ZGVmcz48bGluZWFyR3JhZGllbnQgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiIGlkPSJsb2JlLWljb25zLWdlbWluaS0wLV9SXzBfIiB4MT0iNyIgeDI9IjExIiB5MT0iMTUuNSIgeTI9IjEyIj48c3RvcCBzdG9wLWNvbG9yPSIjMDhCOTYyIj48L3N0b3A+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMDhCOTYyIiBzdG9wLW9wYWNpdHk9IjAiPjwvc3RvcD48L2xpbmVhckdyYWRpZW50PjxsaW5lYXJHcmFkaWVudCBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgaWQ9ImxvYmUtaWNvbnMtZ2VtaW5pLTEtX1JfMF8iIHgxPSI4IiB4Mj0iMTEuNSIgeTE9IjUuNSIgeTI9IjExIj48c3RvcCBzdG9wLWNvbG9yPSIjRjk0NTQzIj48L3N0b3A+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjRjk0NTQzIiBzdG9wLW9wYWNpdHk9IjAiPjwvc3RvcD48L2xpbmVhckdyYWRpZW50PjxsaW5lYXJHcmFkaWVudCBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgaWQ9ImxvYmUtaWNvbnMtZ2VtaW5pLTItX1JfMF8iIHgxPSIzLjUiIHgyPSIxNy41IiB5MT0iMTMuNSIgeTI9IjEyIj48c3RvcCBzdG9wLWNvbG9yPSIjRkFCQzEyIj48L3N0b3A+PHN0b3Agb2Zmc2V0PSIuNDYiIHN0b3AtY29sb3I9IiNGQUJDMTIiIHN0b3Atb3BhY2l0eT0iMCI+PC9zdG9wPjwvbGluZWFyR3JhZGllbnQ+PC9kZWZzPjwvc3ZnPg==",
+  grok: "data:image/svg+xml;base64,PHN2ZyBmaWxsPSIjMDAwIiBmaWxsLXJ1bGU9ImV2ZW5vZGQiIHZpZXdCb3g9IjAgMCAyNCAyNCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48cGF0aCBkPSJNOS4yNyAxNS4yOWw3Ljk3OC01Ljg5N2MuMzkxLS4yOS45NS0uMTc3IDEuMTM3LjI3Mi45OCAyLjM2OS41NDIgNS4yMTUtMS40MSA3LjE2OS0xLjk1MSAxLjk1NC00LjY2NyAyLjM4Mi03LjE0OSAxLjQwNmwtMi43MTEgMS4yNTdjMy44ODkgMi42NjEgOC42MTEgMi4wMDMgMTEuNTYyLS45NTMgMi4zNDEtMi4zNDQgMy4wNjYtNS41MzkgMi4zODgtOC40MmwuMDA2LjAwN2MtLjk4My00LjIzMi4yNDItNS45MjQgMi43NS05LjM4My4wNi0uMDgyLjEyLS4xNjQuMTc5LS4yNDhsLTMuMzAxIDMuMzA1di0uMDFMOS4yNjcgMTUuMjkyTTcuNjIzIDE2LjcyM2MtMi43OTItMi42Ny0yLjMxLTYuODAxLjA3MS05LjE4NCAxLjc2MS0xLjc2MyA0LjY0Ny0yLjQ4MyA3LjE2Ni0xLjQyNWwyLjcwNS0xLjI1YTcuODA4IDcuODA4IDAgMDAtMS44MjktMUE4Ljk3NSA4Ljk3NSAwIDAwNS45ODQgNS44M2MtMi41MzMgMi41MzYtMy4zMyA2LjQzNi0xLjk2MiA5Ljc2NCAxLjAyMiAyLjQ4Ny0uNjUzIDQuMjQ2LTIuMzQgNi4wMjItLjU5OS42My0xLjE5OSAxLjI1OS0xLjY4MiAxLjkyNWw3LjYyLTYuODE1Ij48L3BhdGg+PC9zdmc+",
+  qwen: "data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMjQgMjQiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+PHBhdGggZD0iTTE5LjcxMyAyLjgyNWgtNS45MDdjMC0uMjUxLS4wNjYtLjUwMy0uMTk2LS43MjhMMTIuODE5LjcyOEExLjQ2IDEuNDYgMCAwIDAgMTEuNTU5IDBoLTEuNThjLS41MiAwLTEgLjI3NS0xLjI2LjcyOGwtMi40MiA0LjE5YTEuNDUgMS40NSAwIDAgMCAwIDEuNDUzbC43OTEgMS4zN2MuMjYuNDQ4Ljc0LjcyNyAxLjI2LjcyN2gxMS4zNmMuNTIgMCAxLS4yNzUgMS4yNi0uNzI4bC43OS0xLjM3YTEuNDUgMS40NSAwIDAgMCAwLTEuNDUxbC0uNzktMS4zN2ExLjQ2IDEuNDYgMCAwIDAtMS4yNi0uNzI4ek0uMTk1IDkuOTA1bDIuOTUxIDUuMTE1YTEuNDYgMS40NiAwIDAgMC0uNTMxLjUzMWwtLjc5MSAxLjM3YTEuNDUgMS40NSAwIDAgMCAwIDEuNDUybC43OSAxLjM3Yy4yNi40NDguNzQuNzI3IDEuMjYuNzI3aDQuODRjLjUyIDAgMS0uMjc1IDEuMjYtLjcyOGwuNzktMS4zN2ExLjQ1IDEuNDUgMCAwIDAgMC0xLjQ1MUw1LjA4NiA3LjA4M2ExLjQ2IDEuNDYgMCAwIDAtMS4yNi0uNzI4aC0xLjU4Yy0uNTIgMC0xIC4yNzYtMS4yNi43MjhsLS43OSAxLjM3YTEuNDUgMS40NSAwIDAgMCAwIDEuNDUybTE1Ljg4OCAxMy4zNjcgMi45NTEtNS4xMTVjLjIxNy4xMjUuNDY5LjE5Ni43MjguMTk2aDEuNTgyYy41MiAwIDEtLjI3NSAxLjI2LS43MjhsLjc5LTEuMzdhMS40NSAxLjQ1IDAgMCAwIDAtMS40NTFsLTIuNDItNC4xOTFhMS40NiAxLjQ2IDAgMCAwLTEuMjU5LS43MjhoLTEuNTgyYy0uNTIgMC0xIC4yNzYtMS4yNTkuNzI4bC01LjY3OCA5LjgzOGExLjQ1IDEuNDUgMCAwIDAgMCAxLjQ1MmwuNzkgMS4zN2MuMjYuNDQ4Ljc0LjcyNyAxLjI2LjcyN2gxLjU4MmMuNTIgMCAxLS4yNzUgMS4yNi0uNzI4eiIgZmlsbD0iIzA4MmRmZiI+PC9wYXRoPjwvc3ZnPg==",
+});
 
 const FLEET_LOCAL_SUBSCRIPTION_PROVIDERS = new Set(["claude", "codex", "gemini", "grok"]);
 
@@ -4116,12 +4228,19 @@ function fleetFormatAge(ts, now = Date.now()) {
 
 /** "just now", "6m ago": an age a person reads in a sentence. */
 /** How long until a future time, in the same short units as an age ("3h", "2d"). */
+/** Time until a reset, to the two largest units: "3d 4h", "2h 15m", "40m". */
+function fleetResetIn(ts, now = Date.now()) {
+  const mins = Math.max(0, Math.round((ts - now) / 60_000));
+  const d = Math.floor(mins / 1440), hr = Math.floor((mins % 1440) / 60), m = mins % 60;
+  return d ? `${d}d ${hr}h` : hr ? `${hr}h ${m}m` : `${m}m`;
+}
+
 function fleetUntil(ts, now = Date.now()) {
   return fleetFormatAge(now - (ts - now), now);
 }
 
 // agentctl's quota.read answers for these (Antigravity through the quota reader setup.sh installs beside agy).
-const FLEET_HOST_QUOTA_PROVIDERS = ["codex", "claude", "antigravity"];
+const FLEET_HOST_QUOTA_PROVIDERS = ["codex", "claude", "antigravity", "grok"];
 const FLEET_QUOTA_EVERY = 5 * 60_000;
 
 function fleetAgo(ts, now = Date.now()) {
@@ -4218,7 +4337,15 @@ function fleetSeverityRank(agent) {
   return 0;
 }
 
-const FLEET_SLOT_LABEL = { claude: "Claude", codex: "Codex", grok: "Grok", qwen: "Qwen (Quinn)", muse: "Muse", antigravity: "Antigravity", gemini: "Gemini" };
+const FLEET_TILE_COLORS = ["blue", "green", "purple", "amber"];
+/** A community's tile color, the same everywhere it appears. */
+function fleetTileColor(id) {
+  return FLEET_TILE_COLORS[[...String(id)].reduce((sum, ch) => (sum * 31 + ch.charCodeAt(0)) >>> 0, 7) % FLEET_TILE_COLORS.length];
+}
+
+/** Each provider's brand color, for its subscription meters (Grok's is black, so it follows the text color). */
+const FLEET_PROVIDER_COLORS = { claude: "#D97757", codex: "#10A37F", antigravity: "#4285F4", gemini: "#4285F4", grok: "var(--text-standard)", qwen: "#615CED" };
+const FLEET_SLOT_LABEL = { claude: "Claude", codex: "Codex", grok: "Grok", qwen: "Qwen", muse: "Muse", antigravity: "Antigravity", gemini: "Gemini" };
 /** A harness slot as people say it: "claude" is Claude (its subscription), "claude-key" Claude API key. */
 function fleetSlotLabel(slot) {
   if (typeof slot !== "string" || !slot) return "Unknown sign-in";
@@ -4552,9 +4679,15 @@ function fleetScreens(React, store, bridge) {
     Page, PanelHeader, PanelBody, Subview, Toolbar, SearchField, Pill, Button, IconButton, Badge,
     Group, Row, Stack, Actions, CountBadge, ChipRow, Avatar, Notice, Failure, Input, TextField,
     EmptyState, Skeleton, Lines, Line, Strong, Caption, Value, Alert,
-    StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow,
-    AvatarStack, CommunityTile, TileGrid, Tabs, AvatarCell, SwitchRow,
+    StatusDot, StatusBadge, Menu, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow,
+    AvatarStack, Tabs, AvatarCell, SwitchRow, LeftMeter, LogoTile, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, InitialTile, DotLabel,
   } = ui;
+
+  /** A provider's own mark; a letter when we carry no mark. */
+  function ProviderMark({ provider, size = 20 }) {
+    const src = FLEET_PROVIDER_LOGOS[provider];
+    return src ? h(LogoTile, { src, size }) : h(Avatar, { name: fleetSlotLabel(provider), size: "tiny", shape: "squircle" });
+  }
 
   /** The team beside an agent's name, the same words on every Black 4 screen. */
   function FleetTeamBadge({ team, sender = false }) {
@@ -4661,7 +4794,7 @@ function fleetScreens(React, store, bridge) {
         h(Actions, null, h(Button, { type: "submit", size: "sm", variant: "prominent", disabled: pending || !label.trim() }, "Save subscription"))) : null));
   }
 
-  function useSubscriptionUsage({ active, inventory, agents, communities, now, approve, busy, viewTabs, openAgent }) {
+  function useSubscriptionUsage({ active, inventory, agents, communities, now, approve, busy, viewTabs, openAgent, openTab }) {
     const [query, setQuery] = React.useState("");
     const [deviceOpen, setDeviceOpen] = React.useState(false);
     const [selected, setSelected] = React.useState(null);
@@ -4759,7 +4892,7 @@ function fleetScreens(React, store, bridge) {
         return 1;
       });
       try {
-        const eligible = local.filter(provider => ["codex", "claude", "antigravity"].includes(provider));
+        const eligible = local.filter(provider => ["codex", "claude", "antigravity", "grok"].includes(provider));
         const localCheck = Promise.resolve().then(() => eligible.length ? bridge.refreshLocalQuotas?.(eligible) : []).catch(() => []);
         for (let index = 0; index < checks.length; index += 4) await Promise.allSettled(checks.slice(index, index + 4).map(check => check()));
         await localCheck;
@@ -4785,46 +4918,78 @@ function fleetScreens(React, store, bridge) {
         ...account.rows.map(row => row.name)].filter(Boolean).join(" "), search))
       .sort((a, b) => (a.lowest?.remainingPercent ?? 101) - (b.lowest?.remainingPercent ?? 101)
         || b.usage.agents.length - a.usage.agents.length || a.account.label.localeCompare(b.account.label));
-    const tableRows = visible.flatMap(({ account, usage, lowest }) => [
+    const noReading = account => account.provider === "qwen" ? "Untrackable"
+      : account.provider === "muse" ? "No meter"
+      : refreshingQuotas ? "Reading…" : "No reading yet";
+    // The window closest to running out is the subscription's state: fresh readings first, else the latest stale one.
+    const binding = account => fleetAccountLowest(account, now)
+      ?? account.windows.reduce((low, window) => !low || window.remainingPercent < low.remainingPercent ? window : low, null);
+    const resetText = window => {
+      const reset = fleetMs(window?.resetsAt);
+      return !reset ? null : reset <= now ? "Reset since reading" : fleetResetIn(reset, now);
+    };
+    const rowsOf = ({ account, usage, lowest }) => [
       { id: account.id, kind: "account", account, usage, lowest },
       ...(expanded.has(account.id) ? usage.agents.map(agent => ({ id: JSON.stringify([account.id, agent.id]), kind: "agent", account, agent })) : []),
-    ]);
-    const noReading = account => ["grok", "qwen", "muse"].includes(account.provider) ? "No automatic meter. Enter a reading in details."
-      : account.sources.every(source => source.kind === "host") && !FLEET_HOST_QUOTA_PROVIDERS.includes(account.provider)
-        ? `This machine’s ${fleetSlotLabel(account.provider)} can’t report quota yet`
-        : refreshingQuotas ? "Reading quota…" : "No quota reading";
+    ];
+    // One section per provider, each provider once: the provider closest to running out first (Joey, 2026-12-08).
+    const byProvider = new Map();
+    for (const entry of visible) byProvider.set(entry.account.provider, [...(byProvider.get(entry.account.provider) ?? []), entry]);
+    const groups = [...byProvider.entries()].map(([provider, entries]) => ({
+      id: provider, count: entries.length,
+      label: h(IconLabel, { icon: h(ProviderMark, { provider }) }, fleetSlotLabel(provider)),
+      rows: entries.flatMap(rowsOf),
+    }));
+    const tableRows = groups.flatMap(group => group.rows);
+    const lowestEntry = visible.find(entry => entry.lowest);
+    const soonest = visible.map(entry => ({ entry, reset: fleetMs(binding(entry.account)?.resetsAt) }))
+      .filter(item => item.reset > now).sort((a, b) => a.reset - b.reset)[0];
+    const untracked = visible.filter(entry => !binding(entry.account)).length;
+    const summary = [
+      fleetPlural(visible.length, "subscription", "subscriptions"),
+      lowestEntry ? `Lowest: ${fleetSlotLabel(lowestEntry.account.provider)} · ${lowestEntry.account.name} ${Math.round(lowestEntry.lowest.remainingPercent)}%` : null,
+      soonest ? `Next reset: ${fleetSlotLabel(soonest.entry.account.provider)} in ${fleetResetIn(soonest.reset, now)}` : null,
+      untracked ? `${untracked} without a meter` : null,
+    ].filter(Boolean).join(" · ");
     const columns = [
-      { key: "subscription", label: "Subscription", width: "36%", wrap: true, render: row => row.kind === "account"
+      { key: "subscription", label: "Subscription", width: "38%", wrap: true, render: row => row.kind === "account"
         ? h(AvatarCell, { avatar: h(IconButton, { label: `${expanded.has(row.id) ? "Hide" : "Show"} agents on ${row.account.label}`,
           glyph: expanded.has(row.id) ? "down" : "right", "aria-expanded": expanded.has(row.id),
           onClick: event => { event.stopPropagation(); toggle(row.id); } }) },
-          Strong(row.account.label),
-          Caption([row.account.plan, fleetPlural(row.usage.agents.length, "agent", "agents"), row.account.locations.join(", "),
-            row.account.payer ? `Paid by ${row.account.payer}` : null].filter(Boolean).join(" · ")))
+          Strong(row.account.name),
+          Caption([row.account.plan, fleetPlural(row.usage.agents.length, "agent", "agents"), row.account.payer].filter(Boolean).join(" · ")))
         : h(AvatarCell, { avatar: h(Avatar, { name: row.agent.name, size: "tiny", shape: "squircle" }) },
-          Strong(row.agent.name), Caption([row.agent.location, row.agent.model, ...row.agent.companies].filter(Boolean).join(" · "))) },
-      { key: "quota", label: "Quota left", wrap: true, render: row => row.kind === "account"
-        ? row.account.windows.length ? h(QuotaWindows, { compact: true, now,
-          windows: row.account.windows.toSorted((a, b) => a.remainingPercent - b.remainingPercent).slice(0, 3) })
-          : Caption(noReading(row.account))
-        : row.agent.share != null ? h(QuotaMeters, null, h(QuotaMeter, { label: "Share of use", percent: row.agent.share * 100, muted: true,
-          text: `${Math.round(row.agent.share * 100)}% of this subscription’s use`, detail: "Tokens, last 24 hours" }))
-          : Caption(row.agent.live ? "" : row.agent.observedAt ? `Last report ${fleetAgo(fleetMs(row.agent.observedAt), now)}` : "Not reporting") },
-      { key: "tokens", label: "Tokens (24h)", width: "12%", numeric: true, render: row => row.kind === "account"
-        ? (row.usage.tokens == null ? "—" : `${row.usage.complete ? "" : "≥ "}${fleetTokens(row.usage.tokens)}`)
-        : row.agent.live && row.agent.tokens != null ? fleetTokens(row.agent.tokens) : "—" },
+          Strong(row.agent.name), Caption(row.agent.location)) },
+      { key: "left", label: "Left", wrap: true, render: row => {
+        if (row.kind === "agent") return row.agent.share != null
+          ? h(LeftMeter, { label: "Share of use", percent: row.agent.share * 100, muted: true,
+            text: `${Math.round(row.agent.share * 100)}% of use`, detail: `${fleetTokens(row.agent.tokens)} tokens today` })
+          : Caption(row.agent.live && row.agent.tokens != null ? `${fleetTokens(row.agent.tokens)} tokens today` : "Not reporting usage");
+        const window = binding(row.account);
+        if (!window) return Caption(noReading(row.account));
+        const state = fleetQuotaWindowState(window, now);
+        return h(LeftMeter, { label: window.label, percent: window.remainingPercent, muted: !["Provider", "Entered"].includes(state),
+          color: FLEET_PROVIDER_COLORS[row.account.provider] ?? null,
+          text: `${Math.round(window.remainingPercent)}% left`,
+          detail: [window.label, state === "Stale" ? `as of ${fleetAgo(fleetMs(window.observedAt), now)}` : state === "Entered" ? "entered" : null]
+            .filter(Boolean).join(" · ") });
+      } },
+      { key: "reset", label: "Resets in", width: "18%", wrap: true, render: row => {
+        if (row.kind === "agent") return null;
+        const window = binding(row.account);
+        if (!window) return Caption("—");
+        const others = row.account.windows.filter(other => other !== window && other.id !== window.id)
+          .toSorted((a, b) => a.remainingPercent - b.remainingPercent).slice(0, 1);
+        const when = resetText(window);
+        return h(Stack, { gap: 1 }, Strong(when ? (/^\d/.test(when) ? `In ${when}` : when) : "—"),
+          ...others.map(other => Caption(`${other.label} ${Math.round(other.remainingPercent)}% left${resetText(other) ? ` · resets in ${resetText(other)}` : ""}`)));
+      } },
       { key: "open", label: "", width: "3rem", render: row => row.kind === "account"
         ? h(IconButton, { label: `Details for ${row.account.label}`, glyph: "dots", onClick: event => { event.stopPropagation(); openDetails(row.id); } })
         : knownAgents.has(row.agent.pubkey) ? h(IconButton, { label: `Open ${row.agent.name}`, glyph: "external",
           onClick: event => { event.stopPropagation(); openAgent(row.agent.pubkey); } }) : null },
     ];
     const unavailable = inventory?.unavailableHosts ?? [];
-    const cloud = hosts.filter((host) => host.kind === "cloud");
-    const hardware = hosts.filter((host) => host.kind === "hardware");
-    const coverage = [
-      cloud.length ? `${cloud.filter((host) => host.live).length}/${cloud.length} cloud` : null,
-      hardware.length ? `${hardware.filter((host) => host.live).length}/${hardware.length} hardware` : null,
-    ].filter(Boolean).join(" · ");
     const sharingError = saveError || (sharing?.error ? "Couldn’t send the device report. Buzz will retry." : null);
     const needsApproval = unavailable.some((host) => host.needsApproval);
     const sourceNotes = [
@@ -4836,19 +5001,20 @@ function fleetScreens(React, store, bridge) {
     ].filter(Boolean);
     const header = h(Fragment, null,
       h(Toolbar, { trailing: [
+        h(Fragment, { key: "summary" }, Caption(summary)),
+        h(Fragment, { key: "read" }, Caption(refreshingQuotas ? "Reading…" : quotaRead ? `Read ${fleetAgo(quotaRead, now)}` : "")),
         h(IconButton, { key: "refresh", label: refreshingQuotas ? "Reading quotas…" : "Read quotas now", glyph: refreshingQuotas ? "loader" : "refresh",
           disabled: refreshingQuotas, onClick: () => void refreshQuotas() }),
-        canSaveAccounts ? h(Button, { key: "add", size: "sm", variant: "outline", onClick: () => openDetails("new") }, "Add subscription") : null,
-        h(Button, { key: "device", size: "sm", variant: deviceOpen ? "outline" : "ghost", "aria-expanded": deviceOpen,
-          onClick: () => { setSelected(null); setDeviceOpen(!deviceOpen); } }, sharingError ? h(StatusDot, { tone: "down", label: "Report failed", size: 6 }) : null, "Device sharing"),
-      ].filter(Boolean) },
+        h(Menu, { key: "more", label: "More subscription options", items: [
+          ...(canSaveAccounts ? [{ label: "Add subscription", onSelect: () => openDetails("new") }] : []),
+          { label: sharingError ? "Device sharing (report failed)" : "Device sharing", onSelect: () => { setSelected(null); setDeviceOpen(true); } },
+        ] }),
+      ] },
         viewTabs,
-        h(SearchField, { value: query, onChange: setQuery, label: "Search subscriptions", placeholder: "Search subscriptions or agents…", width: "14rem" })),
-      h(Toolbar, { transparent: true, trailing: Caption(refreshingQuotas ? "Reading quotas…" : quotaRead ? `Quotas read ${fleetAgo(quotaRead, now)}` : "") },
-        h(StatusBadge, { tone: sourceNotes.length ? "warning" : coverage ? "ok" : "unknown", title: "Managed hosts online" }, coverage || "Checking hosts"),
-        Caption(fleetPlural(accounts.length, "subscription", "subscriptions")),
+        accounts.length > 8 ? h(SearchField, { value: query, onChange: setQuery, label: "Search subscriptions", placeholder: "Search…", width: "10rem" }) : null),
+      sourceNotes.length ? h(Toolbar, { transparent: true },
         ...sourceNotes.map((note) => h(Fragment, { key: note }, Caption(note))),
-        needsApproval ? h(Button, { size: "sm", variant: "outline", disabled: !!busy, onClick: approve }, "Approve in browser") : null));
+        needsApproval ? h(Button, { size: "sm", variant: "outline", disabled: !!busy, onClick: approve }, "Approve in browser") : null) : null);
     const drawer = deviceOpen ? h(Subview, {
       header: h(PanelHeader, { title: "Device sharing", actions: h(IconButton, { label: "Close device sharing", glyph: "x", onClick: () => setDeviceOpen(false) }) }),
     }, h(PanelBody, null,
@@ -4871,8 +5037,22 @@ function fleetScreens(React, store, bridge) {
         linkable: accounts.filter(account => !account.record && !FLEET_KEY.test(account.id) && account !== selectedAccount)
           .flatMap(account => account.sources).filter(source => source.id !== "this-device"),
       }) : null;
-    return { header, drawer, drawerLabel: deviceOpen ? "Device sharing" : "Subscription details",
-      table: h(DataTable, { label: "Subscriptions", columns, rows: tableRows, selectedId: selected,
+    // The overview's line per provider: its subscription closest to running out, and when that resets.
+    const overview = h(ListSection, { title: "Subscriptions", meta: groups.length ? fleetPlural(groups.length, "provider", "providers") : null,
+      action: h(Button, { size: "sm", variant: "ghost", onClick: openTab }, "See all") },
+      ...(groups.length ? groups.map(group => {
+        const entries = byProvider.get(group.id);
+        const first = entries.find(entry => binding(entry.account)) ?? entries[0];
+        const window = binding(first.account);
+        return h(ListRow, { key: group.id, leading: h(ProviderMark, { provider: group.id }), title: fleetSlotLabel(group.id),
+          subtitle: entries.length === 1 ? first.account.name : `${entries.length} subscriptions · lowest ${first.account.name}`,
+          figures: [window ? h(LeftMeter, { label: window.label, percent: window.remainingPercent, width: "12rem", color: FLEET_PROVIDER_COLORS[group.id] ?? null,
+            text: `${Math.round(window.remainingPercent)}% left` }) : noReading(first.account),
+          window && resetText(window) ? `Resets in ${resetText(window)}` : null],
+          onClick: openTab });
+      }) : [h(ListRow, { key: "none", title: "No subscriptions found yet", subtitle: "They appear when a device or host reports an agent signed in to one." })]));
+    return { overview, header, drawer, drawerLabel: deviceOpen ? "Device sharing" : "Subscription details",
+      table: h(DataTable, { label: "Subscriptions", columns, rows: tableRows, groups: groups.length ? groups : null, selectedId: selected,
         onSelect: row => { if (row.kind === "account") toggle(row.id); else if (knownAgents.has(row.agent.pubkey)) openAgent(row.agent.pubkey); },
         empty: h(EmptyState, { title: accounts.length ? "No subscriptions match" : "No subscriptions found yet",
           description: accounts.length ? "Try another search." : "Subscriptions appear when this device or a managed host reports an agent signed in to one.", frame: "none" }),
@@ -4918,8 +5098,16 @@ function fleetScreens(React, store, bridge) {
     const [sort, setSort] = React.useState({ key: "severity", dir: "desc" });
 
     // Communities first: every community as a tile with its agents; Agents is the table.
-    const [view, setViewState] = React.useState(memory.view ?? "communities");
+    // Overview first: what needs you, every community, every subscription (Joey, 2026-12-08). "communities" was the old landing.
+    const [view, setViewState] = React.useState(!memory.view || memory.view === "communities" ? "overview" : memory.view);
     const setView = (value) => { memory.view = value; setViewState(value); };
+    React.useEffect(() => {
+      const requests = bridge.viewRequests;
+      if (!requests) return undefined;
+      const listener = (value) => setViewState(value);
+      requests.listeners.add(listener);
+      return () => requests.listeners.delete(listener);
+    }, []);
     const [selectedPubkey, setSelectedPubkeyState] = React.useState(memory.selectedPubkey ?? null);
     const [addingFor, setAddingFor] = React.useState(memory.addingFor ?? null);
     const [deployHostId, setDeployHostId] = React.useState(null);
@@ -5177,16 +5365,13 @@ function fleetScreens(React, store, bridge) {
         },
       },
       {
-        key: "kind", label: "Kind", width: "11%",
-        render: ({ item }) => h(StatusBadge, { tone: fleetKindTone(item.kind) }, fleetKindLabel(item.kind)),
-      },
-      {
-        key: "community", label: "Community", width: "14%",
-        render: ({ item }) => h(Badge, null, item.communityName),
+        key: "community", label: "Community", width: "16%",
+        render: ({ item }) => h(IconLabel, { icon: h(InitialTile, { label: item.communityName, color: fleetTileColor(item.communityId), size: 16 }) }, Caption(item.communityName)),
       },
       {
         key: "preview", label: "Message", wrap: true,
-        render: ({ item }) => Line(fleetPreviewText(item.preview)),
+        // What kind of ask it is, in small print above what it says: no pill.
+        render: ({ item }) => Lines(Line(fleetPreviewText(item.preview)), Caption(fleetKindLabel(item.kind))),
       },
       {
         key: "when", label: "When", numeric: true, width: "7rem",
@@ -5249,28 +5434,28 @@ function fleetScreens(React, store, bridge) {
         render: ({ agent }) => h(AvatarCell, { avatar: h(Avatar, { name: agent.name, picture: agent.picture, size: "tiny", shape: "squircle" }) },
           Strong(agent.name),
           h(FleetTeamBadge, { team: agent.team }),
-          Caption(agent.owner?.name ?? agent.owner?.email ?? "Unknown owner")),
+          agent.owner?.name || agent.owner?.email ? Caption(agent.owner.name ?? agent.owner.email) : null),
       },
       {
         key: "health", label: "Health", sortable: true, width: "12%",
         render: ({ agent }) => agent.retired ? Lines(
           h(StatusBadge, { tone: "stopped", title: "Nothing runs it and nothing has been heard from it in 30 days" }, "Retired"),
           Caption(agent.retired.since ? `Last heard ${fleetFormatAge(Date.parse(agent.retired.since), now)} ago` : "No activity on record")) : Lines(
-          h(StatusBadge, { tone: fleetHealthTone(agent.health), title: agent.reasons?.join(" · ") || fleetHealthLabel(agent.health) }, fleetHealthLabel(agent.health)),
+          h(DotLabel, { tone: fleetHealthTone(agent.health), title: agent.reasons?.join(" · ") || fleetHealthLabel(agent.health) }, fleetHealthLabel(agent.health)),
           agent.reasons?.[0] ? Caption(agent.reasons[0]) : null),
       },
       {
         key: "state", label: "Activity", sortable: true, width: "15%",
         render: ({ agent }) => Lines(
-          h(StatusBadge, { tone: fleetStateTone(agent.state) }, fleetStateLabel(agent.state)),
+          h(DotLabel, { tone: fleetStateTone(agent.state) }, fleetStateLabel(agent.state)),
           agent.current?.summary ? Caption(agent.current.summary) : null),
       },
       {
         key: "runs", label: "Runs on", sortable: true, width: "13%",
         // One label, like the other columns: where it runs, and only a problem with that place as a second word.
-        render: ({ agent }) => agent.host?.healthy === false ? h(StatusBadge, { tone: "down", title: `${fleetRunsOn(agent)} isn't answering` }, fleetRunsOn(agent))
-          : agent.host?.needsApproval ? h(StatusBadge, { tone: "warning", title: "Waiting for you to approve your Black 4 sign-in" }, fleetRunsOn(agent))
-          : h(Badge, null, fleetRunsOn(agent)),
+        render: ({ agent }) => agent.host?.healthy === false ? h(DotLabel, { tone: "down", title: `${fleetRunsOn(agent)} isn't answering` }, fleetRunsOn(agent))
+          : agent.host?.needsApproval ? h(DotLabel, { tone: "warning", title: "Waiting for you to approve your Black 4 sign-in" }, fleetRunsOn(agent))
+          : Caption(fleetRunsOn(agent)),
       },
       {
         key: "communities", label: "Communities", sortable: true, width: "14%",
@@ -5278,12 +5463,11 @@ function fleetScreens(React, store, bridge) {
           const list = agent.deployments ?? [];
           if (!list.length) return Caption(agent.black4 ? "Black 4 only" : "None");
           // Worst first: "Bravo Goods · Needs a look" before "Alpha Supply · Working".
-          return h(ChipRow, null, ...list.slice(0, 2).map((d) => h(StatusBadge, {
-            key: `${d.agentPubkey ?? agent.pubkey}@${d.communityId}`,
-            tone: d.health === "ok" ? fleetStateTone(d.state) : fleetHealthTone(d.health),
-            title: `${d.name}: ${d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text ?? "needs a look" : fleetStateLabel(d.state)}`,
-          }, d.name)),
-            list.length > 2 ? Caption(`+${list.length - 2}`) : null);
+          const first = list[0];
+          return Lines(h(DotLabel, {
+            tone: first.health === "ok" ? fleetStateTone(first.state) : fleetHealthTone(first.health),
+            title: list.map((d) => `${d.name}: ${d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text ?? "needs a look" : fleetStateLabel(d.state)}`).join("\n"),
+          }, first.name), list.length > 1 ? Caption(list.length === 2 ? `and ${list[1].name}` : `and ${list.length - 1} more`) : null);
         },
       },
       {
@@ -5296,7 +5480,7 @@ function fleetScreens(React, store, bridge) {
           const caption = compactions ? Caption(fleetPlural(compactions, "reset", "resets")) : null;
           if (!full) return compactions ? Lines(Strong("—"), caption) : Caption("—");
           return Lines(
-            h(StatusBadge, { tone: full.context.percent >= FLEET_CONTEXT_WARN ? "warning" : "ok", title: fleetVitalsLine({ health: full }) ?? "" }, `${Math.round(full.context.percent)}%`),
+            h(DotLabel, { tone: full.context.percent >= FLEET_CONTEXT_WARN ? "warning" : "ok", title: fleetVitalsLine({ health: full }) ?? "" }, `${Math.round(full.context.percent)}%`),
             caption);
         },
       },
@@ -5751,12 +5935,13 @@ function fleetScreens(React, store, bridge) {
         key: "palette", size: "sm", variant: "outline",
         onClick: () => setPaletteOpen(true),
       }, h(ChipRow, null, "Jump", h(Kbd, null, "⌘K"))),
-      h(Button, {
-        key: "sources", size: "sm", variant: degradedSources.length ? "subtle" : "ghost",
+      // Only a gap is worth the header's room: all sources live says nothing.
+      degradedSources.length || sourcesOpen ? h(Button, {
+        key: "sources", size: "sm", variant: "subtle",
         onClick: () => setSourcesOpen((v) => !v),
       }, h(ChipRow, null,
         h(StatusDot, { tone: degradedSources.length ? "warning" : "ok", size: 7 }),
-        `${sourceEntries.length - degradedSources.length}/${sourceEntries.length} sources live`)),
+        `${sourceEntries.length - degradedSources.length}/${sourceEntries.length} sources live`)) : null,
       h(IconButton, {
         key: "refresh", label: "Refresh fleet", glyph: "refresh", large: true,
         disabled: data.loading,
@@ -5776,56 +5961,9 @@ function fleetScreens(React, store, bridge) {
       return map;
     }, [allAgents]);
     const viewTabs = h(Tabs, { key: "view", label: "View", value: view, onChange: setView,
-      items: [{ value: "communities", label: `Communities (${snap?.communities?.length ?? 0})` }, { value: "agents", label: `Agents (${allAgents.length})` },
-        { value: "waiting", label: `Waiting on you (${waiting.items.length})` }, { value: "subscriptions", label: "Subscriptions" }] });
-    const tileFor = (c) => {
-      const rows = byCommunity.get(c.id) ?? [];
-      const status = fleetTileStatus(c, rows);
-      // Newest reading by time, whatever order the rows are in (severity first) and whether times arrive as ms or ISO.
-      const latest = rows.map((r) => { const t = r.d.lastSeen?.at; return typeof t === "number" ? t : Date.parse(t ?? ""); })
-        .filter(Number.isFinite).reduce((a, b) => Math.max(a, b), -Infinity);
-      return h(CommunityTile, {
-        key: c.id,
-        title: c.name,
-        subtitle: [c.business?.name && c.business.name !== c.name ? c.business.name : null, fleetSessionLabel(c.session)].filter(Boolean).join(" · "),
-        tone: status.tone,
-        status: h(StatusBadge, { tone: status.tone }, status.text),
-        avatars: rows.length ? h(AvatarStack, { max: 8, label: `Agents in ${c.name}`, items: rows.map(({ agent, d }) => ({
-          key: agent.pubkey, name: agent.name, picture: agent.picture,
-          tone: d.health === "ok" ? fleetStateTone(d.state) : fleetHealthTone(d.health),
-          label: `${agent.name} (${fleetTeamLabel(agent.team)}): ${d.health === "down" || d.health === "warning" ? d.evidence.find((e) => e.health === d.health)?.text ?? "needs a look" : d.current?.summary ?? fleetStateLabel(d.state)}`,
-        })) }) : null,
-        headline: fleetTileHeadline(rows),
-        stats: rows.length ? [fleetTeamCounts(rows.map((r) => r.agent.team)), Number.isFinite(latest) ? `last seen ${fleetAgo(latest, now)}` : "not seen yet"].join(" · ") : null,
-        selected: selectedCommunity === c.id,
-        onSelect: () => { setSelectedCommunity(c.id); setView("agents"); },
-        actions: [
-          h(IconButton, { key: "open", label: `Open ${c.name} in Buzz`, glyph: "external", onClick: () => jumpTo({ communityId: c.id }) }),
-          h(IconButton, { key: "pin", label: pinnedCommunities.has(c.id) ? `Unpin ${c.name}` : `Pin ${c.name}`, glyph: "pin", onClick: () => togglePin(c.id) }),
-        ],
-      });
-    };
-    const tileCommunities = (() => {
-      const q = query.trim().toLowerCase();
-      return [...visibleCommunities.pinned, ...visibleCommunities.rest].filter((c) => {
-        const rows = byCommunity.get(c.id) ?? [];
-        if (kpiFilter === "attention" && !rows.some((r) => needsYouAt.has(`${r.agent.pubkey}@${c.id}`))) return false;
-        if (kpiFilter === "working" && !c.counts?.working) return false;
-        if (kpiFilter === "unknown" && !c.counts?.unknown && c.session !== "not-open") return false;
-        if (kpiFilter === "stopped" && !rows.some((r) => r.d.state === "stopped")) return false;
-        if (kpiFilter === "ok" && !rows.some((r) => r.d.health === "ok")) return false;
-        if (q && !fleetMatchesQuery(`${c.name} ${c.business?.name ?? ""} ${rows.map((r) => r.agent.name).join(" ")}`, q)) return false;
-        return true;
-      });
-    })();
-
+      items: [{ value: "overview", label: "Overview" }, { value: "agents", label: "Agents" },
+        { value: "waiting", label: waiting.items.length ? `Waiting on you (${waiting.items.length})` : "Waiting on you" }, { value: "subscriptions", label: "Subscriptions" }] });
     // Table toolbar
-    const communitiesHeader = h(Toolbar, {
-      trailing: [h(Fragment, { key: "count" }, Caption(`${tileCommunities.length} of ${snap?.communities?.length ?? 0} communities`)), retiredToggle,
-        hasFilters ? h(Button, { key: "clear", size: "sm", variant: "ghost", onClick: clearFilters }, "Clear") : null].filter(Boolean),
-    },
-      viewTabs,
-      h(SearchField, { key: "q", value: query, onChange: setQuery, inputRef: searchRef, label: "Search communities and agents", placeholder: "Search a community or agent…  /", width: "18rem" }));
     const waitingHeader = h(Toolbar, {
       trailing: [
         h(Fragment, { key: "count" }, Caption(fleetWaitingCount(waiting.items, waitingItems, { scopeId: selectedCommunity, scopeName, filtered: kindFilter !== "all" || Boolean(query.trim()),
@@ -5848,7 +5986,7 @@ function fleetScreens(React, store, bridge) {
         ],
       }));
     const subscriptions = useSubscriptionUsage({
-      active: view === "subscriptions" && !!snap, inventory: snap?.subscriptions, agents: data.snapshot?.agents ?? [], communities: snap?.communities ?? [], now, busy, viewTabs,
+      active: (view === "subscriptions" || view === "overview") && !!snap, openTab: () => setView("subscriptions"), inventory: snap?.subscriptions, agents: data.snapshot?.agents ?? [], communities: snap?.communities ?? [], now, busy, viewTabs,
       openAgent: pubkey => { setView("agents"); setSelectedCommunity(null); setSelectedPubkey(pubkey); setFocusCommunity(null); },
       approve: () => runAction("approve", () => store.approve?.(), (ok) => {
         store.refresh?.({ remote: true });
@@ -5856,7 +5994,8 @@ function fleetScreens(React, store, bridge) {
       }),
     });
     const mainHeader = view === "subscriptions" ? subscriptions?.header
-      : view === "communities" ? communitiesHeader : view === "waiting" ? waitingHeader : h(Toolbar, {
+      : view === "overview" ? h(Toolbar, { trailing: [h(Fragment, { key: "at" }, Caption(snap ? `Updated ${fleetFormatAge(snap.at, now)}` : "")), retiredToggle].filter(Boolean) }, viewTabs)
+      : view === "waiting" ? waitingHeader : h(Toolbar, {
       trailing: [
         h(Fragment, { key: "count" }, Caption(`Showing ${sortedAgents.length} of ${scopeAgents.length}${scopeName ? ` in ${scopeName}` : ""}${issueFocus ? ` · ${issueFocus.label}` : ""}`)),
         retiredToggle,
@@ -5928,7 +6067,7 @@ function fleetScreens(React, store, bridge) {
       content = h(PanelBody, null, h(Skeleton, { layout: "list" }));
     } else {
       const strip = h(Fragment, null,
-        h(ActivityStrip, {
+        view !== "agents" ? null : h(ActivityStrip, {
           label: "Fleet status matrix",
           lead: `${kpiCounts.total} agent${kpiCounts.total === 1 ? "" : "s"}${scopeName ? ` in ${scopeName}` : ""}`,
           segments: kpiSegments,
@@ -5955,6 +6094,51 @@ function fleetScreens(React, store, bridge) {
         onAction: (issue) => issueAction(issue)?.run(),
         onJump: (issue) => jumpTo(issue.jump),
       });
+
+      // Overview: what needs you, every community as one quiet line, a line per subscription provider.
+      const needsItems = snap.attention ?? [];
+      // Waiting on you leads: the conversations themselves, newest first, each one click from opening (Joey, 2026-12-09).
+      const newestWaiting = [...waiting.items].sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+      const waitingSection = h(ListSection, { title: "Waiting on you", meta: waiting.items.length ? String(waiting.items.length) : waitingNote ? null : "Nothing waiting",
+        action: waiting.items.length ? h(Button, { size: "sm", variant: "ghost", onClick: () => setView("waiting") }, "See all") : null },
+        ...newestWaiting.slice(0, 6).map((item) => {
+          const agent = item.authorId ? agentsByKey.get(item.authorId) ?? null : null;
+          const name = item.sender?.name ?? agent?.name ?? (item.authorId ? fleetShortKey(item.authorId) : "Someone");
+          return h(ListRow, { key: `${item.communityId}|${item.id}`,
+            leading: h(Avatar, { name, picture: item.sender?.picture ?? agent?.picture, size: "tiny", shape: agent || item.sender?.agent ? "squircle" : "circle" }),
+            title: name, subtitle: fleetPreviewText(item.preview, 120),
+            figures: [item.communityName, item.createdAt ? fleetFormatAge(item.createdAt, now) : null],
+            onClick: () => jumpTo(waitingTarget(item)) });
+        }),
+        waiting.items.length > 6 ? h(ListRow, { key: "more", title: `${waiting.items.length - 6} more`, onClick: () => setView("waiting") }) : null,
+        !waiting.items.length ? h(ListRow, { key: "none", tone: "ok", title: "Nothing is waiting on you", subtitle: waitingNote ?? "DMs, mentions and replies from every community show up here." }) : null);
+      const needsSection = !needsItems.length ? null : h(ListSection, { title: "Needs you" },
+        ...needsItems.slice(0, 8).map((issue, index) => {
+          const action = issueAction(issue);
+          return h(ListRow, { key: issue.id ?? `${issue.title}-${index}`, tone: issue.severity === "down" ? "down" : "warning", title: issue.title, subtitle: issue.detail,
+            onClick: () => action?.run(),
+            trailing: [action ? h(Button, { key: "act", size: "sm", variant: "outline", onClick: () => action.run() }, action.label) : null,
+              issue.jump ? h(IconButton, { key: "open", label: `Open ${issue.title}`, glyph: "external", onClick: () => jumpTo(issue.jump) }) : null].filter(Boolean) });
+        }),
+        needsItems.length > 8 ? h(ListRow, { key: "more", title: `${needsItems.length - 8} more`, onClick: () => setView("agents") }) : null,
+        null);
+      const overviewCommunities = [...visibleCommunities.pinned, ...visibleCommunities.rest];
+      const communitiesSection = h(ListSection, { title: "Communities", meta: fleetPlural(overviewCommunities.length, "community", "communities") },
+        ...overviewCommunities.map((c) => {
+          const rows = byCommunity.get(c.id) ?? [];
+          const status = fleetTileStatus(c, rows);
+          const down = rows.filter((r) => r.d.health === "down").length;
+          const working = rows.filter((r) => r.d.state === "working").length;
+          return h(ListRow, { key: c.id, leading: h(InitialTile, { label: c.name, src: typeof c.icon === "string" ? c.icon : null, color: fleetTileColor(c.id), size: 20 }),
+            title: c.name, subtitle: [c.business?.name && c.business.name !== c.name ? c.business.name : null, c.session !== "live" ? fleetSessionLabel(c.session) : null,
+              fleetTileHeadline(rows)].filter(Boolean).join(" · "),
+            figures: [down ? h(ToneText, { tone: "down" }, `${down} down`) : status.tone === "warning" && c.session === "live" ? h(ToneText, { tone: "warning" }, status.text) : null,
+              working ? h(ToneText, { tone: "working", dot: true }, `${working} working`) : null,
+              fleetPlural(rows.length, "agent", "agents")],
+            onClick: () => { setSelectedCommunity(c.id); setView("agents"); },
+            trailing: h(IconButton, { label: `Open ${c.name} in Buzz`, glyph: "external", onClick: () => jumpTo({ communityId: c.id }) }) });
+        }));
+      const overviewMain = h(CenteredScroll, { maxWidth: "60rem" }, waitingSection, needsSection, communitiesSection, subscriptions?.overview ?? null);
 
       const table = h(DataTable, {
         label: "Fleet agents",
@@ -6005,13 +6189,11 @@ function fleetScreens(React, store, bridge) {
       content = h(CommandWorkspace, {
         label: "Command Center",
         strip,
-        lane: view === "subscriptions" ? null : lane,
+        lane: view === "agents" ? lane : null,
         rail: view === "agents" || view === "waiting" ? rail : null,
         railHeader: view === "agents" || view === "waiting" ? railHeader : null,
-        main: view === "communities"
-          ? (tileCommunities.length ? h(TileGrid, { label: "Communities" }, ...tileCommunities.map(tileFor))
-            : h(EmptyState, { glyph: "robot", title: "No communities match", description: "Clear the filter or search to see every community.", frame: "none",
-              action: hasFilters ? h(Button, { variant: "outline", size: "sm", onClick: clearFilters }, "Clear filters") : null }))
+        mainMaxWidth: view === "subscriptions" ? "72rem" : null,
+        main: view === "overview" ? overviewMain
           : view === "waiting" ? waitingTable : view === "subscriptions" ? subscriptions?.table : table,
         mainHeader,
         drawer: view === "subscriptions" ? subscriptions?.drawer : drawer,
@@ -6022,7 +6204,7 @@ function fleetScreens(React, store, bridge) {
     return h(Page, {
       label: "Command Center",
       fill: true,
-      header: h(PanelHeader, { title: `Command Center · ${allAgents.length} in ${snap?.communities?.length ?? 0} communities`, actions: headerActions }),
+      header: h(PanelHeader, { title: "Command Center", meta: snap ? Caption(`${fleetPlural(allAgents.length, "agent", "agents")} in ${fleetPlural(snap.communities?.length ?? 0, "community", "communities")}`) : null, actions: headerActions }),
       onFocus: () => { focusedRef.current = true; },
       onBlur: (event) => { if (!event?.currentTarget?.contains?.(event.relatedTarget)) focusedRef.current = false; },
     },
@@ -6734,8 +6916,11 @@ function fleetPart(child, bridge = {}) {
   }, everywhere);
   // What the page had open, so leaving for Buzz and coming back lands on the same agent.
   const memory = bridge.memory ?? { selectedPubkey: null, focusCommunity: null };
+  // Another surface (the sidebar's Waiting on you card) asks the page to show a tab, whether or not it is mounted.
+  const viewRequests = { listeners: new Set(), request(view) { memory.view = view; for (const fn of this.listeners) { try { fn(view); } catch {} } } };
   const screens = fleetScreens(React, store, {
     memory,
+    viewRequests,
     deviceReporting: bridge.deviceReporting,
     readLocalQuotas: bridge.readLocalQuotas,
     async refreshLocalQuotas(providers) {
@@ -6801,6 +6986,11 @@ function fleetPart(child, bridge = {}) {
   if (typeof reg === "function") disposers.push(reg);
   else if (reg?.dispose) disposers.push(() => reg.dispose());
 
+  // Every community in the sidebar, so moving between them is one click from anywhere (Joey, 2026-12-08).
+  // What waits on you, from every community, one click from anywhere (Joey, 2026-12-09: "three clicks to get there").
+  try { fleetWaitingCard(child, React, store, viewer, () => viewRequests.request("waiting")); } catch (error) { bridge.report?.(error); }
+  try { fleetCommunitiesCard(child, React, store, viewer); } catch (error) { bridge.report?.(error); }
+
   return {
     store,
     CommandCenterPage,
@@ -6809,6 +6999,105 @@ function fleetPart(child, bridge = {}) {
       try { store.dispose(); } catch {}
     },
   };
+}
+
+/** Rows for the sidebar's Communities card: each community Buzz has, with what is wrong in it, if anything. */
+function fleetCommunityRows(fleet, viewer) {
+  if (!viewer) return [];
+  const waiting = new Map();
+  for (const item of fleet?.waiting?.items ?? []) waiting.set(item.communityId, (waiting.get(item.communityId) ?? 0) + 1);
+  return (fleet?.communities ?? []).map((community) => {
+    const down = community.counts?.unhealthy ?? 0;
+    const asks = waiting.get(community.id) ?? 0;
+    return {
+      id: community.id, label: community.name || community.id, icon: typeof community.icon === "string" ? community.icon : null,
+      trailing: down ? `${down} down` : asks ? `${asks} waiting` : undefined,
+      destination: { version: 1, kind: "page", pluginId: "buzz.channels", pageId: "channels", scope: { viewer, communityOrigin: community.id } },
+    };
+  });
+}
+
+const FLEET_WAITING_CARD_ROWS = 8;
+const fleetWaitingMs = (value) => typeof value === "number" ? value : Date.parse(value ?? "") || 0;
+
+/** Rows for the sidebar's Waiting on you card, newest first: who, the start of what they said, where and when, and the
+ * conversation to open. */
+function fleetWaitingRows(fleet, viewer, now = Date.now()) {
+  if (!viewer) return { rows: [], total: 0, notCounted: 0 };
+  const items = [...(fleet?.waiting?.items ?? [])].sort((a, b) => fleetWaitingMs(b.createdAt) - fleetWaitingMs(a.createdAt));
+  const agents = new Map((fleet?.agents ?? []).map((agent) => [agent.pubkey, agent]));
+  const rows = [];
+  for (const item of items) {
+    if (rows.length >= FLEET_WAITING_CARD_ROWS) break;
+    let destination;
+    try { destination = fleetOpenTarget({ communityId: item.communityId, ...(item.open ?? { channelId: item.channelId }) }, viewer); } catch { continue; }
+    const at = fleetWaitingMs(item.createdAt);
+    rows.push({
+      id: `${item.communityId}|${item.id}`,
+      sender: item.sender?.name ?? agents.get(item.authorId)?.name ?? "Someone",
+      // The community leads the second line: across communities, where it is matters as much as what it says.
+      preview: [item.communityName, fleetPreviewText(item.preview, 80)].filter(Boolean).join(" · "),
+      meta: at ? fleetFormatAge(at, now) : "",
+      destination,
+    });
+  }
+  return { rows, total: items.length, notCounted: (fleet?.waiting?.notCounted ?? []).length };
+}
+
+function fleetWaitingCard(child, React, store, viewer, openTab) {
+  const h = React.createElement;
+  let sections;
+  try { sections = child.reflect?.get?.("sidebarSections") ?? child.sidebarSections; } catch { sections = undefined; }
+  if (typeof sections?.registerCard !== "function") return;
+  const ui = buzzUi(React);
+  const tab = { version: 1, kind: "page", pluginId: "ai.black4.staff", pageId: FLEET_PAGE };
+  const seeAll = (open) => { openTab(); open(tab); };
+  sections.registerCard({
+    id: "waiting", title: "Waiting on you", icon: ui.Glyph({ name: "inbox" }),
+    component: ({ open }) => {
+      const [, setTick] = React.useState(0);
+      React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
+      const { rows, total, notCounted } = fleetWaitingRows(store.snapshot()?.snapshot, viewer());
+      return h(React.Fragment, null,
+        ...rows.map((row) => h(ui.RailRow, { key: row.id, label: row.sender, subtitle: row.preview, meta: row.meta, onClick: () => open(row.destination) })),
+        !rows.length ? h(ui.CardNote, null, store.snapshot()?.snapshot ? "Nothing is waiting on you" : "Reading your communities…") : null,
+        total > rows.length ? h(ui.RailRow, { key: "all", label: `See all ${total}`, onClick: () => seeAll(open) }) : null,
+        notCounted ? h(ui.CardNote, null, `${notCounted} ${notCounted === 1 ? "community isn't" : "communities aren't"} counted`) : null);
+    },
+  });
+}
+
+function fleetCommunitiesCard(child, React, store, viewer) {
+  const h = React.createElement;
+  let sections;
+  try { sections = child.reflect?.get?.("sidebarSections") ?? child.sidebarSections; } catch { sections = undefined; }
+  if (!sections) return;
+  const ui = buzzUi(React);
+  const Mark = ({ row }) => h(ui.InitialTile, { label: row.label, src: row.icon, color: fleetTileColor(row.id) });
+  const useRows = () => {
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
+    return fleetCommunityRows(store.snapshot()?.snapshot, viewer());
+  };
+  const card = { id: "communities", title: "Communities", icon: ui.Glyph({ name: "route" }) };
+  if (typeof sections.registerCard === "function") {
+    sections.registerCard({ ...card, component: ({ Row }) => {
+      const rows = useRows();
+      if (!rows.length) return h(ui.CardNote, null, "Loading communities…");
+      return h(React.Fragment, null, ...rows.map((row) => h(Row, { key: row.id, label: row.label, icon: h(Mark, { row }), trailing: row.trailing, destination: row.destination })));
+    } });
+    return;
+  }
+  // Older Buzz: the host draws plain rows.
+  let last = [];
+  sections.register?.({ version: 1, ...card,
+    rows: { snapshot: () => {
+      const next = fleetCommunityRows(store.snapshot()?.snapshot, viewer()).map((row) => ({ id: row.id, label: row.label, ...(row.trailing ? { status: row.trailing } : {}) }));
+      if (JSON.stringify(next) !== JSON.stringify(last)) last = next;
+      return last;
+    }, subscribe: (listener) => store.subscribe(listener) },
+    select: (row) => fleetCommunityRows(store.snapshot()?.snapshot, viewer()).find((r) => r.id === row.id)?.destination,
+  });
 }
 
 /** Staff-gated slot for the Command Center: offered only while staff + connected. */
@@ -6862,7 +7151,7 @@ function fleetSlot(ctx, bridge = {}) {
   };
 }
 
-export { fleetJoins, fleetReceipts, fleetDesiredEdits, fleetEverywhere, fleetAutoAdd, fleetRevisionReceipts, fleetEffectiveReceipts, fleetReconcilePendingEdits, fleetPins, fleetDeploy, fleetDeployHost, fleetReadHostInstructions, fleetSaveHostEdit, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, FLEET_PAGE, FLEET_TITLE };
+export { fleetCommunityRows, fleetWaitingRows, fleetWaitingCard, fleetCommunitiesCard, fleetJoins, fleetReceipts, fleetDesiredEdits, fleetEverywhere, fleetAutoAdd, fleetRevisionReceipts, fleetEffectiveReceipts, fleetReconcilePendingEdits, fleetPins, fleetDeploy, fleetDeployHost, fleetReadHostInstructions, fleetSaveHostEdit, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, FLEET_PAGE, FLEET_TITLE };
 
 function applyStaffRoadmap(ctx) {
 const PLUGIN = "ai.black4.staff";
@@ -6874,16 +7163,6 @@ const COLUMNS = [
   { id: "next", label: "Next", glyph: "arrowRight", tone: "amber" },
   { id: "later", label: "Later", glyph: "clock", tone: "violet" },
   { id: "done", label: "Done", glyph: "circleCheck", tone: "teal" },
-];
-const FEEDBACK_KINDS = [
-  { id: "bug", label: "Bug" },
-  { id: "feature", label: "Feature" },
-  { id: "connector", label: "Connector" },
-];
-const FEEDBACK_IMPACTS = [
-  { id: "blocking", label: "Blocking" },
-  { id: "annoying", label: "Annoying" },
-  { id: "idea", label: "Idea" },
 ];
 const STAFF_FILTERS = [
   { value: "all", label: "All" },
@@ -6931,12 +7210,6 @@ const parseBuzzMessageUrl = (url) => {
   } catch { return null; }
 };
 const cleanItemDetails = (value) => String(value ?? "").replace(/\r\n?/g, "\n").trim().slice(0, 4000).trimEnd().toWellFormed();
-const STOP_WORDS = new Set([
-  "the", "and", "for", "with", "that", "this", "from", "when", "into", "have", "has", "was", "are",
-  "not", "but", "you", "your", "our", "can", "cant", "could", "should", "would", "will", "just",
-  "more", "some", "also", "then", "than", "them", "they", "their", "what", "which", "about", "after",
-  "before", "still", "only", "been", "does", "dont", "cant", "black", "roadmap", "feedback",
-]);
 const BEGIN = "<!-- black4.roadmap v1 -->";
 const END = "<!-- /black4.roadmap -->";
 const ENTRY = "<!-- roadmap-card ";
@@ -6948,9 +7221,6 @@ const PRIVATE_TITLE = "Idea from a private chat";
 const errorText = (error) => error instanceof Error ? error.message : String(error);
 const columnName = (id) => COLUMNS.find((column) => column.id === id)?.label;
 const columnTone = (id) => COLUMNS.find((column) => column.id === id)?.tone ?? "neutral";
-const kindLabel = (id) => FEEDBACK_KINDS.find((item) => item.id === id)?.label ?? "Feature";
-const impactLabel = (id) => FEEDBACK_IMPACTS.find((item) => item.id === id)?.label ?? "Annoying";
-const impactTone = (id) => (id === "blocking" ? "magenta" : id === "annoying" ? "amber" : "neutral");
 const tag = (event, key) => event.tags.find(([name]) => name === key)?.[1];
 const messageChannel = (event) => {
   const tags = event.tags.filter(([name]) => name === "h");
@@ -6964,56 +7234,254 @@ const messageLink = ({ channel, id, root }) => `buzz://message?${new URLSearchPa
 const cleanTitle = (value) => value.trim().replace(/\s+/g, " ").slice(0, 160).trimEnd().toWellFormed();
 const lookupText = (value) => value.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
 
-function parseFeedbackDraft(content) {
-  const raw = String(content ?? "").slice(0, 4096).trim();
-  const match = raw.match(/^Black 4 feedback draft\r?\n([^\r\n]+)\r?\n([\s\S]+)$/);
-  if (!match) return null;
-  const title = cleanTitle(match[1]);
-  let rest = match[2].replace(/^\r?\n/, "");
-  let kind = "feature";
-  let impact = "annoying";
-  for (let i = 0; i < 2; i++) {
-    const kindMatch = rest.match(/^(?:Category|Kind|Type)\s*:\s*(bug|feature|connector)\r?\n+/i);
-    if (kindMatch) { kind = kindMatch[1].toLowerCase(); rest = rest.slice(kindMatch[0].length); continue; }
-    const impactMatch = rest.match(/^(?:Impact|Severity|Priority)\s*:\s*(blocking|annoying|idea)\r?\n+/i);
-    if (impactMatch) { impact = impactMatch[1].toLowerCase(); rest = rest.slice(impactMatch[0].length); continue; }
-    break;
+const LEGACY_OWNER = "__legacy__";
+
+function readSessionRoster(session, { viewer, label } = {}) {
+  const humans = new Map();
+  const agents = new Map();
+  const archivedKeys = new Set();
+  const missing = [];
+  if (!session) return { humans, agents, archivedKeys, missing, hydrated: false };
+  let profiles;
+  try { profiles = session.profiles?.snapshot?.(); } catch { profiles = undefined; }
+  const viewerKey = typeof viewer === "string" && HEX.test(viewer.toLowerCase()) ? viewer.toLowerCase() : null;
+  const hydrated = !!(profiles && typeof profiles.size === "number" && profiles.size > 0);
+
+  const seenMissing = new Set();
+  try {
+    const channels = session.channels?.list?.()?.channels ?? [];
+    for (const ch of channels) {
+      if (!ch || ch.archived || !Array.isArray(ch.members)) continue;
+      for (const rawKey of ch.members) {
+        if (typeof rawKey !== "string") continue;
+        const key = rawKey.toLowerCase();
+        if (!HEX.test(key)) continue;
+        if (profiles && !profiles.has(rawKey) && !profiles.has(key) && !seenMissing.has(key)) {
+          seenMissing.add(key);
+          missing.push(key);
+        }
+      }
+    }
+  } catch {}
+
+  if (profiles && typeof profiles.forEach === "function") {
+    profiles.forEach((profile, rawKey) => {
+      if (typeof rawKey !== "string") return;
+      const pubkey = rawKey.toLowerCase();
+      if (!HEX.test(pubkey)) return;
+      if (!profile) return;
+      if (profile.archived === true || profile.deleted === true || profile.removed === true) {
+        archivedKeys.add(pubkey);
+        return;
+      }
+      const isAgent = profile.isAgent === true;
+      const rawName = !profile.nameIsFallback && typeof profile.name === "string" && profile.name.trim()
+        ? profile.name.trim()
+        : (typeof profile.displayName === "string" && profile.displayName.trim() ? profile.displayName.trim() : "");
+      const name = rawName || (!isAgent && pubkey === viewerKey ? "You" : "");
+      if (!name) return;
+      const picture = typeof profile.picture === "string" && profile.picture.trim() ? profile.picture.trim() : undefined;
+      const entry = {
+        pubkey,
+        name,
+        picture,
+        isAgent,
+        isViewer: !isAgent && pubkey === viewerKey,
+        ...(label ? { communityLabel: label } : {}),
+      };
+      if (isAgent) agents.set(pubkey, entry);
+      else humans.set(pubkey, entry);
+    });
   }
-  const details = cleanDetails(rest);
-  if (!title || !details) return null;
-  return { title, details, kind, impact };
+  return { humans, agents, archivedKeys, missing, hydrated };
 }
 
-function similarityTerms(value) {
-  return [...new Set(
-    lookupText(value).replace(/[^a-z0-9\s]+/g, " ").split(" ")
-      .filter((term) => term.length >= 3 && !STOP_WORDS.has(term)),
-  )];
+function collectCommunityRoster({ target, communityReader, targetBusiness = null, businesses = [] } = {}) {
+  const viewer = typeof target?.viewer === "string" && HEX.test(target.viewer.toLowerCase())
+    ? target.viewer.toLowerCase()
+    : null;
+  const activeSession = target?.session ?? null;
+  const activeHost = hostOf(target?.origin);
+  const humanMap = new Map();
+  const agentMap = new Map();
+  const byPubkey = new Map();
+  const archivedKeys = new Set();
+  const missingKeys = new Set();
+  const hydratedHosts = new Set();
+  const sessions = [];
+  const missingBySession = new Map();
+  const seenSessions = new Set();
+
+  const mergeEntry = (bucket, pubkey, entry, staffOnly) => {
+    const existing = bucket.get(pubkey);
+    if (!existing) {
+      const next = staffOnly ? { ...entry, staffOnly: true } : entry;
+      bucket.set(pubkey, next);
+      byPubkey.set(pubkey, next);
+    } else if (!existing.picture && entry.picture) {
+      const upgraded = { ...existing, picture: entry.picture };
+      bucket.set(pubkey, upgraded);
+      byPubkey.set(pubkey, upgraded);
+    }
+  };
+
+  const ingest = (session, opts = {}) => {
+    if (!session || seenSessions.has(session)) return;
+    seenSessions.add(session);
+    sessions.push(session);
+    const { humans, agents, archivedKeys: sessionArchived, missing, hydrated } = readSessionRoster(session, { viewer, label: opts.label });
+    if (hydrated && opts.host) hydratedHosts.add(opts.host);
+    if (missing.length) {
+      missingBySession.set(session, missing);
+      for (const key of missing) missingKeys.add(key);
+    }
+    for (const key of sessionArchived) archivedKeys.add(key);
+    for (const [pubkey, person] of humans) mergeEntry(humanMap, pubkey, person, opts.staffOnly);
+    for (const [pubkey, bot] of agents) mergeEntry(agentMap, pubkey, bot, opts.staffOnly);
+  };
+
+  let inventory = null;
+  try { inventory = communityReader?.snapshot?.() ?? null; } catch { inventory = null; }
+  const readerViewer = inventory?.viewer ?? viewer;
+  const retainedForHost = (host) => {
+    if (!host || !communityReader || !readerViewer) return null;
+    const membership = (inventory?.memberships ?? []).find((m) => m?.id && hostOf(m.id) === host);
+    if (!membership) return null;
+    try { return communityReader.retained?.({ viewer: readerViewer, communityOrigin: membership.id })?.session ?? null; }
+    catch { return null; }
+  };
+
+  if (targetBusiness) {
+    if (targetBusiness.host && targetBusiness.host === activeHost) {
+      ingest(activeSession, { label: targetBusiness.name, host: activeHost });
+    } else {
+      const bizSession = retainedForHost(targetBusiness.host);
+      if (bizSession) ingest(bizSession, { label: targetBusiness.name, host: targetBusiness.host });
+      // Also allow assigning Black 4 staff humans or staff agents from the active Black 4 community.
+      ingest(activeSession, { label: "Black 4", host: activeHost, staffOnly: !!bizSession });
+    }
+  } else {
+    ingest(activeSession, { host: activeHost });
+    for (const biz of businesses ?? []) {
+      if (!biz?.host || biz.host === activeHost) continue;
+      const bizSession = retainedForHost(biz.host);
+      if (bizSession) ingest(bizSession, { label: biz.name, host: biz.host });
+    }
+  }
+
+  const sortRoster = (entries) => [...entries].sort((a, b) => {
+    if (a.isViewer !== b.isViewer) return a.isViewer ? -1 : 1;
+    if (!!a.staffOnly !== !!b.staffOnly) return a.staffOnly ? 1 : -1;
+    return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+  });
+  const hasBusinessSession = targetBusiness?.host ? hydratedHosts.has(targetBusiness.host) : hydratedHosts.has(activeHost);
+  return {
+    humans: sortRoster(humanMap.values()),
+    agents: sortRoster(agentMap.values()),
+    byPubkey,
+    activeAgentKeys: new Set(agentMap.keys()),
+    archivedKeys,
+    missingKeys,
+    hydratedHosts,
+    hasBusinessSession,
+    sessions,
+    missingBySession,
+  };
 }
 
-function findSimilarCards(cards, title, details = "", limit = 3) {
-  if (!Array.isArray(cards) || !cards.length) return [];
-  const normTitle = lookupText(title ?? "");
-  const titleTerms = similarityTerms(title ?? "");
-  const detailTerms = similarityTerms(details ?? "").slice(0, 16);
-  const terms = [...new Set([...titleTerms, ...detailTerms])];
-  if (!normTitle && !terms.length) return [];
-  return cards.flatMap((card) => {
-    const cardTitle = lookupText(card.title);
-    const cardText = `${cardTitle} ${lookupText(card.details ?? "")}`;
-    let score = 0;
-    if (normTitle.length >= 4 && (cardTitle === normTitle || cardTitle.includes(normTitle) || normTitle.includes(cardTitle))) score += 6;
-    for (const term of titleTerms) {
-      if (cardTitle.includes(term)) score += 2.5;
-      else if (cardText.includes(term)) score += 1;
+function resolveAssignee(item, rosterOrByPubkey, viewer) {
+  if (!item) return null;
+  const byPubkey = rosterOrByPubkey instanceof Map ? rosterOrByPubkey : rosterOrByPubkey?.byPubkey;
+  const rawKey = typeof item.ownerPubkey === "string" && HEX.test(item.ownerPubkey.toLowerCase())
+    ? item.ownerPubkey.toLowerCase()
+    : null;
+  const viewerKey = typeof viewer === "string" && HEX.test(viewer.toLowerCase()) ? viewer.toLowerCase() : null;
+  if (rawKey) {
+    const live = byPubkey?.get?.(rawKey);
+    const name = live?.name || (typeof item.ownerName === "string" && item.ownerName.trim()) || `Buzz user (${rawKey.slice(0, 8)}…)`;
+    return {
+      pubkey: rawKey,
+      name,
+      picture: live?.picture,
+      isViewer: !!viewerKey && rawKey === viewerKey,
+    };
+  }
+  const fallback = typeof item.ownerName === "string" ? item.ownerName.trim() : "";
+  if (fallback) return { pubkey: null, name: fallback, picture: undefined, isViewer: false };
+  return null;
+}
+
+function resolveAgentAssignee(item, rosterOrByPubkey, itemBusinessHost = "") {
+  if (!item) return null;
+  const isMap = rosterOrByPubkey instanceof Map;
+  const byPubkey = isMap ? rosterOrByPubkey : rosterOrByPubkey?.byPubkey;
+  const archivedKeys = isMap ? null : rosterOrByPubkey?.archivedKeys;
+  const activeAgentKeys = isMap ? null : rosterOrByPubkey?.activeAgentKeys;
+  const missingKeys = isMap ? null : rosterOrByPubkey?.missingKeys;
+  const hydratedHosts = isMap ? null : rosterOrByPubkey?.hydratedHosts;
+  const hasHostSession = itemBusinessHost
+    ? !!hydratedHosts?.has?.(itemBusinessHost)
+    : (!isMap && !!rosterOrByPubkey?.hasBusinessSession);
+
+  const rawKey = typeof item.agentPubkey === "string" && HEX.test(item.agentPubkey.toLowerCase())
+    ? item.agentPubkey.toLowerCase()
+    : null;
+  if (rawKey) {
+    // Killed/archived agents gracefully fall off and appear unassigned.
+    if (archivedKeys?.has?.(rawKey)) return null;
+    const live = byPubkey?.get?.(rawKey);
+    if (live && live.isAgent !== false) {
+      return { pubkey: rawKey, name: live.name, picture: live.picture };
     }
-    for (const term of detailTerms) {
-      if (titleTerms.includes(term)) continue;
-      if (cardTitle.includes(term)) score += 1.5;
-      else if (cardText.includes(term)) score += 0.5;
+    // When this business's community session is loaded and the agent is gone (killed or removed),
+    // gracefully fall off as unassigned instead of rendering a dead ghost agent.
+    if (hasHostSession && !missingKeys?.has?.(rawKey) && (!activeAgentKeys || !activeAgentKeys.has(rawKey))) {
+      return null;
     }
-    return score >= 2 ? [{ card, score }] : [];
-  }).sort((a, b) => b.score - a.score || (b.card.upvotes ?? 0) - (a.card.upvotes ?? 0)).slice(0, limit).map(({ card }) => card);
+    const name = (typeof item.agentName === "string" && item.agentName.trim()) || `Agent (${rawKey.slice(0, 8)}…)`;
+    return { pubkey: rawKey, name, picture: undefined };
+  }
+  const fallback = typeof item.agentName === "string" ? item.agentName.trim() : "";
+  if (fallback) return { pubkey: null, name: fallback, picture: undefined };
+  return null;
+}
+
+function buildAssigneeOptions(roster, currentPubkey, currentName, { emptyLabel = "No owner", fallbackPrefix = "Buzz user", dropMissing = false } = {}) {
+  const normKey = typeof currentPubkey === "string" && HEX.test(currentPubkey.toLowerCase())
+    ? currentPubkey.toLowerCase()
+    : "";
+  const trimmedName = typeof currentName === "string" ? currentName.trim() : "";
+  const options = [{ id: "", label: emptyLabel }];
+  const byId = new Map();
+  for (const person of roster ?? []) {
+    const label = person.isViewer
+      ? `${person.name} (You)`
+      : person.staffOnly
+        ? `${person.name} (Black 4)`
+        : person.name;
+    options.push({ id: person.pubkey, label });
+    byId.set(person.pubkey, person);
+  }
+  const keepMissingKey = normKey && !byId.has(normKey) && !dropMissing;
+  const keepLegacy = !normKey && trimmedName && !dropMissing;
+  if (keepMissingKey) {
+    options.push({ id: normKey, label: trimmedName || `${fallbackPrefix} (${normKey.slice(0, 8)}…)` });
+  } else if (keepLegacy) {
+    options.push({ id: LEGACY_OWNER, label: trimmedName });
+  }
+  const value = normKey
+    ? (byId.has(normKey) || keepMissingKey ? normKey : "")
+    : (keepLegacy ? LEGACY_OWNER : "");
+  const resolve = (nextId) => {
+    if (!nextId) return { pubkey: "", name: "" };
+    if (nextId === LEGACY_OWNER) return { pubkey: "", name: trimmedName };
+    const found = byId.get(nextId);
+    return {
+      pubkey: nextId,
+      name: (found?.name || (nextId === normKey ? trimmedName : "")).slice(0, 120),
+    };
+  };
+  return { value, options, resolve };
 }
 
 async function hashPublicCardId(rawId) {
@@ -7271,8 +7739,8 @@ function createStore(session, active, lifetime) {
     queue = work.catch(() => {});
     return work;
   };
-  const add = ({ title, details, column = "later", source, command, privateSource, feedbackId }, signal, preflight) => {
-    const card = { id: feedbackId ?? command ?? source?.id ?? crypto.randomUUID(), title: cleanTitle(title),
+  const add = ({ title, details, column = "later", source, command, privateSource }, signal, preflight) => {
+    const card = { id: command ?? source?.id ?? crypto.randomUUID(), title: cleanTitle(title),
       details: cleanDetails(details), column, ...(source && { source }), ...(command && { command }),
       ...(privateSource && { privateSource: true }) };
     if (!card.title || !columnName(card.column)) throw new Error("Enter a title and choose a column.");
@@ -7519,6 +7987,8 @@ function apply(ctx) {
   const navigationService = ctx.navigation ?? optional("navigation");
   const shortcutsService = optional("shortcuts");
   const notificationsService = optional("notifications");
+  const getCommunityReader = () => optional("communityReader");
+  const ensuredProfileKeys = new WeakMap();
   const idleSubscribe = () => () => {};
   let runtime;
 
@@ -7643,8 +8113,7 @@ function apply(ctx) {
     return null;
   };
 
-  // Shared published-board cache so MessageCard accessories, FeedbackForm duplicate
-  // detection, ProductBoard, and Staff demand counts stay synchronized cleanly.
+  // Shared published-board cache so ProductBoard and Staff demand counts stay synchronized cleanly.
   let productCache = { generation: null, data: null, loadedAt: 0 };
   const productListeners = new Set();
   const subscribeProduct = (listener) => { productListeners.add(listener); return () => productListeners.delete(listener); };
@@ -7677,18 +8146,8 @@ function apply(ctx) {
     return promise;
   };
 
-  // Live untriaged feedback count for staff dock badge & Feedback tab CountBadge.
-  let feedbackBadge = { generation: null, count: 0 };
-  const feedbackBadgeListeners = new Set();
-  const subscribeFeedbackBadge = (listener) => { feedbackBadgeListeners.add(listener); return () => feedbackBadgeListeners.delete(listener); };
-  const setFeedbackBadgeCount = (generation, count) => {
-    if (feedbackBadge.generation === generation && feedbackBadge.count === count) return;
-    feedbackBadge = { generation, count: Math.max(0, Number(count) || 0) };
-    for (const listener of [...feedbackBadgeListeners]) listener();
-  };
-
-  // Closed-loop shipped notifications via Buzz OS notifications when a followed or
-  // reported card moves into Done on a subsequent refresh.
+  // Closed-loop shipped notifications via Buzz OS notifications when a followed
+  // card moves into Done on a subsequent refresh.
   let shippedCategory = null;
   try {
     shippedCategory = notificationsService?.register?.({ id: "roadmap-shipped", label: "Black 4 Roadmap shipped" }) ?? null;
@@ -7748,206 +8207,6 @@ function apply(ctx) {
   registerShortcut("col-done", "Move card to Done", { key: "4" }, () => boardCommands.moveSelected?.("done"), () => !!boardCommands.moveSelected);
   registerShortcut("close", "Close card inspector", { key: "Escape" }, () => boardCommands.closeInspector?.(), () => !!boardCommands.closeInspector);
 
-  function FeedbackForm({ bridge, identity, close, initial = { title: "", details: "" }, onSubmitted }) {
-    const engagement = hasEngagement(bridge);
-    const [title, setTitle] = useState(initial.title ?? "");
-    const [details, setDetails] = useState(initial.details ?? "");
-    const [kind, setKind] = useState(initial.kind ?? "feature");
-    const [impact, setImpact] = useState(initial.impact ?? "annoying");
-    const [linkedCard, setLinkedCard] = useState(initial.card ?? null);
-    const [votingId, setVotingId] = useState(null);
-    const [sending, setSending] = useState(false);
-    const [error, setError] = useState("");
-    const [sent, setSent] = useState(null);
-    const request = React.useRef(null);
-    const busy = React.useRef(false);
-    const cached = useSyncExternalStore(subscribeProduct, readProductCache, readProductCache);
-
-    useEffect(() => {
-      if (!identity) return;
-      void loadProductBoard(bridge, identity).catch(() => {});
-    }, [bridge, identity]);
-
-    const publishedCards = cached.generation === identity?.generation ? (cached.data?.cards ?? []) : [];
-    const similar = !linkedCard ? findSimilarCards(publishedCards, title, details, 3) : [];
-
-    async function voteCard(card) {
-      if (!engagement || votingId) return;
-      const nextVoted = !card.upvoted;
-      setVotingId(card.id);
-      setError("");
-      try {
-        const res = await bridge.call(identity, "vote_product_roadmap_card", { cardId: card.id, voted: nextVoted });
-        patchCachedVote(identity.generation, card.id, res.voted, res.upvotes);
-      } catch (reason) {
-        setError(errorText(reason));
-      } finally {
-        setVotingId(null);
-      }
-    }
-
-    async function send(event) {
-      event.preventDefault();
-      if (busy.current || sent) return;
-      const fields = { title: cleanTitle(title), details: cleanDetails(details) };
-      if (!fields.title || !fields.details) { setError("Enter a title and describe the issue."); return; }
-      busy.current = true;
-      setSending(true);
-      setError("");
-      request.current ??= {
-        id: crypto.randomUUID(),
-        ...fields,
-        ...(engagement ? { kind, impact, ...(linkedCard ? { cardId: linkedCard.id } : {}) } : {}),
-      };
-      try {
-        const receipt = await bridge.call(identity, "submit_product_feedback", request.current);
-        if (linkedCard && engagement) {
-          const updated = publishedCards.find((c) => c.id === linkedCard.id);
-          if (updated && !updated.upvoted) {
-            patchCachedVote(identity.generation, linkedCard.id, true, (updated.upvotes ?? 0) + 1);
-          }
-        }
-        setSent(receipt);
-        onSubmitted?.(receipt);
-      } catch (reason) { setError(errorText(reason)); }
-      finally { busy.current = false; setSending(false); }
-    }
-
-    const locked = !!request.current;
-    return h(Dialog, { title: "Send to Black 4", close: () => { if (!busy.current) close(); } },
-      sent ? h(ui.Stack, { gap: 4 },
-        h("p", { role: "status" }, "Black 4 received your feedback."),
-        ui.Caption(`Report ${sent.id}`),
-        engagement && ui.Note("Track its progress anytime under Black 4 Roadmap → My reports."),
-        h(ui.Actions, null,
-          h(ui.Button, { variant: "prominent", onClick: () => { close(); void openBoard(); } }, "Open Black 4 Roadmap"),
-          h(ui.Button, { variant: "outline", onClick: close }, "Done")))
-        : h(ui.Stack, { as: "form", gap: 4, onSubmit: send },
-          ui.Note("Black 4 staff will receive only the title, details, and tags shown here. Private chats and credentials are never included."),
-          engagement && h(ui.Stack, { gap: 2 },
-            h(ui.Tabs, {
-              variant: "segmented", label: "Feedback category", value: kind,
-              items: FEEDBACK_KINDS.map((item) => ({ value: item.id, label: item.label })),
-              onChange: (next) => { if (!locked) setKind(next); },
-            }),
-            h(ui.Tabs, {
-              variant: "segmented", label: "Impact", value: impact,
-              items: FEEDBACK_IMPACTS.map((item) => ({ value: item.id, label: item.label })),
-              onChange: (next) => { if (!locked) setImpact(next); },
-            })),
-          linkedCard && h(ui.Notice, { title: `Adding context to: ${linkedCard.title}` },
-            h(ui.Actions, null,
-              h(ui.Badge, { tone: linkedCard.column === "done" ? "success" : "neutral" }, columnName(linkedCard.column)),
-              !locked && h(ui.Button, { size: "sm", variant: "outline", onClick: () => setLinkedCard(null) }, "Detach"))),
-          h(ui.Input, { "aria-label": "Title", placeholder: "Short summary of the bug or request", value: title, maxLength: 160,
-            disabled: locked, onChange: (event) => setTitle(event.target.value), autoFocus: true }),
-          h(ui.TextField, { label: "What happened?", value: details, maxLength: 1600, rows: 4,
-            placeholder: "Expected vs. observed behavior (no credentials or private links)",
-            disabled: locked, onChange: setDetails }),
-          similar.length > 0 && h(ui.Stack, { gap: 2 },
-            h(ui.SectionTitle, { title: "Already on Black 4's roadmap?", subtitle: "Upvote an existing item or attach your details instead of filing a duplicate." }),
-            h(ui.Group, null, ...similar.map((card) => h(ui.Row, {
-              key: card.id,
-              title: card.title,
-              description: `${columnName(card.column)}${card.upvotes ? ` · ${card.upvotes} ${card.upvotes === 1 ? "supporter" : "supporters"}` : ""}`,
-              trailing: h(ui.Actions, null,
-                engagement && h(ui.Button, {
-                  size: "sm",
-                  variant: card.upvoted ? "prominent" : "outline",
-                  loading: votingId === card.id,
-                  onClick: () => voteCard(card),
-                }, card.upvoted ? `Following · ${card.upvotes}` : `+1${card.upvotes ? ` · ${card.upvotes}` : ""}`),
-                engagement && !locked && h(ui.Button, {
-                  size: "sm", variant: "subtle", onClick: () => setLinkedCard(card),
-                }, "Attach details")),
-            })))),
-          error && ui.ErrorLine(error),
-          h(ui.Actions, null, h(ui.Button, { variant: "prominent", type: "submit", loading: sending },
-            request.current && error ? "Retry send" : linkedCard ? "Send & attach to card" : "Send to Black 4"),
-          h(ui.Button, { onClick: close, disabled: sending }, "Close"))));
-  }
-
-  function FeedbackFromMessage({ message, close }) {
-    const bridge = useSyncExternalStore(observeBridge, connection, connection);
-    const identity = useSyncExternalStore(bridge?.subscribe ?? idleSubscribe, bridge?.snapshot ?? noIdentity, noIdentity);
-    const draft = parseFeedbackDraft(message.content);
-    const initial = draft ? { title: draft.title, details: draft.details, kind: draft.kind, impact: draft.impact } : undefined;
-    return identity ? h(FeedbackForm, { key: identity.generation, bridge, identity, close, initial })
-      : h(Dialog, { title: "Send to Black 4", close }, ui.Note("Sign in to Black 4 to send feedback."),
-        bridge && h(bridge.SignInPrompt));
-  }
-
-  function FeedbackDraftCard({ message }) {
-    const draft = parseFeedbackDraft(message?.content);
-    const bridge = useSyncExternalStore(observeBridge, connection, connection);
-    const identity = useSyncExternalStore(bridge?.subscribe ?? idleSubscribe, bridge?.snapshot ?? noIdentity, noIdentity);
-    const cached = useSyncExternalStore(subscribeProduct, readProductCache, readProductCache);
-    const [open, setOpen] = useState(false);
-    const [voting, setVoting] = useState(false);
-    const [error, setError] = useState("");
-    const [submittedId, setSubmittedId] = useState(null);
-
-    useEffect(() => {
-      if (!draft || !bridge || !identity) return;
-      void loadProductBoard(bridge, identity).catch(() => {});
-    }, [bridge, identity, Boolean(draft)]);
-
-    if (!draft || !bridge) return null;
-    const engagement = hasEngagement(bridge);
-    const publishedCards = identity && cached.generation === identity.generation ? (cached.data?.cards ?? []) : [];
-    const match = findSimilarCards(publishedCards, draft.title, draft.details, 1)[0] ?? null;
-
-    async function quickVote() {
-      if (!match || !identity || !engagement || voting) return;
-      setVoting(true);
-      setError("");
-      try {
-        const res = await bridge.call(identity, "vote_product_roadmap_card", { cardId: match.id, voted: !match.upvoted });
-        patchCachedVote(identity.generation, match.id, res.voted, res.upvotes);
-      } catch (reason) {
-        setError(errorText(reason));
-      } finally {
-        setVoting(false);
-      }
-    }
-
-    const subtitle = submittedId
-      ? `Sent to Black 4 · Report ${submittedId.slice(0, 8)}`
-      : match
-        ? `Already on roadmap · ${columnName(match.column)}${match.upvotes ? ` · ${match.upvotes} ${match.upvotes === 1 ? "supporter" : "supporters"}` : ""}`
-        : `${kindLabel(draft.kind)} · ${impactLabel(draft.impact)} · ${previewText(draft.details)}`;
-
-    return h(React.Fragment, null,
-      h(ui.MessageCard, { label: "Black 4 feedback draft" },
-        identity
-          ? h(ui.MessageRow, {
-              title: draft.title,
-              subtitle,
-              actions: [
-                match && engagement && h(ui.Button, {
-                  key: "vote", size: "sm", variant: match.upvoted ? "subtle" : "outline", loading: voting, onClick: quickVote,
-                }, match.upvoted ? "Following" : "+1 existing"),
-                h(ui.Button, {
-                  key: "send", size: "sm", variant: submittedId ? "outline" : "prominent",
-                  onClick: () => setOpen(true),
-                }, submittedId ? "Send again" : "Review & send to Black 4"),
-              ].filter(Boolean),
-            })
-          : h(ui.MessageRow, {
-              title: draft.title,
-              subtitle: "Sign in to Black 4 to review and send this feedback.",
-              actions: h(bridge.SignInPrompt),
-            }),
-        error && ui.ErrorLine(error)),
-      open && identity && h(FeedbackForm, {
-        key: `${identity.generation}:${match?.id ?? ""}`,
-        bridge, identity,
-        initial: { title: draft.title, details: draft.details, kind: draft.kind, impact: draft.impact, card: match ?? undefined },
-        onSubmitted: (receipt) => setSubmittedId(receipt.id),
-        close: () => setOpen(false),
-      }));
-  }
-
   function cardMeta(card, session, demandCount = 0) {
     const items = [];
     if (card.shippedAt) items.push(h(ui.TonePill, { key: "shipped", tone: "teal" }, `Shipped ${formatShortDate(card.shippedAt)}`));
@@ -7984,8 +8243,8 @@ function apply(ctx) {
   }
 
   function CardInspector({
-    card, target, roadmapName, canWrite, step, onBack, onClose, refresh, onFeedback,
-    demandCount = 0, publishedState = null, linkedReports = [], onVote, voting = false,
+    card, target, roadmapName, canWrite, step, onBack, onClose, refresh,
+    demandCount = 0, publishedState = null, onVote, voting = false,
   }) {
     const [section, setSection] = useState("overview");
     const [editing, setEditing] = useState(false);
@@ -8113,7 +8372,7 @@ function apply(ctx) {
             await target.open(destination);
           }),
         }, card.work ? "Open work chat" : "Start work chat"))
-      : (onFeedback || onVote)
+      : onVote
         ? h(ui.DecisionBar, {
             status: ui.Caption(
               card.upvotes > 0
@@ -8121,11 +8380,10 @@ function apply(ctx) {
                 : "Published Black 4 roadmap",
             ),
           },
-          onVote && h(ui.TonePill, {
+          h(ui.TonePill, {
             key: "vote", tone: "cyan", size: "md", active: !!card.upvoted, loading: voting,
             onClick: () => onVote(card),
-          }, card.upvoted ? `Following · ${card.upvotes ?? 1}` : `+1 · Follow${card.upvotes ? ` (${card.upvotes})` : ""}`),
-          onFeedback && h(ui.Button, { key: "feedback", size: "sm", variant: "prominent", onClick: () => onFeedback(card) }, "Add context"))
+          }, card.upvoted ? `Following · ${card.upvotes ?? 1}` : `+1 · Follow${card.upvotes ? ` (${card.upvotes})` : ""}`))
         : null;
 
     if (section === "work" && canEmbedThread) {
@@ -8143,7 +8401,6 @@ function apply(ctx) {
 
     const demandPills = [
       totalRequests > 0 && h(ui.TonePill, { key: "req", tone: "cyan" }, `+${totalRequests} ${totalRequests === 1 ? "customer request" : "customer requests"}`),
-      linkedReports.length > 0 && h(ui.TonePill, { key: "rep", tone: "magenta" }, `${linkedReports.length} linked ${linkedReports.length === 1 ? "report" : "reports"}`),
       publishedState === "published" && h(ui.TonePill, { key: "pub", tone: "teal" }, "Published to customers"),
       publishedState === "draft" && h(ui.TonePill, { key: "draft", tone: "amber" }, "Draft · Not published"),
       card.shippedAt && h(ui.TonePill, { key: "ship", tone: "teal" }, `Shipped ${formatShortDate(card.shippedAt)}`),
@@ -8184,15 +8441,7 @@ function apply(ctx) {
               trailing: card.work && canEmbedThread
                 ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setSection("work") }, "View chat")
                 : null,
-            }))),
-        linkedReports.length > 0 && h(ui.ContextBox, {
-          label: "Linked customer feedback", trailing: linkedReports.length, inset: false, padded: false,
-        }, h(ui.Group, null, ...linkedReports.map((item) => h(ui.Row, {
-          key: item.id,
-          title: item.title,
-          description: previewText(item.details),
-          trailing: h(ui.TonePill, { tone: impactTone(item.impact) }, `${kindLabel(item.kind)} · ${impactLabel(item.impact)}`),
-        }))))));
+            })))));
 
     return h(ui.Subview, { header, footer: workFooter }, subbar, overviewBody);
   }
@@ -8387,281 +8636,6 @@ function apply(ctx) {
     return h(ui.BoardWorkspace, { label, board, detail, showing: !!detail });
   }
 
-  function LinkCardDialog({ cards, report, onLink, close }) {
-    const [query, setQuery] = useState("");
-    const [linkingId, setLinkingId] = useState(null);
-    const [error, setError] = useState("");
-    const allCards = cards ?? [];
-    const matches = query.trim()
-      ? searchCards(allCards, query).slice(0, 12)
-      : (() => {
-          const suggested = report ? findSimilarCards(allCards, report.title, report.details, 5) : [];
-          const seen = new Set(suggested.map((card) => card.id));
-          return [...suggested, ...allCards.filter((card) => !seen.has(card.id))].slice(0, 12);
-        })();
-
-    async function pick(card) {
-      if (linkingId) return;
-      setLinkingId(card.id);
-      setError("");
-      try {
-        await onLink(card);
-        close();
-      } catch (reason) {
-        setError(errorText(reason));
-      } finally {
-        setLinkingId(null);
-      }
-    }
-
-    return h(Dialog, { title: "Link report to existing card", close: () => { if (!linkingId) close(); } },
-      h(ui.Stack, { gap: 4 },
-        ui.Note("Links this customer report to the chosen card, increments its demand count, and keeps the customer updated in My reports."),
-        h(ui.SearchField, { label: "Search roadmap cards", placeholder: "Search cards…", value: query, onChange: setQuery, width: "100%" }),
-        matches.length > 0
-          ? h(ui.Group, null, ...matches.map((card) => h(ui.Row, {
-              key: card.id,
-              title: card.title,
-              description: `${columnName(card.column)}${card.details ? ` · ${previewText(card.details).slice(0, 90)}` : ""}`,
-              trailing: h(ui.Button, {
-                size: "sm", variant: "prominent", loading: linkingId === card.id, disabled: !!linkingId && linkingId !== card.id,
-                onClick: () => pick(card),
-              }, "Link"),
-            })))
-          : h(ui.EmptyState, { glyph: "route", title: "No matching cards", description: "Try a shorter keyword or clear the search.", frame: "none" }),
-        error && ui.ErrorLine(error),
-        h(ui.Actions, null, h(ui.Button, { variant: "outline", disabled: !!linkingId, onClick: close }, "Cancel"))));
-  }
-
-  function StaffFeedbackWorkspace({ bridge, identity, target, cards, onAdded }) {
-    const engagement = hasEngagement(bridge);
-    const [data, setData] = useState(null);
-    const [error, setError] = useState("");
-    const [selected, setSelected] = useState(null);
-    const [adding, setAdding] = useState(false);
-    const [linking, setLinking] = useState(false);
-    const [dismissing, setDismissing] = useState(false);
-    const alive = React.useRef(true);
-    const refresh = React.useCallback(async () => {
-      try {
-        const inbox = await bridge.call(identity, "read_product_feedback");
-        if (alive.current) {
-          setData(inbox);
-          setError("");
-          setFeedbackBadgeCount(identity.generation, inbox.totalUntriaged ?? inbox.reports?.length ?? 0);
-        }
-      } catch (reason) {
-        if (alive.current) setError(errorText(reason));
-      }
-    }, [bridge, identity]);
-    useEffect(() => { alive.current = true; void refresh(); return () => { alive.current = false; }; }, [refresh]);
-
-    const reports = data?.reports ?? [];
-    const activeId = selected && reports.some((item) => item.id === selected) ? selected : reports[0]?.id ?? null;
-    const report = reports.find((item) => item.id === activeId);
-
-    async function dismiss() {
-      if (!report) return;
-      setDismissing(true);
-      try {
-        await bridge.call(identity, "triage_product_feedback", { id: report.id, outcome: "dismissed" });
-        setSelected(null);
-        await refresh();
-      } catch (reason) { setError(errorText(reason)); }
-      finally { setDismissing(false); }
-    }
-
-    let list;
-    if (error && !data) list = h(ui.Failure, { message: error, retry: refresh });
-    else if (!data) list = h(ui.Skeleton, { layout: "list" });
-    else if (!reports.length) list = h(ui.EmptyState, {
-      glyph: "inbox", title: "No customer reports",
-      description: "Reports customers send from their Buzz communities will appear here for triage.",
-      frame: "none",
-    });
-    else list = h(ui.Stack, { gap: 4 },
-      h(ui.ListGroup, { label: "Customer reports", count: data.totalUntriaged ?? reports.length, spaced: true },
-        ...reports.map((item) => h(ui.BoardCard, {
-          key: item.id,
-          eyebrow: [
-            h(ui.TonePill, { key: "tag", tone: impactTone(item.impact) }, `${kindLabel(item.kind)} · ${impactLabel(item.impact)}`),
-            item.receivedAt ? ui.Caption(formatShortDate(item.receivedAt)) : null,
-          ].filter(Boolean),
-          title: item.title,
-          summary: previewText(item.details),
-          meta: [
-            item.reporter && h(ui.TonePill, { key: "who", tone: "neutral" }, item.reporter),
-            item.linkedCardId && h(ui.TonePill, { key: "att", tone: "teal" }, "Attached"),
-          ].filter(Boolean),
-          selected: item.id === activeId,
-          onOpen: () => setSelected(item.id),
-        }))),
-      data.more && ui.Note("More reports will appear as you triage these."));
-
-    const detail = (narrow) => report
-      ? h(ui.Subview, {
-          header: h(ui.PanelHeader, {
-            title: "Customer report",
-            lead: h(ui.TonePill, { tone: impactTone(report.impact), dot: true }, `${kindLabel(report.kind)} · ${impactLabel(report.impact)}`),
-            navigation: narrow && selected ? h(ui.IconButton, { label: "Back to reports", glyph: "back", large: true, onClick: () => setSelected(null) }) : null,
-            actions: [h(ui.IconButton, { key: "refresh", label: "Refresh feedback", glyph: "refresh", onClick: refresh })],
-          }),
-          footer: h(ui.DecisionBar, {
-            status: error ? ui.Line(error, { role: "alert", danger: true }) : ui.Caption(`Reported by ${report.reporter}`),
-          },
-          h(ui.Button, { key: "add", size: "sm", variant: "prominent", disabled: dismissing, onClick: () => setAdding(true) }, "Add to roadmap"),
-          engagement && h(ui.Button, { key: "link", size: "sm", variant: "outline", disabled: dismissing, onClick: () => setLinking(true) }, "Link to existing card"),
-          report.state === "new" && h(ui.Button, { key: "dismiss", size: "sm", variant: "subtle", loading: dismissing, onClick: dismiss }, "Dismiss")),
-        },
-        h(ui.PanelBody, null,
-          h(ui.Stack, { gap: 4 },
-            ui.Title(report.title),
-            h(ui.ChipRow, null,
-              h(ui.TonePill, { tone: impactTone(report.impact) }, `${kindLabel(report.kind)} · ${impactLabel(report.impact)}`),
-              h(ui.TonePill, { tone: "neutral" }, report.reporter),
-              report.receivedAt && h(ui.TonePill, { tone: "neutral" }, formatShortDate(report.receivedAt)),
-              report.linkedCardId && h(ui.TonePill, { tone: "teal" }, "Customer attached to card")),
-            h(ui.ContextBox, { label: "Report details" },
-              h(CardMarkdown, { content: report.details, session: target?.session })))))
-      : h(ui.EmptyState, { glyph: "inbox", title: reports.length ? "Choose a report" : "Inbox clear", frame: "none" });
-
-    return h(React.Fragment, null,
-      h(ui.Split, { key: "split", label: "Customer feedback", list, detail, showing: !!selected }),
-      linking && report && h(LinkCardDialog, {
-        key: "link-dialog",
-        cards: cards ?? [],
-        report,
-        close: () => setLinking(false),
-        onLink: async (pickedCard) => {
-          if (!staffBoard(target, identity)) throw new Error("Open the Black 4 roadmap again.");
-          await bridge.call(identity, "triage_product_feedback", {
-            id: report.id, outcome: "linked", rawCardId: pickedCard.id,
-          });
-          setSelected(null);
-          await refresh();
-          await onAdded?.();
-        },
-      }),
-      adding && report && h(CardForm, {
-        key: "add-form",
-        title: "Add feedback to roadmap", initial: { title: report.title, details: report.details },
-        note: "Edit the title and context customers can see when the board is published.",
-        submitLabel: "Add card", close: () => setAdding(false),
-        save: async (fields) => {
-          if (!staffBoard(target, identity)) throw new Error("Open the Black 4 roadmap again.");
-          const held = await bridge.call(identity, "triage_product_feedback", { id: report.id, outcome: "adding" });
-          if (held.outcome === "added") return;
-          const created = await target.store.add({ ...fields, feedbackId: report.id });
-          await bridge.call(identity, "triage_product_feedback", {
-            id: report.id, outcome: "added",
-            ...(engagement && created?.id ? { rawCardId: created.id } : {}),
-          });
-        },
-        onDone: async () => { setAdding(false); setSelected(null); await refresh(); await onAdded?.(); },
-      }));
-  }
-
-  function MyReportsWorkspace({ bridge, identity, onOpenCard, onNewFeedback }) {
-    const [data, setData] = useState(null);
-    const [error, setError] = useState("");
-    const [selected, setSelected] = useState(null);
-    const alive = React.useRef(true);
-    const refresh = React.useCallback(async () => {
-      if (!identity) return;
-      try {
-        const res = await bridge.call(identity, "read_my_product_feedback");
-        if (alive.current) {
-          setData(res);
-          setError("");
-          const shippedCards = (res.reports ?? []).map((r) => r.card).filter((c) => c && c.column === "done");
-          notifyShippedItems(identity.generation, shippedCards);
-        }
-      } catch (reason) {
-        if (alive.current) setError(errorText(reason));
-      }
-    }, [bridge, identity]);
-    useEffect(() => { alive.current = true; void refresh(); return () => { alive.current = false; }; }, [refresh]);
-
-    const reports = data?.reports ?? [];
-    const activeId = selected && reports.some((item) => item.id === selected) ? selected : reports[0]?.id ?? null;
-    const report = reports.find((item) => item.id === activeId);
-
-    const stateLabel = (item) => {
-      if (item.state === "shipped") return "Shipped";
-      if (item.state === "on_roadmap") return item.card ? `On roadmap · ${columnName(item.card.column)}` : "On roadmap";
-      if (item.state === "dismissed") return "Closed";
-      return "Sent";
-    };
-
-    const stateTone = (item) => {
-      if (item.state === "shipped") return "teal";
-      if (item.state === "on_roadmap" && item.card) return columnTone(item.card.column);
-      if (item.state === "on_roadmap") return "cyan";
-      return "neutral";
-    };
-
-    let list;
-    if (error && !data) list = h(ui.Failure, { message: error, retry: refresh });
-    else if (!data) list = h(ui.Skeleton, { layout: "list" });
-    else if (!reports.length) list = h(ui.EmptyState, {
-      glyph: "inbox", title: "No reports sent yet",
-      description: "Send a bug or feature request from here or from any message in Buzz to track it as Black 4 builds and ships it.",
-      action: onNewFeedback && h(ui.Button, { variant: "prominent", onClick: onNewFeedback }, "Send to Black 4"),
-      frame: "none",
-    });
-    else list = h(ui.ListGroup, { label: "Your reports", count: reports.length, spaced: true },
-      ...reports.map((item) => h(ui.BoardCard, {
-        key: item.id,
-        eyebrow: [
-          h(ui.TonePill, { key: "st", tone: stateTone(item), dot: true }, stateLabel(item)),
-          item.receivedAt ? ui.Caption(formatShortDate(item.receivedAt)) : null,
-        ].filter(Boolean),
-        title: item.title,
-        summary: previewText(item.details),
-        meta: [
-          item.kind && h(ui.TonePill, { key: "k", tone: "neutral" }, kindLabel(item.kind)),
-          item.impact && h(ui.TonePill, { key: "i", tone: impactTone(item.impact) }, impactLabel(item.impact)),
-        ].filter(Boolean),
-        selected: item.id === activeId,
-        onOpen: () => setSelected(item.id),
-      })));
-
-    const detail = (narrow) => report
-      ? h(ui.Subview, {
-          header: h(ui.PanelHeader, {
-            title: stateLabel(report),
-            lead: h(ui.TonePill, { tone: stateTone(report), dot: true }, stateLabel(report)),
-            navigation: narrow && selected ? h(ui.IconButton, { label: "Back to reports", glyph: "back", large: true, onClick: () => setSelected(null) }) : null,
-            actions: [h(ui.IconButton, { key: "refresh", label: "Refresh my reports", glyph: "refresh", onClick: refresh })],
-          }),
-          footer: report.card && onOpenCard
-            ? h(ui.DecisionBar, {
-                status: ui.Caption(report.card.shippedAt ? `Shipped ${formatShortDate(report.card.shippedAt)}` : `Stage: ${columnName(report.card.column)}`),
-              }, h(ui.Button, { size: "sm", variant: "prominent", onClick: () => onOpenCard(report.card.id) }, "Open on roadmap"))
-            : null,
-        },
-        h(ui.PanelBody, null,
-          h(ui.Stack, { gap: 4 },
-            ui.Title(report.title),
-            h(ui.ChipRow, null,
-              h(ui.TonePill, { tone: stateTone(report), dot: true }, stateLabel(report)),
-              h(ui.TonePill, { tone: "neutral" }, kindLabel(report.kind)),
-              h(ui.TonePill, { tone: impactTone(report.impact) }, impactLabel(report.impact)),
-              report.receivedAt && h(ui.TonePill, { tone: "neutral" }, formatShortDate(report.receivedAt))),
-            h(ui.ContextBox, { label: "Submitted details" },
-              h(CardMarkdown, { content: report.details })),
-            report.card && h(ui.ContextBox, { label: "Linked roadmap item", inset: false, padded: false },
-              h(ui.Group, null,
-                h(ui.Row, {
-                  title: report.card.title,
-                  description: `Tracked in ${columnName(report.card.column)}${report.card.shippedAt ? ` · Shipped ${formatShortDate(report.card.shippedAt)}` : ""}`,
-                  trailing: onOpenCard && h(ui.Button, { size: "sm", variant: "subtle", onClick: () => onOpenCard(report.card.id) }, "View card →"),
-                }))))))
-      : h(ui.EmptyState, { glyph: "inbox", title: reports.length ? "Choose a report" : "No reports yet", frame: "none" });
-
-    return h(ui.Split, { label: "My reports", list, detail, showing: !!selected });
-  }
-
   function ShippedWorkspace({ cards, selected, onSelect, detail }) {
     const done = [...cards]
       .filter((card) => card.column === "done")
@@ -8695,8 +8669,40 @@ function apply(ctx) {
     });
   }
 
+  function useCommunityRoster({ target, targetBusiness = null, businesses = [] }) {
+    const [, setTick] = useState(0);
+    const reader = getCommunityReader();
+    const collected = collectCommunityRoster({ target, communityReader: reader, targetBusiness, businesses });
+    const sessionKey = collected.sessions.length;
+
+    useEffect(() => {
+      for (const [session, missing] of collected.missingBySession) {
+        if (!missing.length || typeof session.profiles?.ensure !== "function") continue;
+        let seen = ensuredProfileKeys.get(session);
+        if (!seen) { seen = new Set(); ensuredProfileKeys.set(session, seen); }
+        const fresh = missing.filter((key) => !seen.has(key));
+        if (!fresh.length) continue;
+        for (const key of fresh) seen.add(key);
+        try { Promise.resolve(session.profiles.ensure(fresh)).catch(() => {}); } catch {}
+      }
+      const offs = [];
+      const bump = () => setTick((n) => n + 1);
+      if (typeof reader?.subscribe === "function") {
+        try { const off = reader.subscribe(bump); if (typeof off === "function") offs.push(off); } catch {}
+      }
+      for (const session of collected.sessions) {
+        if (typeof session.profiles?.subscribe === "function") {
+          try { const off = session.profiles.subscribe(bump); if (typeof off === "function") offs.push(off); } catch {}
+        }
+      }
+      return () => { for (const off of offs) { try { off(); } catch {} } };
+    }, [target, targetBusiness?.id, targetBusiness?.host, reader, sessionKey]);
+
+    return collected;
+  }
+
   function CustomerItemForm({
-    title: heading, bridge, identity, businesses, defaultBusinessId, initial, onSaved, close, note, submitLabel = "Save ticket",
+    title: heading, bridge, identity, businesses, defaultBusinessId, initial, target, onSaved, close, note, submitLabel = "Save ticket",
   }) {
     const isStaff = !!identity?.staff;
     const isEdit = !!initial?.id;
@@ -8706,7 +8712,10 @@ function apply(ctx) {
     const [stage, setStage] = useState(initial?.stage ?? "later");
     const [kind, setKind] = useState(initial?.kind ?? "task");
     const [waitingOn, setWaitingOn] = useState(initial?.waitingOn ?? "black4");
+    const [ownerPubkey, setOwnerPubkey] = useState(initial?.ownerPubkey ?? "");
     const [ownerName, setOwnerName] = useState(initial?.ownerName ?? "");
+    const [agentPubkey, setAgentPubkey] = useState(initial?.agentPubkey ?? "");
+    const [agentName, setAgentName] = useState(initial?.agentName ?? "");
     const [workstream, setWorkstream] = useState(initial?.workstream ?? "");
     const [visibility, setVisibility] = useState(initial?.visibility ?? "shared");
     const [decisionOutcome, setDecisionOutcome] = useState(initial?.decisionOutcome ?? "");
@@ -8714,8 +8723,19 @@ function apply(ctx) {
     const [error, setError] = useState("");
     const inFlight = React.useRef(false);
 
-    const activeBiz = businesses?.find((b) => b.id === businessId);
+    const activeBiz = businesses?.find((b) => b.id === businessId) ?? null;
     const customerLabel = activeBiz?.name || "Customer";
+    const rosterState = useCommunityRoster({ target, targetBusiness: activeBiz, businesses });
+    const ownerSelect = buildAssigneeOptions(rosterState.humans, ownerPubkey, ownerName, { emptyLabel: "No human owner", fallbackPrefix: "Buzz user" });
+    const agentGone = !!agentPubkey && (
+      rosterState.archivedKeys.has(agentPubkey.toLowerCase())
+      || (rosterState.hasBusinessSession && !rosterState.missingKeys.has(agentPubkey.toLowerCase()) && !rosterState.activeAgentKeys.has(agentPubkey.toLowerCase()))
+    );
+    const agentSelect = buildAssigneeOptions(rosterState.agents, agentPubkey, agentName, {
+      emptyLabel: "No agent", fallbackPrefix: "Agent", dropMissing: agentGone,
+    });
+    const effectiveAgentPubkey = agentGone ? "" : agentPubkey;
+    const effectiveAgentName = agentGone ? "" : agentName;
 
     async function submit(event) {
       event.preventDefault();
@@ -8736,6 +8756,10 @@ function apply(ctx) {
           kind,
           waitingOn: stage === "done" ? "none" : waitingOn,
           ownerName: ownerName.trim().slice(0, 120),
+          ...(ownerPubkey || initial?.ownerPubkey ? { ownerPubkey } : {}),
+          ...(effectiveAgentPubkey || initial?.agentPubkey || effectiveAgentName.trim() || initial?.agentName
+            ? { agentPubkey: effectiveAgentPubkey, agentName: effectiveAgentName.trim().slice(0, 120) }
+            : {}),
           workstream: workstream.trim().slice(0, 80),
           ...(isStaff ? { visibility } : {}),
           ...(kind === "decision" || stage === "done" || decisionOutcome.trim()
@@ -8800,13 +8824,33 @@ function apply(ctx) {
             onChange: setVisibility, disabled: saving,
           })),
         h(ui.Actions, null,
-          h(ui.Input, {
-            "aria-label": "Owner", placeholder: "Owner / exec (optional)", value: ownerName, maxLength: 120,
-            width: "12rem", disabled: saving, onChange: (event) => setOwnerName(event.target.value),
+          h(ui.Pill, {
+            label: "Human owner",
+            value: ownerSelect.value,
+            options: ownerSelect.options,
+            disabled: saving,
+            placeholder: "No human owner",
+            onChange: (nextId) => {
+              const resolved = ownerSelect.resolve(nextId);
+              setOwnerPubkey(resolved.pubkey);
+              setOwnerName(resolved.name);
+            },
+          }),
+          h(ui.Pill, {
+            label: "Agent",
+            value: agentSelect.value,
+            options: agentSelect.options,
+            disabled: saving,
+            placeholder: "No agent",
+            onChange: (nextId) => {
+              const resolved = agentSelect.resolve(nextId);
+              setAgentPubkey(resolved.pubkey);
+              setAgentName(resolved.name);
+            },
           }),
           h(ui.Input, {
             "aria-label": "Workstream", placeholder: "Area e.g. CRM, Sales (optional)", value: workstream, maxLength: 80,
-            width: "13rem", disabled: saving, onChange: (event) => setWorkstream(event.target.value),
+            width: "12rem", disabled: saving, onChange: (event) => setWorkstream(event.target.value),
           })),
         (kind === "decision" || stage === "done") && h(ui.TextField, {
           label: "Decision outcome", optional: true, rows: 2, maxLength: 1000,
@@ -8829,6 +8873,18 @@ function apply(ctx) {
     const inFlight = React.useRef(false);
 
     useEffect(() => { setConfirmArchive(false); setError(""); }, [item.id]);
+
+    const itemBusiness = businesses?.find((b) => b.id === item.businessId) ?? null;
+    const rosterState = useCommunityRoster({ target, targetBusiness: itemBusiness, businesses });
+    const humanOwner = resolveAssignee(item, rosterState, target?.viewer);
+    const agentAssignee = resolveAgentAssignee(item, rosterState, itemBusiness?.host);
+    const ownerSelect = buildAssigneeOptions(rosterState.humans, item.ownerPubkey, item.ownerName, { emptyLabel: "No human owner", fallbackPrefix: "Buzz user" });
+    const agentSelect = buildAssigneeOptions(
+      rosterState.agents,
+      agentAssignee?.pubkey ?? "",
+      agentAssignee?.name ?? "",
+      { emptyLabel: "No agent", fallbackPrefix: "Agent", dropMissing: !agentAssignee },
+    );
 
     async function patch(fields) {
       if (inFlight.current || !canWrite) return;
@@ -8888,7 +8944,6 @@ function apply(ctx) {
       h(ui.TonePill, { key: "kind", tone: itemKindTone(item.kind) }, itemKindLabel(item.kind)),
       waitText && h(ui.TonePill, { key: "wait", tone: waitingTone(item.waitingOn), dot: true }, waitText),
       item.workstream && h(ui.TonePill, { key: "ws", tone: "neutral" }, item.workstream),
-      item.ownerName && h(ui.TonePill, { key: "owner", tone: "neutral" }, `Owner: ${item.ownerName}`),
       item.visibility === "internal" && h(ui.TonePill, { key: "vis", tone: "violet" }, "Black 4 internal"),
       item.completedAt && h(ui.TonePill, { key: "done", tone: "teal" }, `Done ${formatShortDate(item.completedAt)}`),
     ].filter(Boolean);
@@ -8905,17 +8960,57 @@ function apply(ctx) {
           },
         }),
         chips.length > 0 && h(ui.ChipRow, null, ...chips),
-        canWrite && item.stage !== "done" && h(ui.Actions, null,
-          h(ui.Pill, {
-            label: "Waiting on", value: item.waitingOn,
-            options: [
-              { id: "black4", label: "Waiting on Black 4" },
-              { id: "customer", label: `Waiting on ${item.businessName}` },
-              { id: "none", label: "Not waiting" },
-            ],
-            disabled: busy,
-            onChange: (next) => { if (next !== item.waitingOn) void patch({ waitingOn: next }); },
-          })),
+        canWrite
+          ? h(ui.Actions, null,
+              item.stage !== "done" && h(ui.Pill, {
+                label: "Waiting on", value: item.waitingOn,
+                options: [
+                  { id: "black4", label: "Waiting on Black 4" },
+                  { id: "customer", label: `Waiting on ${item.businessName}` },
+                  { id: "none", label: "Not waiting" },
+                ],
+                disabled: busy,
+                onChange: (next) => { if (next !== item.waitingOn) void patch({ waitingOn: next }); },
+              }),
+              humanOwner && h(ui.Avatar, {
+                name: humanOwner.name, picture: humanOwner.picture, size: "tiny", shape: "circle",
+                label: `Human owner: ${humanOwner.name}`,
+              }),
+              h(ui.Pill, {
+                label: "Human owner",
+                value: ownerSelect.value,
+                options: ownerSelect.options,
+                disabled: busy,
+                placeholder: "No human owner",
+                onChange: (nextId) => {
+                  if (nextId === ownerSelect.value) return;
+                  const resolved = ownerSelect.resolve(nextId);
+                  void patch({ ownerPubkey: resolved.pubkey, ownerName: resolved.name });
+                },
+              }),
+              agentAssignee && h(ui.Avatar, {
+                name: agentAssignee.name, picture: agentAssignee.picture, size: "tiny", shape: "squircle",
+                label: `Assigned agent: ${agentAssignee.name}`,
+              }),
+              h(ui.Pill, {
+                label: "Agent",
+                value: agentSelect.value,
+                options: agentSelect.options,
+                disabled: busy,
+                placeholder: "No agent",
+                onChange: (nextId) => {
+                  if (nextId === agentSelect.value) return;
+                  const resolved = agentSelect.resolve(nextId);
+                  void patch({ agentPubkey: resolved.pubkey, agentName: resolved.name });
+                },
+              }))
+          : (humanOwner || agentAssignee) && h(ui.Actions, null,
+              humanOwner && h(ui.AvatarCell, {
+                avatar: h(ui.Avatar, { name: humanOwner.name, picture: humanOwner.picture, size: "tiny", shape: "circle" }),
+              }, ui.Caption(`Owner: ${humanOwner.isViewer ? `${humanOwner.name} (You)` : humanOwner.name}`)),
+              agentAssignee && h(ui.AvatarCell, {
+                avatar: h(ui.Avatar, { name: agentAssignee.name, picture: agentAssignee.picture, size: "tiny", shape: "squircle" }),
+              }, ui.Caption(`Agent: ${agentAssignee.name}`))),
         h(ui.ContextBox, { label: "Details" },
           item.details
             ? h(CardMarkdown, { content: item.details, session: target?.session })
@@ -8941,7 +9036,7 @@ function apply(ctx) {
       h(ui.Subview, { header, footer }, body),
       editing && h(CustomerItemForm, {
         title: "Edit roadmap ticket",
-        bridge, identity, businesses,
+        bridge, identity, businesses, target,
         defaultBusinessId: item.businessId,
         initial: item,
         submitLabel: "Save changes",
@@ -8977,9 +9072,16 @@ function apply(ctx) {
     const scopedBusiness = scopedBusinessId
       ? (businesses.find((b) => b.id === scopedBusinessId) ?? activeBusiness)
       : null;
+    const rosterState = useCommunityRoster({ target, targetBusiness: scopedBusiness, businesses });
+    const hostByBusinessId = new Map((businesses ?? []).map((b) => [b.id, b.host]));
+    const agentFor = (item) => resolveAgentAssignee(item, rosterState, hostByBusinessId.get(item.businessId) || scopedBusiness?.host || "");
+    const viewerKey = typeof target?.viewer === "string" && HEX.test(target.viewer.toLowerCase())
+      ? target.viewer.toLowerCase()
+      : null;
 
     const buildArgs = React.useCallback((offset = 0) => ({
       ...(scopedBusinessId ? { businessId: scopedBusinessId } : {}),
+      ...(quickFilter === "mine" && viewerKey ? { ownerPubkey: viewerKey } : {}),
       ...(quickFilter === "waiting_black4" ? { waitingOn: "black4" } : {}),
       ...(quickFilter === "waiting_customer" ? { waitingOn: "customer" } : {}),
       ...(quickFilter === "decisions" ? { kind: "decision" } : {}),
@@ -8988,7 +9090,7 @@ function apply(ctx) {
       ...(query.trim() ? { query: query.trim() } : {}),
       limit: 150,
       offset,
-    }), [scopedBusinessId, quickFilter, isStaff, query]);
+    }), [scopedBusinessId, quickFilter, viewerKey, isStaff, query]);
 
     const refresh = React.useCallback(async () => {
       if (!identity || (!isPortfolio && !scopedBusinessId)) return;
@@ -9093,6 +9195,7 @@ function apply(ctx) {
 
     const filterItems = [
       { value: "all", label: "All" },
+      ...(viewerKey ? [{ value: "mine", label: "Assigned to me" }] : []),
       { value: "waiting_black4", label: waitB4Count > 0 ? `Waiting on Black 4 · ${waitB4Count}` : "Waiting on Black 4" },
       { value: "waiting_customer", label: counts?.waitingOnCustomer ? `${customerFilterLabel} · ${counts.waitingOnCustomer}` : customerFilterLabel },
       { value: "decisions", label: counts?.decisions ? `Decisions · ${counts.decisions}` : "Decisions" },
@@ -9103,10 +9206,18 @@ function apply(ctx) {
     const showBizPill = isPortfolio && !scopedBusinessId;
     const itemPills = (item) => {
       const pills = [];
+      const humanOwner = resolveAssignee(item, rosterState, viewerKey);
+      const agentAssignee = agentFor(item);
       if (showBizPill) pills.push(h(ui.TonePill, { key: "biz", tone: "neutral" }, item.businessName));
       if (item.kind !== "task") pills.push(h(ui.TonePill, { key: "kind", tone: itemKindTone(item.kind) }, itemKindLabel(item.kind)));
       if (item.stage !== "done" && item.waitingOn !== "none") {
         pills.push(h(ui.TonePill, { key: "wait", tone: waitingTone(item.waitingOn), dot: true }, waitingLabel(item.waitingOn, showBizPill ? "" : item.businessName)));
+      }
+      if (humanOwner) {
+        pills.push(h(ui.TonePill, { key: "owner", tone: humanOwner.isViewer ? "cyan" : "neutral" }, humanOwner.name));
+      }
+      if (agentAssignee) {
+        pills.push(h(ui.TonePill, { key: "agent", tone: "teal" }, agentAssignee.name));
       }
       if (item.workstream) pills.push(h(ui.TonePill, { key: "ws", tone: "neutral" }, item.workstream));
       if (item.visibility === "internal") pills.push(h(ui.TonePill, { key: "int", tone: "violet" }, "Internal"));
@@ -9158,22 +9269,33 @@ function apply(ctx) {
           : groups.length
             ? h(ui.Stack, { gap: 4 }, ...groups.map((group) =>
                 h(ui.ListGroup, { key: group.id, label: group.label, count: group.rows.length },
-                  ...group.rows.map((item) => h(ui.SelectRow, {
-                    key: item.id,
-                    title: item.title,
-                    subtitle: previewText(item.details),
-                    meta: [
-                      showBizPill ? item.businessName : "",
-                      item.kind !== "task" ? itemKindLabel(item.kind) : "",
-                      item.stage !== "done" ? waitingLabel(item.waitingOn, "") : "",
-                    ].filter(Boolean).join(" · ") || undefined,
-                    onOpen: () => setSelected(item.id),
-                  })))))
+                  ...group.rows.map((item) => {
+                    const humanOwner = resolveAssignee(item, rosterState, viewerKey);
+                    const agentAssignee = agentFor(item);
+                    return h(ui.SelectRow, {
+                      key: item.id,
+                      title: item.title,
+                      subtitle: previewText(item.details),
+                      avatar: humanOwner
+                        ? h(ui.Avatar, { name: humanOwner.name, picture: humanOwner.picture, size: "tiny", shape: "circle" })
+                        : agentAssignee
+                          ? h(ui.Avatar, { name: agentAssignee.name, picture: agentAssignee.picture, size: "tiny", shape: "squircle" })
+                          : undefined,
+                      meta: [
+                        showBizPill ? item.businessName : "",
+                        item.kind !== "task" ? itemKindLabel(item.kind) : "",
+                        item.stage !== "done" ? waitingLabel(item.waitingOn, "") : "",
+                        humanOwner ? humanOwner.name : "",
+                        agentAssignee ? agentAssignee.name : "",
+                      ].filter(Boolean).join(" · ") || undefined,
+                      onOpen: () => setSelected(item.id),
+                    });
+                  }))))
             : h(ui.EmptyState, { glyph: "route", title: query ? "No matching tickets" : "No roadmap tickets yet", frame: "none" });
       return h(ui.Surface, { label: boardTitle },
         h(ui.Subview, { header: panelHeader }, panelToolbar, h(ui.PanelBody, null, panelBody)),
         addingStage && canWrite && h(CustomerItemForm, {
-          title: "New roadmap ticket", bridge, identity, businesses,
+          title: "New roadmap ticket", bridge, identity, businesses, target,
           defaultBusinessId: scopedBusinessId,
           initial: { stage: addingStage },
           close: () => setAddingStage(null),
@@ -9263,8 +9385,24 @@ function apply(ctx) {
             : ui.Caption("—"),
         },
         {
-          key: "owner", label: "Owner", width: "7.5rem",
-          render: (item) => item.ownerName ? ui.Caption(item.ownerName) : ui.Caption("—"),
+          key: "owner", label: "Owner & agent", width: "11rem",
+          render: (item) => {
+            const humanOwner = resolveAssignee(item, rosterState, viewerKey);
+            const agentAssignee = agentFor(item);
+            if (!humanOwner && !agentAssignee) return ui.Caption("—");
+            return ui.Lines(
+              humanOwner
+                ? h(ui.AvatarCell, {
+                    avatar: h(ui.Avatar, { name: humanOwner.name, picture: humanOwner.picture, size: "tiny", shape: "circle" }),
+                  }, ui.Caption(humanOwner.isViewer ? `${humanOwner.name} (You)` : humanOwner.name))
+                : null,
+              agentAssignee
+                ? h(ui.AvatarCell, {
+                    avatar: h(ui.Avatar, { name: agentAssignee.name, picture: agentAssignee.picture, size: "tiny", shape: "squircle" }),
+                  }, ui.Caption(agentAssignee.name))
+                : null,
+            );
+          },
         },
       ];
       const listContent = h(ui.Stack, { gap: 4 },
@@ -9363,7 +9501,7 @@ function apply(ctx) {
       body,
       addingStage && canWrite && h(CustomerItemForm, {
         title: "New roadmap ticket",
-        bridge, identity, businesses,
+        bridge, identity, businesses, target,
         defaultBusinessId: scopedBusinessId,
         initial: { stage: addingStage },
         close: () => setAddingStage(null),
@@ -9379,7 +9517,6 @@ function apply(ctx) {
     const [query, setQuery] = useState("");
     const [columnFilter, setColumnFilter] = useState("all");
     const [selected, setSelected] = useState(null);
-    const [reporting, setReporting] = useState(null);
     const [votingId, setVotingId] = useState(null);
     const searchRef = React.useRef(null);
     const sequence = React.useRef(0);
@@ -9401,7 +9538,6 @@ function apply(ctx) {
     useEffect(() => { void refresh(); return () => { ++sequence.current; }; }, [refresh]);
 
     const cards = data?.cards ?? [];
-    const showingMyReports = tab === "my-reports" || layout === "my-reports";
     const matched = searchCards(cards, query, layout === "list" && columnFilter !== "all" ? columnFilter : undefined);
     const ordered = layout === "shipped"
       ? [...matched].filter((card) => card.column === "done").sort((a, b) => (b.shippedAt ?? "").localeCompare(a.shippedAt ?? ""))
@@ -9438,16 +9574,16 @@ function apply(ctx) {
 
     useEffect(() => {
       boardCommands = {
-        modalOpen: !!reporting,
-        next: !showingMyReports && ordered.length ? () => {
+        modalOpen: false,
+        next: ordered.length ? () => {
           const idx = ordered.findIndex((c) => c.id === effectiveSelected);
           setSelected(ordered[Math.min(idx + 1, ordered.length - 1)].id);
         } : undefined,
-        previous: !showingMyReports && ordered.length ? () => {
+        previous: ordered.length ? () => {
           const idx = ordered.findIndex((c) => c.id === effectiveSelected);
           setSelected(ordered[idx <= 0 ? 0 : idx - 1].id);
         } : undefined,
-        focusSearch: !showingMyReports ? () => searchRef.current?.focus?.() : undefined,
+        focusSearch: () => searchRef.current?.focus?.(),
         closeInspector: layout === "board" && selected ? () => setSelected(null) : undefined,
       };
       return () => { boardCommands = {}; };
@@ -9457,7 +9593,6 @@ function apply(ctx) {
       { value: "board", label: "Board" },
       { value: "list", label: "List" },
       { value: "shipped", label: "Shipped" },
-      ...(engagement && identity ? [{ value: "my-reports", label: "My reports" }] : []),
     ];
 
     const header = h(ui.PanelHeader, {
@@ -9466,22 +9601,18 @@ function apply(ctx) {
         ? h(ui.TonePill, { tone: "teal", dot: true }, `${cards.length} ${cards.length === 1 ? "item" : "items"}`)
         : null,
       actions: [
-        identity && (data?.publication || showingMyReports) && h(ui.Tabs, {
-          key: "layout", variant: "segmented", label: "View layout", value: showingMyReports ? "my-reports" : layout,
-          items: layoutItems, onChange: (next) => {
-            if (tab === "my-reports" && next !== "my-reports") onTab("product");
-            setLayout(next);
-          },
+        identity && data?.publication && h(ui.Tabs, {
+          key: "layout", variant: "segmented", label: "View layout", value: layout,
+          items: layoutItems, onChange: setLayout,
         }),
         identity && h(ui.IconButton, { key: "refresh", label: "Refresh Black 4 Roadmap", glyph: "refresh", onClick: refresh }),
-        identity && h(ui.Button, { key: "feedback", size: "sm", variant: "prominent", onClick: () => setReporting({ title: "", details: "" }) }, "Send to Black 4"),
       ].filter(Boolean),
     });
 
-    const toolbar = (navTabs || (identity && data?.publication && !showingMyReports))
+    const toolbar = (navTabs || (identity && data?.publication))
       ? h(ui.Toolbar, {
           flush: true, transparent: true,
-          trailing: identity && data?.publication && !showingMyReports ? [
+          trailing: identity && data?.publication ? [
             query && ui.Caption(`${matched.length} of ${cards.length}`),
             h(ui.SearchField, { key: "search", inputRef: searchRef, label: "Search Black 4 Roadmap", placeholder: "Search roadmap…", value: query, onChange: setQuery, shortcut: "/" }),
           ].filter(Boolean) : undefined,
@@ -9498,7 +9629,6 @@ function apply(ctx) {
       voting: votingId === current.id,
       onBack: narrow ? () => setSelected(null) : undefined,
       onClose: !narrow && layout === "board" ? () => setSelected(null) : undefined,
-      onFeedback: (item) => setReporting({ title: cleanTitle(`Feedback: ${item.title}`), details: "", card: item }),
     }) : null;
 
     let body;
@@ -9507,15 +9637,6 @@ function apply(ctx) {
       description: "The product board is available through your Black 4 account.",
       frame: "none", action: h(bridge.SignInPrompt),
     }));
-    else if (showingMyReports) body = h(MyReportsWorkspace, {
-      bridge, identity,
-      onNewFeedback: () => setReporting({ title: "", details: "" }),
-      onOpenCard: (cardId) => {
-        setSelected(cardId);
-        if (tab === "my-reports") onTab("product");
-        if (layout === "my-reports") setLayout("board");
-      },
-    });
     else if (error && !data) body = h(ui.PanelBody, null, h(ui.Failure, { message: error, retry: refresh }));
     else if (!data) body = h(ui.Skeleton, { layout: layout === "board" ? "board" : "list" });
     else if (!data.publication) body = h(ui.PanelBody, null, h(ui.EmptyState, {
@@ -9545,8 +9666,7 @@ function apply(ctx) {
       onBlur: (event) => { if (!event.currentTarget.contains(event.relatedTarget)) boardFocused = false; },
     },
       toolbar,
-      body,
-      identity && reporting && h(FeedbackForm, { bridge, identity, initial: reporting, close: () => setReporting(null) }));
+      body);
   }
 
   function PublishBoard({ bridge, identity, target, close, onPublished }) {
@@ -9643,7 +9763,7 @@ function apply(ctx) {
       const parsed = !command && isPublic ? fromText(message.content) : { title: "", details: "" };
       return h(CustomerItemForm, {
         title: `Save to ${activeBiz.name} Roadmap`,
-        bridge, identity,
+        bridge, identity, target,
         businesses: bizCache.list,
         defaultBusinessId: activeBiz.id,
         initial: { title: parsed.title, details: parsed.details, stage: "later", kind: "request", waitingOn: "black4", sourceUrl },
@@ -9717,10 +9837,8 @@ function apply(ctx) {
     const [addingColumn, setAddingColumn] = useState(null);
     const [publishing, setPublishing] = useState(false);
     const [publishedMeta, setPublishedMeta] = useState(null);
-    const [feedbackReports, setFeedbackReports] = useState([]);
     const [demandByRawId, setDemandByRawId] = useState(() => new Map());
     const [publishedRawIds, setPublishedRawIds] = useState(null);
-    const [reportsByRawId, setReportsByRawId] = useState(() => new Map());
     const searchRef = React.useRef(null);
     const generation = React.useRef(0);
     let roadmap, channelError;
@@ -9747,15 +9865,8 @@ function apply(ctx) {
     const refreshStaffMeta = React.useCallback(async (force = false) => {
       if (!canTriage || !bridge || !identity) return;
       try {
-        const [published, inbox] = await Promise.all([
-          loadProductBoard(bridge, identity, { force }),
-          bridge.call(identity, "read_product_feedback").catch(() => null),
-        ]);
+        const published = await loadProductBoard(bridge, identity, { force });
         if (published) setPublishedMeta(published);
-        if (inbox) {
-          setFeedbackReports(inbox.reports ?? []);
-          setFeedbackBadgeCount(identity.generation, inbox.totalUntriaged ?? inbox.reports?.length ?? 0);
-        }
       } catch {}
     }, [canTriage, bridge, identity]);
 
@@ -9782,42 +9893,30 @@ function apply(ctx) {
 
     const cards = channelId && data?.channelId === channelId ? data.cards : undefined;
 
-    // Map published card demand counts, publication status, and linked reports back to local #roadmap cards via SHA-256(rawId).
+    // Map published card demand counts and publication status back to local #roadmap cards via SHA-256(rawId).
     useEffect(() => {
       if (!cards?.length || !publishedMeta?.cards?.length) {
         setDemandByRawId(new Map());
         setPublishedRawIds(publishedMeta ? new Set() : null);
-        setReportsByRawId(new Map());
         return;
       }
       let cancelled = false;
       const byPublic = new Map(publishedMeta.cards.map((item) => [item.id, item.upvotes ?? 0]));
-      const byLinked = new Map();
-      for (const report of feedbackReports) {
-        if (!report.linkedCardId) continue;
-        const bucket = byLinked.get(report.linkedCardId) ?? [];
-        bucket.push(report);
-        byLinked.set(report.linkedCardId, bucket);
-      }
       Promise.all(cards.map(async (card) => [card.id, await hashPublicCardId(card.id)])).then((pairs) => {
         if (cancelled) return;
         const map = new Map();
         const pubSet = new Set();
-        const linkedMap = new Map();
         for (const [rawId, pubId] of pairs) {
           if (!pubId) continue;
           if (byPublic.has(pubId)) pubSet.add(rawId);
           const count = byPublic.get(pubId) ?? 0;
           if (count > 0) map.set(rawId, count);
-          const linkedList = byLinked.get(pubId);
-          if (linkedList?.length) linkedMap.set(rawId, linkedList);
         }
         setDemandByRawId(map);
         setPublishedRawIds(pubSet);
-        setReportsByRawId(linkedMap);
       }).catch(() => {});
       return () => { cancelled = true; };
-    }, [cards, publishedMeta, feedbackReports]);
+    }, [cards, publishedMeta]);
 
     const filteredCards = React.useMemo ? cards : cards;
     const applyQuickFilter = (listCards) => {
@@ -9847,22 +9946,21 @@ function apply(ctx) {
       }
     }, [canWrite, target, refresh]);
 
-    const showingFeedback = !panel && canTriage && tab === "feedback";
     useEffect(() => {
       if (panel) return;
       boardCommands = {
         modalOpen: !!addingColumn || publishing,
-        next: !showingFeedback && ordered.length ? () => {
+        next: ordered.length ? () => {
           const idx = ordered.findIndex((c) => c.id === effectiveSelected);
           setSelected(ordered[Math.min(idx + 1, ordered.length - 1)].id);
         } : undefined,
-        previous: !showingFeedback && ordered.length ? () => {
+        previous: ordered.length ? () => {
           const idx = ordered.findIndex((c) => c.id === effectiveSelected);
           setSelected(ordered[idx <= 0 ? 0 : idx - 1].id);
         } : undefined,
-        focusSearch: !showingFeedback ? () => searchRef.current?.focus?.() : undefined,
-        newCard: !showingFeedback && canWrite ? () => setAddingColumn("later") : undefined,
-        moveSelected: !showingFeedback && canWrite && current ? (col) => {
+        focusSearch: () => searchRef.current?.focus?.(),
+        newCard: canWrite ? () => setAddingColumn("later") : undefined,
+        moveSelected: canWrite && current ? (col) => {
           if (current.column !== col) void handleMoveCard(current.id, col, null);
         } : undefined,
         closeInspector: layout === "board" && selected ? () => setSelected(undefined) : undefined,
@@ -9878,7 +9976,6 @@ function apply(ctx) {
             key: current.id, card: current, target, roadmapName, canWrite, step, refresh,
             demandCount: demandByRawId.get(current.id) ?? 0,
             publishedState: publishedRawIds ? (publishedRawIds.has(current.id) ? "published" : "draft") : null,
-            linkedReports: reportsByRawId.get(current.id) ?? [],
             onBack: () => setSelected(undefined),
           }));
       }
@@ -9940,24 +10037,24 @@ function apply(ctx) {
       title: "Roadmap", glyph: "route", transparent: true,
       meta: cards ? h(ui.TonePill, { tone: "teal", dot: true }, `${roadmapName} · ${cards.length} ${cards.length === 1 ? "card" : "cards"}`) : null,
       actions: [
-        !showingFeedback && cards && h(ui.Tabs, {
+        cards && h(ui.Tabs, {
           key: "layout", variant: "segmented", label: "View layout", value: layout,
           items: [{ value: "board", label: "Board" }, { value: "list", label: "List" }],
           onChange: setLayout,
         }),
-        !showingFeedback && canTriage && h(ui.TonePill, {
+        canTriage && h(ui.TonePill, {
           key: "publish", tone: publishTone, dot: true, size: "md",
           onClick: () => setPublishing(true),
         }, publishText),
-        !showingFeedback && channelId && h(ui.IconButton, { key: "refresh", label: "Refresh roadmap", glyph: "refresh", onClick: () => { void refresh(); void refreshStaffMeta(true); } }),
-        !showingFeedback && canWrite && h(ui.Button, { key: "add", size: "sm", variant: "prominent", onClick: () => setAddingColumn("later") }, "+ New card"),
+        channelId && h(ui.IconButton, { key: "refresh", label: "Refresh roadmap", glyph: "refresh", onClick: () => { void refresh(); void refreshStaffMeta(true); } }),
+        canWrite && h(ui.Button, { key: "add", size: "sm", variant: "prominent", onClick: () => setAddingColumn("later") }, "+ New card"),
       ].filter(Boolean),
     });
 
-    const toolbar = (navTabs || (!showingFeedback && cards))
+    const toolbar = (navTabs || cards)
       ? h(ui.Toolbar, {
           flush: true, transparent: true,
-          trailing: !showingFeedback && cards ? [
+          trailing: cards ? [
             h(ui.FilterPills, {
               key: "filter", label: "Quick filter", value: quickFilter,
               items: STAFF_FILTERS, onChange: setQuickFilter,
@@ -9971,9 +10068,7 @@ function apply(ctx) {
       : null;
 
     let body;
-    if (showingFeedback) {
-      body = h(StaffFeedbackWorkspace, { bridge, identity, target, cards, onAdded: async () => { await refresh(); await refreshStaffMeta(true); } });
-    } else if (channelError || error) {
+    if (channelError || error) {
       body = h(ui.PanelBody, null, h(ui.Failure, { message: channelError || error, retry: channelError ? undefined : refresh }));
     } else if (!channelId) {
       body = list.status === "ready"
@@ -10010,7 +10105,6 @@ function apply(ctx) {
           step,
           demandCount: demandByRawId.get(current.id) ?? 0,
           publishedState: publishedRawIds ? (publishedRawIds.has(current.id) ? "published" : "draft") : null,
-          linkedReports: reportsByRawId.get(current.id) ?? [],
           refresh,
           onBack: narrow ? () => setSelected(undefined) : undefined,
           onClose: !narrow && layout === "board" ? () => setSelected(undefined) : undefined,
@@ -10036,19 +10130,10 @@ function apply(ctx) {
       }));
   }
 
-  function RoadmapBadge() {
-    const bridge = useSyncExternalStore(observeBridge, connection, connection);
-    const identity = useSyncExternalStore(bridge?.subscribe ?? idleSubscribe, bridge?.snapshot ?? noIdentity, noIdentity);
-    const badge = useSyncExternalStore(subscribeFeedbackBadge, () => feedbackBadge, () => feedbackBadge);
-    if (!identity?.staff || badge.generation !== identity.generation || badge.count <= 0) return null;
-    return h(ui.CountBadge, { count: badge.count, label: `${badge.count} customer feedback reports waiting` });
-  }
-
   function Board({ panel = false }) {
     const snapshot = useSyncExternalStore(relayService.subscribe, relayService.snapshot, relayService.snapshot);
     const bridge = useSyncExternalStore(observeBridge, connection, connection);
     const identity = useSyncExternalStore(bridge?.subscribe ?? idleSubscribe, bridge?.snapshot ?? noIdentity, noIdentity);
-    const badge = useSyncExternalStore(subscribeFeedbackBadge, () => feedbackBadge, () => feedbackBadge);
     const bizCache = useSyncExternalStore(subscribeBusinesses, readBusinessCache, readBusinessCache);
     const [view, setView] = useState(null);
     const select = (tab) => setView({ scope: snapshot.scope, tab });
@@ -10065,9 +10150,6 @@ function apply(ctx) {
       : null;
     const target = runtime;
     const connected = snapshot.status === "ready" && snapshot.session === target?.session;
-    const canTriage = connected && !!bridge && staffBoard(target, identity);
-    const engagement = hasEngagement(bridge);
-    const untriagedCount = identity && badge.generation === identity.generation ? badge.count : 0;
 
     const showCustomerDefault = customerCapable && (
       (!isBlack4Community) || (isBlack4Community && !!identity?.staff)
@@ -10085,12 +10167,10 @@ function apply(ctx) {
               ...(customerCapable && identity?.staff ? [{ value: "customer", label: customerTabLabel }] : []),
               { value: "local", label: "Black 4 roadmap" },
               { value: "product", label: "Public view" },
-              ...(canTriage ? [{ value: "feedback", label: "Feedback", count: untriagedCount }] : []),
             ]
           : [
               ...(customerCapable ? [{ value: "customer", label: customerTabLabel }] : []),
               { value: "product", label: "Black 4 public roadmap" },
-              ...(!customerCapable && engagement && identity ? [{ value: "my-reports", label: "My reports" }] : []),
               ...(!customerCapable && connected ? [{ value: "local", label: "Community roadmap" }] : []),
             ])
       : null;
@@ -10109,11 +10189,11 @@ function apply(ctx) {
         isBlack4Community, activeBusiness, businesses, navTabs, tab, onTab: select,
       });
     }
-    if (!panel && bridge && (tab === "product" || tab === "my-reports")) {
+    if (!panel && bridge && tab === "product") {
       return h(ProductBoard, { key: viewKey, bridge, identity, navTabs, tab, onTab: select });
     }
     if (connected) {
-      return h(ConnectedBoard, { key: viewKey, target, panel, bridge, identity, navTabs, tab: tab === "feedback" && !canTriage ? "local" : tab, onTab: select });
+      return h(ConnectedBoard, { key: viewKey, target, panel, bridge, identity, navTabs, tab, onTab: select });
     }
     return h(ui.Page, { label: "Roadmap", header: h(ui.PanelHeader, { title: "Roadmap", glyph: "route" }) },
       h(ui.EmptyState, { glyph: "route", title: "Open a Buzz community", frame: "none" }));
@@ -10121,7 +10201,7 @@ function apply(ctx) {
 
   ctx.pages.register({
     id: "board", title: "Roadmap", primary: true, placement: "dock", layout: "workspace",
-    icon: ui.glyphImage("route"), badge: RoadmapBadge, component: Board,
+    icon: ui.glyphImage("route"), component: Board,
   });
   ctx.panels.register({
     id: "board", title: "Roadmap", matches: (target) => target === PANEL,
@@ -10138,22 +10218,7 @@ function apply(ctx) {
       && (!message.delivery || ["accepted", "seen"].includes(message.delivery)) && message.audience !== "agents",
     component: CaptureForm,
   });
-  if (PLUGIN !== "ai.black4") {
-    ctx.conversation.registerMessageAction({
-      id: "send-product-feedback", title: "Send to Black 4",
-      matches: (message, session) => !connection()?.handlesFeedback && runtime?.session === session && !!connection()?.snapshot()
-        && !!message.content.trim() && (!message.delivery || ["accepted", "seen"].includes(message.delivery)),
-      component: FeedbackFromMessage,
-    });
-    ctx.agents.addInstructions({
-      id: "product-feedback",
-      when: (agent) => !connection()?.handlesFeedback && runtime?.active() && originKey(agent.relay) === originKey(runtime.origin)
-        && originKey(runtime.origin) !== BLACK4_ORIGIN && connection()?.snapshot()?.staff === false,
-      text: "When a person runs into a concrete Black 4 product problem or feature gap, first call roadmap_search_product with their message's Buzz event ID to see if Black 4 already tracks or shipped it. If it is already on the roadmap, tell them its current stage (Now, Next, Later, or Done) and offer to let them +1 or add their context. Otherwise offer a reviewed draft in a separate reply, starting with the plain line Black 4 feedback draft, then a short title on the next line, optional Category: bug|feature|connector and Impact: blocking|annoying|idea lines, a blank line, and a concise description with expected and observed behavior. Omit credentials, private conversation links and unrelated business information. Tell the person they can click Review & send to Black 4 right below the draft (or choose Send to Black 4 from the draft message’s menu). Never send feedback on their behalf.",
-    });
-  }
   ctx.conversation.registerAccessory({ id: "roadmap-receipt", title: "Roadmap receipt", placement: "message", component: CommandReceipt });
-  ctx.conversation.registerAccessory({ id: "feedback-draft", title: "Black 4 feedback draft", placement: "message", component: FeedbackDraftCard });
   const currentAgentTarget = (client, context) => {
     const target = runtime;
     const agent = agentsService.snapshot().running.find((item) => item.key === client.key);
@@ -10208,7 +10273,7 @@ function apply(ctx) {
 
   ctx.agents.addTool({
     name: "roadmap_search_product",
-    description: "Search Black 4's published product roadmap (Now, Next, Later, Done) before drafting product feedback or bug reports. Pass the ID of the owner's recent message in this conversation.",
+    description: "Search Black 4's published public roadmap (Now, Next, Later, Done). Pass the ID of the owner's recent message in this conversation.",
     inputSchema: {
       type: "object",
       properties: {
@@ -10264,7 +10329,7 @@ function apply(ctx) {
   });
   ctx.agents.addInstructions({
     id: "roadmap-capture",
-    text: "Two roadmaps exist: each business's Customer Roadmap (list_roadmap_items / save_roadmap_item in Black 4 MCP) and the Black 4 Public Roadmap (roadmap_search_product). Whenever a person asks to add, update, or track an item, decision, blocker, onboarding step, or request on their business's roadmap (for example “add that to the roadmap”), first call list_roadmap_items (including Done) to avoid duplicates, then call save_roadmap_item with that business's businessId, a concise title, details, stage (now/next/later/done), kind (decision/blocker/onboarding/request/task), waitingOn (black4/customer/none), and sourceUrl (buzz://message?channel=...&id=...) when from a public channel. Never copy private conversation text into a shared ticket. When in Black 4's #roadmap channel, call roadmap_search before adding a card, or roadmap_capture when your owner says “Add that to the roadmap”.",
+    text: "Two roadmaps exist: each business's Customer Roadmap (list_roadmap_items / save_roadmap_item in Black 4 MCP) and the Black 4 Public Roadmap (roadmap_search_product). Customer roadmap tickets carry both a human owner (ownerPubkey/ownerName) and an executing agent (agentPubkey/agentName) so both stay intact on the card together. When someone asks what is on the roadmap for them or their team, call list_roadmap_items filtered by their ownerPubkey, your agentPubkey, or the businessId. Whenever a person shares product feedback, a feature request, bug, decision, blocker, or onboarding step to track (for example “add that to the roadmap”), first call list_roadmap_items (including Done) to avoid duplicates, then call save_roadmap_item with businessId, title, details, stage (now/next/later/done), kind (decision/blocker/onboarding/request/task), waitingOn (black4/customer/none), ownerPubkey/ownerName and/or agentPubkey/agentName when assigned, and sourceUrl (buzz://message?channel=...&id=...) when from a public channel. Never copy private conversation text into a shared ticket. When in Black 4's #roadmap channel, call roadmap_search before adding a card, or roadmap_capture when your owner says “Add that to the roadmap”.",
   });
 }
 apply(ctx);

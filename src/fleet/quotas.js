@@ -52,10 +52,33 @@ function fleetQuotaAccounts({ rows, devices = [], localId, local = [], hosted = 
   for (const [key, quota] of Object.entries(hosted)) {
     if (sources.has(key)) observe(key, quota);
   }
+  // One sign-in owner on one provider is one subscription wherever it runs. A provider reading
+  // that names a different account splits it; a machine with no reading joins the owner's only proven account.
+  // Reset times are per account, to the second: a reading without an account key whose windows reset exactly when
+  // a keyed reading's do is that account (this Mac's Antigravity names no account; the hosts' does).
+  const resets = (quota) => {
+    const marks = (quota?.windows ?? []).filter(window => window.resetsAt).map(window => `${window.id}@${window.resetsAt}`).sort();
+    return marks.length ? JSON.stringify(marks) : null;
+  };
+  const byResets = new Map();
   for (const entry of sources.values()) {
-    const canonical = FLEET_KEY.test(entry.quota?.accountKey ?? "") ? entry.quota.accountKey : null;
+    const key = entry.quota?.accountKey, mark = resets(entry.quota);
+    if (FLEET_KEY.test(key ?? "") && mark) byResets.set(`${entry.provider}\n${mark}`, key);
+  }
+  const canonicalOf = (entry) => FLEET_KEY.test(entry.quota?.accountKey ?? "") ? entry.quota.accountKey
+    : resets(entry.quota) ? byResets.get(`${entry.provider}\n${resets(entry.quota)}`) ?? null : null;
+  const ownerKey = (entry) => entry.owner ? JSON.stringify(["owner", entry.provider, entry.owner.toLowerCase()]) : null;
+  const proven = new Map();
+  for (const entry of sources.values()) {
+    const owner = ownerKey(entry);
+    if (owner && canonicalOf(entry)) proven.set(owner, new Set([...(proven.get(owner) ?? []), canonicalOf(entry)]));
+  }
+  for (const entry of sources.values()) {
+    const canonical = canonicalOf(entry);
     const alias = aliases.get(entry.key);
-    const id = canonical ?? (alias?.provider === entry.provider ? alias.accountKey : entry.key);
+    const owner = ownerKey(entry);
+    const only = owner && proven.get(owner)?.size === 1 ? [...proven.get(owner)][0] : null;
+    const id = canonical ?? (alias?.provider === entry.provider ? alias.accountKey : only ?? owner ?? entry.key);
     const target = account(id, entry.provider);
     target.sources.push(entry);
     target.rows.push(...entry.rows);
@@ -72,7 +95,9 @@ function fleetQuotaAccounts({ rows, devices = [], localId, local = [], hosted = 
     const owner = entry.sources.find(source => source.owner)?.owner;
     const locations = [...new Set(entry.sources.filter(source => source.rows.length || source.quota).map(source => source.location))].sort();
     const label = entry.record?.label ?? [fleetSlotLabel(entry.provider), owner ?? first?.location].filter(Boolean).join(" · ");
-    return { ...entry, windows: [...windows.values()], label, payer: entry.record?.payer ?? null, plan: entry.quota?.plan ?? null, locations };
+    // `name` is the subscription within its provider (the sign-in email, or the saved label): the view groups by provider.
+    const name = entry.record?.label ?? owner ?? first?.location ?? fleetSlotLabel(entry.provider);
+    return { ...entry, windows: [...windows.values()], label, name, payer: entry.record?.payer ?? null, plan: entry.quota?.plan ?? null, locations };
   }).sort((a, b) => a.provider.localeCompare(b.provider) || a.label.localeCompare(b.label));
 }
 

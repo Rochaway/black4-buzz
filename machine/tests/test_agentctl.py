@@ -146,7 +146,7 @@ if os.path.exists(os.path.join(home, "turn.txt")):
     while not os.path.exists(os.path.join(home, "finish.txt")): time.sleep(0.1)
     print('2026-11-17T00:00:00.000000Z DEBUG acp::wire: \u2190 {{"jsonrpc": "2.0", "id": 2, "result": {{"stopReason": "end_turn"}}}}', flush=True)
 with open("env.json", "w") as f:
-    json.dump({{k: v for k, v in os.environ.items() if k.startswith(("BUZZ_ACP", "BUZZ_RELAY", "BLACK4_", "RUST_LOG", "CLAUDE_CODE", "CLAUDE_CONFIG_DIR", "PATH", "CODEX", "GROK", "QWEN", "NO_BROWSER", "OPENAI", "XAI", "INITIAL_AGENT_MODE", "GOOSE", "ANTHROPIC", "AGY_", "GEMINI"))}}, f)
+    json.dump({{k: v for k, v in os.environ.items() if k.startswith(("BUZZ_ACP", "BUZZ_ASKER_", "BUZZ_RELAY", "BLACK4_", "RUST_LOG", "CLAUDE_CODE", "CLAUDE_CONFIG_DIR", "PATH", "CODEX", "GROK", "QWEN", "NO_BROWSER", "OPENAI", "XAI", "INITIAL_AGENT_MODE", "GOOSE", "ANTHROPIC", "AGY_", "GEMINI"))}}, f)
 while True: time.sleep(1)
 """
 
@@ -500,6 +500,14 @@ class SubscriptionQuota(Base):
             {"id": "Gemini Models/weekly", "label": "Gemini · Weekly", "remainingPercent": 68.0, "resetsAt": "2026-12-12T22:05:39Z"},
             {"id": "Claude and GPT models/5h", "label": "Claude and GPT · 5 hours", "remainingPercent": 100, "resetsAt": None}])
         self.assertEqual(self.a.antigravity_quota_windows({"command": None}), [])
+
+    def test_grok_meter_comes_from_its_billing_call(self):
+        billing = {"subscription_tier": "SuperGrok Heavy", "config": {"creditUsagePercent": 3,
+                   "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2026-12-11T04:35:55.964+00:00"}}}
+        self.assertEqual(self.a.grok_quota_windows(billing), [
+            {"id": "grok/credits", "label": "Weekly", "remainingPercent": 97, "resetsAt": "2026-12-11T04:35:55Z"}])
+        for bad in (None, {}, {"config": {"creditUsagePercent": "3"}}, {"config": {"creditUsagePercent": 140}}, {"config": {"creditUsagePercent": True}}):
+            self.assertEqual(self.a.grok_quota_windows(bad), [])
 
     def test_antigravity_quota_reads_a_copy_of_the_sign_in_and_leaves_no_trace(self):
         self.a.use_account(OWNER)
@@ -4148,9 +4156,12 @@ class Platform(Base):
 
         # Activation and settings.set allow business <-> owner-only, refuse staff.
         (self.home / "audience-reply.json").write_text(json.dumps(platform_answer((CUSTOMER_A, "biz_a"))))
+        (self.home / "whoami-reply.json").write_text(json.dumps({"ok": True, "result": {"content": [{"type": "text", "text": json.dumps({"kind": "customer", "businesses": ["biz_a"]})}]}}))
         act = self.req(op="activate", pubkey=d.name, community="wss://relay.example.com", auth=["auth", "a" * 64, "", "b" * 128],
                        config={"respondTo": "business", "businessId": "biz_a"})
         self.assertTrue(act.get("ok"), act)
+        env = self.wait_env(d)
+        self.assertEqual(env.get("BUZZ_ASKER_STRIP_MODEL_META"), "1")
         self.assertIn("customer cloud VM", self.req(op="settings.set", pubkey=d.name, respondTo="staff")["error"])
         sw = self.req(op="settings.set", pubkey=d.name, respondTo="owner-only")
         self.assertTrue(sw.get("ok"), sw)
@@ -4169,6 +4180,46 @@ class Platform(Base):
         finally:
             self.a.ask_black4 = orig
         self.assertEqual(captured, [("get_buzz_audience", {"businessId": "biz_a"})])
+
+    def test_customer_vm_runner_refuses_unseated_staff_and_wrong_business_agents(self):
+        self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm"}))
+        (self.home / "audience-reply.json").write_text(json.dumps(platform_answer((CUSTOMER_A, "biz_a"))))
+        made = self.req(op="provision", name="Customer Helper", community="wss://relay.example.com",
+                        config={"access": "full", "respondTo": "business", "businessId": "biz_a", "pays": "subscription"})
+        self.assertTrue(made.get("ok"), made)
+        d = self.a.AGENTS / made["pubkey"]
+
+        def write_whoami(payload):
+            (self.home / "whoami-reply.json").write_text(json.dumps({"ok": True, "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}}))
+
+        # 1. Fail closed when whoami cannot verify customer scope (offline / unlinked).
+        (self.home / "whoami-reply.json").unlink(missing_ok=True)
+        bad_offline = self.req(op="activate", pubkey=d.name, community="wss://relay.example.com",
+                               auth=["auth", "a" * 64, "", "b" * 128], config={"respondTo": "business", "businessId": "biz_a"})
+        self.assertFalse(bad_offline.get("ok"))
+        self.assertIn("customer scope", bad_offline["error"])
+
+        # 2. Refuse unseated staff agent on a customer VM (even with full access).
+        write_whoami({"kind": "staff", "businesses": ["biz_a", "biz_b"]})
+        bad_staff = self.req(op="start", pubkey=d.name)
+        self.assertFalse(bad_staff.get("ok"))
+        self.assertIn("seat_agent", bad_staff["error"])
+
+        # 3. Refuse staff agent even when switched to owner-only on a customer VM.
+        bad_staff_private = self.req(op="settings.set", pubkey=d.name, respondTo="owner-only")
+        self.assertFalse(bad_staff_private.get("ok"))
+        self.assertIn("seat_agent", bad_staff_private["error"])
+
+        # 4. Refuse customer agent whose whoami spans multiple businesses or wrong business for a business-scoped agent.
+        write_whoami({"kind": "customer", "businesses": ["biz_a", "biz_b"]})
+        bad_multi = self.req(op="settings.set", pubkey=d.name, respondTo="business", businessId="biz_a")
+        self.assertFalse(bad_multi.get("ok"))
+        self.assertIn("not scoped strictly to biz_a", bad_multi["error"])
+
+        # 5. Once seated strictly to biz_a (or owned by a single-business customer), start succeeds.
+        write_whoami({"kind": "customer", "businesses": ["biz_a"]})
+        ok = self.req(op="start", pubkey=d.name)
+        self.assertTrue(ok.get("ok"), ok)
 
 
 # ---------------------------------------------------------------- a mention the gate drops
@@ -4724,6 +4775,11 @@ class Alerts(Base):
         self.assertEqual(a.alert_text(incident(state="closed", started_at=None, ended_at=STARTED + 60), {"startedAt": STARTED}), "✅ Recovered: CPU high (after 1 min)")
         self.assertEqual(a.alert_text(incident(state="closed", started_at=None, ended_at=None)), "✅ Recovered: CPU high")
         self.assertEqual(a.alert_text({"incident_id": "x", "state": "open"}), "🔴 Alert")
+        logged = {"condition": {"name": "c", "conditionMatchedLog": {}}, "documentation": {"subject": "Most agents on Harbor Cloud are restarting (3 of 4)", "content": "x"}}
+        self.assertEqual(a.alert_text(incident(summary="Log match condition fired", url=None, started_at=None, **logged)), "🔴 Most agents on Harbor Cloud are restarting (3 of 4)")
+        self.assertEqual(a.alert_text(incident(state="closed", ended_at=STARTED + 1800, **logged)), "Closed after 30 min: Most agents on Harbor Cloud are restarting (3 of 4). Log alerts close on a timer, so check it is really fixed.")
+        self.assertEqual(a.alert_text(incident(state="closed", started_at=None, ended_at=None, condition={"conditionMatchedLog": {}})), "Closed: CPU high. Log alerts close on a timer, so check it is really fixed.")
+        self.assertEqual(a.alert_text(incident(state="closed", started_at=None, ended_at=STARTED + 60, documentation={"subject": "Disk full"}), {"startedAt": STARTED}), "✅ Recovered: Disk full (after 1 min)")
 
 
 # ---------------------------------------------------------------- enrolling an agent at a sign-in community
@@ -5330,3 +5386,161 @@ class SelfUpdateDetach(Base):
         self.assertEqual(args[-2:], [str(self.a.BIN / "agentctl"), "self-update"])
         (self.home / "busy").write_text("")
         self.assertEqual(self.a.spawn_self_update(), {"ok": True, "started": False}, "one already running is enough")
+
+
+class CloudAgentGovernance(Base):
+    """Customer cloud VM governance: company model pool billing, per-agent
+    privacy/management isolation, and opt-in shared DM policy."""
+
+    def setUp(self):
+        super().setUp()
+        self.a.ROOT.mkdir(parents=True, exist_ok=True)
+        self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm"}))
+        self.add_key("business-pool", "claude", "sk-ant-company-pool-key")
+
+    def add_key(self, account, harness, key):
+        self.a.use_account(account)
+        self.a.save_key(harness, key, "https://api.anthropic.com/v1", "api")
+
+    def as_caller(self, email, role):
+        self.a.CALLER = email
+        self.a.CALLER_ROLE = role
+
+    def test_business_pool_billing_and_admin_guard(self):
+        # Non-admin member cannot sign into or sign out of business-pool.
+        self.as_caller("alex@meadowlark.example", "member")
+        r = self.req(op="logout", harness="claude", pays="key", account="business-pool")
+        self.assertFalse(r["ok"])
+        self.assertIn("company model pool", r["error"])
+
+        # Non-admin member CAN provision an assigned agent billed to business-pool (Platform Control validated).
+        p = self.req(
+            op="provision",
+            name="Alex Assistant",
+            community="wss://meadowlark.communities.buzz.xyz",
+            config={
+                "harness": "claude",
+                "pays": "key",
+                "respondTo": "owner-only",
+                "billingAccount": "business-pool",
+                "managers": ["admin@meadowlark.example"],
+                "assignedBy": "admin@meadowlark.example",
+            },
+        )
+        self.assertTrue(p["ok"], p)
+        pubkey = p["pubkey"]
+        owner_key = "1" * 64
+        act = self.req(
+            op="activate",
+            pubkey=pubkey,
+            auth=["auth", owner_key, "0", "a" * 128],
+            community="wss://meadowlark.communities.buzz.xyz",
+        )
+        self.assertTrue(act["ok"], act)
+        env = json.loads((self.a.AGENTS / pubkey / "work" / "env.json").read_text())
+        self.assertEqual(env.get("ANTHROPIC_API_KEY"), "sk-ant-company-pool-key")
+        self.assertNotIn("BUZZ_ACP_DM_RESPOND_TO", env, "owner-only default omits BUZZ_ACP_DM_RESPOND_TO")
+
+    def test_customer_vm_private_agent_isolation_and_managers(self):
+        # Alex creates a private owner-only agent.
+        self.as_caller("alex@meadowlark.example", "member")
+        p_priv = self.req(
+            op="provision",
+            name="Alex Private",
+            community="wss://meadowlark.communities.buzz.xyz",
+            config={"harness": "claude", "pays": "key", "respondTo": "owner-only", "billingAccount": "business-pool"},
+        )
+        self.assertTrue(p_priv["ok"], p_priv)
+        priv_pk = p_priv["pubkey"]
+
+        # Admin creates a shared team agent with Sam as a named manager.
+        self.as_caller("admin@meadowlark.example", "admin")
+        p_team = self.req(
+            op="provision",
+            name="Team Ops",
+            community="wss://meadowlark.communities.buzz.xyz",
+            config={
+                "harness": "claude",
+                "pays": "key",
+                "respondTo": "business",
+                "businessId": "biz-meadowlark",
+                "billingAccount": "business-pool",
+                "managers": ["sam@meadowlark.example"],
+            },
+        )
+        self.assertTrue(p_team["ok"], p_team)
+        team_pk = p_team["pubkey"]
+
+        # Another member (Pat) sees the shared team agent, NEVER Alex's private agent, and cannot edit either.
+        self.as_caller("pat@meadowlark.example", "member")
+        listed = self.req(op="list")
+        self.assertEqual([a["pubkey"] for a in listed["agents"]], [team_pk])
+        self.assertFalse(self.req(op="status", pubkey=priv_pk)["ok"])
+        self.assertFalse(self.req(op="instructions.set", pubkey=priv_pk, instructions="tamper")["ok"])
+        self.assertFalse(self.req(op="instructions.set", pubkey=team_pk, instructions="tamper")["ok"])
+        self.assertFalse(self.req(op="remove", pubkey=team_pk)["ok"])
+
+        # Named manager (Sam) can edit Team Ops instructions, cannot remove it, and still cannot see Alex's private agent.
+        self.as_caller("sam@meadowlark.example", "member")
+        self.assertEqual([a["pubkey"] for a in self.req(op="list")["agents"]], [team_pk])
+        self.assertTrue(self.req(op="instructions.set", pubkey=team_pk, instructions="Updated by manager")["ok"])
+        self.assertFalse(self.req(op="remove", pubkey=team_pk)["ok"])
+
+        # Company admin sees both and can remove Alex's agent if needed for offboarding.
+        self.as_caller("admin@meadowlark.example", "admin")
+        self.assertEqual({a["pubkey"] for a in self.req(op="list")["agents"]}, {priv_pk, team_pk})
+        self.assertTrue(self.req(op="remove", pubkey=priv_pk)["ok"])
+
+    def test_opt_in_dm_respond_to_env_passing(self):
+        self.as_caller("admin@meadowlark.example", "admin")
+        # Refuses allowlist DM policy on owner-only agent.
+        bad = self.req(
+            op="provision",
+            name="Bad DM",
+            community="wss://meadowlark.communities.buzz.xyz",
+            config={"harness": "claude", "pays": "key", "respondTo": "owner-only", "dmRespondTo": "allowlist", "billingAccount": "business-pool"},
+        )
+        self.assertFalse(bad["ok"])
+        self.assertIn("business audience", bad["error"])
+
+        # Shared business agent with opt-in dmRespondTo=allowlist passes BUZZ_ACP_DM_RESPOND_TO=allowlist when allowlist keys exist.
+        p = self.req(
+            op="provision",
+            name="Team DM Bot",
+            community="wss://meadowlark.communities.buzz.xyz",
+            config={
+                "harness": "claude",
+                "pays": "key",
+                "respondTo": "business",
+                "businessId": "biz-meadowlark",
+                "dmRespondTo": "allowlist",
+                "billingAccount": "business-pool",
+            },
+        )
+        self.assertTrue(p["ok"], p)
+        pk = p["pubkey"]
+        d = self.a.AGENTS / pk
+        # Seed a fresh audience cache so audience_launch enters allowlist mode without needing MCP.
+        (d / "audience.json").write_text(json.dumps({
+            "at": time.time(),
+            "tried": time.time(),
+            "source": "platform",
+            "entries": [{"pubkey": "2" * 64, "email": "alex@meadowlark.example", "kind": "customer", "businessId": "biz-meadowlark"}],
+        }))
+        act = self.req(
+            op="activate",
+            pubkey=pk,
+            auth=["auth", "1" * 64, "0", "b" * 128],
+            community="wss://meadowlark.communities.buzz.xyz",
+        )
+        self.assertTrue(act["ok"], act)
+        env = json.loads((d / "work" / "env.json").read_text())
+        self.assertEqual(env.get("BUZZ_ACP_RESPOND_TO"), "allowlist")
+        self.assertEqual(env.get("BUZZ_ACP_DM_RESPOND_TO"), "allowlist")
+
+        # Switching dmRespondTo to nobody passes BUZZ_ACP_DM_RESPOND_TO=nobody.
+        upd = self.req(op="settings.set", pubkey=pk, dmRespondTo="nobody")
+        self.assertTrue(upd["ok"], upd)
+        self.assertEqual(upd["dmRespondTo"], "nobody")
+        env2 = json.loads((d / "work" / "env.json").read_text())
+        self.assertEqual(env2.get("BUZZ_ACP_DM_RESPOND_TO"), "nobody")

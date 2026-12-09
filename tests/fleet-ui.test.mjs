@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { buildFleet, fleetView, fleetScreens, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetOpenTarget, fleetDeploy, fleetDeployHost, fleetSaveHostEdit, fleetDesiredEdits, fleetRevisionReceipts, fleetEffectiveReceipts, fleetReconcilePendingEdits, fleetJoins, fleetReceipts, fleetMember, fleetPart, fleetCreateAskHandoff, fleetMatchesAskTarget, fleetPins, FLEET_PAGE, FLEET_TITLE } from "../plugins/staff/plugin.js";
+import { buildFleet, fleetView, fleetScreens, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetOpenTarget, fleetDeploy, fleetDeployHost, fleetSaveHostEdit, fleetDesiredEdits, fleetRevisionReceipts, fleetEffectiveReceipts, fleetReconcilePendingEdits, fleetJoins, fleetReceipts, fleetMember, fleetPart, fleetCreateAskHandoff, fleetMatchesAskTarget, fleetPins, fleetCommunityRows, fleetWaitingRows, FLEET_PAGE, FLEET_TITLE } from "../plugins/staff/plugin.js";
 import { fleetReviewInput } from "../src/fleet/fixtures.js";
 
 const VIEWER = "1".repeat(64);
@@ -65,7 +65,7 @@ test("the page renders the live fleet: Needs you lists the incident with its com
   const text = walkText(CommandCenterPage({})).join(" ");
   assert.match(text, /Needs you/);
   assert.match(text, /Scout in Bravo Goods/);
-  assert.match(text, /Command Center · 2 in 3 communities/);
+  assert.match(text, /Command Center 2 agents in 3 communities/);
 });
 
 test("Subscriptions opens with one row per subscription and keeps access gaps visible", () => {
@@ -82,10 +82,41 @@ test("Subscriptions opens with one row per subscription and keeps access gaps vi
   const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {} };
   const { CommandCenterPage } = fleetScreens(stubReact(), store, { memory: { view: "subscriptions" } });
   const result = walkText(CommandCenterPage()).join(" ");
-  assert.match(result, /Subscription Quota left Tokens \(24h\) +Codex · staff@example.test 1 agent · First cloud No quota reading/);
+  assert.match(result, /Subscription Left Resets in +Codex 1 staff@example.test 1 agent No reading yet —/, "one section per provider, the sign-in under it");
+  assert.doesNotMatch(result, /Tokens|cloud ·|Add subscription/, "the landing view is subscriptions, what is left and when it resets");
   assert.match(result, /Second cloud needs browser approval/);
   assert.doesNotMatch(result, /Planner/, "agents stay folded under their subscription until it is opened");
   assert.doesNotMatch(result, /Share this device/);
+});
+
+test("the sidebar's Communities card opens each community and says what is wrong there", () => {
+  const fleet = buildFleet(fleetReviewInput());
+  fleet.waiting = { items: [{ communityId: A, id: "w1" }, { communityId: A, id: "w2" }, { communityId: B, id: "w3" }] };
+  const rows = fleetCommunityRows(fleet, VIEWER);
+  assert.deepEqual(rows.map((row) => row.label), fleet.communities.map((c) => c.name));
+  const alpha = rows.find((row) => row.id === A);
+  assert.equal(alpha.trailing, "2 waiting");
+  assert.deepEqual(alpha.destination, { version: 1, kind: "page", pluginId: "buzz.channels", pageId: "channels", scope: { viewer: VIEWER, communityOrigin: A } });
+  assert.equal(rows.find((row) => row.id === B).trailing, "1 down", "an agent down outranks waiting");
+  assert.deepEqual(fleetCommunityRows(fleet, null), [], "no rows until Buzz says who is signed in");
+});
+
+test("the sidebar's Waiting on you card lists every community's conversations newest first, each opening its conversation", () => {
+  const now = Date.parse("2026-12-09T08:00:00Z");
+  const item = (id, communityId, communityName, minutesAgo, extra = {}) => ({ id, communityId, communityName, kind: "dm", channelId: `ch-${id}`,
+    createdAt: new Date(now - minutesAgo * 60000).toISOString(), preview: `hello ${id}`, sender: { name: `Sender ${id}` }, open: { channelId: `ch-${id}` }, ...extra });
+  const fleet = { agents: [], waiting: { items: [item("old", A, "Alpha Supply", 90), item("new", B, "Bravo Goods", 2, { open: { channelId: "ch-new", threadId: "root-1" } }),
+    ...Array.from({ length: 8 }, (_, i) => item(`x${i}`, A, "Alpha Supply", 30 + i))], notCounted: [{ id: "c", reason: "not-open" }] } };
+  const { rows, total, notCounted } = fleetWaitingRows(fleet, VIEWER, now);
+  assert.equal(total, 10);
+  assert.equal(rows.length, 8, "the card shows eight; See all opens the rest");
+  assert.equal(rows[0].sender, "Sender new", "newest first");
+  assert.equal(rows[0].meta, "2m");
+  assert.equal(rows[0].preview, "Bravo Goods · hello new");
+  assert.deepEqual(rows[0].destination, { version: 1, kind: "conversation", scope: { viewer: VIEWER, communityOrigin: B }, channelId: "ch-new", messageId: "root-1", threadRootId: "root-1" });
+  assert.ok(!rows.some((row) => row.sender === "Sender old"), "the oldest falls past the eighth row");
+  assert.equal(notCounted, 1);
+  assert.deepEqual(fleetWaitingRows(fleet, null, now).rows, [], "no rows until Buzz says who is signed in");
 });
 
 function deployCtx({ switches = true, joinable = true, listed = true, visit = { status: "opened" } } = {}) {
@@ -288,7 +319,7 @@ test("Edit from a community opens the editor in that community, not the agent's 
   assert.deepEqual(edits, [A]);
 });
 
-test("a tile shows its newest reading even when a quieter agent ranks first", () => {
+test("an overview row leads with the agent that needs a look", () => {
   const at = Date.parse("2026-12-05T08:00:00Z");
   const C = "wss://cedar.communities.example.org";
   const agent = (pubkey, name, health, seen) => ({ pubkey, name, runs: "local", deployments: [{ communityId: C, health, state: "idle",
@@ -298,9 +329,9 @@ test("a tile shows its newest reading even when a quieter agent ranks first", ()
   const view = fleetView(fleet);
   assert.equal(tileRows(view, C).length, 2);
   const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh: () => {} };
-  const text = walkText(fleetScreens(stubReact(), store, { memory: { view: "communities" } }).CommandCenterPage({})).join(" ");
-  assert.match(text, /Older: Quiet for 2 hours/, "the warning agent still leads the tile");
-  assert.match(text, /last seen 30s ago/);
+  const text = walkText(fleetScreens(stubReact(), store, { memory: {} }).CommandCenterPage({})).join(" ");
+  assert.match(text, /Cedar Goods Older: Quiet for 2 hours/, "the warning agent leads its community's line");
+  assert.match(text, /1 warning 2 agents/);
 });
 
 /** The first element (before it is drawn) that `pred` accepts, expanding function components on the way down. */
@@ -313,41 +344,25 @@ function findElement(node, pred) {
   return null;
 }
 
-test("a community card never lets its status chip crowd the name, says 'not checked yet' plainly, and keeps a working agent on the same rows as a quiet card", () => {
+test("Overview lands first: one line per community with who is working and what is down, a line per provider", () => {
   const at = Date.parse("2026-12-05T08:00:00Z");
   const K = "wss://black4.communities.example.org", C = "wss://cedar.communities.example.org";
   const deployment = (communityId, health, state, extra = {}) => ({ communityId, health, state, evidence: [], lastSeen: { at: "2026-12-05T07:59:00Z", source: "buzz" }, ...extra });
   const fleet = { at: new Date(at).toISOString(), attention: [],
-    communities: [{ id: K, name: "Black 4", session: "live" }, { id: C, name: "Cedar Goods", session: "live" }],
+    communities: [{ id: K, name: "Black 4", session: "live" }, { id: C, name: "Cedar Goods", session: "live", business: { id: "c", name: "Cedar Goods Inc" } }],
     agents: [
       { pubkey: "d".repeat(64), name: "Black 4 Chief", runs: "local", deployments: [deployment(K, "ok", "working", { current: { channelId: "ch-k", summary: "Working", since: "2026-12-05T07:50:00Z" } })] },
-      { pubkey: "e".repeat(64), name: "Black 4 Ops", runs: "unknown", deployments: [deployment(K, "unknown", "unknown", { lastSeen: null })] },
-      { pubkey: "f".repeat(64), name: "Black 4 Ads", runs: "unknown", deployments: [deployment(K, "unknown", "unknown", { lastSeen: null })] },
+      { pubkey: "e".repeat(64), name: "Black 4 Ops", runs: "unknown", deployments: [deployment(K, "down", "stopped", { evidence: [{ health: "down", source: "host", text: "Stopped on the Mac" }] })] },
       { pubkey: "g".repeat(64), name: "Cedar Helper", runs: "local", deployments: [deployment(C, "ok", "idle")] },
     ] };
   const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh: () => {} };
-  const page = fleetScreens(stubReact(), store, { memory: { view: "communities" } }).CommandCenterPage({});
-  const tile = (name) => {
-    const el = findElement(page, (n) => typeof n.type === "function" && n.props?.title === name && "status" in (n.props ?? {}));
-    assert.ok(el, `${name} has a tile`);
-    const [button] = el.type(el.props).props.children;
-    return { el, rows: button.props.children.filter((r) => r != null) };
-  };
-  const black4 = tile("Black 4"), cedar = tile("Cedar Goods");
-  // The name's row holds the name and its line and nothing else: no chip shares its width.
-  assert.deepEqual(walkText(black4.rows[0]), ["Black 4", "Connected"]);
-  // The chip reads plainly (M-N unread, not "known for N of M"), on the status line with who is working, not beside the name.
-  const statusLine = walkText(black4.rows[1]).join(" ");
-  assert.match(statusLine, /2 not checked yet/);
-  assert.doesNotMatch(statusLine, /Health known/);
-  assert.match(statusLine, /Black 4 Chief: Working/);
-  assert.equal(black4.el.props.status.props.tone, "unknown", "a missing reading keeps the card off green and blue");
-  // A working agent adds no row: both cards have the same four rows (name, status line, agents, stats).
-  assert.equal(black4.rows.length, 4);
-  assert.equal(cedar.rows.length, 4);
-  assert.deepEqual(walkText(cedar.rows[0]), ["Cedar Goods", "Connected"]);
-  assert.match(walkText(cedar.rows[1]).join(" "), /All quiet/);
-  assert.ok(walkText(page).join(" ").includes("Black 4 Chief: Working"), "who is working still reads on the card");
+  const text = walkText(fleetScreens(stubReact(), store, { memory: {} }).CommandCenterPage({})).join(" ");
+  assert.match(text, /Overview Agents Waiting on you Subscriptions/);
+  assert.match(text, /Black 4 Black 4 Ops: Stopped on the Mac 1 down 1 working 2 agents/);
+  assert.match(text, /Cedar Goods Cedar Goods Inc 1 agent/);
+  assert.match(text, /Waiting on you Nothing waiting Nothing is waiting on you/, "nothing waiting reads plainly, first");
+  assert.doesNotMatch(text, /Needs you/, "no alerts, no alerts section");
+  assert.doesNotMatch(text, /in Needs you|Healthy/, "the status chips live on Agents, not the landing view");
 });
 
 test("a stuck turn Buzz couldn't place offers Open in the community, never Open the conversation", () => {
@@ -536,19 +551,19 @@ test("pins stay put: leaving the page keeps them, and a restart reads them back 
   const disk = new Map();
   const storage = () => ({ getItem: (k) => disk.get(k) ?? null, setItem: (k, v) => disk.set(k, v), removeItem: (k) => disk.delete(k) });
   const pinsFor = (who) => fleetPins(() => who, storage);
-  const memory = {};
-  const page = (mem, pins) => fleetScreens(react(), store, { memory: mem, pins }).CommandCenterPage({});
+  const memory = { view: "agents" };
+  const page = (mem, pins) => fleetScreens(react(), store, { memory: { view: "agents", ...mem }, pins }).CommandCenterPage({});
 
   const first = page(memory, pinsFor(VIEWER));
   const pin = findLabel(first, "Pin Bravo Goods");
   assert.ok(pin, "each community offers Pin");
-  pin.props.onClick();
+  pin.props.onClick({ stopPropagation() {} });
 
   assert.ok(findLabel(page(memory, pinsFor(VIEWER)), "Unpin Bravo Goods"), "coming back to the page keeps the pin");
   assert.ok(findLabel(page({}, pinsFor(VIEWER)), "Unpin Bravo Goods"), "a restart reads the pin back from this computer");
   assert.ok(findLabel(page({}, pinsFor("2".repeat(64))), "Pin Bravo Goods"), "another Buzz identity on the same computer starts clean");
 
-  findLabel(page({}, pinsFor(VIEWER)), "Unpin Bravo Goods").props.onClick();
+  findLabel(page({}, pinsFor(VIEWER)), "Unpin Bravo Goods").props.onClick({ stopPropagation() {} });
   assert.ok(findLabel(page({}, pinsFor(VIEWER)), "Pin Bravo Goods"), "unpinning is saved too");
   assert.equal(disk.size, 0, "no pins leaves nothing on disk");
 });
@@ -620,7 +635,7 @@ function commandCenterInput() {
 test("every count in the strip is what clicking it shows, in the community you picked", () => {
   const fleet = buildFleet(commandCenterInput());
   const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh() {} };
-  const render = statefulPage(store, { memory: {} });
+  const render = statefulPage(store, { memory: { view: "agents" } });
   const strip = () => findNode(render(), (n) => Array.isArray(n.props?.segments));
   const shown = () => {
     const line = walkText(render()).find((t) => /^Showing \d+ of \d+/.test(t));
@@ -653,7 +668,7 @@ test("Needs you counts alerts, and each alert leads somewhere: approve, see the 
   let approvals = 0;
   const opened = [];
   const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh() {}, approve: async () => { approvals += 1; return true; } };
-  const memory = {};
+  const memory = { view: "agents" };
   const render = statefulPage(store, { memory, openTarget: (target) => { opened.push(target); } });
   const lane = () => findNode(render(), (n) => n.props?.title === "Needs you" && Array.isArray(n.props?.items));
   const { items, countLabel } = lane().props;

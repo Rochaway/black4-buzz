@@ -407,3 +407,30 @@ test("the door starts a self-update a minute or three after it is up, then about
   assert.equal(pending.length, 1, "a start that throws still schedules the next one");
   stop();
 });
+
+test("checkPass validates optional boolean admin claim and forwards --caller-role to agentctl", async (t) => {
+  const seen = [];
+  const d = await door(t, {
+    run: async (caller, _body, opts) => {
+      seen.push({ caller, admin: opts?.admin });
+      return JSON.stringify({ ok: true });
+    },
+  });
+  assert.equal((await d.post(LIST, auth(pass(LIST, { claims: { admin: true } })))).status, 200);
+  assert.equal((await d.post(LIST, auth(pass(LIST, { claims: { admin: false } })))).status, 200);
+  assert.equal((await d.post(LIST, auth(pass(LIST, { claims: { admin: "yes" } })))).status, 401);
+  assert.deepEqual(seen, [
+    { caller: "annabelle@black4.ai", admin: true },
+    { caller: "annabelle@black4.ai", admin: false },
+  ]);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "door-role-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const script = path.join(dir, "agentctl");
+  fs.writeFileSync(script, "import json, sys\nprint(json.dumps({'ok': True, 'argv': sys.argv[1:]}))\n");
+  const python = fs.existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
+  const run = agentctlRunner({ python, agentctl: script, env: { PATH: process.env.PATH }, timeout: 10 });
+  assert.deepEqual(JSON.parse(await run("alex@meadowlark.example", LIST, { admin: false })).argv, ["--caller", "alex@meadowlark.example", "--caller-role", "member"]);
+  assert.deepEqual(JSON.parse(await run("admin@meadowlark.example", LIST, { admin: true })).argv, ["--caller", "admin@meadowlark.example", "--caller-role", "admin"]);
+  assert.deepEqual(JSON.parse(await run("legacy@black4.ai", LIST)).argv, ["--caller", "legacy@black4.ai"]);
+});
