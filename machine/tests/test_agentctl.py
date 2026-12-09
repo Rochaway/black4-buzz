@@ -4724,6 +4724,11 @@ class Alerts(Base):
         self.assertEqual(a.alert_text(incident(state="closed", started_at=None, ended_at=STARTED + 60), {"startedAt": STARTED}), "✅ Recovered: CPU high (after 1 min)")
         self.assertEqual(a.alert_text(incident(state="closed", started_at=None, ended_at=None)), "✅ Recovered: CPU high")
         self.assertEqual(a.alert_text({"incident_id": "x", "state": "open"}), "🔴 Alert")
+        logged = {"condition": {"name": "c", "conditionMatchedLog": {}}, "documentation": {"subject": "Most agents on Harbor Cloud are restarting (3 of 4)", "content": "x"}}
+        self.assertEqual(a.alert_text(incident(summary="Log match condition fired", url=None, started_at=None, **logged)), "🔴 Most agents on Harbor Cloud are restarting (3 of 4)")
+        self.assertEqual(a.alert_text(incident(state="closed", ended_at=STARTED + 1800, **logged)), "Closed after 30 min: Most agents on Harbor Cloud are restarting (3 of 4). Log alerts close on a timer, so check it is really fixed.")
+        self.assertEqual(a.alert_text(incident(state="closed", started_at=None, ended_at=None, condition={"conditionMatchedLog": {}})), "Closed: CPU high. Log alerts close on a timer, so check it is really fixed.")
+        self.assertEqual(a.alert_text(incident(state="closed", started_at=None, ended_at=STARTED + 60, documentation={"subject": "Disk full"}), {"startedAt": STARTED}), "✅ Recovered: Disk full (after 1 min)")
 
 
 # ---------------------------------------------------------------- enrolling an agent at a sign-in community
