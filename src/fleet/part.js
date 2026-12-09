@@ -769,8 +769,6 @@ function fleetPart(child, bridge = {}) {
   };
 }
 
-const FLEET_TILE_COLORS = ["blue", "green", "purple", "amber"];
-
 /** Rows for the sidebar's Communities card: each community Buzz has, with what is wrong in it, if anything. */
 function fleetCommunityRows(fleet, viewer) {
   if (!viewer) return [];
@@ -793,8 +791,7 @@ function fleetCommunitiesCard(child, React, store, viewer) {
   try { sections = child.reflect?.get?.("sidebarSections") ?? child.sidebarSections; } catch { sections = undefined; }
   if (!sections) return;
   const ui = buzzUi(React);
-  const color = (id) => FLEET_TILE_COLORS[[...String(id)].reduce((sum, ch) => (sum * 31 + ch.charCodeAt(0)) >>> 0, 7) % FLEET_TILE_COLORS.length];
-  const Mark = ({ row }) => h(ui.InitialTile, { label: row.label, src: row.icon, color: color(row.id) });
+  const Mark = ({ row }) => h(ui.InitialTile, { label: row.label, src: row.icon, color: fleetTileColor(row.id) });
   const useRows = () => {
     const [, setTick] = React.useState(0);
     React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
