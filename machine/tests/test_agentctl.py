@@ -5335,3 +5335,161 @@ class SelfUpdateDetach(Base):
         self.assertEqual(args[-2:], [str(self.a.BIN / "agentctl"), "self-update"])
         (self.home / "busy").write_text("")
         self.assertEqual(self.a.spawn_self_update(), {"ok": True, "started": False}, "one already running is enough")
+
+
+class CloudAgentGovernance(Base):
+    """Customer cloud VM governance: company model pool billing, per-agent
+    privacy/management isolation, and opt-in shared DM policy."""
+
+    def setUp(self):
+        super().setUp()
+        self.a.ROOT.mkdir(parents=True, exist_ok=True)
+        self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm"}))
+        self.add_key("business-pool", "claude", "sk-ant-company-pool-key")
+
+    def add_key(self, account, harness, key):
+        self.a.use_account(account)
+        self.a.save_key(harness, key, "https://api.anthropic.com/v1", "api")
+
+    def as_caller(self, email, role):
+        self.a.CALLER = email
+        self.a.CALLER_ROLE = role
+
+    def test_business_pool_billing_and_admin_guard(self):
+        # Non-admin member cannot sign into or sign out of business-pool.
+        self.as_caller("alex@meadowlark.example", "member")
+        r = self.req(op="logout", harness="claude", pays="key", account="business-pool")
+        self.assertFalse(r["ok"])
+        self.assertIn("company model pool", r["error"])
+
+        # Non-admin member CAN provision an assigned agent billed to business-pool (Platform Control validated).
+        p = self.req(
+            op="provision",
+            name="Alex Assistant",
+            community="wss://meadowlark.communities.buzz.xyz",
+            config={
+                "harness": "claude",
+                "pays": "key",
+                "respondTo": "owner-only",
+                "billingAccount": "business-pool",
+                "managers": ["admin@meadowlark.example"],
+                "assignedBy": "admin@meadowlark.example",
+            },
+        )
+        self.assertTrue(p["ok"], p)
+        pubkey = p["pubkey"]
+        owner_key = "1" * 64
+        act = self.req(
+            op="activate",
+            pubkey=pubkey,
+            auth=["auth", owner_key, "0", "a" * 128],
+            community="wss://meadowlark.communities.buzz.xyz",
+        )
+        self.assertTrue(act["ok"], act)
+        env = json.loads((self.a.AGENTS / pubkey / "work" / "env.json").read_text())
+        self.assertEqual(env.get("ANTHROPIC_API_KEY"), "sk-ant-company-pool-key")
+        self.assertNotIn("BUZZ_ACP_DM_RESPOND_TO", env, "owner-only default omits BUZZ_ACP_DM_RESPOND_TO")
+
+    def test_customer_vm_private_agent_isolation_and_managers(self):
+        # Alex creates a private owner-only agent.
+        self.as_caller("alex@meadowlark.example", "member")
+        p_priv = self.req(
+            op="provision",
+            name="Alex Private",
+            community="wss://meadowlark.communities.buzz.xyz",
+            config={"harness": "claude", "pays": "key", "respondTo": "owner-only", "billingAccount": "business-pool"},
+        )
+        self.assertTrue(p_priv["ok"], p_priv)
+        priv_pk = p_priv["pubkey"]
+
+        # Admin creates a shared team agent with Sam as a named manager.
+        self.as_caller("admin@meadowlark.example", "admin")
+        p_team = self.req(
+            op="provision",
+            name="Team Ops",
+            community="wss://meadowlark.communities.buzz.xyz",
+            config={
+                "harness": "claude",
+                "pays": "key",
+                "respondTo": "business",
+                "businessId": "biz-meadowlark",
+                "billingAccount": "business-pool",
+                "managers": ["sam@meadowlark.example"],
+            },
+        )
+        self.assertTrue(p_team["ok"], p_team)
+        team_pk = p_team["pubkey"]
+
+        # Another member (Pat) sees the shared team agent, NEVER Alex's private agent, and cannot edit either.
+        self.as_caller("pat@meadowlark.example", "member")
+        listed = self.req(op="list")
+        self.assertEqual([a["pubkey"] for a in listed["agents"]], [team_pk])
+        self.assertFalse(self.req(op="status", pubkey=priv_pk)["ok"])
+        self.assertFalse(self.req(op="instructions.set", pubkey=priv_pk, instructions="tamper")["ok"])
+        self.assertFalse(self.req(op="instructions.set", pubkey=team_pk, instructions="tamper")["ok"])
+        self.assertFalse(self.req(op="remove", pubkey=team_pk)["ok"])
+
+        # Named manager (Sam) can edit Team Ops instructions, cannot remove it, and still cannot see Alex's private agent.
+        self.as_caller("sam@meadowlark.example", "member")
+        self.assertEqual([a["pubkey"] for a in self.req(op="list")["agents"]], [team_pk])
+        self.assertTrue(self.req(op="instructions.set", pubkey=team_pk, instructions="Updated by manager")["ok"])
+        self.assertFalse(self.req(op="remove", pubkey=team_pk)["ok"])
+
+        # Company admin sees both and can remove Alex's agent if needed for offboarding.
+        self.as_caller("admin@meadowlark.example", "admin")
+        self.assertEqual({a["pubkey"] for a in self.req(op="list")["agents"]}, {priv_pk, team_pk})
+        self.assertTrue(self.req(op="remove", pubkey=priv_pk)["ok"])
+
+    def test_opt_in_dm_respond_to_env_passing(self):
+        self.as_caller("admin@meadowlark.example", "admin")
+        # Refuses allowlist DM policy on owner-only agent.
+        bad = self.req(
+            op="provision",
+            name="Bad DM",
+            community="wss://meadowlark.communities.buzz.xyz",
+            config={"harness": "claude", "pays": "key", "respondTo": "owner-only", "dmRespondTo": "allowlist", "billingAccount": "business-pool"},
+        )
+        self.assertFalse(bad["ok"])
+        self.assertIn("business audience", bad["error"])
+
+        # Shared business agent with opt-in dmRespondTo=allowlist passes BUZZ_ACP_DM_RESPOND_TO=allowlist when allowlist keys exist.
+        p = self.req(
+            op="provision",
+            name="Team DM Bot",
+            community="wss://meadowlark.communities.buzz.xyz",
+            config={
+                "harness": "claude",
+                "pays": "key",
+                "respondTo": "business",
+                "businessId": "biz-meadowlark",
+                "dmRespondTo": "allowlist",
+                "billingAccount": "business-pool",
+            },
+        )
+        self.assertTrue(p["ok"], p)
+        pk = p["pubkey"]
+        d = self.a.AGENTS / pk
+        # Seed a fresh audience cache so audience_launch enters allowlist mode without needing MCP.
+        (d / "audience.json").write_text(json.dumps({
+            "at": time.time(),
+            "tried": time.time(),
+            "source": "platform",
+            "entries": [{"pubkey": "2" * 64, "email": "alex@meadowlark.example", "kind": "customer", "businessId": "biz-meadowlark"}],
+        }))
+        act = self.req(
+            op="activate",
+            pubkey=pk,
+            auth=["auth", "1" * 64, "0", "b" * 128],
+            community="wss://meadowlark.communities.buzz.xyz",
+        )
+        self.assertTrue(act["ok"], act)
+        env = json.loads((d / "work" / "env.json").read_text())
+        self.assertEqual(env.get("BUZZ_ACP_RESPOND_TO"), "allowlist")
+        self.assertEqual(env.get("BUZZ_ACP_DM_RESPOND_TO"), "allowlist")
+
+        # Switching dmRespondTo to nobody passes BUZZ_ACP_DM_RESPOND_TO=nobody.
+        upd = self.req(op="settings.set", pubkey=pk, dmRespondTo="nobody")
+        self.assertTrue(upd["ok"], upd)
+        self.assertEqual(upd["dmRespondTo"], "nobody")
+        env2 = json.loads((d / "work" / "env.json").read_text())
+        self.assertEqual(env2.get("BUZZ_ACP_DM_RESPOND_TO"), "nobody")

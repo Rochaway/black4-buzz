@@ -104,6 +104,8 @@ CALLER_LABEL = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 # The same shape as door.mjs's EMAIL.
 CALLER_EMAIL = re.compile(r"^(?=.{3,254}$)[a-z0-9][a-z0-9._%+-]{0,63}@[a-z0-9-]+(\.[a-z0-9-]+)+$")
 CALLER = None  # set from --caller by main(); None is the admin
+CALLER_ROLE = None  # optional --caller-role ("admin" or "member") from door.mjs
+BUSINESS_POOL_ACCOUNT = "business-pool"
 LOGIN_ID = re.compile(r"^[0-9a-f]{16}$")
 LOGIN_TTL = int(os.environ.get("AGENTCTL_LOGIN_TTL") or 15 * 60)  # a sign-in left open longer is dropped
 FINISH_WAIT = float(os.environ.get("AGENTCTL_FINISH_WAIT") or 85)  # login.finish waits this long for a device approval
@@ -180,8 +182,29 @@ def use_account(who):
     SECRETS, HOMES, LOGINS, CRED_RUN = base / "secrets", base / "homes", base / "logins", base / "run"
 
 
+def effective_account(settings):
+    """The credential folder an agent bills against: the shared company pool
+    when explicitly configured (`billingAccount: "business-pool"`), otherwise
+    its creator (`createdBy`). Existing agents keep `createdBy` untouched."""
+    billing = settings.get("billingAccount")
+    if isinstance(billing, str) and billing.strip() == BUSINESS_POOL_ACCOUNT:
+        return BUSINESS_POOL_ACCOUNT
+    return settings.get("createdBy")
+
+
 def use_agent_account(settings):
-    use_account(settings.get("createdBy"))
+    use_account(effective_account(settings))
+
+
+def is_host_admin():
+    """Whether the current caller has host-level admin authority.
+    On staff hardware, legacy calls without --caller-role preserve staff access.
+    On dedicated customer cloud VMs, callers without --caller-role=admin fail
+    closed to regular member scope."""
+    if CALLER is None: return True
+    if CALLER_ROLE == "admin": return True
+    if CALLER_ROLE == "member": return False
+    return not customer_vm_runner()
 
 
 set_root(os.environ.get("AGENTCTL_HOME") or Path.home(), os.environ.get("BLACK4_WORKFORCE_ROOT") or None)
@@ -2243,6 +2266,7 @@ def heartbeat_view(s):
 # nobody: only the owner and siblings get a DM answered. So staff reach a
 # staff agent by @mention in a channel or thread, not by DM, unless they own it.
 RESPOND_TO = ("staff", "business", "owner-only", "anyone")
+DM_RESPOND_TO = ("owner-only", "allowlist", "nobody")
 AUDIENCE_MODES = ("staff", "business")       # the modes that ask Platform Control
 NEW_RESPOND_TO = "staff"
 AUDIENCE_TOOL = "get_buzz_audience"
@@ -2258,6 +2282,49 @@ def respond_to(s):
     there was a choice answers its owner only."""
     mode = s.get("respondTo")
     return mode if mode in RESPOND_TO else "owner-only"
+
+
+def dm_respond_to(s):
+    """Opt-in DM policy for this agent (default: owner-only)."""
+    mode = s.get("dmRespondTo")
+    return mode if mode in DM_RESPOND_TO else "owner-only"
+
+
+def checked_dm_respond_to(value, audience):
+    if value in (None, ""): return "owner-only"
+    mode = str(value).strip().lower()
+    if mode not in DM_RESPOND_TO:
+        fail("dmRespondTo is owner-only, allowlist or nobody")
+    if mode == "allowlist" and audience != "business":
+        fail("dmRespondTo allowlist requires a business audience (respondTo business)")
+    return mode
+
+
+def checked_billing_account(value):
+    if value in (None, ""): return ""
+    account = str(value).strip().lower()
+    if account != BUSINESS_POOL_ACCOUNT:
+        fail("billingAccount may only be empty or 'business-pool'")
+    return account
+
+
+def checked_managers(value):
+    if value is None: return []
+    if not isinstance(value, list):
+        fail("managers must be a list of email addresses")
+    seen, out = set(), []
+    for item in value:
+        if not isinstance(item, str):
+            fail("each manager must be an email address")
+        email = item.strip().lower()
+        if not CALLER_EMAIL.fullmatch(email):
+            fail(f"invalid manager email {email[:80]!r}")
+        if email not in seen:
+            seen.add(email)
+            out.append(email)
+    if len(out) > 25:
+        fail("at most 25 managers may be assigned to an agent")
+    return out
 
 
 def checked_audience(mode, business_id, explicit_anyone=True):
@@ -2445,7 +2512,7 @@ def audience_view(d, s):
     """What list and status say about whom an agent answers: its choice, the
     gate it runs (or would start) with, how many keys, from where and when."""
     mode = respond_to(s)
-    view = {"respondTo": mode, **({"businessId": s.get("businessId")} if mode == "business" else {})}
+    view = {"respondTo": mode, "dmRespondTo": dm_respond_to(s), **({"businessId": s.get("businessId")} if mode == "business" else {})}
     state = audience_state(d) if mode in AUDIENCE_MODES else {}
     launched = read_json(d / "launch.json") if running(d) else None
     gate = (launched or {}).get("gate") if isinstance(launched, dict) and launched.get("gate") else audience_launch(s, state)
@@ -3714,13 +3781,18 @@ def _start(d):
     gate = audience_launch(s, audience)
     env["BUZZ_ACP_RESPOND_TO"] = gate["respondTo"]
     if gate["keys"]: env["BUZZ_ACP_RESPOND_TO_ALLOWLIST"] = ",".join(gate["keys"])
+    dm_mode = dm_respond_to(s)
+    if dm_mode == "allowlist" and gate["respondTo"] == "allowlist" and gate["keys"]:
+        env["BUZZ_ACP_DM_RESPOND_TO"] = "allowlist"
+    elif dm_mode == "nobody":
+        env["BUZZ_ACP_DM_RESPOND_TO"] = "nobody"
     if (s.get("instructions") or "").strip():
         (d / "instructions.md").write_text(s["instructions"])
         env["BUZZ_ACP_SYSTEM_PROMPT_FILE"] = str(d / "instructions.md")
     # BUZZ_ACP_MODEL only for Antigravity: see "model and effort" above.
     env.update(model_env)
     write_private(d / "launch.json", json.dumps({**{k: picked.get(k) for k in ("model", "effort", "note", "checked")}, "compactAt": compact_at,
-                                                 "audience": gate["fingerprint"], "gate": {"respondTo": gate["respondTo"], "keys": len(gate["keys"])},
+                                                 "audience": gate["fingerprint"], "gate": {"respondTo": gate["respondTo"], "dmRespondTo": dm_mode, "keys": len(gate["keys"])},
                                                  **({"definition": s["definition"]} if s.get("definition") else {})}))
     cap_log(d / "agent.log", AGENT_LOG_CAP)
     # buzz-acp writes to agent.raw.log; the log filter follows it into
@@ -3755,7 +3827,7 @@ def harness_agents(harness, pays=None):
     for d in agent_dirs():
         s = read_settings(d)
         if ((s.get("harness") or "claude") == harness and (pays is None or pays_of(s) == pays)
-                and s.get("createdBy") == ACCOUNT):
+                and effective_account(s) == ACCOUNT):
             yield d, s
 
 
@@ -5644,12 +5716,34 @@ def model_fields(s, cache=None, d=None):
             **({"modelProblem": picked["problem"]} if picked.get("problem") else {})}
 
 
+def can_view_agent(settings):
+    """On staff hardware or for a host admin, every agent is visible.
+    On a customer cloud VM, a non-admin member sees their own agents, agents
+    they manage, and shared business agents — never another member's private
+    owner-only agent."""
+    if not customer_vm_runner() or is_host_admin(): return True
+    if CALLER and settings.get("createdBy") == CALLER: return True
+    managers = settings.get("managers") if isinstance(settings.get("managers"), list) else []
+    if CALLER and CALLER in managers: return True
+    return respond_to(settings) == "business"
+
+
 def may_change(settings, op):
-    """Every caller sees and changes every agent: Black 4's agents are the
-    whole staff's. Only removing one is its creator's (or the admin's, the
-    machine owner's own key, which has no label). A change never moves whose
-    sign-ins the agent runs on: always its creator's."""
+    """On staff hardware: staff can edit every agent; only the creator or admin
+    can remove it. On a customer cloud VM: host admins can manage/remove any
+    agent; non-admin members can only change agents they created or manage, and
+    only remove agents they created."""
     creator = settings.get("createdBy")
+    managers = settings.get("managers") if isinstance(settings.get("managers"), list) else []
+    if customer_vm_runner():
+        if is_host_admin(): return
+        if op == "remove":
+            if CALLER and creator != CALLER:
+                fail(f"This agent belongs to {creator or 'another teammate'}. Only its owner or a company admin can remove it.")
+            return
+        if CALLER and creator != CALLER and CALLER not in managers:
+            fail("Only the agent's owner, a named manager, or a company admin can change this agent.")
+        return
     if op == "remove" and CALLER and creator != CALLER:
         fail(f"This agent belongs to {creator or 'the machine owner'}. Only they or a Black 4 admin can remove it.")
 
@@ -5657,8 +5751,18 @@ def handle(req):
     if not isinstance(req, dict): fail("request must be a JSON object")
     op = req.get("op")
     private_dir(AGENTS)
-    # Sign-ins, the machine's status and its models are the caller's own.
-    use_account(CALLER)
+    # Sign-ins, the machine's status and its models are the caller's own,
+    # unless explicitly targeting the shared company model pool.
+    explicit_account = req.get("account")
+    if isinstance(explicit_account, str) and explicit_account.strip():
+        acct = explicit_account.strip().lower()
+        if acct != BUSINESS_POOL_ACCOUNT:
+            fail("account may only be 'business-pool'")
+        if op in ("login.start", "login.finish", "login.cancel", "logout") and not is_host_admin():
+            fail("Only a company admin or Black 4 staff can manage the company model pool.")
+        use_account(BUSINESS_POOL_ACCOUNT)
+    else:
+        use_account(CALLER)
     # A creator's sign-in comes along only from the main runner to the
     # customer-facing one (see "the customer-facing profile"); from anyone
     # else it is dropped unread.
@@ -5702,6 +5806,9 @@ def handle(req):
                 return {"ok": True, "pubkey": d.name}
         community = community_url(req.get("community"))
         config = req.get("config") or {}
+        billing_account = checked_billing_account(config.get("billingAccount"))
+        if billing_account == BUSINESS_POOL_ACCOUNT:
+            use_account(BUSINESS_POOL_ACCOUNT)
         harness = config.get("harness") or "claude"
         if harness not in HARNESS: fail(f"unknown harness {str(harness)[:40]!r}")
         # How it pays is settled now and kept: a default that moved with the
@@ -5715,6 +5822,9 @@ def handle(req):
         # Whom it answers: staff unless it says otherwise ("anyone" here is an
         # older plugin's default, so it is staff too).
         audience, business = checked_audience(config.get("respondTo"), config.get("businessId"), explicit_anyone=False)
+        dm_mode = checked_dm_respond_to(config.get("dmRespondTo"), audience)
+        managers = checked_managers(config.get("managers"))
+        assigned_by = config.get("assignedBy").strip().lower() if isinstance(config.get("assignedBy"), str) and CALLER_EMAIL.fullmatch(config.get("assignedBy").strip().lower()) else None
         access = config.get("access") or "full"
         if access not in ACCESS_PROFILES: fail("access is full or platform")
         if customer_vm_runner():
@@ -5746,7 +5856,10 @@ def handle(req):
             "harness": harness, "pays": pays, "model": model, "effort": effort, "compactAt": compact_at,
             "instructions": config.get("instructions") or "",
             **({"definition": definition} if definition else {}),
-            "respondTo": audience, **({"businessId": business} if business else {}), "access": access,
+            "respondTo": audience, "dmRespondTo": dm_mode, **({"businessId": business} if business else {}), "access": access,
+            **({"billingAccount": billing_account} if billing_account else {}),
+            **({"managers": managers} if managers else {}),
+            **({"assignedBy": assigned_by} if assigned_by else {}),
             "createdAt": int(time.time()), "createdBy": CALLER,
         })
         return {"ok": True, "pubkey": pubkey}
@@ -5765,14 +5878,17 @@ def handle(req):
         rows, cache = [], {}
         for d in agent_dirs():
             s = read_settings(d)
+            if not can_view_agent(s): continue
             as_agent(d, s)
             rows.append({"pubkey": d.name, "name": s.get("name"), "harness": s.get("harness"), "pays": pays_of(s),
-                         "respondTo": respond_to(s), "audience": audience_view(d, s), "activated": bool(s.get("auth")), "running": bool(running(d)),
-                         "keepsStopping": keeps_stopping(d), "createdBy": s.get("createdBy"), "heartbeat": heartbeat_minutes(s),
+                         "respondTo": respond_to(s), "dmRespondTo": dm_respond_to(s), "audience": audience_view(d, s), "activated": bool(s.get("auth")), "running": bool(running(d)),
+                         "keepsStopping": keeps_stopping(d), "createdBy": s.get("createdBy"), "billingAccount": s.get("billingAccount") or "",
+                         "managers": s.get("managers") or [], **({"assignedBy": s["assignedBy"]} if s.get("assignedBy") else {}),
+                         "heartbeat": heartbeat_minutes(s),
                          "picture": s.get("picture"), "owner": owner_of(s), "yours": bool(CALLER) and s.get("createdBy") == CALLER,
                          "access": access_of(s), "signin": signin_view(d, s), "community": s.get("community"),
                          "definition": definition_view(d, s), **model_fields(s, cache.setdefault(ACCOUNT, {}), d),
-                         "health": cached_health(d, s), "seat": {"owner": s.get("createdBy"), "slot": slot_of(s.get("harness") or "claude", pays_of(s))}})
+                         "health": cached_health(d, s), "seat": {"owner": effective_account(s), "slot": slot_of(s.get("harness") or "claude", pays_of(s))}})
         rows += platform_rows("list")
         share_seats(rows)
         return {"ok": True, "agents": rows, "release": release_view()}
@@ -5792,8 +5908,9 @@ def handle(req):
         return {"ok": True}
     if not d.exists(): fail("no such agent on this machine")
     s = read_settings(d)
+    if not can_view_agent(s): fail("no such agent on this machine")
     # Everything about one agent (its models, how it pays, its start) is on
-    # its creator's sign-ins, whoever asks.
+    # its billing account (company pool or creator), whoever asks.
     as_agent(d, s)
 
     if op == "activate":
@@ -5806,6 +5923,17 @@ def handle(req):
         for key in ("harness", "model", "effort", "instructions", "heartbeat", "pays", "compactAt"):
             if (req.get("config") or {}).get(key) is not None: s[key] = req["config"][key]
         config = req.get("config") or {}
+        if "billingAccount" in config and config["billingAccount"] is not None:
+            billing_account = checked_billing_account(config["billingAccount"])
+            if billing_account: s["billingAccount"] = billing_account
+            else: s.pop("billingAccount", None)
+            as_agent(d, s)
+        if "managers" in config and config["managers"] is not None:
+            managers = checked_managers(config["managers"])
+            if managers: s["managers"] = managers
+            else: s.pop("managers", None)
+        if isinstance(config.get("assignedBy"), str) and CALLER_EMAIL.fullmatch(config["assignedBy"].strip().lower()):
+            s["assignedBy"] = config["assignedBy"].strip().lower()
         if config.get("respondTo") is not None:
             # As at provision: "anyone" from the Create form is an older plugin's default.
             s["respondTo"], business = checked_audience(config["respondTo"], config.get("businessId", s.get("businessId")), explicit_anyone=False)
@@ -5816,6 +5944,10 @@ def handle(req):
                 fail(BUSINESS_NEEDS_PLATFORM if s["respondTo"] == "business" else "A customer-facing agent answers one business.")
             if business: s["businessId"] = business
             else: s.pop("businessId", None)
+        if config.get("dmRespondTo") is not None:
+            s["dmRespondTo"] = checked_dm_respond_to(config["dmRespondTo"], respond_to(s))
+        elif respond_to(s) != "business" and dm_respond_to(s) == "allowlist":
+            s["dmRespondTo"] = "owner-only"
         # What each heartbeat does, chosen with the agent ("" keeps Black 4's standard).
         prompt = (req.get("config") or {}).get("heartbeatPrompt")
         if prompt is not None:
@@ -5926,7 +6058,7 @@ def handle(req):
         # as it was; a new way of paying drops a model and effort not sent with
         # it, since the other sign-in offers its own. An activated agent
         # restarts on them.
-        audience_change = any(k in req for k in ("respondTo", "businessId", "allow"))
+        audience_change = any(k in req for k in ("respondTo", "businessId", "dmRespondTo", "allow"))
         if audience_change and CALLER is None and inside_any_agent():
             # Whom an agent answers is a person's choice, never the agent's own
             # (nor another agent's): an agent's shell runs agentctl as the admin.
@@ -5934,21 +6066,35 @@ def handle(req):
         if "allow" in req and (not isinstance(req["allow"], list) or any(not HEX64.match(str(k)) for k in req["allow"])):
             fail("allow is a list of public keys (64 hex characters each)")
         current = read_settings(d)
+        next_audience = respond_to(current)
         if "respondTo" in req or "businessId" in req:
             audience, business = checked_audience(req.get("respondTo", respond_to(current)), req.get("businessId", current.get("businessId")))
+            next_audience = audience
             if customer_vm_runner():
                 if audience not in ("business", "owner-only"):
                     fail("A customer cloud VM agent answers its business or only its owner (respondTo business or owner-only).")
             else:
                 if access_of(current) == "platform" and audience != "business": fail("A customer-facing agent answers one business.")
                 if access_of(current) != "platform" and audience == "business": fail(BUSINESS_NEEDS_PLATFORM)
+        next_dm = checked_dm_respond_to(req["dmRespondTo"], next_audience) if "dmRespondTo" in req else (
+            "owner-only" if next_audience != "business" and dm_respond_to(current) == "allowlist" else dm_respond_to(current)
+        )
+        next_billing = checked_billing_account(req["billingAccount"]) if "billingAccount" in req else (current.get("billingAccount") or "")
+        next_managers = checked_managers(req["managers"]) if "managers" in req else None
         if access_of(current) == "platform" and req.get("pays") not in (None, "", "subscription"):
             fail("A customer-facing agent pays with its creator's Claude subscription.")
         with agent_lock(d):
             s = read_settings(d)
+            if "billingAccount" in req:
+                if next_billing: s["billingAccount"] = next_billing
+                else: s.pop("billingAccount", None)
+                as_agent(d, s)
+            if next_managers is not None:
+                if next_managers: s["managers"] = next_managers
+                else: s.pop("managers", None)
             harness = s.get("harness") or "claude"
             pays = checked_pays(harness, req["pays"]) if "pays" in req else pays_of(s)
-            changed = pays != pays_of(s)
+            changed = pays != pays_of(s) or ("billingAccount" in req and next_billing != (current.get("billingAccount") or ""))
             model = req["model"] if "model" in req else ("" if changed else s.get("model"))
             effort = req["effort"] if "effort" in req else ("" if changed else s.get("effort"))
             s["model"], s["effort"] = checked_choice(harness, model, effort, pays)
@@ -5965,13 +6111,17 @@ def handle(req):
                 s["respondTo"] = audience
                 if business: s["businessId"] = business
                 else: s.pop("businessId", None)
+            if "dmRespondTo" in req or next_dm != dm_respond_to(s):
+                s["dmRespondTo"] = next_dm
             if "allow" in req: s["allow"] = list(dict.fromkeys(str(k) for k in req["allow"]))
             write_settings(d, s)
             # The alerts relay is agentctl's own work, not buzz-acp's: changing
             # it alone restarts nothing.
             alerts_only = set(req) <= {"op", "pubkey", "alerts"}
             applied = apply_change(d, me, locked=True) if s.get("auth") and not alerts_only else {}
-        return {"ok": True, "pays": pays, "respondTo": respond_to(s), "audience": audience_view(d, s), "allow": s.get("allow") or [], **model_fields(s, d=d), **applied}
+        return {"ok": True, "pays": pays, "respondTo": respond_to(s), "dmRespondTo": dm_respond_to(s),
+                "billingAccount": s.get("billingAccount") or "", "managers": s.get("managers") or [],
+                "audience": audience_view(d, s), "allow": s.get("allow") or [], **model_fields(s, d=d), **applied}
 
     if op == "signin.grant":
         # The owner's sign-in session, from the plugin: exchanged for the
@@ -6006,7 +6156,10 @@ def handle(req):
     if op == "status":
         r = restarts(d)
         return {"ok": True, "running": bool(running(d)), "activated": bool(s.get("auth")),
-                "name": s.get("name"), "harness": s.get("harness"), "pays": pays_of(s), "respondTo": respond_to(s), "audience": audience_view(d, s), "allow": s.get("allow") or [],
+                "name": s.get("name"), "harness": s.get("harness"), "pays": pays_of(s), "respondTo": respond_to(s), "dmRespondTo": dm_respond_to(s),
+                "billingAccount": s.get("billingAccount") or "", "managers": s.get("managers") or [],
+                **({"assignedBy": s["assignedBy"]} if s.get("assignedBy") else {}),
+                "audience": audience_view(d, s), "allow": s.get("allow") or [],
                 "keepsStopping": keeps_stopping(d), "restarts": r.get("count", 0), "access": access_of(s), **model_fields(s, d=d),
                 "createdBy": s.get("createdBy"), "yours": bool(CALLER) and s.get("createdBy") == CALLER,
                 "owner": owner_of(s), "signin": signin_view(d, s), "community": s.get("community"), "definition": definition_view(d, s),
@@ -6289,15 +6442,20 @@ def spawn_self_update():
 
 
 def main(argv=None):
-    global CALLER
+    global CALLER, CALLER_ROLE
+    CALLER_ROLE = None
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["--caller"]:
         # Only an authorized_keys forced command or the door passes this, and
         # then nothing else: a teammate's key never reaches supervise or a helper.
-        if len(argv) != 2 or not (CALLER_LABEL.fullmatch(argv[1]) or CALLER_EMAIL.fullmatch(argv[1])):
+        if len(argv) == 2 and (CALLER_LABEL.fullmatch(argv[1]) or CALLER_EMAIL.fullmatch(argv[1])):
+            CALLER, argv = argv[1], []
+        elif (len(argv) == 4 and argv[2] == "--caller-role" and argv[3] in ("admin", "member")
+              and (CALLER_LABEL.fullmatch(argv[1]) or CALLER_EMAIL.fullmatch(argv[1]))):
+            CALLER, CALLER_ROLE, argv = argv[1], argv[3], []
+        else:
             print(json.dumps({"ok": False, "error": "this key's caller label is not valid; ask an admin to add it again"}))
             return
-        CALLER, argv = argv[1], []
     use_account(os.environ.get("AGENTCTL_ACCOUNT") or None)
     if argv[:1] == ["adopt-signins"] and len(argv) == 2: return adopt_signins(argv[1])
     if argv[:1] == ["tool-gate"] and len(argv) == 1: sys.exit(tool_gate())
