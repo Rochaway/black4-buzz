@@ -656,7 +656,7 @@ test("Staff board shows unpublished indicator, customer demand counts, Feedback 
   const bridge = {
     snapshot: () => staffIdentity,
     subscribe: () => () => {},
-    supports: () => true,
+    supports: (name) => name !== "list_roadmap_items" && name !== "save_roadmap_item",
     SignInPrompt: () => ui.React.createElement("div", null, "Sign in"),
     async call(_id, name, args) {
       if (name === "read_product_roadmap") return {
@@ -791,7 +791,7 @@ test("Buzz-native Roadmap renders aurora status pill, quick filter pills, privat
   const bridge = {
     snapshot: () => staffIdentity,
     subscribe: () => () => {},
-    supports: () => true,
+    supports: (name) => name !== "list_roadmap_items" && name !== "save_roadmap_item",
     SignInPrompt: () => ui.React.createElement("div", null, "Sign in"),
     async call(_id, name) {
       if (name === "read_product_roadmap") return {
@@ -866,4 +866,250 @@ test("Buzz-native Roadmap renders aurora status pill, quick filter pills, privat
   assert.match(ui.text(tree), /Analysts stuck editing MCP JSON/);
   assert.match(ui.text(tree), /Open thread →/);
   assert.match(ui.text(tree), /J\/K navigate/);
+});
+
+test("Roadmap never crashes when a community has no #roadmap channel (data.cards regression)", async (t) => {
+  const { settle } = await import("./fakes.mjs");
+  const f = fixture();
+  const ui = createMiniReact();
+  t.after(() => { ui.cleanup(); f._stopUi?.(); });
+  f.channels.clear();
+  f.channels.set(product.id, product); // No #roadmap channel at all
+  f.session.channels.subscribeList = () => () => {};
+  const registeredPages = [];
+  const ctx = {
+    react: ui.React,
+    effect(setup) { f._stopUi = setup(); },
+    reflect: { get: () => undefined },
+    relay: { snapshot: () => ({ origin: "wss://meadowlark.communities.buzz.xyz", viewer, scope: `wss://meadowlark.communities.buzz.xyz:${viewer}`, session: f.session, status: "ready" }), subscribe: () => () => {} },
+    pages: { register: (entry) => registeredPages.push(entry) },
+    panels: { register() {} },
+    conversation: { registerMessageAction() {}, registerAccessory() {} },
+    agents: { addTool() {}, addInstructions() {}, snapshot: () => ({ running: [] }) },
+  };
+  apply(ctx);
+  const Board = registeredPages[0].component;
+  const draw = () => ui.expand(ui.React.createElement(Board, {}));
+  assert.doesNotThrow(() => draw());
+  await settle();
+  const tree = draw();
+  assert.match(ui.text(tree), /Join #roadmap/);
+});
+
+test("Customer community opens its business roadmap beside Black 4 public roadmap, and staff sees all customers", async (t) => {
+  const { settle } = await import("./fakes.mjs");
+  const f = fixture();
+  const ui = createMiniReact();
+  t.after(() => { ui.cleanup(); f._stopUi?.(); });
+  f.channels.clear();
+  f.channels.set(product.id, product);
+  f.session.channels.subscribeList = () => () => {};
+
+  const meadowlarkOrigin = "wss://meadowlark.communities.buzz.xyz";
+  const businesses = [
+    { businessId: "business-meadowlark", name: "Meadowlark", status: "active", buzzCommunity: { host: "meadowlark.communities.buzz.xyz" } },
+    { businessId: "business-northwind", name: "Northwind", status: "active", buzzCommunity: { host: "northwind.communities.buzz.xyz" } },
+  ];
+  const allItems = [
+    {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      businessId: "business-meadowlark",
+      businessName: "Meadowlark",
+      title: "Select CRM with leadership",
+      details: "Decide between two finalists before Q2.",
+      stage: "now",
+      position: 0,
+      kind: "decision",
+      waitingOn: "customer",
+      ownerName: "Jordan",
+      workstream: "CRM",
+      visibility: "shared",
+      decisionOutcome: "",
+      sourceUrl: null,
+      linkedProductCardId: null,
+      createdBy: "owner@meadowlark.test",
+      createdByAgent: "Advisor",
+      createdAt: "2026-12-08T10:00:00.000Z",
+      updatedAt: "2026-12-08T10:00:00.000Z",
+      completedAt: null,
+      archivedAt: null,
+    },
+    {
+      id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      businessId: "business-northwind",
+      businessName: "Northwind",
+      title: "Unblock warehouse sync",
+      details: "Grant read permissions on staging.",
+      stage: "next",
+      position: 0,
+      kind: "blocker",
+      waitingOn: "black4",
+      ownerName: "",
+      workstream: "Data",
+      visibility: "internal",
+      decisionOutcome: "",
+      sourceUrl: null,
+      linkedProductCardId: null,
+      createdBy: "staff@black4.test",
+      createdByAgent: null,
+      createdAt: "2026-12-08T11:00:00.000Z",
+      updatedAt: "2026-12-08T11:00:00.000Z",
+      completedAt: null,
+      archivedAt: null,
+    },
+  ];
+
+  const makeBridge = (identity) => ({
+    snapshot: () => identity,
+    subscribe: () => () => {},
+    supports: (name) => ["list_businesses", "list_roadmap_items", "save_roadmap_item", "read_product_roadmap", "vote_product_roadmap_card"].includes(name),
+    SignInPrompt: () => ui.React.createElement("div", null, "Sign in"),
+    async call(_id, name, args = {}) {
+      if (name === "list_businesses") return { businesses: identity.staff ? businesses : [businesses[0]] };
+      if (name === "list_roadmap_items") {
+        const filtered = allItems.filter((item) => (!args.businessId || item.businessId === args.businessId) && (identity.staff || item.visibility === "shared"));
+        return {
+          items: filtered,
+          total: filtered.length,
+          hasMore: false,
+          counts: {
+            total: filtered.length,
+            now: filtered.filter((i) => i.stage === "now").length,
+            next: filtered.filter((i) => i.stage === "next").length,
+            later: filtered.filter((i) => i.stage === "later").length,
+            done: filtered.filter((i) => i.stage === "done").length,
+            waitingOnBlack4: filtered.filter((i) => i.stage !== "done" && i.waitingOn === "black4").length,
+            waitingOnCustomer: filtered.filter((i) => i.stage !== "done" && i.waitingOn === "customer").length,
+            decisions: filtered.filter((i) => i.stage !== "done" && i.kind === "decision").length,
+            blockers: filtered.filter((i) => i.stage !== "done" && i.kind === "blocker").length,
+          },
+        };
+      }
+      if (name === "read_product_roadmap") return { publication: { revision: hex("5"), publishedAt: "2026-12-08T12:00:00.000Z" }, cards: [] };
+      return {};
+    },
+  });
+
+  // 1) Customer in Meadowlark's community sees Meadowlark Roadmap + Black 4 public roadmap.
+  const customerBridge = makeBridge(Object.freeze({ generation: 11, staff: false }));
+  const customerPages = [];
+  apply({
+    react: ui.React,
+    effect(setup) { f._stopUi = setup(); },
+    reflect: { get: (name) => name === "black4Roadmap" ? customerBridge : undefined },
+    relay: { snapshot: () => ({ origin: meadowlarkOrigin, viewer, scope: `${meadowlarkOrigin}:${viewer}`, session: f.session, status: "ready" }), subscribe: () => () => {} },
+    pages: { register: (entry) => customerPages.push(entry) },
+    panels: { register() {} },
+    conversation: { registerMessageAction() {}, registerAccessory() {} },
+    agents: { addTool() {}, addInstructions() {}, snapshot: () => ({ running: [] }) },
+  });
+  const waitForText = async (drawFn, uiInst, pattern) => {
+    let tree = drawFn();
+    for (let i = 0; i < 40 && !pattern.test(uiInst.text(tree)); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      await settle();
+      tree = drawFn();
+    }
+    return tree;
+  };
+  const CustomerBoard = customerPages[0].component;
+  const drawCustomer = () => ui.expand(ui.React.createElement(CustomerBoard, {}));
+  const custTree = await waitForText(drawCustomer, ui, /Select CRM with leadership/);
+  assert.match(ui.text(custTree), /Meadowlark Roadmap/);
+  assert.match(ui.text(custTree), /Meadowlark roadmap/);
+  assert.match(ui.text(custTree), /Black 4 public roadmap/);
+  assert.match(ui.text(custTree), /Select CRM with leadership/);
+  assert.match(ui.text(custTree), /Waiting on Meadowlark/);
+  assert.doesNotMatch(ui.text(custTree), /Unblock warehouse sync/);
+
+  // 2) Staff in Black 4's community sees Customer Roadmaps portfolio across both businesses.
+  const ui2 = createMiniReact();
+  t.after(() => ui2.cleanup());
+  const staffOrigin = "wss://black4.communities.buzz.xyz";
+  const staffBridge = makeBridge(Object.freeze({ generation: 12, staff: true }));
+  const staffPages = [];
+  let stopStaff;
+  t.after(() => stopStaff?.());
+  apply({
+    react: ui2.React,
+    effect(setup) { stopStaff = setup(); },
+    reflect: { get: (name) => name === "black4Roadmap" ? staffBridge : undefined },
+    relay: { snapshot: () => ({ origin: staffOrigin, viewer, scope: `${staffOrigin}:${viewer}`, session: f.session, status: "ready" }), subscribe: () => () => {} },
+    pages: { register: (entry) => staffPages.push(entry) },
+    panels: { register() {} },
+    conversation: { registerMessageAction() {}, registerAccessory() {} },
+    agents: { addTool() {}, addInstructions() {}, snapshot: () => ({ running: [] }) },
+  });
+  const StaffBoard = staffPages[0].component;
+  const drawStaff = () => ui2.expand(ui2.React.createElement(StaffBoard, {}));
+  const staffTree = await waitForText(drawStaff, ui2, /Unblock warehouse sync/);
+  assert.match(ui2.text(staffTree), /Customer Roadmaps/);
+  assert.match(ui2.text(staffTree), /Select CRM with leadership/);
+  assert.match(ui2.text(staffTree), /Unblock warehouse sync/);
+  assert.match(ui2.text(staffTree), /Northwind/);
+  assert.match(ui2.text(staffTree), /Internal/);
+});
+
+test("Black 4 Core embeds Roadmap without colliding on any messageAction, instruction, page, panel, accessory, or tool ID", async (t) => {
+  const core = await import("../plugins/black4/plugin.js");
+  const ui = createMiniReact();
+  const cleanups = [];
+  t.after(() => {
+    ui.cleanup();
+    for (const stop of cleanups) { try { stop?.(); } catch {} }
+  });
+  const seen = {
+    pages: new Set(),
+    panels: new Set(),
+    messageActions: new Set(),
+    accessories: new Set(),
+    instructions: new Set(),
+    tools: new Set(),
+  };
+  const registerUnique = (bucket, id) => {
+    assert.ok(typeof id === "string" && id.length > 0, `${bucket} id must be non-empty`);
+    assert.equal(seen[bucket].has(id), false, `duplicate ${bucket} id "${id}" in ai.black4`);
+    seen[bucket].add(id);
+    return () => seen[bucket].delete(id);
+  };
+  const provided = new Map();
+  const ctx = {
+    pluginOwner: { id: "ai.black4", revision: "test" },
+    react: ui.React,
+    host: { request: async () => ({ status: 503, headers: {}, body: "" }) },
+    relay: { snapshot: () => ({ status: "idle" }), subscribe: () => () => {} },
+    browser: { available: () => false },
+    settingsCards: { register: () => () => {} },
+    pages: { register: (entry) => registerUnique("pages", entry.id) },
+    panels: { register: (entry) => registerUnique("panels", entry.id) },
+    conversation: {
+      registerMessageAction: (entry) => registerUnique("messageActions", entry.id),
+      registerAccessory: (entry) => registerUnique("accessories", entry.id),
+      registerLink: () => () => {},
+      registerTool: () => () => {},
+    },
+    agents: {
+      addInstructions: (entry) => registerUnique("instructions", entry.id),
+      addTool: (entry) => registerUnique("tools", entry.name),
+      snapshot: () => ({ running: [] }),
+      subscribe: () => () => {},
+    },
+    effect: (setup) => { const stop = setup(); if (typeof stop === "function") cleanups.push(stop); },
+    on: () => () => {},
+    provide: (name, value) => { provided.set(name, value); },
+    reflect: { get: (name) => provided.get(name) },
+    plugin: ({ apply: childApply }) => {
+      childApply(ctx);
+      return { dispose() {} };
+    },
+  };
+  core.apply(ctx);
+  assert.equal(seen.pages.has("board"), true, "ai.black4 should register Roadmap board page");
+  assert.equal(seen.panels.has("board"), true, "ai.black4 should register Roadmap board panel");
+  assert.equal(seen.messageActions.has("save-to-roadmap"), true);
+  assert.equal(seen.messageActions.has("send-product-feedback"), true);
+  assert.equal(seen.instructions.has("product-feedback"), true);
+  assert.equal(seen.instructions.has("roadmap-capture"), true);
+  assert.equal(seen.tools.has("roadmap_search"), true);
+  assert.equal(seen.tools.has("roadmap_capture"), true);
 });

@@ -455,6 +455,75 @@ class Base(unittest.TestCase):
         return False
 
 
+class SubscriptionQuota(Base):
+    def test_cache_reads_never_contact_provider_and_do_not_cross_sign_ins(self):
+        self.make_agent("codex")
+        fingerprint = ["original"]
+        self.a.device_cred = lambda provider: fingerprint[0]
+        calls = []
+        result = {"accountKey": "a" * 64, "plan": "pro", "windows": [
+            {"id": "codex/secondary", "label": "Weekly", "remainingPercent": 0, "resetsAt": "2026-12-14T00:00:00Z"},
+        ]}
+        self.a.codex_quota = lambda: calls.append("read") or result
+        self.assertIsNone(self.req(op="quota.read", owner=OWNER, provider="codex", cached=True)["quota"])
+        self.assertEqual(calls, [])
+        actual = self.req(op="quota.read", owner=OWNER, provider="codex")["quota"]
+        self.assertEqual(actual["windows"], result["windows"])
+        self.assertEqual(self.req(op="quota.read", owner=OWNER, provider="codex", cached=True)["quota"], actual)
+        self.assertEqual(calls, ["read"])
+        fingerprint[0] = "replacement"
+        self.assertIsNone(self.req(op="quota.read", owner=OWNER, provider="codex", cached=True)["quota"])
+        self.assertEqual(calls, ["read"])
+        self.assertFalse(self.req(op="quota.read", owner="another@example.net", provider="codex")["ok"])
+
+    def test_claude_meters_come_from_response_headers(self):
+        key, windows = self.a.claude_quota_windows({
+            "Anthropic-Ratelimit-Unified-7d-Utilization": "0.19", "anthropic-ratelimit-unified-7d-reset": "1797289200",
+            "anthropic-ratelimit-unified-5h-utilization": "0.5", "anthropic-ratelimit-unified-overage-utilization": "0.0",
+            "anthropic-ratelimit-unified-7d_opus-utilization": "nope",
+            "anthropic-organization-id": "00000000-0000-4000-8000-000000000001"})
+        self.assertEqual([(w["id"], w["label"], w["remainingPercent"]) for w in windows],
+                         [("claude/5h", "5 hours", 50.0), ("claude/7d", "Weekly", 81.0)])
+        self.assertEqual(windows[1]["resetsAt"], "2026-12-14T23:00:00Z")
+        self.assertIsNone(windows[0]["resetsAt"])
+        self.assertRegex(key, r"^[0-9a-f]{64}$")
+        self.assertIsNone(self.a.claude_quota_windows({"anthropic-organization-id": "not an id"})[0])
+
+    def test_antigravity_meters_come_from_its_usage_command(self):
+        reply = {"num_turns": 0, "command": {"name": "usage", "data": {"groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"window": "weekly", "remaining_fraction": 0.68, "reset_time": "2026-12-12T22:05:39Z"},
+                {"window": "5h", "remaining_fraction": 1.5, "reset_time": "2026-12-09T06:05:39Z"}]},
+            {"name": "Claude and GPT models", "buckets": [{"window": "5h", "remaining_fraction": 1, "reset_time": ""}]},
+            {"name": "", "buckets": [{"window": "weekly", "remaining_fraction": 0.1}]}]}}}
+        self.assertEqual(self.a.antigravity_quota_windows(reply), [
+            {"id": "Gemini Models/weekly", "label": "Gemini · Weekly", "remainingPercent": 68.0, "resetsAt": "2026-12-12T22:05:39Z"},
+            {"id": "Claude and GPT models/5h", "label": "Claude and GPT · 5 hours", "remainingPercent": 100, "resetsAt": None}])
+        self.assertEqual(self.a.antigravity_quota_windows({"command": None}), [])
+
+    def test_antigravity_quota_reads_a_copy_of_the_sign_in_and_leaves_no_trace(self):
+        self.a.use_account(OWNER)
+        home = self.a.HOMES / "antigravity"
+        cred = home.joinpath(*self.a.AGY["cred"])
+        self.a.private_dir(cred.parent)
+        self.a.write_private(cred, json.dumps({"token": {"refresh_token": "r1"}, "id_token_email": "Staff@Example.org"}))
+        seen = {}
+        def fake_run(argv, env, cwd, **kw):
+            copy = Path(env["HOME"]).joinpath(".gemini", *self.a.AGY["cred"])
+            seen.update(argv=argv, home=env["HOME"], copied=json.loads(copy.read_text()))
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"num_turns": 0, "command": {"data": {"groups": [
+                {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.5, "reset_time": None}]}]}}}), "")
+        with mock.patch.object(self.a.shutil, "which", lambda name, path=None: "/opt/agy-quota" if name == "agy-quota" else None), \
+             mock.patch.object(self.a.subprocess, "run", fake_run):
+            quota = self.a.antigravity_quota()
+        self.assertEqual(seen["argv"], ["/opt/agy-quota", "usage", "--json"])
+        self.assertEqual(seen["copied"]["token"]["refresh_token"], "r1")
+        self.assertNotEqual(Path(seen["home"]), home)
+        self.assertFalse(Path(seen["home"]).exists(), "the scratch copy of the sign-in is removed")
+        self.assertEqual(quota["windows"][0]["remainingPercent"], 50.0)
+        self.assertEqual(quota["accountKey"], self.a.hashlib.sha256(b"antigravity\nstaff@example.org").hexdigest())
+
+
 class PureLogic(unittest.TestCase):
     def setUp(self):
         self.a = load()
@@ -4360,6 +4429,301 @@ class DroppedMentions(Base):
         self.a.defer_apply = lambda d, audience=False: None
         self.a.handle_dropped(self.d)
         self.assertEqual(self.sends(), [])
+
+
+# ---------------------------------------------------------------- alerts
+
+ALERT_CHANNEL = "6f1c7c1e-1d5b-4c55-9d43-0c1f0b6a2f10"
+ALERT_SUB = "projects/example-ops/subscriptions/monitoring-to-buzz"
+FAKE_GCE_TOKEN = "ya29.fake-access-token-" + "G" * 32  # what the fake metadata server hands out; not a credential
+STARTED = 1765238580  # 2025-12-09T00:03:00Z: 4:03 PM PST the evening before
+POST_ID = "f" * 64
+
+
+def incident(**over):
+    """A Cloud Monitoring Pub/Sub notification's incident (schema 1.2), open."""
+    base = {"incident_id": "0.abc123", "scoping_project_id": "example-ops", "state": "open", "policy_name": "CPU high",
+            "condition_name": "VM Instance - CPU utilization", "summary": "CPU utilization for black4-host is above the threshold of 0.9 with a value of 0.95.",
+            "url": "https://console.cloud.google.com/monitoring/alerting/incidents/0.abc123?project=example-ops",
+            "started_at": STARTED, "ended_at": None, "resource_display_name": "black4-host",
+            "resource": {"type": "gce_instance", "labels": {"instance_id": "1", "zone": "us-west1-b"}}}
+    return {**base, **over}
+
+
+def pubsub(data, ack="ack-1", mid="m-1"):
+    """One receivedMessages row as Pub/Sub's pull answers it; `data` is an incident, a str or raw bytes."""
+    import base64
+    if isinstance(data, dict): data = json.dumps({"version": "1.2", "incident": data}).encode()
+    elif isinstance(data, str): data = data.encode()
+    return {"ackId": ack, "message": {"data": base64.b64encode(data).decode(), "messageId": mid, "publishTime": "2025-12-08T23:23:01.000Z"}}
+
+
+class FakeAnswer:
+    """What urlopen gives back: a context manager with a status and a body."""
+    def __init__(self, status, body): self.status, self.body = status, json.dumps(body).encode()
+    def read(self): return self.body
+    def __enter__(self): return self
+    def __exit__(self, *exc): return False
+
+
+class Alerts(Base):
+    """One agent on the VM relays Cloud Monitoring's Pub/Sub notifications
+    into a Buzz channel: the metadata server, Pub/Sub and the buzz CLI are all
+    stood in for here; nothing reaches the network."""
+
+    def setUp(self):
+        super().setUp()
+        self.d = self.make_agent()
+        self.set_alerts()
+        self.queue, self.google, self.acked, self.sends = [], [], [], []
+        self.token_ok, self.pull_status = True, 200
+        self.buzz_fails = lambda argv: False
+        patcher = mock.patch("urllib.request.urlopen", side_effect=self.urlopen)
+        patcher.start(); self.addCleanup(patcher.stop)
+        self.a.buzz = self.buzz
+        self.a.spawn_alerts = lambda d: self.a.relay_alerts(d)  # in this process, never detached
+
+    def set_alerts(self, value={"channel": ALERT_CHANNEL, "subscription": ALERT_SUB}):
+        r = self.req(op="settings.set", pubkey=self.d.name, alerts=value)
+        self.assertTrue(r["ok"], r)
+        return r
+
+    def urlopen(self, req, timeout=None):
+        """The metadata server and Pub/Sub. Every call is noted: method, url,
+        headers and the JSON body."""
+        self.assertIsNotNone(timeout, "every call has a timeout")
+        self.assertTrue(0 < timeout <= 30, timeout)
+        body = json.loads(req.data) if req.data else None
+        self.google.append((req.get_method(), req.full_url, dict(req.header_items()), body))
+        if req.full_url == self.a.METADATA_TOKEN_URL:
+            self.assertEqual(req.get_header("Metadata-flavor"), "Google")
+            return FakeAnswer(200, {"access_token": FAKE_GCE_TOKEN, "expires_in": 3599, "token_type": "Bearer"}) if self.token_ok else FakeAnswer(404, {})
+        self.assertEqual(req.get_header("Authorization"), "Bearer " + FAKE_GCE_TOKEN)
+        if req.full_url == f"https://pubsub.googleapis.com/v1/{ALERT_SUB}:pull":
+            self.assertEqual(body, {"maxMessages": 20})
+            if self.pull_status != 200: return FakeAnswer(self.pull_status, {"error": {"code": self.pull_status, "status": "PERMISSION_DENIED"}})
+            rows, self.queue = self.queue, []  # pulled once; what is not acked comes back when the test puts it back
+            return FakeAnswer(200, {"receivedMessages": rows} if rows else {})
+        if req.full_url == f"https://pubsub.googleapis.com/v1/{ALERT_SUB}:acknowledge":
+            self.acked.extend(body["ackIds"])
+            return FakeAnswer(200, {})
+        self.fail(f"unexpected call {req.full_url}")
+
+    def buzz(self, d, *args, timeout=30):
+        argv = list(args)
+        self.sends.append(argv)
+        self.assertEqual(d, self.d)
+        self.assertLessEqual(timeout, 30)
+        if self.buzz_fails(argv):
+            return subprocess.CompletedProcess(argv, 2, stdout="", stderr='{"error":"network_error","message":"relay unreachable","retryable":true}')
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"event_id": POST_ID, "accepted": True}), stderr="")
+
+    def content(self, send):
+        return send[send.index("--content") + 1]
+
+    def state(self):
+        return json.loads((self.d / "alerts.json").read_text())
+
+    def test_the_setting_is_checked_and_shown(self):
+        for bad in ("x", [], {"channel": ALERT_CHANNEL}, {"subscription": ALERT_SUB}, {"channel": "not-a-uuid", "subscription": ALERT_SUB},
+                    {"channel": ALERT_CHANNEL, "subscription": "monitoring-to-buzz"}, {"channel": ALERT_CHANNEL, "subscription": "projects/p/topics/t"},
+                    {"channel": ALERT_CHANNEL, "subscription": "projects/example-ops/subscriptions/x"}):
+            r = self.req(op="settings.set", pubkey=self.d.name, alerts=bad)
+            self.assertFalse(r["ok"], bad)
+            self.assertIn("alerts", r["error"])
+        self.assertEqual(self.a.read_settings(self.d)["alerts"], {"channel": ALERT_CHANNEL, "subscription": ALERT_SUB}, "a refused value changes nothing")
+        self.assertEqual(self.req(op="status", pubkey=self.d.name)["alerts"], {"channel": ALERT_CHANNEL, "subscription": ALERT_SUB})
+        self.assertEqual(self.req(op="list")["agents"][0]["alerts"], {"channel": ALERT_CHANNEL, "subscription": ALERT_SUB})
+        upper = self.set_alerts({"channel": ALERT_CHANNEL.upper(), "subscription": ALERT_SUB})
+        self.assertEqual(upper["alerts"]["channel"], ALERT_CHANNEL, "a channel id is kept lower-case")
+        self.set_alerts(None)
+        self.assertNotIn("alerts", self.a.read_settings(self.d))
+        self.assertIsNone(self.req(op="status", pubkey=self.d.name)["alerts"])
+
+    def test_changing_alerts_alone_restarts_nothing(self):
+        self.sign_in()
+        self.set_alerts(None)
+        self.assertIsNone(self.a.running(self.d), "the relay is agentctl's own work, not buzz-acp's")
+
+    def test_an_open_incident_is_posted(self):
+        self.queue = [pubsub(incident())]
+        r = self.a.relay_alerts(self.d)
+        self.assertEqual(r, {"received": 1, "posted": 1, "acked": 1, "held": 0})
+        self.assertEqual(len(self.sends), 1)
+        send = self.sends[0]
+        self.assertEqual(send[:4], ["messages", "send", "--channel", ALERT_CHANNEL])
+        self.assertNotIn("--reply-to", send)
+        text = self.content(send)
+        self.assertEqual(text.splitlines()[0], "🔴 CPU high: CPU utilization for black4-host is above the threshold of 0.9 with a value of 0.95.")
+        self.assertIn("Started 4:03 PM PST, Dec 8", text)
+        self.assertIn("https://console.cloud.google.com/monitoring/alerting/incidents/0.abc123?project=example-ops", text)
+        self.assertEqual(self.acked, ["ack-1"])
+        kept = self.state()["incidents"]["0.abc123"]
+        self.assertEqual((kept["event"], kept["posted"], kept["startedAt"]), (POST_ID, ["open"], STARTED))
+        # The token went to Google in a header and nowhere else.
+        methods = [(m, u.rsplit("/", 1)[-1]) for m, u, _, _ in self.google]
+        self.assertEqual(methods, [("GET", "token"), ("POST", "monitoring-to-buzz:pull"), ("POST", "monitoring-to-buzz:acknowledge")])
+        for f in (self.a.RUN / "alerts.log", self.a.RUN / "supervisor.log", self.d / "alerts.json"):
+            if f.exists(): self.assertNotIn(FAKE_GCE_TOKEN, f.read_text())
+        self.assertNotIn(FAKE_GCE_TOKEN, json.dumps(self.sends))
+        self.assertTrue((self.a.RUN / "alerts.log").read_text().strip().endswith("1 received, 1 posted, 1 acknowledged, 0 held"))
+
+    def test_a_close_replies_in_the_open_message_thread(self):
+        self.queue = [pubsub(incident())]
+        self.a.relay_alerts(self.d)
+        self.queue = [pubsub(incident(state="closed", ended_at=STARTED + 17 * 60 + 20), ack="ack-2", mid="m-2")]
+        r = self.a.relay_alerts(self.d)
+        self.assertEqual((r["posted"], r["acked"]), (1, 1))
+        self.assertEqual(len(self.sends), 2)
+        send = self.sends[1]
+        self.assertEqual(send[send.index("--reply-to") + 1], POST_ID)
+        self.assertEqual(self.content(send), "✅ Recovered: CPU high (after 17 min)")
+        self.assertEqual(self.acked, ["ack-1", "ack-2"])
+        self.assertEqual(self.state()["incidents"]["0.abc123"]["posted"], ["open", "closed"])
+
+    def test_a_close_with_no_known_open_is_a_message_of_its_own(self):
+        self.queue = [pubsub(incident(state="closed", ended_at=STARTED + 300), ack="ack-9")]
+        self.a.relay_alerts(self.d)
+        self.assertEqual(len(self.sends), 1)
+        self.assertNotIn("--reply-to", self.sends[0])
+        self.assertEqual(self.content(self.sends[0]), "✅ Recovered: CPU high (after 5 min)")
+        self.assertEqual(self.acked, ["ack-9"])
+
+    def test_a_repeated_delivery_is_acked_but_not_posted_again(self):
+        self.queue = [pubsub(incident())]
+        self.a.relay_alerts(self.d)
+        self.queue = [pubsub(incident(), ack="ack-again")]  # Pub/Sub delivers at least once
+        r = self.a.relay_alerts(self.d)
+        self.assertEqual(r, {"received": 1, "posted": 0, "acked": 1, "held": 0})
+        self.assertEqual(len(self.sends), 1)
+        self.assertEqual(self.acked, ["ack-1", "ack-again"])
+
+    def test_a_failed_post_is_not_acked_and_comes_round_again(self):
+        self.buzz_fails = lambda argv: True
+        self.queue = [pubsub(incident())]
+        r = self.a.relay_alerts(self.d)
+        self.assertEqual(r, {"received": 1, "posted": 0, "acked": 0, "held": 1})
+        self.assertEqual(self.acked, [])
+        self.assertNotIn("0.abc123", self.state()["incidents"])
+        self.assertEqual([m for m, u, _, _ in self.google if u.endswith(":acknowledge")], [], "nothing to acknowledge, no call")
+        # Buzz is back; Pub/Sub delivers the message again.
+        self.buzz_fails = lambda argv: False
+        self.queue = [pubsub(incident(), ack="ack-redelivered")]
+        self.a.relay_alerts(self.d)
+        self.assertEqual(len(self.sends), 2)
+        self.assertEqual(self.acked, ["ack-redelivered"])
+
+    def test_one_failure_holds_up_no_other_message(self):
+        self.buzz_fails = lambda argv: "Disk full" in self.content(argv)
+        self.queue = [pubsub(incident(incident_id="0.disk", policy_name="Disk full"), ack="ack-disk", mid="m-disk"),
+                      pubsub(incident(incident_id="0.cpu"), ack="ack-cpu", mid="m-cpu")]
+        r = self.a.relay_alerts(self.d)
+        self.assertEqual(r, {"received": 2, "posted": 1, "acked": 1, "held": 1})
+        self.assertEqual(self.acked, ["ack-cpu"])
+        self.assertEqual(sorted(self.state()["incidents"]), ["0.cpu"])
+
+    def test_a_payload_that_is_not_monitorings_is_still_posted(self):
+        self.queue = [pubsub("hello, not JSON at all", ack="ack-text", mid="m-text"),
+                      pubsub(b"\xff\xfe binary", ack="ack-bin", mid="m-bin"),
+                      pubsub(json.dumps({"version": "1.2", "incident": "nope"}), ack="ack-shape", mid="m-shape")]
+        r = self.a.relay_alerts(self.d)
+        self.assertEqual(r, {"received": 3, "posted": 3, "acked": 3, "held": 0})
+        texts = [self.content(s) for s in self.sends]
+        self.assertTrue(all(t.startswith("⚠️ Alert (not Monitoring's shape): ") for t in texts), texts)
+        self.assertIn("hello, not JSON at all", texts[0])
+        self.assertIn("nope", texts[2])
+        self.assertEqual(self.acked, ["ack-text", "ack-bin", "ack-shape"])
+        # Delivered again: known by its message id, acked, not posted twice.
+        self.queue = [pubsub("hello, not JSON at all", ack="ack-text-2", mid="m-text")]
+        self.a.relay_alerts(self.d)
+        self.assertEqual(len(self.sends), 3)
+        self.assertEqual(self.acked[-1], "ack-text-2")
+
+    def test_a_long_unreadable_payload_is_cut_short(self):
+        self.queue = [pubsub("x" * 5000)]
+        self.a.relay_alerts(self.d)
+        text = self.content(self.sends[0])
+        self.assertLess(len(text), 1600)
+        self.assertTrue(text.endswith("…"))
+
+    def test_state_is_pruned_after_fourteen_days(self):
+        now = time.time()
+        self.a.write_private(self.d / "alerts.json", json.dumps({"at": 0, "incidents": {
+            "0.old": {"event": POST_ID, "posted": ["open", "closed"], "at": now - 15 * 86400},
+            "0.recent": {"event": POST_ID, "posted": ["open"], "at": now - 13 * 86400},
+            "junk": "not a record"}}))
+        r = self.a.relay_alerts(self.d)
+        self.assertEqual(r, {"received": 0, "posted": 0, "acked": 0, "held": 0})
+        self.assertEqual(sorted(self.state()["incidents"]), ["0.recent"])
+        self.assertEqual(self.sends, [])
+        self.assertAlmostEqual(self.state()["at"], now, delta=5)
+
+    def test_no_alerts_setting_means_no_call_at_all(self):
+        self.set_alerts(None)
+        spawned = []
+        self.a.spawn_alerts = lambda d: spawned.append(d)
+        self.a.supervise_pass()
+        self.assertEqual(spawned, [])
+        self.assertEqual(self.a.relay_alerts(self.d), {"skipped": "no alerts setting"})
+        self.assertEqual(self.google, [])
+        self.assertEqual(self.sends, [])
+        self.assertFalse((self.d / "alerts.json").exists())
+
+    def test_the_supervisor_runs_a_pass_about_every_minute(self):
+        spawned = []
+        self.a.spawn_alerts = lambda d: spawned.append(d.name)
+        self.a.supervise_pass()
+        self.a.supervise_pass()
+        self.assertEqual(spawned, [self.d.name], "once a minute, not every five-second pass")
+        self.a.ALERTS_SPAWNED.clear()  # a new supervisor...
+        self.a.write_private(self.d / "alerts.json", json.dumps({"at": time.time() - 30, "incidents": {}}))
+        self.a.supervise_pass()
+        self.assertEqual(spawned, [self.d.name], "...still waits for the minute a pass 30 s ago started")
+        self.a.write_private(self.d / "alerts.json", json.dumps({"at": time.time() - 61, "incidents": {}}))
+        self.a.supervise_pass()
+        self.assertEqual(spawned, [self.d.name] * 2)
+        # Not activated: nothing, whatever the setting says.
+        s = self.a.read_settings(self.d); s.pop("auth"); self.a.write_settings(self.d, s)
+        self.a.ALERTS_SPAWNED.clear()
+        (self.d / "alerts.json").unlink()
+        self.a.supervise_pass()
+        self.assertEqual(spawned, [self.d.name] * 2)
+
+    def test_two_passes_never_run_at_once(self):
+        import fcntl
+        held = open(self.d / "alerts.lock", "a")
+        fcntl.flock(held, fcntl.LOCK_EX)
+        self.queue = [pubsub(incident())]
+        self.assertEqual(self.a.relay_alerts(self.d), {"skipped": "a pass is running"})
+        self.assertEqual(self.google, [])
+        held.close()
+        self.assertEqual(self.a.relay_alerts(self.d)["posted"], 1)
+
+    def test_no_token_or_a_refused_pull_posts_nothing_and_acks_nothing(self):
+        self.token_ok = False
+        self.queue = [pubsub(incident())]
+        self.assertEqual(self.a.relay_alerts(self.d), {"error": "no token"})
+        self.assertEqual(len(self.google), 1)
+        self.token_ok, self.pull_status = True, 403
+        self.assertEqual(self.a.relay_alerts(self.d), {"error": "pull failed"})
+        self.assertEqual(self.sends, [])
+        self.assertEqual(self.acked, [])
+        log = (self.a.RUN / "alerts.log").read_text()
+        self.assertIn("no token from the metadata server", log)
+        self.assertIn("pull of projects/example-ops/subscriptions/monitoring-to-buzz failed", log)
+        self.assertNotIn(FAKE_GCE_TOKEN, log)
+
+    def test_the_text_of_an_alert(self):
+        a = self.a
+        self.assertEqual(a.pacific(STARTED), "4:03 PM PST, Dec 8")
+        self.assertEqual(a.pacific("2025-07-04T19:05:00Z"), "12:05 PM PDT, Jul 4")
+        self.assertEqual(a.pacific("soon"), "soon")
+        self.assertEqual(a.alert_text(incident(summary=None, url=None, started_at=None)), "🔴 CPU high")
+        self.assertEqual(a.alert_text(incident(policy_name=None, summary="  two\n lines  ")), "🔴 VM Instance - CPU utilization: two lines\nStarted 4:03 PM PST, Dec 8 · https://console.cloud.google.com/monitoring/alerting/incidents/0.abc123?project=example-ops")
+        self.assertEqual(a.alert_text(incident(state="acknowledged", summary="s", url="javascript:x", started_at="bad")), "ℹ️ CPU high: s (acknowledged)")
+        self.assertEqual(a.alert_text(incident(state="closed", started_at=None, ended_at=STARTED + 60), {"startedAt": STARTED}), "✅ Recovered: CPU high (after 1 min)")
+        self.assertEqual(a.alert_text(incident(state="closed", started_at=None, ended_at=None)), "✅ Recovered: CPU high")
+        self.assertEqual(a.alert_text({"incident_id": "x", "state": "open"}), "🔴 Alert")
 
 
 # ---------------------------------------------------------------- enrolling an agent at a sign-in community

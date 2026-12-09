@@ -121,7 +121,7 @@ function fleetFollowers(notify) {
 }
 
 /** This computer's own agents, as the model's `device` rows: one per identity, every community it is in. */
-function fleetDevice(agents, viewer) {
+function fleetDevice(agents, viewer, readUsage) {
   let snapshot;
   try { snapshot = agents?.snapshot?.(); } catch { snapshot = undefined; }
   if (!snapshot) return { device: [], state: "error", note: "Buzz's agents aren't readable here" };
@@ -135,6 +135,7 @@ function fleetDevice(agents, viewer) {
       pubkey: agent.pubkey, name: agent.name, picture: agent.picture,
       owner: agent.owner ? { pubkey: agent.owner, name: agent.owner === viewer ? "You" : undefined } : undefined,
       harness: typeof agent.type === "string" ? agent.type.split("/").pop() : undefined,
+      subscriptionProvider: fleetLocalSubscription(agent.type),
       model: typeof agent.config?.model === "string" ? agent.config.model : undefined,
       place: agent.place ?? "here", relays: [],
       editable: !!viewer && agent.owner === viewer && agent.place !== "elsewhere", joinable: joinable.has(agent.pubkey),
@@ -142,7 +143,12 @@ function fleetDevice(agents, viewer) {
     };
     if (agent.relay && !row.relays.includes(agent.relay)) row.relays.push(agent.relay);
     if (agent.configProblem && !row.configProblem) row.configProblem = agent.configProblem;
-    if (agent.place === "here") row.place = "here";
+    if (agent.place === "here") {
+      row.place = "here";
+      if (row.subscriptionProvider && !row.usage && viewer === agent.owner) {
+        try { row.usage = readUsage?.(agent, row.subscriptionProvider); } catch {}
+      }
+    }
     rows.set(agent.pubkey, row);
   }
   return { device: [...rows.values()], state: snapshot.status === "ready" ? "live" : snapshot.status === "error" ? "error" : "partial", note: snapshot.error };
@@ -242,7 +248,7 @@ const fleetHostRow = (host) => ({ id: host.id, label: host.label ?? host.id, kin
  * host's agentctl reply (bind the plugin's askMachine with its `ask` and host list); `viewerKey()` is this
  * Buzz's pubkey. Clocks are injectable for tests.
  */
-function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = null, now = () => Date.now(),
+function fleetCollector(ctx, { call, hosts = [], refreshHosts, askMachine, viewerKey, readDevice, teams = null, now = () => Date.now(),
   setTimer = setTimeout, clearTimer = clearTimeout, setRepeat = setInterval, clearRepeat = clearInterval } = {}) {
   const listeners = new Set();
   let snapshot = null;
@@ -355,13 +361,14 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = 
     for (const session of [...sessionOffs.keys()]) if (!seen.has(session)) unwatch(session);
     if (notOpen.length) buzz = noted(buzz, `${notOpen.length} ${notOpen.length === 1 ? "community isn't" : "communities aren't"} open on this computer`);
     if (offline.length) buzz = noted(buzz, `${offline.join(", ")} ${offline.length === 1 ? "isn't" : "aren't"} connected`);
-    const device = fleetDevice(ctx.agents, viewer);
+    const device = readDevice ? readDevice(viewer) : fleetDevice(ctx.agents, viewer);
     if (device.state !== "live") buzz = noted(buzz, device.note ?? "Buzz's agents are still loading");
-    snapshot = buildFleet({
+    snapshot = { ...buildFleet({
       now: at, viewer, communities, members, device: device.device, links: remote.links, seats: [], hosts: remote.hostRows, businessNames: remote.businessNames, owners,
       waiting: { items: waiting, notCounted },
       sources: { buzz, platform: remote.platform, hosts: remote.hostsSource },
-    });
+    }), subscriptions: { ...fleetSubscriptionUsage(remote.hostRows, device, remote.businessNames),
+      directoryUnavailable: remote.directoryUnavailable === true } };
     publish();
   };
 
@@ -390,33 +397,40 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = 
   };
   /** Every authorized host's `list`, in parallel; a host that fails keeps its last agents and says so. */
   const readHosts = async () => {
+    const directoryUnavailable = typeof refreshHosts === "function" && !await Promise.resolve().then(refreshHosts).catch(() => false);
     const list = hostList();
     const at = () => fleetIsoAt(now());
-    if (!list.length) return { hostRows: [], hostsSource: { state: "live", at: at(), note: "No agent machines or cloud hosts are authorized" } };
+    if (!list.length) return { hostRows: [], directoryUnavailable, hostsSource: directoryUnavailable
+      ? { state: "error", at: at(), note: "Black 4’s managed host directory is unavailable" }
+      : { state: "live", at: at(), note: "No agent machines or cloud hosts are authorized" } };
     if (typeof askMachine !== "function") {
-      return { hostRows: list.map((host) => ({ ...fleetHostRow(host), healthy: null, agents: [] })), hostsSource: { state: "signed-out", at: at(), note: "Sign in to Black 4 to reach its machines" } };
+      return { hostRows: list.map((host) => ({ ...fleetHostRow(host), healthy: null, agents: [] })), directoryUnavailable, hostsSource: { state: "signed-out", at: at(), note: "Sign in to Black 4 to reach its machines" } };
     }
     const rows = await Promise.all(list.map(async (host) => {
       const row = fleetHostRow(host);
       try {
         const reply = await askMachine(host, { op: "list" }, { timeoutMs: FLEET_HOST_TIMEOUT_MS });
         if (reply && reply.ok === false) throw new Error(reply.error || "The host refused the request.");
-        const agents = (reply?.agents ?? []).filter((entry) => FLEET_KEY.test(entry?.pubkey ?? "")).map(fleetHostAgent);
-        return { ...row, healthy: true, checkedAt: at(), agents };
+        if (!Array.isArray(reply?.agents)) throw new Error("The host didn't return its agent list.");
+        const agents = reply.agents.filter((entry) => FLEET_KEY.test(entry?.pubkey ?? "")).map(fleetHostAgent);
+        const checkedAt = at();
+        return { ...row, healthy: true, checkedAt, lastReadAt: checkedAt, agents };
       } catch (error) {
-        const prior = remote.hostRows.find((p) => p.id === row.id)?.agents ?? [];
+        const prior = remote.hostRows.find((p) => p.id === row.id);
+        const cached = { agents: prior?.agents ?? [], lastReadAt: prior?.lastReadAt ?? null };
         // Black 4 wants the person to approve this sign-in before it asks any host: nothing is known about the host yet,
         // so it is never called down. The page offers Approve in browser instead.
-        if (error?.code === "approval") return { ...row, healthy: null, needsApproval: true, checkedAt: at(), error: fleetText(error), agents: prior };
-        return { ...row, healthy: false, checkedAt: at(), error: fleetText(error), agents: prior };
+        if (error?.code === "approval") return { ...row, healthy: null, needsApproval: true, checkedAt: at(), error: fleetText(error), ...cached };
+        return { ...row, healthy: false, checkedAt: at(), error: fleetText(error), ...cached };
       }
     }));
     const down = rows.filter((row) => row.healthy === false).map((row) => row.label);
     const waiting = rows.filter((row) => row.needsApproval).map((row) => row.label);
-    const notes = [down.length ? `${down.join(", ")} didn't answer` : null, waiting.length ? `${waiting.join(", ")} ${waiting.length === 1 ? "waits" : "wait"} for your approval` : null].filter(Boolean);
+    const notes = [directoryUnavailable ? "Black 4’s managed host directory is unavailable" : null,
+      down.length ? `${down.join(", ")} didn't answer` : null, waiting.length ? `${waiting.join(", ")} ${waiting.length === 1 ? "waits" : "wait"} for your approval` : null].filter(Boolean);
     const hostsSource = !notes.length ? { state: "live", at: at() }
       : { state: down.length === rows.length ? "error" : "partial", at: at(), note: notes.join("; ") };
-    return { hostRows: rows, hostsSource };
+    return { hostRows: rows, hostsSource, directoryUnavailable };
   };
   const readRemote = () => {
     if (remote.inFlight) return remote.inFlight;

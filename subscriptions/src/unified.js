@@ -3,7 +3,16 @@ export function apply(ctx) {
   const React = ctx.react;
   const h = React.createElement;
   const windows = /^Win/i.test(globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.platform ?? "");
-  const active = providers.filter((spec) => !windows || spec.windowsInstall).map((spec) => registerSubscription(ctx, spec));
+  const usage = subscriptionUsageStore();
+  const active = providers.filter((spec) => !windows || spec.windowsInstall).map((spec) => registerSubscription(ctx, spec, usage));
+  ctx.provide?.("black4SubscriptionUsage", Object.freeze({
+    snapshot: usage.snapshot,
+    quotas: () => active.map((entry) => entry.quota()).filter(Boolean),
+    async refreshQuotas(providers) {
+      return (await Promise.all(active.filter((entry) => providers.includes(entry.provider === "gemini" ? "antigravity" : entry.provider))
+        .map((entry) => entry.refreshQuota()))).filter(Boolean);
+    },
+  }));
   const ui = buzzUi(React);
   const lookup = (name) => { try { return ctx.reflect?.get?.(name); } catch { return undefined; } };
   const updates = createUpdateWatch({

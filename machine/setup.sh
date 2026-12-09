@@ -60,6 +60,15 @@ ANTIGRAVITY_BUILD=1.5.18-6386224290725888
 ANTIGRAVITY_SHA512=d10e124f5eb4da94ebb6c494cd2e7b38744f9f66e8e87145d2cbad1cbd3c4160fd88a79cd4220dfce7c9da0ddead652346bcc839914575f6447438ae8d1d5dcc  # cli_mac_arm64.tar.gz
 ANTIGRAVITY_SHA512_LINUX_X64=ef379ec869719112f696e8c7cfddf776618712e58fc38e53df80801d6528abb4677782c7c8778f9c09c9123fa44c2c32675d228c06f2a8f7a8f4214e75f5bb26  # cli_linux_x64.tar.gz
 ANTIGRAVITY_SHA512_LINUX_ARM64=6c59cbce5a7632083dd4ef594296e52ce0abdc12f8b4ecb55523e093748cf178f8f8383d7e51e9ed7859ea6e46c83a43a7b46364b0e033dd13afb24d6bfbe4c8  # cli_linux_arm64.tar.gz
+# The Antigravity quota reader: a newer build used only for `agy usage`, which
+# the agents' build above lacks. Agents never run it; agentctl runs it on a
+# private copy of a sign-in, so it never touches an agent's home. It is not
+# needed to run agents, so a failed download only leaves quota unread.
+AGY_QUOTA_VERSION=1.5.27
+AGY_QUOTA_BUILD=1.5.27-6126849739325440
+AGY_QUOTA_SHA512=3a6b3b50c27d2977439518818bfedb18f76df7248be7b0a9fe8cfdc2fd70e1fdd761be1fff08ef58311f9b90484ae80cf169d00a4925ecbdd8307875423b1ff2  # cli_mac_arm64.tar.gz
+AGY_QUOTA_SHA512_LINUX_X64=10e4b681c388e020d56f25e07c1838d5dee2a23a57b2cd36bc354c02a58d212b6cbc3b0b7e713c8acd697ac1e74317abbd60aeebb6351ae21c3a158c7ecef8be  # cli_linux_x64.tar.gz
+AGY_QUOTA_SHA512_LINUX_ARM64=a3fd0c0844122e9c49471dca97064a34767291243466465be87ade0a258c2f3f36b206b3d0b3c4d281464a8541f56f8675c179952bb258b75d018b95e4d2bf23  # cli_linux_arm64.tar.gz
 # The browser, on Linux: Playwright's Chromium, headless. The npm package is
 # pinned; `playwright install chromium` fetches the Chromium build that
 # version was released with. A Mac has its own browsers.
@@ -88,12 +97,12 @@ case "$(uname -s)-$(uname -m)" in
   Linux-x86_64)
     OS=linux; NODE_PLATFORM=linux-x64; NODE_SHA256=$NODE_SHA256_LINUX_X64
     GROK_FILE="grok-$GROK_VERSION-linux-x86_64.gz"; GROK_SHA256=$GROK_SHA256_LINUX_X64
-    AGY_FILE=linux-x64/cli_linux_x64.tar.gz; ANTIGRAVITY_SHA512=$ANTIGRAVITY_SHA512_LINUX_X64
+    AGY_FILE=linux-x64/cli_linux_x64.tar.gz; ANTIGRAVITY_SHA512=$ANTIGRAVITY_SHA512_LINUX_X64; AGY_QUOTA_SHA512=$AGY_QUOTA_SHA512_LINUX_X64
     BUZZ_DEB_ARCH=amd64; BUZZ_DEB_SHA256=$BUZZ_DEB_SHA256_AMD64 ;;
   Linux-aarch64)
     OS=linux; NODE_PLATFORM=linux-arm64; NODE_SHA256=$NODE_SHA256_LINUX_ARM64
     GROK_FILE="grok-$GROK_VERSION-linux-aarch64.gz"; GROK_SHA256=$GROK_SHA256_LINUX_ARM64
-    AGY_FILE=linux-arm/cli_linux_arm64.tar.gz; ANTIGRAVITY_SHA512=$ANTIGRAVITY_SHA512_LINUX_ARM64
+    AGY_FILE=linux-arm/cli_linux_arm64.tar.gz; ANTIGRAVITY_SHA512=$ANTIGRAVITY_SHA512_LINUX_ARM64; AGY_QUOTA_SHA512=$AGY_QUOTA_SHA512_LINUX_ARM64
     BUZZ_DEB_ARCH= ;;  # Buzz 0.5.30 publishes no Linux arm64 package
   *) echo "this script is for Apple Silicon Macs and Linux on x86_64 or aarch64, not $(uname -s) $(uname -m)" >&2; exit 1 ;;
 esac
@@ -232,6 +241,26 @@ if [ ! -x "$AGY_DIR/agy" ]; then
   trap - EXIT
 fi
 ln -sfn "$AGY_DIR/agy" "$BIN/agy"
+
+# The Antigravity quota reader (see AGY_QUOTA_VERSION). Optional: any failure
+# leaves the last good reader, or none, and setup goes on.
+AGY_QUOTA_DIR="$VENDOR/antigravity-quota-$AGY_QUOTA_VERSION"
+if [ ! -x "$AGY_QUOTA_DIR/agy" ]; then
+  tmp=$(mktemp -d "$VENDOR/.antigravity-quota.XXXXXX")
+  echo "downloading the Antigravity quota reader $AGY_QUOTA_VERSION"
+  if /usr/bin/curl -fsSL -o "$tmp/agy.tar.gz" "https://storage.googleapis.com/antigravity-public/antigravity-cli/$AGY_QUOTA_BUILD/$AGY_FILE" \
+    && [ "$(digest 512 "$tmp/agy.tar.gz")" = "$AGY_QUOTA_SHA512" ] \
+    && /usr/bin/tar -xzf "$tmp/agy.tar.gz" -C "$tmp" antigravity && mv "$tmp/antigravity" "$tmp/agy" && rm -f "$tmp/agy.tar.gz" && chmod 555 "$tmp/agy" \
+    && [ "$("$tmp/agy" --version </dev/null)" = "$AGY_QUOTA_VERSION" ]; then
+    chmod 555 "$tmp"
+    if [ -d "$AGY_QUOTA_DIR" ]; then chmod -R u+w "$AGY_QUOTA_DIR"; rm -rf "$AGY_QUOTA_DIR"; fi
+    mv "$tmp" "$AGY_QUOTA_DIR"
+  else
+    echo "the Antigravity quota reader did not install; Antigravity quota stays unread" >&2
+    chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"
+  fi
+fi
+[ -x "$AGY_QUOTA_DIR/agy" ] && ln -sfn "$AGY_QUOTA_DIR/agy" "$BIN/agy-quota"
 
 # Qwen Code, from npm at its pinned version, in a folder of its own.
 QWEN_DIR="$VENDOR/qwen-code"

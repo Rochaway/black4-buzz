@@ -12,20 +12,24 @@ export function apply(ctx) {
   let bridge;
   let unsubscribe;
   let fleet;
+  let deviceReporting;
   let roadmap;
   let closingRoadmap = Promise.resolve();
   let pendingRoadmap = false;
   let stopped = false;
   let updates;
   const lookup = (name) => { try { return ctx.reflect?.get?.(name); } catch { return undefined; } };
+  const readDevice = (viewer) => fleetDevice(ctx.agents, viewer, lookup("black4SubscriptionUsage")?.snapshot);
+  const readLocalQuotas = () => lookup("black4SubscriptionUsage")?.quotas?.() ?? [];
   const disposeRoadmap = () => {
     if (!roadmap) return;
     const scope = roadmap;
     roadmap = null;
     closingRoadmap = Promise.resolve().then(() => scope.dispose()).catch(() => {});
   };
-  const useRoadmap = () => !stopped && bridge?.active() && !lookup("pluginStatus")?.on?.("black4.roadmap");
+  const useRoadmap = () => !stopped && bridge?.active() && !lookup("black4Roadmap")?.inCore && !lookup("pluginStatus")?.on?.("black4.roadmap");
   const refresh = () => {
+    deviceReporting?.sync();
     if (bridge?.active() && !stopped) {
       fleet?.offer();
       if (!updates) {
@@ -61,6 +65,8 @@ export function apply(ctx) {
     updates = null;
     fleet?.dispose();
     fleet = null;
+    deviceReporting?.dispose();
+    deviceReporting = null;
     disposeRoadmap();
     bridge?.dispose();
     bridge = null;
@@ -73,12 +79,27 @@ export function apply(ctx) {
     detach();
     if (!core) return;
     bridge = core.attach({ hosts: STAFF_HOSTS, request: (input) => ctx.host.request(input) });
-    fleet = fleetSlot(ctx, { ...bridge, report: (error) => console.warn("[black4-staff] Command Center:", error) });
+    deviceReporting = fleetDeviceReporting({
+      scope: () => bridge?.deviceReportingKey?.() ?? null,
+      call: (name, args) => bridge.deviceReporting(name, args),
+      readQuotas: () => bridge?.canSaveSubscriptionAccount?.() ? readLocalQuotas() : [],
+      readDevice: () => {
+        const viewer = bridge?.viewerKey?.();
+        const device = readDevice(viewer);
+        return { ...device, device: device.device.filter((agent) => agent.owner?.pubkey === viewer) };
+      },
+    });
+    fleet = fleetSlot(ctx, { ...bridge, readDevice, deviceReporting, readLocalQuotas,
+      readLocalProviderQuotas: (providers) => lookup("black4SubscriptionUsage")?.refreshQuotas?.(providers) ?? [],
+      report: (error) => console.warn("[black4-staff] Command Center:", error) });
     unsubscribe = bridge.subscribe(refresh);
     refresh();
   };
   ctx.effect(() => {
-    const off = ctx.on?.("internal/service", (name) => { if (name === "black4Staff") connect(); });
+    const off = ctx.on?.("internal/service", (name) => {
+      if (name === "black4Staff") connect();
+      else if (name === "black4Roadmap") refresh();
+    });
     const offStatus = lookup("pluginStatus")?.subscribe?.(refresh);
     connect();
     return () => {

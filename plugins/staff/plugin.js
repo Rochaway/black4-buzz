@@ -32,7 +32,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     robot: ["M6 6a2 2 0 0 1 2 -2h8a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2l0 -4", "M12 2v2", "M9 12v9", "M15 12v9", "M5 16l4 -2", "M15 14l4 2", "M9 18h6", "M10 8v.01", "M14 8v.01"],
     link: ["M9 15l6 -6", "M11 6l.463 -.536a5 5 0 0 1 7.071 7.072l-.534 .464", "M13 18l-.397 .534a5.068 5.068 0 0 1 -7.127 0a4.972 4.972 0 0 1 0 -7.071l.524 -.463"],
     // chevron-up, chevron-down, currency-dollar, users, alert-triangle, minus
-    up: "M6 15l6 -6l6 6", down: "M6 9l6 6l6 -6",
+    up: "M6 15l6 -6l6 6", down: "M6 9l6 6l6 -6", right: "M9 6l6 6l-6 6",
     money: ["M16.7 8a3 3 0 0 0 -2.7 -2h-4a3 3 0 0 0 0 6h4a3 3 0 0 1 0 6h-4a3 3 0 0 1 -2.7 -2", "M12 3v3m0 12v3"],
     people: ["M5 7a4 4 0 1 0 8 0a4 4 0 1 0 -8 0", "M3 21v-2a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4v2", "M16 3.13a4 4 0 0 1 0 7.75", "M21 21v-2a4 4 0 0 0 -3 -3.85"],
     alert: ["M12 9v4", "M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636 -2.87l-8.106 -13.536a1.914 1.914 0 0 0 -3.274 0z", "M12 16h.01"],
@@ -1539,6 +1539,21 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     }, h(StatusDot, { tone, size: 7 }), children);
   };
 
+  /** A meter of what is left (`label · N% left`), or of a share when `text` names it (`muted` draws it neutral). */
+  const QuotaMeter = ({ label, percent, detail, muted = false, text = null }) => h("div", {
+    style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: 0 },
+  }, Strong(text ?? `${label} · ${Number(percent.toFixed(1))}% left`),
+  h("div", {
+    role: "meter", "aria-label": label, "aria-valuenow": percent, "aria-valuemin": 0, "aria-valuemax": 100,
+    style: { height: 4, overflow: "hidden", borderRadius: "var(--radius-pill)", background: "var(--border-standard)" },
+  }, h("div", { style: { width: `${percent}%`, height: "100%", background: muted ? "var(--text-secondary)"
+    : percent <= 15 ? "var(--text-danger)" : "var(--text-navigation-unread)" } })),
+  Caption(detail));
+
+  const QuotaMeters = ({ children }) => h("div", {
+    style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 9rem), 1fr))", gap: "var(--space-3)" },
+  }, children);
+
   /** Keycap hint (⌘K, /, ↵). */
   const Kbd = ({ children }) =>
     h("kbd", {
@@ -1926,7 +1941,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
-    StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
+    StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
     AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, glyphImage, COPIED, COPIED_FROM, AVATARS };
 }
@@ -1946,20 +1961,24 @@ export function apply(ctx) {
   let bridge;
   let unsubscribe;
   let fleet;
+  let deviceReporting;
   let roadmap;
   let closingRoadmap = Promise.resolve();
   let pendingRoadmap = false;
   let stopped = false;
   let updates;
   const lookup = (name) => { try { return ctx.reflect?.get?.(name); } catch { return undefined; } };
+  const readDevice = (viewer) => fleetDevice(ctx.agents, viewer, lookup("black4SubscriptionUsage")?.snapshot);
+  const readLocalQuotas = () => lookup("black4SubscriptionUsage")?.quotas?.() ?? [];
   const disposeRoadmap = () => {
     if (!roadmap) return;
     const scope = roadmap;
     roadmap = null;
     closingRoadmap = Promise.resolve().then(() => scope.dispose()).catch(() => {});
   };
-  const useRoadmap = () => !stopped && bridge?.active() && !lookup("pluginStatus")?.on?.("black4.roadmap");
+  const useRoadmap = () => !stopped && bridge?.active() && !lookup("black4Roadmap")?.inCore && !lookup("pluginStatus")?.on?.("black4.roadmap");
   const refresh = () => {
+    deviceReporting?.sync();
     if (bridge?.active() && !stopped) {
       fleet?.offer();
       if (!updates) {
@@ -1995,6 +2014,8 @@ export function apply(ctx) {
     updates = null;
     fleet?.dispose();
     fleet = null;
+    deviceReporting?.dispose();
+    deviceReporting = null;
     disposeRoadmap();
     bridge?.dispose();
     bridge = null;
@@ -2007,12 +2028,27 @@ export function apply(ctx) {
     detach();
     if (!core) return;
     bridge = core.attach({ hosts: STAFF_HOSTS, request: (input) => ctx.host.request(input) });
-    fleet = fleetSlot(ctx, { ...bridge, report: (error) => console.warn("[black4-staff] Command Center:", error) });
+    deviceReporting = fleetDeviceReporting({
+      scope: () => bridge?.deviceReportingKey?.() ?? null,
+      call: (name, args) => bridge.deviceReporting(name, args),
+      readQuotas: () => bridge?.canSaveSubscriptionAccount?.() ? readLocalQuotas() : [],
+      readDevice: () => {
+        const viewer = bridge?.viewerKey?.();
+        const device = readDevice(viewer);
+        return { ...device, device: device.device.filter((agent) => agent.owner?.pubkey === viewer) };
+      },
+    });
+    fleet = fleetSlot(ctx, { ...bridge, readDevice, deviceReporting, readLocalQuotas,
+      readLocalProviderQuotas: (providers) => lookup("black4SubscriptionUsage")?.refreshQuotas?.(providers) ?? [],
+      report: (error) => console.warn("[black4-staff] Command Center:", error) });
     unsubscribe = bridge.subscribe(refresh);
     refresh();
   };
   ctx.effect(() => {
-    const off = ctx.on?.("internal/service", (name) => { if (name === "black4Staff") connect(); });
+    const off = ctx.on?.("internal/service", (name) => {
+      if (name === "black4Staff") connect();
+      else if (name === "black4Roadmap") refresh();
+    });
     const offStatus = lookup("pluginStatus")?.subscribe?.(refresh);
     connect();
     return () => {
@@ -3206,6 +3242,348 @@ function fleetAttention(agents, hosts, communities) {
 
 export { buildFleet, fleetWaiting, fleetVitalsEvidence, FLEET_CONTEXT_WARN, FLEET_LOOP_PER_HOUR, FLEET_HEALTH, FLEET_RUNS_LABEL, FLEET_QUIET_MS, FLEET_RETIRED_MS, FLEET_STUCK_MS, FLEET_WORKING_MS };
 
+const FLEET_QUOTA_PROVIDERS = ["codex", "claude", "antigravity", "grok", "qwen", "muse"];
+const FLEET_QUOTA_FRESH_MS = 15 * 60_000;
+const fleetQuotaProvider = (provider) => provider === "gemini" ? "antigravity" : provider;
+const fleetQuotaSource = (kind, id, owner, provider) => JSON.stringify([kind, id, owner, fleetQuotaProvider(provider)]);
+/** Readings from other staff devices and the account registry arrive over the network: draw only well-formed windows. */
+const fleetQuotaWindowOk = (window) => typeof window?.id === "string" && typeof window.label === "string"
+  && Number.isFinite(window.remainingPercent) && window.remainingPercent >= 0 && window.remainingPercent <= 100
+  && (window.resetsAt == null || typeof window.resetsAt === "string");
+
+/** A provider account key proves a match. A slot, device or creator name alone never does. */
+function fleetQuotaAccounts({ rows, devices = [], localId, local = [], hosted = {}, records = [] }) {
+  const sources = new Map();
+  const accounts = new Map();
+  const aliases = new Map();
+  function source(key) {
+    if (sources.has(key)) return sources.get(key);
+    const [kind, id, owner, provider] = JSON.parse(key);
+    const entry = { key, kind, id, owner, provider, location: kind === "device" ? "This device" : id, rows: [], quota: null };
+    sources.set(key, entry);
+    return entry;
+  }
+  function account(id, provider, record) {
+    if (!accounts.has(id)) accounts.set(id, { id, provider, record, sources: [], rows: [], quota: null });
+    return accounts.get(id);
+  }
+  function observe(key, quota) {
+    const entry = source(key);
+    if (quota?.provider !== entry.provider || !Array.isArray(quota.windows) || !fleetMs(quota.observedAt)) return;
+    quota = { ...quota, windows: quota.windows.filter(fleetQuotaWindowOk) };
+    if (!quota.windows.length) return;
+    if (!entry.quota || fleetMs(quota.observedAt) >= fleetMs(entry.quota.observedAt)) entry.quota = quota;
+  }
+  for (const record of records) {
+    account(record.accountKey, record.provider, record);
+    for (const key of record.sourceKeys) aliases.set(key, record);
+  }
+  for (const row of rows) {
+    if (row.billing !== "subscription" || !FLEET_QUOTA_PROVIDERS.includes(fleetQuotaProvider(row.provider))) continue;
+    const key = row.quotaSource ?? fleetQuotaSource("device", localId, null, row.provider);
+    const entry = source(key);
+    entry.rows.push(row);
+    entry.location = row.location;
+  }
+  for (const device of devices) {
+    for (const quota of device.quotas ?? []) {
+      const key = fleetQuotaSource("device", device.id, null, quota.provider);
+      observe(key, quota);
+      source(key).location = device.label;
+    }
+  }
+  for (const quota of local) observe(fleetQuotaSource("device", localId, null, quota.provider), quota);
+  for (const [key, quota] of Object.entries(hosted)) {
+    if (sources.has(key)) observe(key, quota);
+  }
+  for (const entry of sources.values()) {
+    const canonical = FLEET_KEY.test(entry.quota?.accountKey ?? "") ? entry.quota.accountKey : null;
+    const alias = aliases.get(entry.key);
+    const id = canonical ?? (alias?.provider === entry.provider ? alias.accountKey : entry.key);
+    const target = account(id, entry.provider);
+    target.sources.push(entry);
+    target.rows.push(...entry.rows);
+    if (entry.quota && (!target.quota || fleetMs(entry.quota.observedAt) > fleetMs(target.quota.observedAt))) target.quota = entry.quota;
+  }
+  return [...accounts.values()].map((entry) => {
+    const [first] = entry.sources;
+    const windows = new Map();
+    const manual = entry.record?.manualQuota?.windows;
+    for (const window of Array.isArray(manual) ? manual.filter(fleetQuotaWindowOk) : []) {
+      windows.set(window.id, { ...window, observedAt: window.observedAt ?? entry.record.manualQuota.observedAt, manual: true });
+    }
+    for (const window of entry.quota?.windows ?? []) windows.set(window.id, { ...window, observedAt: entry.quota.observedAt });
+    const owner = entry.sources.find(source => source.owner)?.owner;
+    const locations = [...new Set(entry.sources.filter(source => source.rows.length || source.quota).map(source => source.location))].sort();
+    const label = entry.record?.label ?? [fleetSlotLabel(entry.provider), owner ?? first?.location].filter(Boolean).join(" · ");
+    return { ...entry, windows: [...windows.values()], label, payer: entry.record?.payer ?? null, plan: entry.quota?.plan ?? null, locations };
+  }).sort((a, b) => a.provider.localeCompare(b.provider) || a.label.localeCompare(b.label));
+}
+
+function fleetQuotaWindowState(window, now) {
+  const reset = fleetMs(window.resetsAt);
+  if (reset && reset <= now) return "Reset passed";
+  if (window.manual) return "Entered";
+  return now - fleetMs(window.observedAt) > FLEET_QUOTA_FRESH_MS ? "Stale" : "Provider";
+}
+
+/** The account's agents, heaviest first. A share is only given when every agent on the account reported its tokens,
+ * so an agent that didn't report can never make another look like the whole subscription. */
+function fleetAccountAgents(account) {
+  const agents = [...new Map(account.rows.map(row => [row.id, row])).values()];
+  const known = agents.filter(row => row.live && row.tokens != null);
+  const total = known.reduce((sum, row) => sum + row.tokens, 0);
+  const complete = known.length === agents.length && total > 0;
+  return {
+    tokens: known.length ? total : null,
+    complete,
+    agents: agents.map(row => ({ ...row, share: complete ? row.tokens / total : null }))
+      .sort((a, b) => ((b.live && b.tokens != null ? b.tokens : -1) - (a.live && a.tokens != null ? a.tokens : -1)) || a.name.localeCompare(b.name)),
+  };
+}
+
+/** The window closest to running out, among fresh provider readings and entered ones. */
+function fleetAccountLowest(account, now) {
+  return account.windows.filter(window => ["Provider", "Entered"].includes(fleetQuotaWindowState(window, now)))
+    .reduce((low, window) => !low || window.remainingPercent < low.remainingPercent ? window : low, null);
+}
+
+export { fleetQuotaAccounts, fleetQuotaWindowState, fleetAccountAgents, fleetAccountLowest };
+
+const FLEET_LOCAL_SUBSCRIPTION_PROVIDERS = new Set(["claude", "codex", "gemini", "grok"]);
+
+/** The subscription plugin type describes the configured billing mode. It never identifies the provider account. */
+function fleetLocalSubscription(type) {
+  if (typeof type !== "string") return null;
+  const [plugin, provider, extra] = type.split("/");
+  if (extra !== undefined || !FLEET_LOCAL_SUBSCRIPTION_PROVIDERS.has(provider)) return null;
+  return plugin === "ai.black4.subscriptions" || plugin === `black4.${provider}-subscription` ? provider : null;
+}
+
+/** Inventory is based on agent processes, not on community memberships or specialist definitions. */
+function fleetSubscriptionUsage(hosts, device, businessNames) {
+  const rows = [];
+  for (const host of hosts) {
+    const agents = new Map(host.agents?.map((agent) => [agent.pubkey, agent]));
+    for (const agent of agents.values()) {
+      const seat = agent.vitals?.seat;
+      const provider = seat?.slot?.replace(/-key$/, "") ?? agent.harness ?? null;
+      const health = agent.vitals?.health;
+      const businessIds = new Set([host.businessId, agent.businessId, ...(agent.communities ?? []).map((c) => c.businessId)].filter(Boolean));
+      rows.push({
+        id: JSON.stringify(["host", host.id, agent.pubkey]), pubkey: agent.pubkey, name: agent.name || `${agent.pubkey.slice(0, 8)}…`,
+        location: host.label ?? host.id, locationId: host.id, provider, owner: seat?.owner ?? null,
+        billing: seat?.slot?.endsWith("-key") ? "key" : seat?.slot && seat.owner ? "subscription" : "unknown",
+        quotaSource: seat?.owner && seat.slot && !seat.slot.endsWith("-key") ? fleetQuotaSource("host", host.id, seat.owner, provider) : null,
+        model: agent.model ?? null,
+        companies: [...new Set([...businessIds].map((id) => businessNames.get(id)).filter(Boolean))].sort(),
+        observedAt: host.lastReadAt ?? null, live: host.healthy === true,
+        running: host.healthy === true ? agent.running : null,
+        turns: health?.turns ?? null, tokens: health?.tokens ?? null, limited: health?.lastHour?.rateLimited ?? null,
+      });
+    }
+  }
+
+  for (const agent of device.device) {
+    if (agent.place !== "here") continue;
+    rows.push({
+      id: JSON.stringify(["device", agent.pubkey]), pubkey: agent.pubkey, name: agent.name || `${agent.pubkey.slice(0, 8)}…`,
+      location: "This device", locationId: null, provider: agent.subscriptionProvider ?? agent.harness ?? null,
+      owner: null, billing: agent.subscriptionProvider ? "subscription" : "unknown", companies: [],
+      model: agent.model ?? null,
+      observedAt: null, live: device.state === "live",
+      running: device.state === "live" && agent.configProblem ? false : null,
+      turns: fleetUsageCount(agent.usage?.turns), tokens: fleetUsageCount(agent.usage?.tokens), limited: null,
+    });
+  }
+
+  return {
+    rows,
+    hosts: hosts.map(({ id, label, kind, healthy }) => ({ id, label: label ?? id, kind, live: healthy === true })),
+    unavailableHosts: hosts.filter((host) => host.healthy !== true).map(({ label, id, needsApproval }) => ({
+      id, label: label ?? id, needsApproval: needsApproval === true,
+    })),
+    deviceLive: device.state === "live",
+  };
+}
+
+/** Community membership and Platform Control activity identify an agent, but cannot identify its sign-in. */
+function fleetUnreportedUsage(agents, rows, communities) {
+  const reported = new Set(rows.map((row) => row.pubkey));
+  const companyByCommunity = new Map(communities.map((community) => [community.id, community.business?.name]));
+  return agents.filter((agent) => !reported.has(agent.pubkey) && (!agent.retired || agent.deployments.some((deployment) => deployment.member)))
+    .map((agent) => ({
+      id: JSON.stringify(["unreported", agent.pubkey]), pubkey: agent.pubkey, name: agent.name,
+      location: agent.runs === "someone-else" ? "Other device" : agent.runs === "hosted" ? "Buzz hosted" : "Host unknown",
+      locationId: null, provider: null, owner: null, billing: "unknown", unreported: true,
+      companies: [...new Set(agent.deployments.map((deployment) => companyByCommunity.get(deployment.communityId)).filter(Boolean))].sort(),
+      observedAt: null, live: false, running: null, turns: null, tokens: null, limited: null,
+    }));
+}
+
+const fleetUsageLocation = (row) => JSON.stringify([row.locationId, row.location]);
+
+function fleetUsageGroups(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    const id = JSON.stringify([row.locationId, row.location, row.billing, row.provider, row.owner]);
+    if (!groups.has(id)) groups.set(id, { id, ...row, rows: [] });
+    groups.get(id).rows.push(row);
+  }
+  return [...groups.values()].map((group) => {
+    const counts = group.rows.reduce((totals, row) => {
+      if (row.live && row.limited != null) {
+        totals.limited += row.limited;
+        totals.reporting += 1;
+      }
+      return totals;
+    }, { limited: 0, reporting: 0 });
+    const rows = group.rows.toSorted((a, b) => a.name.localeCompare(b.name));
+    return { ...group, ...counts, rows };
+  }).sort((a, b) => b.limited - a.limited || a.location.localeCompare(b.location) || (a.provider ?? "").localeCompare(b.provider ?? ""));
+}
+
+const FLEET_REPORT_EVERY = 60_000;
+const FLEET_REPORT_STALE = 3 * FLEET_REPORT_EVERY;
+const FLEET_DEVICE_PREFS = "black4.fleet.device-reporting.v1:";
+const fleetUsageCount = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
+
+function fleetOwnSubscriptionAgents(device) {
+  if (device.state !== "live") return null;
+  return device.device.filter((agent) => agent.place === "here" && agent.subscriptionProvider).map((agent) => ({
+    pubkey: agent.pubkey, name: (agent.name?.trim() || agent.pubkey.slice(0, 8)).slice(0, 120), provider: agent.subscriptionProvider,
+    turns: fleetUsageCount(agent.usage?.turns), tokens: fleetUsageCount(agent.usage?.tokens),
+  }));
+}
+
+/** The staff member opts this device in. An opted-out device stops sending immediately, even if removal must retry. */
+function fleetDeviceReporting({ scope, call, readDevice, readQuotas = () => [], storage = () => globalThis.localStorage, makeId = () => crypto.randomUUID(),
+  repeat = setInterval, clear = clearInterval } = {}) {
+  let identity = null;
+  let prefs = null;
+  let timer = null;
+  let reporting = null;
+  let result = null;
+  const listeners = new Set();
+  const notify = () => { for (const listener of listeners) listener(); };
+  const storageKey = (who) => `${FLEET_DEVICE_PREFS}${who}`;
+  const read = (who) => {
+    if (!who) return null;
+    try {
+      const value = JSON.parse(storage()?.getItem(storageKey(who)) ?? "null");
+      if (typeof value?.id === "string" && typeof value.label === "string" && typeof value.enabled === "boolean") return value;
+    } catch {}
+    return null;
+  };
+  const save = (who, value) => {
+    const local = storage();
+    if (!local) throw new Error("Buzz can't save this device's reporting preference.");
+    if (value) local.setItem(storageKey(who), JSON.stringify(value));
+    else local.removeItem(storageKey(who));
+  };
+  function publish() {
+    if (reporting) return reporting;
+    const who = identity;
+    const config = prefs;
+    if (!who || !config || scope() !== who) return Promise.resolve();
+    const agents = config.enabled ? fleetOwnSubscriptionAgents(readDevice()) : null;
+    if (config.enabled && agents === null) return Promise.resolve();
+    const quotas = config.enabled ? readQuotas() : [];
+    const inventory = config.enabled ? { label: config.label, agents, ...(quotas.length ? { quotas } : {}) } : null;
+    reporting = (async () => {
+      try {
+        const answer = await Promise.resolve().then(() => {
+          if (identity !== who || scope() !== who || prefs !== config) return null;
+          return call("report_staff_fleet_device", { deviceId: config.id, inventory });
+        });
+        if (identity !== who || scope() !== who || prefs !== config) return;
+        if (config.enabled && !fleetMs(answer?.reportedAt)) throw new Error("Black 4 didn't confirm the device report.");
+        result = { error: null, reportedAt: answer?.reportedAt ?? null };
+        if (!config.enabled) {
+          save(who, null);
+          prefs = null;
+        }
+      } catch (error) {
+        if (identity === who && scope() === who && prefs === config) result = { error: fleetText(error), reportedAt: result?.reportedAt ?? null };
+      } finally {
+        reporting = null;
+        notify();
+      }
+    })();
+    return reporting;
+  }
+  function sync() {
+    const who = scope();
+    if (who === identity) return;
+    if (timer !== null) clear(timer);
+    timer = null;
+    identity = who;
+    prefs = read(who);
+    result = null;
+    if (who) {
+      timer = repeat(() => void publish(), FLEET_REPORT_EVERY);
+      void publish();
+    }
+    notify();
+  }
+  return {
+    sync,
+    publish,
+    snapshot: () => ({ available: !!identity, prefs, ...result, sending: !!reporting }),
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    async set(label) {
+      const who = identity;
+      if (reporting) await reporting;
+      if (!who || identity !== who || scope() !== who) throw new Error("Staff device reporting is unavailable.");
+      const name = label?.trim();
+      if (label !== null && (!name || name.length > 80)) throw new Error("Enter a device name of up to 80 characters.");
+      if (label === null && !prefs) return;
+      const next = { id: prefs?.id ?? makeId(), label: name ?? prefs?.label, enabled: label !== null };
+      save(who, next);
+      prefs = next;
+      result = null;
+      notify();
+      await publish();
+    },
+    async list() {
+      const who = identity;
+      if (!who || scope() !== who) return null;
+      const answer = await call("list_staff_fleet_devices");
+      return identity === who && scope() === who ? answer : null;
+    },
+    saveAccount: (input) => call("save_staff_subscription_account", input),
+    dispose() {
+      if (timer !== null) clear(timer);
+      timer = null;
+      identity = null;
+      listeners.clear();
+    },
+  };
+}
+
+function fleetSharedSubscriptionRows(devices, myDeviceId, now) {
+  const rows = [];
+  for (const device of devices ?? []) {
+    if (!FLEET_KEY.test(device?.id ?? "") || (myDeviceId && device.ownDeviceId === myDeviceId) || !Array.isArray(device.agents)) continue;
+    const reported = fleetMs(device.reportedAt);
+    if (!reported || reported > now + FLEET_REPORT_EVERY) continue;
+    const live = now - reported <= FLEET_REPORT_STALE;
+    for (const agent of device.agents) {
+      if (!FLEET_KEY.test(agent?.pubkey ?? "") || !FLEET_LOCAL_SUBSCRIPTION_PROVIDERS.has(agent.provider)) continue;
+      rows.push({
+        id: JSON.stringify(["reported-device", device.id, agent.pubkey]), pubkey: agent.pubkey, name: agent.name,
+        location: device.label, locationId: device.id, provider: agent.provider, owner: device.owner,
+        billing: "subscription", companies: [], observedAt: device.reportedAt, live, running: null,
+        quotaSource: fleetQuotaSource("device", device.id, null, agent.provider),
+        turns: fleetUsageCount(agent.turns), tokens: fleetUsageCount(agent.tokens), limited: null,
+      });
+    }
+  }
+  return rows;
+}
+
+export { fleetLocalSubscription, fleetSubscriptionUsage, fleetUnreportedUsage, fleetUsageLocation, fleetUsageGroups, fleetDeviceReporting, fleetSharedSubscriptionRows };
+
 // ---- Command Center: live collectors -------------------------------------------
 // Fills buildFleet's inputs from what this Buzz already holds and what Black 4
 // answers, then publishes one FleetSnapshot. Three sources, each on its own clock
@@ -3329,7 +3707,7 @@ function fleetFollowers(notify) {
 }
 
 /** This computer's own agents, as the model's `device` rows: one per identity, every community it is in. */
-function fleetDevice(agents, viewer) {
+function fleetDevice(agents, viewer, readUsage) {
   let snapshot;
   try { snapshot = agents?.snapshot?.(); } catch { snapshot = undefined; }
   if (!snapshot) return { device: [], state: "error", note: "Buzz's agents aren't readable here" };
@@ -3343,6 +3721,7 @@ function fleetDevice(agents, viewer) {
       pubkey: agent.pubkey, name: agent.name, picture: agent.picture,
       owner: agent.owner ? { pubkey: agent.owner, name: agent.owner === viewer ? "You" : undefined } : undefined,
       harness: typeof agent.type === "string" ? agent.type.split("/").pop() : undefined,
+      subscriptionProvider: fleetLocalSubscription(agent.type),
       model: typeof agent.config?.model === "string" ? agent.config.model : undefined,
       place: agent.place ?? "here", relays: [],
       editable: !!viewer && agent.owner === viewer && agent.place !== "elsewhere", joinable: joinable.has(agent.pubkey),
@@ -3350,7 +3729,12 @@ function fleetDevice(agents, viewer) {
     };
     if (agent.relay && !row.relays.includes(agent.relay)) row.relays.push(agent.relay);
     if (agent.configProblem && !row.configProblem) row.configProblem = agent.configProblem;
-    if (agent.place === "here") row.place = "here";
+    if (agent.place === "here") {
+      row.place = "here";
+      if (row.subscriptionProvider && !row.usage && viewer === agent.owner) {
+        try { row.usage = readUsage?.(agent, row.subscriptionProvider); } catch {}
+      }
+    }
     rows.set(agent.pubkey, row);
   }
   return { device: [...rows.values()], state: snapshot.status === "ready" ? "live" : snapshot.status === "error" ? "error" : "partial", note: snapshot.error };
@@ -3450,7 +3834,7 @@ const fleetHostRow = (host) => ({ id: host.id, label: host.label ?? host.id, kin
  * host's agentctl reply (bind the plugin's askMachine with its `ask` and host list); `viewerKey()` is this
  * Buzz's pubkey. Clocks are injectable for tests.
  */
-function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = null, now = () => Date.now(),
+function fleetCollector(ctx, { call, hosts = [], refreshHosts, askMachine, viewerKey, readDevice, teams = null, now = () => Date.now(),
   setTimer = setTimeout, clearTimer = clearTimeout, setRepeat = setInterval, clearRepeat = clearInterval } = {}) {
   const listeners = new Set();
   let snapshot = null;
@@ -3563,13 +3947,14 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = 
     for (const session of [...sessionOffs.keys()]) if (!seen.has(session)) unwatch(session);
     if (notOpen.length) buzz = noted(buzz, `${notOpen.length} ${notOpen.length === 1 ? "community isn't" : "communities aren't"} open on this computer`);
     if (offline.length) buzz = noted(buzz, `${offline.join(", ")} ${offline.length === 1 ? "isn't" : "aren't"} connected`);
-    const device = fleetDevice(ctx.agents, viewer);
+    const device = readDevice ? readDevice(viewer) : fleetDevice(ctx.agents, viewer);
     if (device.state !== "live") buzz = noted(buzz, device.note ?? "Buzz's agents are still loading");
-    snapshot = buildFleet({
+    snapshot = { ...buildFleet({
       now: at, viewer, communities, members, device: device.device, links: remote.links, seats: [], hosts: remote.hostRows, businessNames: remote.businessNames, owners,
       waiting: { items: waiting, notCounted },
       sources: { buzz, platform: remote.platform, hosts: remote.hostsSource },
-    });
+    }), subscriptions: { ...fleetSubscriptionUsage(remote.hostRows, device, remote.businessNames),
+      directoryUnavailable: remote.directoryUnavailable === true } };
     publish();
   };
 
@@ -3598,33 +3983,40 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = 
   };
   /** Every authorized host's `list`, in parallel; a host that fails keeps its last agents and says so. */
   const readHosts = async () => {
+    const directoryUnavailable = typeof refreshHosts === "function" && !await Promise.resolve().then(refreshHosts).catch(() => false);
     const list = hostList();
     const at = () => fleetIsoAt(now());
-    if (!list.length) return { hostRows: [], hostsSource: { state: "live", at: at(), note: "No agent machines or cloud hosts are authorized" } };
+    if (!list.length) return { hostRows: [], directoryUnavailable, hostsSource: directoryUnavailable
+      ? { state: "error", at: at(), note: "Black 4’s managed host directory is unavailable" }
+      : { state: "live", at: at(), note: "No agent machines or cloud hosts are authorized" } };
     if (typeof askMachine !== "function") {
-      return { hostRows: list.map((host) => ({ ...fleetHostRow(host), healthy: null, agents: [] })), hostsSource: { state: "signed-out", at: at(), note: "Sign in to Black 4 to reach its machines" } };
+      return { hostRows: list.map((host) => ({ ...fleetHostRow(host), healthy: null, agents: [] })), directoryUnavailable, hostsSource: { state: "signed-out", at: at(), note: "Sign in to Black 4 to reach its machines" } };
     }
     const rows = await Promise.all(list.map(async (host) => {
       const row = fleetHostRow(host);
       try {
         const reply = await askMachine(host, { op: "list" }, { timeoutMs: FLEET_HOST_TIMEOUT_MS });
         if (reply && reply.ok === false) throw new Error(reply.error || "The host refused the request.");
-        const agents = (reply?.agents ?? []).filter((entry) => FLEET_KEY.test(entry?.pubkey ?? "")).map(fleetHostAgent);
-        return { ...row, healthy: true, checkedAt: at(), agents };
+        if (!Array.isArray(reply?.agents)) throw new Error("The host didn't return its agent list.");
+        const agents = reply.agents.filter((entry) => FLEET_KEY.test(entry?.pubkey ?? "")).map(fleetHostAgent);
+        const checkedAt = at();
+        return { ...row, healthy: true, checkedAt, lastReadAt: checkedAt, agents };
       } catch (error) {
-        const prior = remote.hostRows.find((p) => p.id === row.id)?.agents ?? [];
+        const prior = remote.hostRows.find((p) => p.id === row.id);
+        const cached = { agents: prior?.agents ?? [], lastReadAt: prior?.lastReadAt ?? null };
         // Black 4 wants the person to approve this sign-in before it asks any host: nothing is known about the host yet,
         // so it is never called down. The page offers Approve in browser instead.
-        if (error?.code === "approval") return { ...row, healthy: null, needsApproval: true, checkedAt: at(), error: fleetText(error), agents: prior };
-        return { ...row, healthy: false, checkedAt: at(), error: fleetText(error), agents: prior };
+        if (error?.code === "approval") return { ...row, healthy: null, needsApproval: true, checkedAt: at(), error: fleetText(error), ...cached };
+        return { ...row, healthy: false, checkedAt: at(), error: fleetText(error), ...cached };
       }
     }));
     const down = rows.filter((row) => row.healthy === false).map((row) => row.label);
     const waiting = rows.filter((row) => row.needsApproval).map((row) => row.label);
-    const notes = [down.length ? `${down.join(", ")} didn't answer` : null, waiting.length ? `${waiting.join(", ")} ${waiting.length === 1 ? "waits" : "wait"} for your approval` : null].filter(Boolean);
+    const notes = [directoryUnavailable ? "Black 4’s managed host directory is unavailable" : null,
+      down.length ? `${down.join(", ")} didn't answer` : null, waiting.length ? `${waiting.join(", ")} ${waiting.length === 1 ? "waits" : "wait"} for your approval` : null].filter(Boolean);
     const hostsSource = !notes.length ? { state: "live", at: at() }
       : { state: down.length === rows.length ? "error" : "partial", at: at(), note: notes.join("; ") };
-    return { hostRows: rows, hostsSource };
+    return { hostRows: rows, hostsSource, directoryUnavailable };
   };
   const readRemote = () => {
     if (remote.inFlight) return remote.inFlight;
@@ -3723,6 +4115,15 @@ function fleetFormatAge(ts, now = Date.now()) {
 }
 
 /** "just now", "6m ago": an age a person reads in a sentence. */
+/** How long until a future time, in the same short units as an age ("3h", "2d"). */
+function fleetUntil(ts, now = Date.now()) {
+  return fleetFormatAge(now - (ts - now), now);
+}
+
+// agentctl's quota.read answers for these (Antigravity through the quota reader setup.sh installs beside agy).
+const FLEET_HOST_QUOTA_PROVIDERS = ["codex", "claude", "antigravity"];
+const FLEET_QUOTA_EVERY = 5 * 60_000;
+
 function fleetAgo(ts, now = Date.now()) {
   const age = fleetFormatAge(ts, now);
   return age === "—" ? "at an unknown time" : age === "now" ? "just now" : `${age} ago`;
@@ -3817,7 +4218,7 @@ function fleetSeverityRank(agent) {
   return 0;
 }
 
-const FLEET_SLOT_LABEL = { claude: "Claude", codex: "Codex", grok: "Grok", qwen: "Qwen", antigravity: "Antigravity", gemini: "Gemini" };
+const FLEET_SLOT_LABEL = { claude: "Claude", codex: "Codex", grok: "Grok", qwen: "Qwen (Quinn)", muse: "Muse", antigravity: "Antigravity", gemini: "Gemini" };
 /** A harness slot as people say it: "claude" is Claude (its subscription), "claude-key" Claude API key. */
 function fleetSlotLabel(slot) {
   if (typeof slot !== "string" || !slot) return "Unknown sign-in";
@@ -3864,19 +4265,18 @@ function fleetVitalsLine(vitals) {
   if (!parts.length) return shared;
   return `Last 24h: ${parts.join(" · ")}${shared ? ` · ${shared}` : ""}`;
 }
-/** A seat's group id: whose sign-in and which harness slot. No owner is no known sign-in (agentctl's share_seats agrees). */
-const fleetSeatKey = (seat) => (seat?.owner && seat?.slot ? `${seat.owner}|${seat.slot}` : "unknown-seat");
+/** The credential slot is scoped to the machine that reports it. */
+const fleetSeatKey = (host, seat) => (host?.id && seat?.owner && seat?.slot ? JSON.stringify([host.id, seat.owner, seat.slot]) : "unknown-seat");
 /**
- * Agents by the subscription they run on, across every machine: agents on one sign-in share its limits. An agent
- * whose copies run on several seats is in each; each group judges only the deployments on its own seat. Load counts
- * copies (one per community deployment of a specialist), not merged rows. The unknown group always goes last.
+ * Agents by their configured host sign-in. An agent whose copies use several slots is in each group.
+ * The unknown group always goes last.
  */
 function fleetSeatGroups(agents) {
   const groups = new Map();
   for (const agent of agents) {
     const bySeat = new Map();
     for (const d of agent.deployments ?? []) {
-      const key = fleetSeatKey(d.vitals?.seat);
+      const key = fleetSeatKey(d.host, d.vitals?.seat);
       if (!bySeat.has(key)) bySeat.set(key, []);
       bySeat.get(key).push(d);
     }
@@ -3885,7 +4285,8 @@ function fleetSeatGroups(agents) {
       let g = groups.get(key);
       if (!g) {
         const seat = deployments[0]?.vitals?.seat;
-        g = { id: key, label: key === "unknown-seat" ? "Sign-in not reported" : `${fleetSlotLabel(seat.slot)} · ${seat.owner}`,
+        const host = deployments[0]?.host;
+        g = { id: key, label: key === "unknown-seat" ? "Sign-in not reported" : `${fleetSlotLabel(seat.slot)} · ${host.label ?? host.id} · ${seat.owner}`,
           agents: [], copies: new Set(), working: new Set(), limited: new Set() };
         groups.set(key, g);
       }
@@ -4151,7 +4552,7 @@ function fleetScreens(React, store, bridge) {
     Page, PanelHeader, PanelBody, Subview, Toolbar, SearchField, Pill, Button, IconButton, Badge,
     Group, Row, Stack, Actions, CountBadge, ChipRow, Avatar, Notice, Failure, Input, TextField,
     EmptyState, Skeleton, Lines, Line, Strong, Caption, Value, Alert,
-    StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow,
+    StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow,
     AvatarStack, CommunityTile, TileGrid, Tabs, AvatarCell, SwitchRow,
   } = ui;
 
@@ -4164,6 +4565,318 @@ function fleetScreens(React, store, bridge) {
     const [, setTick] = React.useState(0);
     React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
     return store.snapshot();
+  }
+
+  function QuotaWindows({ windows, now, compact = false }) {
+    return h(QuotaMeters, null, ...windows.map(window => {
+      const state = fleetQuotaWindowState(window, now);
+      const resetMs = fleetMs(window.resetsAt);
+      const reset = !resetMs ? "Reset unavailable" : resetMs <= now ? "Reset since reading"
+        : compact ? (fleetUntil(resetMs, now) === "now" ? "Resets now" : `Resets in ${fleetUntil(resetMs, now)}`) : `Resets ${new Date(resetMs).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}`;
+      const source = state === "Provider" ? (compact ? null : `Read ${fleetAgo(fleetMs(window.observedAt), now)}`)
+        : state === "Reset passed" ? null : `${state} ${fleetAgo(fleetMs(window.observedAt), now)}`;
+      return h(QuotaMeter, { key: window.id, label: window.label, percent: window.remainingPercent, muted: state !== "Provider",
+        detail: [reset, source].filter(Boolean).join(" · ") });
+    }));
+  }
+
+  function SubscriptionAccountPanel({ account, linkable, now, canSave, close, onSave, knownAgents, openAgent }) {
+    const [provider, setProvider] = React.useState(account?.provider ?? "codex");
+    const [label, setLabel] = React.useState(account?.record?.label ?? "");
+    const [payer, setPayer] = React.useState(account?.payer ?? "");
+    const [sourceKeys, setSourceKeys] = React.useState(account?.record?.sourceKeys ?? []);
+    const [windowId, setWindowId] = React.useState("");
+    const [windowLabel, setWindowLabel] = React.useState("");
+    const [percent, setPercent] = React.useState("");
+    const [reset, setReset] = React.useState("");
+    const [pending, setPending] = React.useState(false);
+    const [error, setError] = React.useState(null);
+    const record = account?.record;
+    const ownSources = (account?.sources ?? []).filter(source => source.id !== "this-device" && !source.quota?.accountKey);
+    const needsSharedId = account?.sources.some(source => source.id === "this-device") && !FLEET_KEY.test(account.id);
+    const sources = [...new Map([...ownSources, ...linkable].map(source => [source.key, source])).values()].filter(source => source.provider === provider);
+    const manualWindows = record?.manualQuota?.windows ?? [];
+    const editingWindow = Boolean(windowLabel.trim() || percent !== "" || reset);
+    function selectWindow(id) {
+      const previous = manualWindows.find(window => window.id === id);
+      setWindowId(id);
+      setWindowLabel(previous?.label ?? "");
+      setPercent(previous ? String(previous.remainingPercent) : "");
+      const date = previous?.resetsAt && new Date(previous.resetsAt);
+      setReset(date ? new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16) : "");
+    }
+    async function submit(event) {
+      event.preventDefault();
+      if (!label.trim() || pending) return;
+      const value = Number(percent);
+      const resetTime = reset ? Date.parse(reset) : null;
+      if (editingWindow && (!windowLabel.trim() || !percent.trim() || !Number.isFinite(value) || value < 0 || value > 100 || (reset && !Number.isFinite(resetTime)))) {
+        setError("Enter a window name, a percent from 0 to 100 and a valid reset time.");
+        return;
+      }
+      if (editingWindow && !windowId && manualWindows.length >= 24) { setError("Select an existing window to update."); return; }
+      const accountKey = FLEET_KEY.test(account?.id ?? "") ? account.id
+        : Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("");
+      const observedAt = new Date().toISOString();
+      const id = windowId || `manual/${crypto.randomUUID()}`;
+      const manualQuota = editingWindow ? { observedAt, windows: [
+        ...manualWindows.filter(window => window.id !== id).map(window => ({ ...window, observedAt: window.observedAt ?? record.manualQuota.observedAt })),
+        { id, label: windowLabel.trim(), remainingPercent: value, resetsAt: resetTime === null ? null : new Date(resetTime).toISOString(), observedAt },
+      ] } : record?.manualQuota ?? null;
+      setPending(true);
+      setError(null);
+      try { await onSave({ accountKey, provider, label: label.trim(), payer: payer.trim() || null,
+        sourceKeys: [...new Set([...sourceKeys, ...(!record ? ownSources.map(source => source.key) : [])])], manualQuota }); }
+      catch (cause) { setError(fleetText(cause)); }
+      finally { setPending(false); }
+    }
+    return h(Subview, { header: h(PanelHeader, {
+      title: account?.label ?? "Add subscription",
+      actions: h(IconButton, { label: "Close subscription", glyph: "x", onClick: close }),
+    }) }, h(PanelBody, null,
+      account?.windows.length ? h(QuotaWindows, { windows: account.windows, now }) : account ? Caption("Quota unavailable") : null,
+      account?.rows.length ? h(Group, null, ...account.rows.map(row => h(Row, { key: row.id,
+        title: row.name, description: [row.location, row.model, ...row.companies].filter(Boolean).join(" · "),
+        trailing: h(Actions, null,
+          Caption(row.live ? [row.turns == null ? null : `${row.turns} turns`, row.tokens == null ? null : `${fleetTokens(row.tokens)} tokens`].filter(Boolean).join(" · ") || "Usage unavailable" : "Awaiting a report"),
+          knownAgents.has(row.pubkey) ? h(IconButton, { label: `Open ${row.name}`, glyph: "external", onClick: () => openAgent(row.pubkey) }) : null),
+      }))) : null,
+      needsSharedId && canSave ? Caption("Share this device to link this sign-in to a fleet subscription.") : null,
+      canSave && !needsSharedId ? h(Stack, { as: "form", gap: 2, onSubmit: submit },
+        !account ? h(Pill, { value: provider, onChange: setProvider, label: "Provider", options: FLEET_QUOTA_PROVIDERS.map(id => ({ id, label: fleetSlotLabel(id) })) }) : null,
+        h(Input, { value: label, onChange: event => setLabel(event.target.value), maxLength: 80, "aria-label": "Subscription name", placeholder: "Subscription name", required: true }),
+        h(Input, { value: payer, onChange: event => setPayer(event.target.value), maxLength: 80, "aria-label": "Paying company", placeholder: "Paying company" }),
+        sources.length ? h(Group, null, ...sources.map(source => h(Row, { key: source.key, title: source.location, description: source.owner,
+          trailing: h(Button, { type: "button", size: "sm", variant: "outline", disabled: !record && ownSources.includes(source),
+            onClick: () => setSourceKeys(keys => keys.includes(source.key) ? keys.filter(key => key !== source.key) : [...keys, source.key]) },
+          sourceKeys.includes(source.key) || (!record && ownSources.includes(source)) ? "Linked" : "Link sign-in"),
+        }))) : null,
+        h(Pill, { value: windowId, onChange: selectWindow, label: "Manual quota window",
+          options: [{ id: "", label: "Add manual quota window" }, ...manualWindows.map(window => ({ id: window.id, label: window.label }))] }),
+        h(Input, { value: windowLabel, onChange: event => setWindowLabel(event.target.value), maxLength: 120, "aria-label": "Window name", placeholder: "Window name, e.g. Weekly" }),
+        h(Input, { value: percent, onChange: event => setPercent(event.target.value), type: "number", min: 0, max: 100, step: "any", "aria-label": "Percent remaining", placeholder: "Percent remaining" }),
+        Caption("Reset time in your device’s time zone"),
+        h(Input, { value: reset, onChange: event => setReset(event.target.value), type: "datetime-local", "aria-label": "Reset time" }),
+        error ? Alert(error) : null,
+        h(Actions, null, h(Button, { type: "submit", size: "sm", variant: "prominent", disabled: pending || !label.trim() }, "Save subscription"))) : null));
+  }
+
+  function useSubscriptionUsage({ active, inventory, agents, communities, now, approve, busy, viewTabs, openAgent }) {
+    const [query, setQuery] = React.useState("");
+    const [deviceOpen, setDeviceOpen] = React.useState(false);
+    const [selected, setSelected] = React.useState(null);
+    const [expanded, setExpanded] = React.useState(() => new Set());
+    const [hostQuotas, setHostQuotas] = React.useState({});
+    const [refreshingQuotas, setRefreshingQuotas] = React.useState(false);
+    const [quotaRead, setQuotaRead] = React.useState(null);
+    const refreshNow = React.useRef(null);
+    const deviceReporting = bridge.deviceReporting;
+    const [sharing, setSharing] = React.useState(() => deviceReporting?.snapshot());
+    const [devices, setDevices] = React.useState(null);
+    const [readFailed, setReadFailed] = React.useState(false);
+    const [deviceName, setDeviceName] = React.useState("");
+    const [saving, setSaving] = React.useState(false);
+    const [saveError, setSaveError] = React.useState(null);
+    React.useEffect(() => deviceReporting?.subscribe(() => setSharing(deviceReporting.snapshot())), [deviceReporting]);
+    React.useEffect(() => {
+      if (!active || !sharing?.available) return;
+      let mounted = true;
+      let pending = false;
+      async function read() {
+        if (pending) return;
+        pending = true;
+        try {
+          const result = await deviceReporting.list();
+          if (mounted) { setDevices(result); setReadFailed(!result); }
+        } catch { if (mounted) setReadFailed(true); }
+        finally { pending = false; }
+      }
+      void read();
+      const timer = setInterval(read, FLEET_SLOW_MS);
+      return () => { mounted = false; clearInterval(timer); };
+    }, [active, deviceReporting, sharing?.available, sharing?.prefs?.id, sharing?.prefs?.enabled]);
+    const online = new Set((inventory?.hosts ?? []).filter(host => host.live).map(host => host.id));
+    const readKeys = [...new Set((inventory?.rows ?? [])
+      .filter(row => row.quotaSource && online.has(row.locationId) && FLEET_HOST_QUOTA_PROVIDERS.includes(row.provider))
+      .map(row => row.quotaSource))].sort();
+    const readSignature = JSON.stringify(readKeys);
+    // Opening the tab is the person's request for quota: show what the hosts last read at once, then ask the providers
+    // (each host answers from its own reading when it is under five minutes old), and again every few minutes while open.
+    React.useEffect(() => {
+      if (!active) return;
+      let mounted = true;
+      const cachedSources = JSON.parse(readSignature);
+      async function readCached() {
+        if (!bridge.readHostQuota) return;
+        for (let index = 0; mounted && index < cachedSources.length; index += 4) {
+          const batch = await Promise.allSettled(cachedSources.slice(index, index + 4).map(async key => {
+            const [, id, owner, provider] = JSON.parse(key);
+            return [key, (await bridge.readHostQuota(id, owner, provider, true))?.quota ?? null];
+          }));
+          if (!mounted) return;
+          setHostQuotas(previous => {
+            const next = { ...previous };
+            for (const result of batch) {
+              if (result.status !== "fulfilled") continue;
+              const [key, quota] = result.value;
+              if (quota && fleetMs(quota.observedAt) > fleetMs(next[key]?.observedAt)) next[key] = quota;
+            }
+            return next;
+          });
+        }
+      }
+      void readCached().then(() => { if (mounted) void refreshNow.current?.(); });
+      const timer = setInterval(() => void refreshNow.current?.(), FLEET_QUOTA_EVERY);
+      return () => { mounted = false; clearInterval(timer); };
+    }, [active, readSignature]);
+    if (!active) return null;
+    async function changeSharing(label) {
+      setSaving(true);
+      setSaveError(null);
+      try { await deviceReporting.set(label); }
+      catch (error) { setSaveError(fleetText(error)); }
+      finally { setSaving(false); }
+    }
+    const rows = [...(inventory?.rows ?? []), ...fleetSharedSubscriptionRows(sharing?.available ? devices?.devices : [], sharing?.prefs?.id, now)];
+    const knownAgents = new Set(agents.map(agent => agent.pubkey));
+    const hosts = inventory?.hosts ?? [];
+    const localId = sharing?.prefs?.enabled
+      ? devices?.devices?.find(device => device.ownDeviceId === sharing.prefs.id)?.id ?? "this-device" : "this-device";
+    const accounts = fleetQuotaAccounts({ rows, devices: devices?.devices, localId, local: bridge.readLocalQuotas?.(), hosted: hostQuotas, records: devices?.accounts });
+    const selectedAccount = accounts.find(account => account.id === selected);
+    const canSaveAccounts = Boolean(bridge.canSaveSubscriptionAccount?.());
+    async function refreshQuotas() {
+      if (refreshNow.busy) return;
+      refreshNow.busy = true;
+      setRefreshingQuotas(true);
+      const local = [...new Set(accounts.flatMap(account => account.sources)
+        .filter(source => source.kind === "device" && source.id === localId).map(source => source.provider))];
+      const checks = readKeys.map(key => async () => {
+        const [, id, owner, provider] = JSON.parse(key);
+        const reply = await bridge.readHostQuota?.(id, owner, provider, false);
+        if (!reply?.quota) return 0;
+        setHostQuotas(previous => ({ ...previous, [key]: reply.quota }));
+        return 1;
+      });
+      try {
+        const eligible = local.filter(provider => ["codex", "claude", "antigravity"].includes(provider));
+        const localCheck = Promise.resolve().then(() => eligible.length ? bridge.refreshLocalQuotas?.(eligible) : []).catch(() => []);
+        for (let index = 0; index < checks.length; index += 4) await Promise.allSettled(checks.slice(index, index + 4).map(check => check()));
+        await localCheck;
+        setQuotaRead(Date.now());
+      } finally { refreshNow.busy = false; setRefreshingQuotas(false); }
+    }
+    refreshNow.current = refreshQuotas;
+    async function saveAccount(input) {
+      const saved = await bridge.saveSubscriptionAccount(input);
+      if (!saved?.accountKey) throw new Error("Black 4 didn’t confirm the subscription.");
+      setDevices(previous => ({ ...previous, accounts: [...(previous?.accounts ?? []).filter(record => record.accountKey !== saved.accountKey), saved] }));
+      setSelected(saved.accountKey);
+    }
+    const toggle = id => setExpanded(previous => {
+      const next = new Set(previous);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+    const openDetails = id => { setDeviceOpen(false); setSelected(id); };
+    const search = query.trim().toLowerCase();
+    const visible = accounts.map(account => ({ account, usage: fleetAccountAgents(account), lowest: fleetAccountLowest(account, now) }))
+      .filter(({ account }) => fleetMatchesQuery([account.label, account.payer, account.plan, fleetSlotLabel(account.provider), ...account.locations,
+        ...account.rows.map(row => row.name)].filter(Boolean).join(" "), search))
+      .sort((a, b) => (a.lowest?.remainingPercent ?? 101) - (b.lowest?.remainingPercent ?? 101)
+        || b.usage.agents.length - a.usage.agents.length || a.account.label.localeCompare(b.account.label));
+    const tableRows = visible.flatMap(({ account, usage, lowest }) => [
+      { id: account.id, kind: "account", account, usage, lowest },
+      ...(expanded.has(account.id) ? usage.agents.map(agent => ({ id: JSON.stringify([account.id, agent.id]), kind: "agent", account, agent })) : []),
+    ]);
+    const noReading = account => ["grok", "qwen", "muse"].includes(account.provider) ? "No automatic meter. Enter a reading in details."
+      : account.sources.every(source => source.kind === "host") && !FLEET_HOST_QUOTA_PROVIDERS.includes(account.provider)
+        ? `This machine’s ${fleetSlotLabel(account.provider)} can’t report quota yet`
+        : refreshingQuotas ? "Reading quota…" : "No quota reading";
+    const columns = [
+      { key: "subscription", label: "Subscription", width: "36%", wrap: true, render: row => row.kind === "account"
+        ? h(AvatarCell, { avatar: h(IconButton, { label: `${expanded.has(row.id) ? "Hide" : "Show"} agents on ${row.account.label}`,
+          glyph: expanded.has(row.id) ? "down" : "right", "aria-expanded": expanded.has(row.id),
+          onClick: event => { event.stopPropagation(); toggle(row.id); } }) },
+          Strong(row.account.label),
+          Caption([row.account.plan, fleetPlural(row.usage.agents.length, "agent", "agents"), row.account.locations.join(", "),
+            row.account.payer ? `Paid by ${row.account.payer}` : null].filter(Boolean).join(" · ")))
+        : h(AvatarCell, { avatar: h(Avatar, { name: row.agent.name, size: "tiny", shape: "squircle" }) },
+          Strong(row.agent.name), Caption([row.agent.location, row.agent.model, ...row.agent.companies].filter(Boolean).join(" · "))) },
+      { key: "quota", label: "Quota left", wrap: true, render: row => row.kind === "account"
+        ? row.account.windows.length ? h(QuotaWindows, { compact: true, now,
+          windows: row.account.windows.toSorted((a, b) => a.remainingPercent - b.remainingPercent).slice(0, 3) })
+          : Caption(noReading(row.account))
+        : row.agent.share != null ? h(QuotaMeters, null, h(QuotaMeter, { label: "Share of use", percent: row.agent.share * 100, muted: true,
+          text: `${Math.round(row.agent.share * 100)}% of this subscription’s use`, detail: "Tokens, last 24 hours" }))
+          : Caption(row.agent.live ? "" : row.agent.observedAt ? `Last report ${fleetAgo(fleetMs(row.agent.observedAt), now)}` : "Not reporting") },
+      { key: "tokens", label: "Tokens (24h)", width: "12%", numeric: true, render: row => row.kind === "account"
+        ? (row.usage.tokens == null ? "—" : `${row.usage.complete ? "" : "≥ "}${fleetTokens(row.usage.tokens)}`)
+        : row.agent.live && row.agent.tokens != null ? fleetTokens(row.agent.tokens) : "—" },
+      { key: "open", label: "", width: "3rem", render: row => row.kind === "account"
+        ? h(IconButton, { label: `Details for ${row.account.label}`, glyph: "dots", onClick: event => { event.stopPropagation(); openDetails(row.id); } })
+        : knownAgents.has(row.agent.pubkey) ? h(IconButton, { label: `Open ${row.agent.name}`, glyph: "external",
+          onClick: event => { event.stopPropagation(); openAgent(row.agent.pubkey); } }) : null },
+    ];
+    const unavailable = inventory?.unavailableHosts ?? [];
+    const cloud = hosts.filter((host) => host.kind === "cloud");
+    const hardware = hosts.filter((host) => host.kind === "hardware");
+    const coverage = [
+      cloud.length ? `${cloud.filter((host) => host.live).length}/${cloud.length} cloud` : null,
+      hardware.length ? `${hardware.filter((host) => host.live).length}/${hardware.length} hardware` : null,
+    ].filter(Boolean).join(" · ");
+    const sharingError = saveError || (sharing?.error ? "Couldn’t send the device report. Buzz will retry." : null);
+    const needsApproval = unavailable.some((host) => host.needsApproval);
+    const sourceNotes = [
+      inventory?.directoryUnavailable ? "Host directory unavailable" : null,
+      inventory && !inventory.deviceLive ? "Local agent list unavailable" : null,
+      readFailed ? "Shared device reports unavailable" : null,
+      devices?.truncated ? "Showing the 50 latest devices" : null,
+      ...unavailable.map((host) => `${host.label} ${host.needsApproval ? "needs browser approval" : "is unavailable"}`),
+    ].filter(Boolean);
+    const header = h(Fragment, null,
+      h(Toolbar, { trailing: [
+        h(IconButton, { key: "refresh", label: refreshingQuotas ? "Reading quotas…" : "Read quotas now", glyph: refreshingQuotas ? "loader" : "refresh",
+          disabled: refreshingQuotas, onClick: () => void refreshQuotas() }),
+        canSaveAccounts ? h(Button, { key: "add", size: "sm", variant: "outline", onClick: () => openDetails("new") }, "Add subscription") : null,
+        h(Button, { key: "device", size: "sm", variant: deviceOpen ? "outline" : "ghost", "aria-expanded": deviceOpen,
+          onClick: () => { setSelected(null); setDeviceOpen(!deviceOpen); } }, sharingError ? h(StatusDot, { tone: "down", label: "Report failed", size: 6 }) : null, "Device sharing"),
+      ].filter(Boolean) },
+        viewTabs,
+        h(SearchField, { value: query, onChange: setQuery, label: "Search subscriptions", placeholder: "Search subscriptions or agents…", width: "14rem" })),
+      h(Toolbar, { transparent: true, trailing: Caption(refreshingQuotas ? "Reading quotas…" : quotaRead ? `Quotas read ${fleetAgo(quotaRead, now)}` : "") },
+        h(StatusBadge, { tone: sourceNotes.length ? "warning" : coverage ? "ok" : "unknown", title: "Managed hosts online" }, coverage || "Checking hosts"),
+        Caption(fleetPlural(accounts.length, "subscription", "subscriptions")),
+        ...sourceNotes.map((note) => h(Fragment, { key: note }, Caption(note))),
+        needsApproval ? h(Button, { size: "sm", variant: "outline", disabled: !!busy, onClick: approve }, "Approve in browser") : null));
+    const drawer = deviceOpen ? h(Subview, {
+      header: h(PanelHeader, { title: "Device sharing", actions: h(IconButton, { label: "Close device sharing", glyph: "x", onClick: () => setDeviceOpen(false) }) }),
+    }, h(PanelBody, null,
+      Caption("This Mac’s usage is visible here. Sharing makes it available on other devices signed in as Black 4 staff."),
+      !sharing?.available ? Caption("Device sharing is unavailable for this connection.")
+        : sharing.prefs ? h(Group, null, h(Row, {
+          title: sharing.prefs.label,
+          description: !sharing.prefs.enabled ? "Removal pending" : sharingError ? "Report failed" : sharing.reportedAt
+            ? `Last report ${fleetAgo(fleetMs(sharing.reportedAt), now)}` : "Waiting for its first report",
+          trailing: h(Button, { size: "sm", variant: "outline", disabled: saving, onClick: () => void changeSharing(null) },
+            sharing.prefs.enabled ? "Stop sharing" : "Retry removal"),
+        })) : h(Stack, { as: "form", gap: 2, onSubmit: (event) => { event.preventDefault(); if (deviceName.trim() && !saving) void changeSharing(deviceName); } },
+          h(Input, { value: deviceName, onChange: (event) => setDeviceName(event.target.value), maxLength: 80, "aria-label": "Device name", placeholder: "Device name" }),
+          h(Actions, null, h(Button, { type: "submit", size: "sm", variant: "prominent", disabled: saving || !deviceName.trim() }, "Share this device"))),
+      sharingError ? Alert(sharingError) : null,
+      Caption("Shares agent activity and provider quota readings with signed-in staff.")))
+      : selected === "new" || selectedAccount ? h(SubscriptionAccountPanel, {
+        key: selected, account: selectedAccount, now, canSave: canSaveAccounts, close: () => setSelected(null), onSave: saveAccount,
+        knownAgents, openAgent,
+        linkable: accounts.filter(account => !account.record && !FLEET_KEY.test(account.id) && account !== selectedAccount)
+          .flatMap(account => account.sources).filter(source => source.id !== "this-device"),
+      }) : null;
+    return { header, drawer, drawerLabel: deviceOpen ? "Device sharing" : "Subscription details",
+      table: h(DataTable, { label: "Subscriptions", columns, rows: tableRows, selectedId: selected,
+        onSelect: row => { if (row.kind === "account") toggle(row.id); else if (knownAgents.has(row.agent.pubkey)) openAgent(row.agent.pubkey); },
+        empty: h(EmptyState, { title: accounts.length ? "No subscriptions match" : "No subscriptions found yet",
+          description: accounts.length ? "Try another search." : "Subscriptions appear when this device or a managed host reports an agent signed in to one.", frame: "none" }),
+      }) };
   }
 
   function CommandCenterPage() {
@@ -5047,7 +5760,7 @@ function fleetScreens(React, store, bridge) {
       h(IconButton, {
         key: "refresh", label: "Refresh fleet", glyph: "refresh", large: true,
         disabled: data.loading,
-        onClick: () => store.refresh?.(),
+        onClick: () => store.refresh?.(view === "subscriptions" ? { remote: true } : undefined),
       }),
     ];
 
@@ -5064,7 +5777,7 @@ function fleetScreens(React, store, bridge) {
     }, [allAgents]);
     const viewTabs = h(Tabs, { key: "view", label: "View", value: view, onChange: setView,
       items: [{ value: "communities", label: `Communities (${snap?.communities?.length ?? 0})` }, { value: "agents", label: `Agents (${allAgents.length})` },
-        { value: "waiting", label: `Waiting on you (${waiting.items.length})` }] });
+        { value: "waiting", label: `Waiting on you (${waiting.items.length})` }, { value: "subscriptions", label: "Subscriptions" }] });
     const tileFor = (c) => {
       const rows = byCommunity.get(c.id) ?? [];
       const status = fleetTileStatus(c, rows);
@@ -5134,7 +5847,16 @@ function fleetScreens(React, store, bridge) {
           { id: "other", label: "Marked unread" },
         ],
       }));
-    const mainHeader = view === "communities" ? communitiesHeader : view === "waiting" ? waitingHeader : h(Toolbar, {
+    const subscriptions = useSubscriptionUsage({
+      active: view === "subscriptions" && !!snap, inventory: snap?.subscriptions, agents: data.snapshot?.agents ?? [], communities: snap?.communities ?? [], now, busy, viewTabs,
+      openAgent: pubkey => { setView("agents"); setSelectedCommunity(null); setSelectedPubkey(pubkey); setFocusCommunity(null); },
+      approve: () => runAction("approve", () => store.approve?.(), (ok) => {
+        store.refresh?.({ remote: true });
+        return ok ? "Approved. Checking the hosts again." : "Nothing is waiting for approval any more.";
+      }),
+    });
+    const mainHeader = view === "subscriptions" ? subscriptions?.header
+      : view === "communities" ? communitiesHeader : view === "waiting" ? waitingHeader : h(Toolbar, {
       trailing: [
         h(Fragment, { key: "count" }, Caption(`Showing ${sortedAgents.length} of ${scopeAgents.length}${scopeName ? ` in ${scopeName}` : ""}${issueFocus ? ` · ${issueFocus.label}` : ""}`)),
         retiredToggle,
@@ -5151,7 +5873,7 @@ function fleetScreens(React, store, bridge) {
           { id: "community", label: "Group: Community" },
           { id: "owner", label: "Group: Owner" },
           { id: "host", label: "Group: Runs on" },
-          { id: "seat", label: "Group: Subscription" },
+          { id: "seat", label: "Group: Host sign-in" },
         ],
       }),
       h(Pill, {
@@ -5283,16 +6005,17 @@ function fleetScreens(React, store, bridge) {
       content = h(CommandWorkspace, {
         label: "Command Center",
         strip,
-        lane,
+        lane: view === "subscriptions" ? null : lane,
         rail: view === "agents" || view === "waiting" ? rail : null,
         railHeader: view === "agents" || view === "waiting" ? railHeader : null,
         main: view === "communities"
           ? (tileCommunities.length ? h(TileGrid, { label: "Communities" }, ...tileCommunities.map(tileFor))
             : h(EmptyState, { glyph: "robot", title: "No communities match", description: "Clear the filter or search to see every community.", frame: "none",
               action: hasFilters ? h(Button, { variant: "outline", size: "sm", onClick: clearFilters }, "Clear filters") : null }))
-          : view === "waiting" ? waitingTable : table,
+          : view === "waiting" ? waitingTable : view === "subscriptions" ? subscriptions?.table : table,
         mainHeader,
-        drawer,
+        drawer: view === "subscriptions" ? subscriptions?.drawer : drawer,
+        drawerLabel: view === "subscriptions" ? subscriptions?.drawerLabel : "Agent details",
       });
     }
 
@@ -5980,7 +6703,8 @@ function fleetPart(child, bridge = {}) {
   const ctx = bridge.ctx ?? child; // data and navigation from the plugin; only the page lives in the child scope
   const React = child.react;
   const ui = buzzUi(React);
-  const collector = fleetCollector(ctx, { call: bridge.call, hosts: bridge.hosts ?? [], askMachine: bridge.askMachine, viewerKey: bridge.viewerKey, teams: bridge.teams ?? null });
+  const collector = fleetCollector(ctx, { call: bridge.call, hosts: bridge.hosts ?? [], refreshHosts: bridge.refreshHosts, askMachine: bridge.askMachine, viewerKey: bridge.viewerKey,
+    readDevice: bridge.readDevice, teams: bridge.teams ?? null });
   const joins = bridge.joins ?? fleetJoins();
   const receipts = bridge.receipts ?? fleetReceipts();
   const viewer = () => fleetViewer(ctx, bridge.viewerKey);
@@ -6012,6 +6736,16 @@ function fleetPart(child, bridge = {}) {
   const memory = bridge.memory ?? { selectedPubkey: null, focusCommunity: null };
   const screens = fleetScreens(React, store, {
     memory,
+    deviceReporting: bridge.deviceReporting,
+    readLocalQuotas: bridge.readLocalQuotas,
+    async refreshLocalQuotas(providers) {
+      const result = await bridge.readLocalProviderQuotas?.(providers);
+      void bridge.deviceReporting?.publish?.();
+      return result ?? [];
+    },
+    canSaveSubscriptionAccount: bridge.canSaveSubscriptionAccount,
+    saveSubscriptionAccount: (input) => bridge.deviceReporting?.saveAccount(input),
+    readHostQuota: (hostId, owner, provider, cached) => bridge.askMachine?.(hostId, { op: "quota.read", owner, provider, cached }, { timeoutMs: 22_000 }),
     pins: bridge.pins ?? fleetPins(viewer),
     openTarget: (target) => fleetOpen(ctx, fleetOpenTarget(target, viewer())),
     editAgent: (agent, communityId) => fleetEdit(ctx, bridge, agent, communityId),
@@ -6157,6 +6891,46 @@ const STAFF_FILTERS = [
   { value: "requested", label: "Requested" },
   { value: "needs_title", label: "Needs title" },
 ];
+const ITEM_KINDS = [
+  { id: "task", label: "Task", tone: "neutral" },
+  { id: "decision", label: "Decision", tone: "violet" },
+  { id: "blocker", label: "Blocker", tone: "magenta" },
+  { id: "onboarding", label: "Onboarding", tone: "teal" },
+  { id: "request", label: "Request", tone: "cyan" },
+];
+const WAITING_OPTIONS = [
+  { id: "black4", label: "Black 4", tone: "amber" },
+  { id: "customer", label: "Customer", tone: "cyan" },
+  { id: "none", label: "None", tone: "neutral" },
+];
+const VISIBILITY_OPTIONS = [
+  { id: "shared", label: "Shared" },
+  { id: "internal", label: "Black 4 internal" },
+];
+const itemKindLabel = (id) => ITEM_KINDS.find((item) => item.id === id)?.label ?? "Task";
+const itemKindTone = (id) => ITEM_KINDS.find((item) => item.id === id)?.tone ?? "neutral";
+const waitingTone = (id) => (id === "black4" ? "amber" : id === "customer" ? "cyan" : "neutral");
+const waitingLabel = (id, businessName) => {
+  if (id === "black4") return "Waiting on Black 4";
+  if (id === "customer") return businessName ? `Waiting on ${businessName}` : "Waiting on customer";
+  return "";
+};
+const hostOf = (value) => {
+  try { return new URL(String(value ?? "").replace(/^relay:/, "")).host.toLowerCase(); }
+  catch { return ""; }
+};
+const parseBuzzMessageUrl = (url) => {
+  if (typeof url !== "string" || !url.startsWith("buzz://message?")) return null;
+  try {
+    const parsed = new URL(url);
+    const channel = parsed.searchParams.get("channel") ?? "";
+    const id = parsed.searchParams.get("id") ?? "";
+    const root = parsed.searchParams.get("thread") ?? undefined;
+    if (!CHANNEL.test(channel) || !HEX.test(id) || (root && !HEX.test(root))) return null;
+    return { channel, id, root };
+  } catch { return null; }
+};
+const cleanItemDetails = (value) => String(value ?? "").replace(/\r\n?/g, "\n").trim().slice(0, 4000).trimEnd().toWellFormed();
 const STOP_WORDS = new Set([
   "the", "and", "for", "with", "that", "this", "from", "when", "into", "have", "has", "was", "are",
   "not", "but", "you", "your", "our", "can", "cant", "could", "should", "would", "will", "just",
@@ -6650,11 +7424,11 @@ function createWorkStarter(store, session, lifetime) {
   };
 }
 
-function createRuntime(ctx, connected) {
+function createRuntime(ctx, connected, relayService = ctx.relay) {
   const { session, origin, viewer } = connected;
   const lifetime = new AbortController();
-  const active = () => !lifetime.signal.aborted && ctx.relay.snapshot().session === session
-    && ctx.relay.snapshot().status === "ready";
+  const active = () => !lifetime.signal.aborted && relayService.snapshot().session === session
+    && relayService.snapshot().status === "ready";
   const store = createStore(session, active, lifetime.signal);
   const startWork = createWorkStarter(store, session, lifetime.signal);
   const origins = privateSources(session.scope);
@@ -6696,7 +7470,9 @@ function createRuntime(ctx, connected) {
   });
   const open = async (link) => {
     if (!active()) throw new Error("Open Roadmap again in the original community.");
-    const result = await ctx.navigation.open({
+    const nav = ctx.navigation ?? (() => { try { return ctx.reflect?.get?.("navigation"); } catch { return undefined; } })();
+    if (!nav?.open) throw new Error("Buzz couldn’t open that conversation.");
+    const result = await nav.open({
       version: 1, kind: "conversation", scope: { viewer, communityOrigin: origin },
       channelId: link.channel, messageId: link.id, threadRootId: link.root,
     });
@@ -6733,6 +7509,8 @@ function apply(ctx) {
   const h = React.createElement;
   const { useEffect, useState, useSyncExternalStore } = React;
   const ui = buzzUi(React, { nativeSelect: true });
+  const relayService = ctx.relay;
+  const agentsService = ctx.agents;
   const HostDialog = ctx.reflect.get("ui")?.Dialog;
   const HostMarkdown = ctx.conversation?.ui?.Markdown;
   const HostThread = ctx.conversation?.ui?.Thread;
@@ -6776,13 +7554,13 @@ function apply(ctx) {
 
   ctx.effect(() => {
     const connect = () => {
-      const snapshot = ctx.relay.snapshot();
+      const snapshot = relayService.snapshot();
       if (runtime?.active()) return;
       runtime?.stop();
       runtime = snapshot.status === "ready" && snapshot.origin && snapshot.viewer
-        ? createRuntime(ctx, snapshot) : undefined;
+        ? createRuntime(ctx, snapshot, relayService) : undefined;
     };
-    const stop = ctx.relay.subscribe(connect);
+    const stop = relayService.subscribe(connect);
     connect();
     return () => {
       stop();
@@ -6791,7 +7569,7 @@ function apply(ctx) {
     };
   });
 
-  const openBoard = () => ctx.navigation?.open?.({ version: 1, kind: "plugin", pluginId: PLUGIN, pageId: "board" });
+  const openBoard = () => navigationService?.open?.({ version: 1, kind: "page", pluginId: PLUGIN, pageId: "board" });
 
   function Dialog({ title, close, children }) {
     if (HostDialog) return h(HostDialog, {
@@ -6804,14 +7582,66 @@ function apply(ctx) {
     try { return ctx.reflect.get("black4Roadmap") ?? null; }
     catch { return null; }
   };
-  const observeBridge = (listener) => ctx.on?.("internal/service", (name) => {
-    if (name === "black4Roadmap") listener();
-  }) ?? idleSubscribe();
+  const observeBridge = (listener) => {
+    try {
+      return ctx.on?.("internal/service", (name) => {
+        if (name === "black4Roadmap") listener();
+      }) ?? idleSubscribe();
+    } catch { return idleSubscribe(); }
+  };
   const noIdentity = () => null;
-  const staffBoard = (target, identity) => !!identity?.staff && target?.active()
-    && originKey(target.origin) === BLACK4_ORIGIN && target.store.getChannel().id === BLACK4_ROADMAP
-    && writable(target.session, target.session.channels.get?.(BLACK4_ROADMAP));
+  const staffBoard = (target, identity) => {
+    if (!identity?.staff || !target?.active() || originKey(target.origin) !== BLACK4_ORIGIN) return false;
+    try {
+      return target.store.getChannel().id === BLACK4_ROADMAP
+        && writable(target.session, target.session.channels.get?.(BLACK4_ROADMAP));
+    } catch { return false; }
+  };
   const hasEngagement = (bridge) => !!bridge?.supports?.("vote_product_roadmap_card");
+  const hasCustomerRoadmap = (bridge) => !!bridge?.supports?.("list_roadmap_items");
+  const canWriteCustomerRoadmap = (bridge) => !!bridge?.supports?.("save_roadmap_item");
+
+  // Business directory cache for resolving the active community -> businessId
+  // and powering Staff's cross-customer picker.
+  let businessCache = { generation: null, loadedAt: 0, list: [], byHost: new Map(), ready: false };
+  const businessListeners = new Set();
+  const subscribeBusinesses = (listener) => { businessListeners.add(listener); return () => businessListeners.delete(listener); };
+  const readBusinessCache = () => businessCache;
+  let businessInFlight = null;
+  const loadBusinesses = async (bridge, identity, { force = false } = {}) => {
+    if (!bridge || !identity || !bridge.supports?.("list_businesses")) return businessCache;
+    if (!force && businessCache.generation === identity.generation && businessCache.ready && Date.now() - businessCache.loadedAt < 60000) {
+      return businessCache;
+    }
+    if (!force && businessInFlight && businessInFlight.generation === identity.generation) return businessInFlight.promise;
+    const promise = bridge.call(identity, "list_businesses", {}).then((answer) => {
+      const list = [];
+      const byHost = new Map();
+      for (const row of answer?.businesses ?? []) {
+        if (typeof row?.businessId !== "string" || row.status === "retired") continue;
+        const name = typeof row.name === "string" && row.name.trim() ? row.name.trim() : row.businessId;
+        const host = hostOf(row.buzzCommunity?.communityId ?? row.buzzCommunity?.host);
+        const entry = { id: row.businessId, name, host };
+        list.push(entry);
+        if (host) byHost.set(host, byHost.has(host) ? null : entry);
+      }
+      for (const [host, entry] of byHost) if (!entry) byHost.delete(host);
+      list.sort((a, b) => a.name.localeCompare(b.name));
+      businessCache = { generation: identity.generation, loadedAt: Date.now(), list, byHost, ready: true };
+      for (const listener of [...businessListeners]) listener();
+      return businessCache;
+    }).catch(() => businessCache).finally(() => {
+      if (businessInFlight?.promise === promise) businessInFlight = null;
+    });
+    businessInFlight = { generation: identity.generation, promise };
+    return promise;
+  };
+  const businessForOrigin = (cache, origin) => {
+    const host = hostOf(origin);
+    if (host && cache?.byHost?.has(host)) return cache.byHost.get(host);
+    if (cache?.list?.length === 1 && originKey(origin) !== BLACK4_ORIGIN) return cache.list[0];
+    return null;
+  };
 
   // Shared published-board cache so MessageCard accessories, FeedbackForm duplicate
   // detection, ProductBoard, and Staff demand counts stay synchronized cleanly.
@@ -6884,7 +7714,7 @@ function apply(ctx) {
           sourceKey: `roadmap-shipped:${item.id}`,
           title: "Shipped on Black 4 Roadmap",
           body: item.title,
-          target: { version: 1, kind: "plugin", pluginId: PLUGIN, pageId: "board" },
+          target: { version: 1, kind: "page", pluginId: PLUGIN, pageId: "board" },
         })).catch(() => {});
       } catch {}
     }
@@ -7865,6 +8695,682 @@ function apply(ctx) {
     });
   }
 
+  function CustomerItemForm({
+    title: heading, bridge, identity, businesses, defaultBusinessId, initial, onSaved, close, note, submitLabel = "Save ticket",
+  }) {
+    const isStaff = !!identity?.staff;
+    const isEdit = !!initial?.id;
+    const [businessId, setBusinessId] = useState(initial?.businessId || defaultBusinessId || businesses?.[0]?.id || "");
+    const [title, setTitle] = useState(initial?.title ?? "");
+    const [details, setDetails] = useState(initial?.details ?? "");
+    const [stage, setStage] = useState(initial?.stage ?? "later");
+    const [kind, setKind] = useState(initial?.kind ?? "task");
+    const [waitingOn, setWaitingOn] = useState(initial?.waitingOn ?? "black4");
+    const [ownerName, setOwnerName] = useState(initial?.ownerName ?? "");
+    const [workstream, setWorkstream] = useState(initial?.workstream ?? "");
+    const [visibility, setVisibility] = useState(initial?.visibility ?? "shared");
+    const [decisionOutcome, setDecisionOutcome] = useState(initial?.decisionOutcome ?? "");
+    const [saving, setSaving] = useState(false);
+    const [error, setError] = useState("");
+    const inFlight = React.useRef(false);
+
+    const activeBiz = businesses?.find((b) => b.id === businessId);
+    const customerLabel = activeBiz?.name || "Customer";
+
+    async function submit(event) {
+      event.preventDefault();
+      if (inFlight.current) return;
+      const trimmedTitle = cleanTitle(title);
+      if (!businessId) { setError("Choose a business for this roadmap ticket."); return; }
+      if (!trimmedTitle) { setError("Enter a title."); return; }
+      inFlight.current = true;
+      setSaving(true);
+      setError("");
+      try {
+        const payload = {
+          businessId,
+          ...(isEdit ? { id: initial.id } : {}),
+          title: trimmedTitle,
+          details: cleanItemDetails(details),
+          stage,
+          kind,
+          waitingOn: stage === "done" ? "none" : waitingOn,
+          ownerName: ownerName.trim().slice(0, 120),
+          workstream: workstream.trim().slice(0, 80),
+          ...(isStaff ? { visibility } : {}),
+          ...(kind === "decision" || stage === "done" || decisionOutcome.trim()
+            ? { decisionOutcome: decisionOutcome.trim().slice(0, 1000) }
+            : {}),
+          ...(!isEdit && initial?.sourceUrl ? { sourceUrl: initial.sourceUrl } : {}),
+        };
+        const res = await bridge.call(identity, "save_roadmap_item", payload);
+        await onSaved(res?.item ?? res);
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        inFlight.current = false;
+        setSaving(false);
+      }
+    }
+
+    return h(Dialog, { title: heading, close: () => { if (!inFlight.current) close(); } },
+      h(ui.Stack, { as: "form", gap: 4, onSubmit: submit },
+        note && ui.Note(note),
+        !isEdit && !defaultBusinessId && businesses?.length > 1 && h(ui.Pill, {
+          label: "Customer",
+          value: businessId,
+          options: businesses.map((b) => ({ id: b.id, label: b.name })),
+          onChange: setBusinessId,
+          disabled: saving,
+          placeholder: "Choose business",
+        }),
+        h(ui.Input, {
+          "aria-label": "Title", placeholder: "Short summary of the decision, blocker, or request",
+          value: title, maxLength: 160, autoFocus: true, disabled: saving,
+          onChange: (event) => setTitle(event.target.value),
+        }),
+        h(ui.TextField, {
+          label: "Details", optional: true, rows: 4, maxLength: 4000,
+          placeholder: "Context, next steps, or links…",
+          value: details, disabled: saving, onChange: setDetails,
+        }),
+        h(ui.Tabs, {
+          variant: "segmented", label: "Stage", value: stage,
+          items: COLUMNS.map(({ id, label, tone }) => ({ value: id, label, tone })),
+          onChange: setStage,
+        }),
+        h(ui.Actions, null,
+          h(ui.Pill, {
+            label: "Type", value: kind,
+            options: ITEM_KINDS.map((k) => ({ id: k.id, label: k.label })),
+            onChange: setKind, disabled: saving,
+          }),
+          stage !== "done" && h(ui.Pill, {
+            label: "Waiting on", value: waitingOn,
+            options: [
+              { id: "black4", label: "Waiting on Black 4" },
+              { id: "customer", label: `Waiting on ${customerLabel}` },
+              { id: "none", label: "Not waiting" },
+            ],
+            onChange: setWaitingOn, disabled: saving,
+          }),
+          isStaff && h(ui.Pill, {
+            label: "Visibility", value: visibility,
+            options: VISIBILITY_OPTIONS,
+            onChange: setVisibility, disabled: saving,
+          })),
+        h(ui.Actions, null,
+          h(ui.Input, {
+            "aria-label": "Owner", placeholder: "Owner / exec (optional)", value: ownerName, maxLength: 120,
+            width: "12rem", disabled: saving, onChange: (event) => setOwnerName(event.target.value),
+          }),
+          h(ui.Input, {
+            "aria-label": "Workstream", placeholder: "Area e.g. CRM, Sales (optional)", value: workstream, maxLength: 80,
+            width: "13rem", disabled: saving, onChange: (event) => setWorkstream(event.target.value),
+          })),
+        (kind === "decision" || stage === "done") && h(ui.TextField, {
+          label: "Decision outcome", optional: true, rows: 2, maxLength: 1000,
+          placeholder: "What was decided or resolved…",
+          value: decisionOutcome, disabled: saving, onChange: setDecisionOutcome,
+        }),
+        error && ui.ErrorLine(error),
+        h(ui.Actions, null,
+          h(ui.Button, { variant: "prominent", type: "submit", loading: saving }, submitLabel),
+          h(ui.Button, { variant: "outline", disabled: saving, onClick: close }, "Cancel"))));
+  }
+
+  function CustomerItemInspector({
+    item, bridge, identity, businesses, showBusiness, canWrite, target, step, onBack, onClose, onMutated,
+  }) {
+    const [editing, setEditing] = useState(false);
+    const [confirmArchive, setConfirmArchive] = useState(false);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState("");
+    const inFlight = React.useRef(false);
+
+    useEffect(() => { setConfirmArchive(false); setError(""); }, [item.id]);
+
+    async function patch(fields) {
+      if (inFlight.current || !canWrite) return;
+      inFlight.current = true;
+      setBusy(true);
+      setError("");
+      try {
+        const res = await bridge.call(identity, "save_roadmap_item", {
+          businessId: item.businessId,
+          id: item.id,
+          ...fields,
+        });
+        await onMutated(res?.item ?? null, !!fields.archived);
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        inFlight.current = false;
+        setBusy(false);
+      }
+    }
+
+    const buzzSource = parseBuzzMessageUrl(item.sourceUrl);
+    const waitText = item.stage !== "done" ? waitingLabel(item.waitingOn, item.businessName) : "";
+
+    const header = h(ui.PanelHeader, {
+      title: columnName(item.stage),
+      lead: [
+        h(ui.TonePill, { key: "stage", tone: columnTone(item.stage), dot: true }, columnName(item.stage)),
+        step ? h(ui.IconButton, { key: "prev", label: "Previous ticket", glyph: "up", disabled: !step.previous, onClick: step.previous }) : null,
+        step ? h(ui.IconButton, { key: "next", label: "Next ticket", glyph: "down", disabled: !step.next, onClick: step.next }) : null,
+      ].filter(Boolean),
+      navigation: onBack ? h(ui.IconButton, { label: "Back to roadmap", glyph: "back", large: true, onClick: onBack }) : null,
+      actions: [
+        canWrite ? h(ui.Button, { key: "edit", size: "sm", variant: "subtle", disabled: busy, onClick: () => setEditing(true) }, "Edit") : null,
+        onClose ? h(ui.IconButton, { key: "close", label: "Close ticket", glyph: "x", onClick: onClose }) : null,
+      ].filter(Boolean),
+    });
+
+    const footer = canWrite
+      ? h(ui.DecisionBar, {
+          status: error
+            ? ui.Line(error, { role: "alert", danger: true })
+            : busy
+              ? ui.Status("Saving")
+              : ui.Caption("J/K navigate · 1–4 move · C new"),
+        },
+        confirmArchive
+          ? [
+              h(ui.Button, { key: "yes", size: "sm", variant: "prominent", loading: busy, onClick: () => void patch({ archived: true }) }, "Confirm archive"),
+              h(ui.Button, { key: "no", size: "sm", variant: "outline", disabled: busy, onClick: () => setConfirmArchive(false) }, "Cancel"),
+            ]
+          : h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setConfirmArchive(true) }, "Archive"))
+      : null;
+
+    const chips = [
+      showBusiness && h(ui.TonePill, { key: "biz", tone: "neutral" }, item.businessName),
+      h(ui.TonePill, { key: "kind", tone: itemKindTone(item.kind) }, itemKindLabel(item.kind)),
+      waitText && h(ui.TonePill, { key: "wait", tone: waitingTone(item.waitingOn), dot: true }, waitText),
+      item.workstream && h(ui.TonePill, { key: "ws", tone: "neutral" }, item.workstream),
+      item.ownerName && h(ui.TonePill, { key: "owner", tone: "neutral" }, `Owner: ${item.ownerName}`),
+      item.visibility === "internal" && h(ui.TonePill, { key: "vis", tone: "violet" }, "Black 4 internal"),
+      item.completedAt && h(ui.TonePill, { key: "done", tone: "teal" }, `Done ${formatShortDate(item.completedAt)}`),
+    ].filter(Boolean);
+
+    const body = h(ui.PanelBody, null,
+      h(ui.Stack, { gap: 4 },
+        ui.Title(item.title),
+        canWrite && h(ui.Tabs, {
+          variant: "segmented", label: "Stage", value: item.stage,
+          items: COLUMNS.map(({ id, label, tone }) => ({ value: id, label, tone })),
+          onChange: (next) => {
+            if (next === item.stage) return;
+            void patch({ stage: next, ...(next === "done" ? { waitingOn: "none" } : {}) });
+          },
+        }),
+        chips.length > 0 && h(ui.ChipRow, null, ...chips),
+        canWrite && item.stage !== "done" && h(ui.Actions, null,
+          h(ui.Pill, {
+            label: "Waiting on", value: item.waitingOn,
+            options: [
+              { id: "black4", label: "Waiting on Black 4" },
+              { id: "customer", label: `Waiting on ${item.businessName}` },
+              { id: "none", label: "Not waiting" },
+            ],
+            disabled: busy,
+            onChange: (next) => { if (next !== item.waitingOn) void patch({ waitingOn: next }); },
+          })),
+        h(ui.ContextBox, { label: "Details" },
+          item.details
+            ? h(CardMarkdown, { content: item.details, session: target?.session })
+            : ui.Note(canWrite ? "No details yet. Select Edit to add context or next steps." : "No additional details.")),
+        item.decisionOutcome && h(ui.ContextBox, { label: "Decision outcome" },
+          h(CardMarkdown, { content: item.decisionOutcome, session: target?.session })),
+        buzzSource && target && h(ui.ContextBox, { label: "Source conversation", inset: false, padded: false },
+          h(ui.Group, null,
+            h(ui.Row, {
+              title: channelLabel(target.session, buzzSource.channel) || "Source thread",
+              description: "Original Buzz conversation",
+              trailing: h(ui.Button, {
+                size: "sm", variant: "subtle",
+                onClick: () => { void target.open(buzzSource).catch((reason) => setError(errorText(reason))); },
+              }, "Open thread →"),
+            }))),
+        ui.Caption([
+          item.createdByAgent ? `Added by ${item.createdByAgent} (${item.createdBy})` : `Added by ${item.createdBy}`,
+          item.updatedAt ? `Updated ${formatShortDate(item.updatedAt)}` : "",
+        ].filter(Boolean).join(" · "))));
+
+    return h(React.Fragment, null,
+      h(ui.Subview, { header, footer }, body),
+      editing && h(CustomerItemForm, {
+        title: "Edit roadmap ticket",
+        bridge, identity, businesses,
+        defaultBusinessId: item.businessId,
+        initial: item,
+        submitLabel: "Save changes",
+        close: () => setEditing(false),
+        async onSaved(saved) { setEditing(false); await onMutated(saved, false); },
+      }));
+  }
+
+  function CustomerRoadmapBoard({
+    bridge, identity, target, panel = false, isBlack4Community, activeBusiness, businesses, navTabs, tab, onTab,
+  }) {
+    const isStaff = !!identity?.staff;
+    const isPortfolio = isStaff && isBlack4Community;
+    const canWrite = canWriteCustomerRoadmap(bridge);
+    const [businessFilter, setBusinessFilter] = useState("all");
+    const [quickFilter, setQuickFilter] = useState("all");
+    const [layout, setLayout] = useState("board");
+    const [columnFilter, setColumnFilter] = useState("all");
+    const [query, setQuery] = useState("");
+    const [data, setData] = useState(null);
+    const [error, setError] = useState("");
+    const [selected, setSelected] = useState(null);
+    const [addingStage, setAddingStage] = useState(null);
+    const [dragId, setDragId] = useState(null);
+    const [dropCol, setDropCol] = useState(null);
+    const [loadingMore, setLoadingMore] = useState(false);
+    const searchRef = React.useRef(null);
+    const sequence = React.useRef(0);
+
+    const scopedBusinessId = isPortfolio
+      ? (businessFilter === "all" ? undefined : businessFilter)
+      : activeBusiness?.id;
+    const scopedBusiness = scopedBusinessId
+      ? (businesses.find((b) => b.id === scopedBusinessId) ?? activeBusiness)
+      : null;
+
+    const buildArgs = React.useCallback((offset = 0) => ({
+      ...(scopedBusinessId ? { businessId: scopedBusinessId } : {}),
+      ...(quickFilter === "waiting_black4" ? { waitingOn: "black4" } : {}),
+      ...(quickFilter === "waiting_customer" ? { waitingOn: "customer" } : {}),
+      ...(quickFilter === "decisions" ? { kind: "decision" } : {}),
+      ...(quickFilter === "blockers" ? { kind: "blocker" } : {}),
+      ...(quickFilter === "internal" && isStaff ? { visibility: "internal" } : {}),
+      ...(query.trim() ? { query: query.trim() } : {}),
+      limit: 150,
+      offset,
+    }), [scopedBusinessId, quickFilter, isStaff, query]);
+
+    const refresh = React.useCallback(async () => {
+      if (!identity || (!isPortfolio && !scopedBusinessId)) return;
+      const attempt = ++sequence.current;
+      try {
+        const res = await bridge.call(identity, "list_roadmap_items", buildArgs(0));
+        if (attempt === sequence.current) {
+          setData(res);
+          setError("");
+        }
+      } catch (reason) {
+        if (attempt === sequence.current) setError(errorText(reason));
+      }
+    }, [bridge, identity, isPortfolio, scopedBusinessId, buildArgs]);
+
+    useEffect(() => {
+      const timer = setTimeout(() => { void refresh(); }, query ? 180 : 0);
+      return () => { clearTimeout(timer); ++sequence.current; };
+    }, [refresh, query]);
+
+    useEffect(() => {
+      if (!identity || (!isPortfolio && !scopedBusinessId)) return;
+      const timer = setInterval(() => {
+        if (typeof document === "undefined" || document.visibilityState !== "hidden") void refresh();
+      }, 20000);
+      return () => clearInterval(timer);
+    }, [identity, isPortfolio, scopedBusinessId, refresh]);
+
+    const loadMore = async () => {
+      if (!data?.hasMore || loadingMore || !identity) return;
+      setLoadingMore(true);
+      try {
+        const next = await bridge.call(identity, "list_roadmap_items", buildArgs(data.items.length));
+        setData((prev) => prev ? {
+          ...next,
+          items: [...prev.items, ...(next.items ?? []).filter((row) => !prev.items.some((e) => e.id === row.id))],
+        } : next);
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        setLoadingMore(false);
+      }
+    };
+
+    const items = data?.items ?? [];
+    const counts = data?.counts;
+    const ordered = COLUMNS.flatMap((col) => items.filter((item) => item.stage === col.id));
+    const effectiveSelected = !panel && layout === "list"
+      ? (selected && ordered.some((item) => item.id === selected) ? selected : ordered[0]?.id ?? null)
+      : selected;
+    const current = items.find((item) => item.id === effectiveSelected) ?? null;
+    const step = stepFor(ordered, effectiveSelected, setSelected);
+
+    const handleMove = React.useCallback(async (item, nextStage) => {
+      if (!canWrite || !item || item.stage === nextStage) return;
+      setData((prev) => prev ? {
+        ...prev,
+        items: prev.items.map((row) => row.id === item.id ? {
+          ...row, stage: nextStage, ...(nextStage === "done" ? { waitingOn: "none" } : {}),
+        } : row),
+      } : prev);
+      try {
+        await bridge.call(identity, "save_roadmap_item", {
+          businessId: item.businessId,
+          id: item.id,
+          stage: nextStage,
+          ...(nextStage === "done" ? { waitingOn: "none" } : {}),
+        });
+        await refresh();
+      } catch (reason) {
+        setError(errorText(reason));
+        await refresh();
+      }
+    }, [canWrite, bridge, identity, refresh]);
+
+    useEffect(() => {
+      if (panel) return;
+      boardCommands = {
+        modalOpen: !!addingStage,
+        next: ordered.length ? () => {
+          const idx = ordered.findIndex((c) => c.id === effectiveSelected);
+          setSelected(ordered[Math.min(idx + 1, ordered.length - 1)].id);
+        } : undefined,
+        previous: ordered.length ? () => {
+          const idx = ordered.findIndex((c) => c.id === effectiveSelected);
+          setSelected(ordered[idx <= 0 ? 0 : idx - 1].id);
+        } : undefined,
+        focusSearch: () => searchRef.current?.focus?.(),
+        newCard: canWrite ? () => setAddingStage("later") : undefined,
+        moveSelected: canWrite && current ? (stage) => { void handleMove(current, stage); } : undefined,
+        closeInspector: layout === "board" && selected ? () => setSelected(null) : undefined,
+      };
+      return () => { boardCommands = {}; };
+    });
+
+    const boardTitle = isPortfolio
+      ? (scopedBusiness ? `${scopedBusiness.name} Roadmap` : "Customer Roadmaps")
+      : (activeBusiness ? `${activeBusiness.name} Roadmap` : "Customer Roadmap");
+    const customerFilterLabel = scopedBusiness ? `Waiting on ${scopedBusiness.name}` : "Waiting on customer";
+    const activeCount = counts ? (counts.now + counts.next + counts.later) : items.filter((i) => i.stage !== "done").length;
+    const waitB4Count = counts?.waitingOnBlack4 ?? 0;
+
+    const filterItems = [
+      { value: "all", label: "All" },
+      { value: "waiting_black4", label: waitB4Count > 0 ? `Waiting on Black 4 · ${waitB4Count}` : "Waiting on Black 4" },
+      { value: "waiting_customer", label: counts?.waitingOnCustomer ? `${customerFilterLabel} · ${counts.waitingOnCustomer}` : customerFilterLabel },
+      { value: "decisions", label: counts?.decisions ? `Decisions · ${counts.decisions}` : "Decisions" },
+      { value: "blockers", label: counts?.blockers ? `Blockers · ${counts.blockers}` : "Blockers" },
+      ...(isStaff ? [{ value: "internal", label: "Internal" }] : []),
+    ];
+
+    const showBizPill = isPortfolio && !scopedBusinessId;
+    const itemPills = (item) => {
+      const pills = [];
+      if (showBizPill) pills.push(h(ui.TonePill, { key: "biz", tone: "neutral" }, item.businessName));
+      if (item.kind !== "task") pills.push(h(ui.TonePill, { key: "kind", tone: itemKindTone(item.kind) }, itemKindLabel(item.kind)));
+      if (item.stage !== "done" && item.waitingOn !== "none") {
+        pills.push(h(ui.TonePill, { key: "wait", tone: waitingTone(item.waitingOn), dot: true }, waitingLabel(item.waitingOn, showBizPill ? "" : item.businessName)));
+      }
+      if (item.workstream) pills.push(h(ui.TonePill, { key: "ws", tone: "neutral" }, item.workstream));
+      if (item.visibility === "internal") pills.push(h(ui.TonePill, { key: "int", tone: "violet" }, "Internal"));
+      return pills.length ? pills : undefined;
+    };
+
+    const detail = current ? (narrow) => h(CustomerItemInspector, {
+      key: current.id,
+      item: current,
+      bridge, identity, businesses,
+      showBusiness: isPortfolio,
+      canWrite,
+      target,
+      step,
+      onBack: narrow ? () => setSelected(null) : undefined,
+      onClose: !narrow && layout === "board" ? () => setSelected(null) : undefined,
+      async onMutated(saved, archived) {
+        if (archived) setSelected(null);
+        else if (saved?.id) setSelected(saved.id);
+        await refresh();
+      },
+    }) : null;
+
+    if (panel) {
+      if (current) {
+        return h(ui.Surface, { label: boardTitle }, detail(true));
+      }
+      const panelHeader = h(ui.PanelHeader, {
+        title: boardTitle,
+        actions: [
+          h(ui.Button, { key: "full", size: "sm", variant: "outline", onClick: openBoard }, "Full board"),
+          h(ui.IconButton, { key: "refresh", label: "Refresh roadmap", glyph: "refresh", onClick: refresh }),
+          canWrite && h(ui.IconButton, { key: "add", label: "New roadmap ticket", glyph: "plus", onClick: () => setAddingStage("later") }),
+        ].filter(Boolean),
+      });
+      const panelToolbar = h(ui.Toolbar, null,
+        h(ui.SearchField, { label: "Search roadmap", placeholder: "Search roadmap…", value: query, onChange: setQuery, width: "100%" }),
+        h(ui.Tabs, {
+          label: "Filter by stage", value: columnFilter,
+          items: [{ value: "all", label: "All" }, ...COLUMNS.map((c) => ({ value: c.id, label: c.label, tone: c.tone }))],
+          onChange: setColumnFilter,
+        }));
+      const visibleCols = columnFilter === "all" ? COLUMNS : COLUMNS.filter((c) => c.id === columnFilter);
+      const groups = visibleCols.map((col) => ({ ...col, rows: items.filter((item) => item.stage === col.id) })).filter((g) => g.rows.length > 0);
+      const panelBody = error && !data
+        ? h(ui.Failure, { message: error, retry: refresh })
+        : !data
+          ? h(ui.Skeleton, { layout: "list" })
+          : groups.length
+            ? h(ui.Stack, { gap: 4 }, ...groups.map((group) =>
+                h(ui.ListGroup, { key: group.id, label: group.label, count: group.rows.length },
+                  ...group.rows.map((item) => h(ui.SelectRow, {
+                    key: item.id,
+                    title: item.title,
+                    subtitle: previewText(item.details),
+                    meta: [
+                      showBizPill ? item.businessName : "",
+                      item.kind !== "task" ? itemKindLabel(item.kind) : "",
+                      item.stage !== "done" ? waitingLabel(item.waitingOn, "") : "",
+                    ].filter(Boolean).join(" · ") || undefined,
+                    onOpen: () => setSelected(item.id),
+                  })))))
+            : h(ui.EmptyState, { glyph: "route", title: query ? "No matching tickets" : "No roadmap tickets yet", frame: "none" });
+      return h(ui.Surface, { label: boardTitle },
+        h(ui.Subview, { header: panelHeader }, panelToolbar, h(ui.PanelBody, null, panelBody)),
+        addingStage && canWrite && h(CustomerItemForm, {
+          title: "New roadmap ticket", bridge, identity, businesses,
+          defaultBusinessId: scopedBusinessId,
+          initial: { stage: addingStage },
+          close: () => setAddingStage(null),
+          async onSaved(saved) { setAddingStage(null); if (saved?.id) setSelected(saved.id); await refresh(); },
+        }));
+    }
+
+    const header = h(ui.PanelHeader, {
+      title: boardTitle, glyph: "route", transparent: true,
+      meta: data ? h(ui.TonePill, { tone: waitB4Count > 0 ? "amber" : "teal", dot: true },
+        waitB4Count > 0 ? `${activeCount} active · ${waitB4Count} waiting on Black 4` : `${activeCount} active · ${counts?.done ?? 0} done`) : null,
+      actions: [
+        h(ui.Tabs, {
+          key: "layout", variant: "segmented", label: "View layout", value: layout,
+          items: [{ value: "board", label: "Board" }, { value: "list", label: "List" }],
+          onChange: setLayout,
+        }),
+        h(ui.IconButton, { key: "refresh", label: "Refresh roadmap", glyph: "refresh", onClick: refresh }),
+        canWrite && h(ui.Button, { key: "add", size: "sm", variant: "prominent", onClick: () => setAddingStage("later") }, "+ New ticket"),
+      ].filter(Boolean),
+    });
+
+    const toolbar = h(ui.Toolbar, {
+      flush: true, transparent: true,
+      trailing: [
+        isPortfolio && businesses.length > 0 && h(ui.Pill, {
+          key: "biz", label: "Customer", value: businessFilter,
+          options: [{ id: "all", label: "All customers" }, ...businesses.map((b) => ({ id: b.id, label: b.name }))],
+          onChange: (next) => { setBusinessFilter(next); setSelected(null); },
+        }),
+        h(ui.FilterPills, {
+          key: "filter", label: "Quick filter", value: quickFilter,
+          items: filterItems, onChange: setQuickFilter,
+        }),
+        h(ui.SearchField, {
+          key: "search", inputRef: searchRef, label: "Search roadmap", placeholder: "Search tickets…",
+          value: query, onChange: setQuery, shortcut: "/",
+        }),
+      ].filter(Boolean),
+    }, navTabs ? h(ui.Tabs, { label: "Roadmap view", value: tab, items: navTabs, onChange: onTab }) : null);
+
+    let body;
+    if (!identity) {
+      body = h(ui.PanelBody, null, h(ui.EmptyState, {
+        glyph: "route", title: "Sign in to Black 4",
+        description: "Sign in to view and manage this roadmap.",
+        frame: "none", action: h(bridge.SignInPrompt),
+      }));
+    } else if (!isPortfolio && !scopedBusinessId) {
+      body = h(ui.PanelBody, null, h(ui.EmptyState, {
+        glyph: "route", title: "Community not linked to a business",
+        description: "Link this Buzz community to a business in Black 4 to use its customer roadmap.",
+        frame: "none",
+      }));
+    } else if (error && !data) {
+      body = h(ui.PanelBody, null, h(ui.Failure, { message: error, retry: refresh }));
+    } else if (!data) {
+      body = h(ui.Skeleton, { layout: layout === "board" ? "board" : "list" });
+    } else if (layout === "list") {
+      const visible = columnFilter === "all" ? items : items.filter((item) => item.stage === columnFilter);
+      const stageCounts = Object.fromEntries(COLUMNS.map(({ id }) => [id, items.filter((i) => i.stage === id).length]));
+      const tableCols = [
+        ...(showBizPill ? [{
+          key: "business", label: "Customer", width: "9.5rem",
+          render: (item) => ui.Strong(item.businessName),
+        }] : []),
+        {
+          key: "title", label: "Ticket", wrap: true,
+          render: (item) => {
+            const summary = previewText(item.details);
+            const clipped = summary.length > 100 ? `${summary.slice(0, 98).trimEnd()}…` : summary;
+            return ui.Lines(ui.Strong(item.title), clipped ? ui.Caption(clipped) : null);
+          },
+        },
+        {
+          key: "stage", label: "Stage", width: "6rem",
+          render: (item) => h(ui.TonePill, { tone: columnTone(item.stage), dot: true }, columnName(item.stage)),
+        },
+        {
+          key: "kind", label: "Type", width: "6.5rem",
+          render: (item) => h(ui.TonePill, { tone: itemKindTone(item.kind) }, itemKindLabel(item.kind)),
+        },
+        {
+          key: "waiting", label: "Waiting on", width: "9.5rem",
+          render: (item) => item.stage !== "done" && item.waitingOn !== "none"
+            ? h(ui.TonePill, { tone: waitingTone(item.waitingOn), dot: true }, item.waitingOn === "black4" ? "Black 4" : item.businessName)
+            : ui.Caption("—"),
+        },
+        {
+          key: "owner", label: "Owner", width: "7.5rem",
+          render: (item) => item.ownerName ? ui.Caption(item.ownerName) : ui.Caption("—"),
+        },
+      ];
+      const listContent = h(ui.Stack, { gap: 4 },
+        h(ui.Tabs, {
+          label: "Filter by stage", value: columnFilter,
+          items: [
+            { value: "all", label: `All · ${items.length}` },
+            ...COLUMNS.map((col) => ({ value: col.id, label: `${col.label} · ${stageCounts[col.id]}`, tone: col.tone })),
+          ],
+          onChange: setColumnFilter,
+        }),
+        visible.length
+          ? h(ui.ContextBox, { inset: false, padded: false },
+              h(ui.DataTable, {
+                label: boardTitle, columns: tableCols, rows: visible, selectedId: effectiveSelected,
+                onSelect: (item) => setSelected(item.id),
+                onActivate: (item) => setSelected(item.id),
+              }))
+          : h(ui.EmptyState, {
+              glyph: "route",
+              title: query || quickFilter !== "all" ? "No matching tickets" : "No tickets yet",
+              description: query || quickFilter !== "all"
+                ? "Try clearing your search or filter."
+                : "Ask an agent to add something to the roadmap or click + New ticket.",
+              frame: "none",
+            }),
+        data.hasMore && h(ui.Actions, null,
+          h(ui.Button, { size: "sm", variant: "outline", loading: loadingMore, onClick: loadMore }, `Load more (${items.length} of ${data.total})`)));
+      body = h(ui.BoardWorkspace, { label: boardTitle, board: listContent, detail, showing: !!detail });
+    } else {
+      const board = (query || quickFilter !== "all") && !items.length
+        ? h(ui.EmptyState, {
+            glyph: "route", title: "No matching tickets",
+            description: "Try another keyword or switch filters.",
+            frame: "none",
+          })
+        : h(ui.Stack, { gap: 4 },
+            h(ui.BoardColumns, { label: boardTitle }, COLUMNS.map((column) => {
+              const colItems = items.filter((item) => item.stage === column.id);
+              return h(ui.BoardColumn, {
+                key: column.id,
+                label: column.label,
+                tone: column.tone,
+                glyph: column.glyph,
+                count: colItems.length,
+                dropActive: canWrite && dropCol === column.id,
+                onDragOver: canWrite ? (event) => { event.preventDefault(); if (dropCol !== column.id) setDropCol(column.id); } : undefined,
+                onDragLeave: canWrite ? (event) => { if (!event.currentTarget.contains(event.relatedTarget)) setDropCol((prev) => prev === column.id ? null : prev); } : undefined,
+                onDrop: canWrite ? (event) => {
+                  event.preventDefault();
+                  const movedId = dragId || event.dataTransfer?.getData?.("text/plain");
+                  setDragId(null);
+                  setDropCol(null);
+                  const moved = items.find((i) => i.id === movedId);
+                  if (moved) void handleMove(moved, column.id);
+                } : undefined,
+                action: canWrite
+                  ? h(ui.IconButton, { label: `Add ticket to ${column.label}`, glyph: "plus", onClick: () => setAddingStage(column.id) })
+                  : null,
+              }, colItems.map((item) => {
+                const menuItems = canWrite ? [
+                  ...COLUMNS.filter((c) => c.id !== item.stage).map((c) => ({
+                    label: `Move to ${c.label}`,
+                    onSelect: () => handleMove(item, c.id),
+                  })),
+                ] : [];
+                return h(ui.BoardCard, {
+                  key: item.id,
+                  title: item.title,
+                  summary: previewText(item.details) || (item.decisionOutcome ? `Decision: ${previewText(item.decisionOutcome)}` : ""),
+                  meta: itemPills(item),
+                  trailing: canWrite ? h(ui.Menu, { label: `Actions for ${item.title}`, variant: "ghost", items: menuItems }) : null,
+                  selected: effectiveSelected === item.id,
+                  draggable: canWrite,
+                  onDragStart: canWrite ? (event) => {
+                    setDragId(item.id);
+                    try { event.dataTransfer?.setData?.("text/plain", item.id); } catch {}
+                  } : undefined,
+                  onDragEnd: canWrite ? () => { setDragId(null); setDropCol(null); } : undefined,
+                  onOpen: () => setSelected(item.id),
+                });
+              }));
+            })),
+            data.hasMore && h(ui.Actions, null,
+              h(ui.Button, { size: "sm", variant: "outline", loading: loadingMore, onClick: loadMore }, `Load more (${items.length} of ${data.total})`)));
+      body = h(ui.BoardWorkspace, { label: boardTitle, board, detail, showing: !!detail });
+    }
+
+    return h(ui.Page, {
+      label: boardTitle, fill: true, aurora: true, header,
+      onFocus: () => { boardFocused = true; },
+      onBlur: (event) => { if (!event.currentTarget.contains(event.relatedTarget)) boardFocused = false; },
+    },
+      toolbar,
+      error && data && ui.ErrorLine(error),
+      body,
+      addingStage && canWrite && h(CustomerItemForm, {
+        title: "New roadmap ticket",
+        bridge, identity, businesses,
+        defaultBusinessId: scopedBusinessId,
+        initial: { stage: addingStage },
+        close: () => setAddingStage(null),
+        async onSaved(saved) { setAddingStage(null); if (saved?.id) setSelected(saved.id); await refresh(); },
+      }));
+  }
+
   function ProductBoard({ bridge, identity, navTabs, tab, onTab }) {
     const engagement = hasEngagement(bridge);
     const [data, setData] = useState(null);
@@ -7951,17 +9457,21 @@ function apply(ctx) {
       { value: "board", label: "Board" },
       { value: "list", label: "List" },
       { value: "shipped", label: "Shipped" },
+      ...(engagement && identity ? [{ value: "my-reports", label: "My reports" }] : []),
     ];
 
     const header = h(ui.PanelHeader, {
-      title: "Black 4 Roadmap", glyph: "route", transparent: true,
+      title: "Black 4 Public Roadmap", glyph: "route", transparent: true,
       meta: data?.publication
         ? h(ui.TonePill, { tone: "teal", dot: true }, `${cards.length} ${cards.length === 1 ? "item" : "items"}`)
         : null,
       actions: [
-        identity && data?.publication && !showingMyReports && h(ui.Tabs, {
-          key: "layout", variant: "segmented", label: "View layout", value: layout,
-          items: layoutItems, onChange: setLayout,
+        identity && (data?.publication || showingMyReports) && h(ui.Tabs, {
+          key: "layout", variant: "segmented", label: "View layout", value: showingMyReports ? "my-reports" : layout,
+          items: layoutItems, onChange: (next) => {
+            if (tab === "my-reports" && next !== "my-reports") onTab("product");
+            setLayout(next);
+          },
         }),
         identity && h(ui.IconButton, { key: "refresh", label: "Refresh Black 4 Roadmap", glyph: "refresh", onClick: refresh }),
         identity && h(ui.Button, { key: "feedback", size: "sm", variant: "prominent", onClick: () => setReporting({ title: "", details: "" }) }, "Send to Black 4"),
@@ -8113,7 +9623,42 @@ function apply(ctx) {
 
   function CaptureForm({ message, session, close, command }) {
     const target = runtime;
+    const bridge = useSyncExternalStore(observeBridge, connection, connection);
+    const identity = useSyncExternalStore(bridge?.subscribe ?? idleSubscribe, bridge?.snapshot ?? noIdentity, noIdentity);
+    const bizCache = useSyncExternalStore(subscribeBusinesses, readBusinessCache, readBusinessCache);
+    useEffect(() => {
+      if (bridge && identity && hasCustomerRoadmap(bridge)) void loadBusinesses(bridge, identity);
+    }, [bridge, identity]);
+
     if (!target || session !== target.session) return h(Dialog, { title: "Save to roadmap", close }, ui.Line("Connect to this Buzz community to save."));
+    const isBlack4 = originKey(target.origin) === BLACK4_ORIGIN;
+    const activeBiz = !isBlack4 && identity && bizCache.generation === identity.generation
+      ? businessForOrigin(bizCache, target.origin)
+      : null;
+
+    if (activeBiz && bridge && identity && canWriteCustomerRoadmap(bridge)) {
+      const ch = session.channels.get?.(message.channelId);
+      const isPublic = !!ch && ch.visibility === "public" && !ch.private && !ch.hidden && !ch.huddle;
+      const sourceUrl = isPublic ? messageLink({ channel: message.channelId, id: message.id, root: message.threadRootId }) : undefined;
+      const parsed = !command && isPublic ? fromText(message.content) : { title: "", details: "" };
+      return h(CustomerItemForm, {
+        title: `Save to ${activeBiz.name} Roadmap`,
+        bridge, identity,
+        businesses: bizCache.list,
+        defaultBusinessId: activeBiz.id,
+        initial: { title: parsed.title, details: parsed.details, stage: "later", kind: "request", waitingOn: "black4", sourceUrl },
+        note: isPublic
+          ? `Saves directly to ${activeBiz.name}'s roadmap with a link to this message.`
+          : `Enter what to track on ${activeBiz.name}'s roadmap. Private chat text stays here.`,
+        submitLabel: "Save to roadmap",
+        close,
+        onSaved() {
+          close();
+          if (!command) void openBoard();
+        },
+      });
+    }
+
     let roadmap;
     try {
       roadmap = target.store.getChannel();
@@ -8235,7 +9780,7 @@ function apply(ctx) {
       return () => clearInterval(timer);
     }, [canTriage, refreshStaffMeta]);
 
-    const cards = data?.channelId === channelId ? data.cards : undefined;
+    const cards = channelId && data?.channelId === channelId ? data.cards : undefined;
 
     // Map published card demand counts, publication status, and linked reports back to local #roadmap cards via SHA-256(rawId).
     useEffect(() => {
@@ -8500,39 +10045,76 @@ function apply(ctx) {
   }
 
   function Board({ panel = false }) {
-    const snapshot = useSyncExternalStore(ctx.relay.subscribe, ctx.relay.snapshot, ctx.relay.snapshot);
+    const snapshot = useSyncExternalStore(relayService.subscribe, relayService.snapshot, relayService.snapshot);
     const bridge = useSyncExternalStore(observeBridge, connection, connection);
     const identity = useSyncExternalStore(bridge?.subscribe ?? idleSubscribe, bridge?.snapshot ?? noIdentity, noIdentity);
     const badge = useSyncExternalStore(subscribeFeedbackBadge, () => feedbackBadge, () => feedbackBadge);
+    const bizCache = useSyncExternalStore(subscribeBusinesses, readBusinessCache, readBusinessCache);
     const [view, setView] = useState(null);
     const select = (tab) => setView({ scope: snapshot.scope, tab });
     const isBlack4Community = originKey(snapshot.origin) === BLACK4_ORIGIN;
-    const defaultTab = isBlack4Community ? "local" : "product";
-    const tab = view && view.scope === snapshot.scope ? view.tab : defaultTab;
+    const customerCapable = !!bridge && hasCustomerRoadmap(bridge);
+
+    useEffect(() => {
+      if (bridge && identity && customerCapable) void loadBusinesses(bridge, identity);
+    }, [bridge, identity, customerCapable]);
+
+    const businesses = identity && bizCache.generation === identity.generation ? bizCache.list : [];
+    const activeBusiness = !isBlack4Community && identity && bizCache.generation === identity.generation
+      ? businessForOrigin(bizCache, snapshot.origin)
+      : null;
     const target = runtime;
     const connected = snapshot.status === "ready" && snapshot.session === target?.session;
     const canTriage = connected && !!bridge && staffBoard(target, identity);
     const engagement = hasEngagement(bridge);
     const untriagedCount = identity && badge.generation === identity.generation ? badge.count : 0;
+
+    const showCustomerDefault = customerCapable && (
+      (!isBlack4Community) || (isBlack4Community && !!identity?.staff)
+    );
+    const defaultTab = showCustomerDefault ? "customer" : (isBlack4Community ? "local" : "product");
+    const tab = view && view.scope === snapshot.scope ? view.tab : defaultTab;
+
+    const customerTabLabel = isBlack4Community
+      ? "Customer roadmaps"
+      : (activeBusiness ? `${activeBusiness.name} roadmap` : "Customer roadmap");
+
     const navTabs = !panel && bridge
       ? (isBlack4Community
           ? [
-              { value: "local", label: "Team roadmap" },
-              { value: "product", label: "Customer view" },
+              ...(customerCapable && identity?.staff ? [{ value: "customer", label: customerTabLabel }] : []),
+              { value: "local", label: "Black 4 roadmap" },
+              { value: "product", label: "Public view" },
               ...(canTriage ? [{ value: "feedback", label: "Feedback", count: untriagedCount }] : []),
-              ...(engagement && identity ? [{ value: "my-reports", label: "My reports" }] : []),
             ]
           : [
-              { value: "product", label: "Black 4 Roadmap" },
-              ...(engagement && identity ? [{ value: "my-reports", label: "My reports" }] : []),
-              ...(connected ? [{ value: "local", label: "Community roadmap" }] : []),
+              ...(customerCapable ? [{ value: "customer", label: customerTabLabel }] : []),
+              { value: "product", label: "Black 4 public roadmap" },
+              ...(!customerCapable && engagement && identity ? [{ value: "my-reports", label: "My reports" }] : []),
+              ...(!customerCapable && connected ? [{ value: "local", label: "Community roadmap" }] : []),
             ])
       : null;
+
     const viewKey = `${snapshot.scope ?? ""}:${identity?.generation ?? "signed-out"}`;
-    if (!panel && bridge && (tab === "product" || tab === "my-reports"))
+
+    if (panel && customerCapable && !isBlack4Community && identity && activeBusiness) {
+      return h(CustomerRoadmapBoard, {
+        key: `${viewKey}:panel`, bridge, identity, target: connected ? target : null, panel: true,
+        isBlack4Community: false, activeBusiness, businesses, navTabs: null, tab: "customer", onTab: select,
+      });
+    }
+    if (!panel && bridge && customerCapable && tab === "customer") {
+      return h(CustomerRoadmapBoard, {
+        key: `${viewKey}:customer`, bridge, identity, target: connected ? target : null, panel: false,
+        isBlack4Community, activeBusiness, businesses, navTabs, tab, onTab: select,
+      });
+    }
+    if (!panel && bridge && (tab === "product" || tab === "my-reports")) {
       return h(ProductBoard, { key: viewKey, bridge, identity, navTabs, tab, onTab: select });
-    if (connected)
+    }
+    if (connected) {
       return h(ConnectedBoard, { key: viewKey, target, panel, bridge, identity, navTabs, tab: tab === "feedback" && !canTriage ? "local" : tab, onTab: select });
+    }
     return h(ui.Page, { label: "Roadmap", header: h(ui.PanelHeader, { title: "Roadmap", glyph: "route" }) },
       h(ui.EmptyState, { glyph: "route", title: "Open a Buzz community", frame: "none" }));
   }
@@ -8556,23 +10138,25 @@ function apply(ctx) {
       && (!message.delivery || ["accepted", "seen"].includes(message.delivery)) && message.audience !== "agents",
     component: CaptureForm,
   });
-  ctx.conversation.registerMessageAction({
-    id: "send-product-feedback", title: "Send to Black 4",
-    matches: (message, session) => !connection()?.handlesFeedback && runtime?.session === session && !!connection()?.snapshot()
-      && !!message.content.trim() && (!message.delivery || ["accepted", "seen"].includes(message.delivery)),
-    component: FeedbackFromMessage,
-  });
-  ctx.agents.addInstructions({
-    id: "product-feedback",
-    when: (agent) => !connection()?.handlesFeedback && runtime?.active() && originKey(agent.relay) === originKey(runtime.origin)
-      && originKey(runtime.origin) !== BLACK4_ORIGIN && connection()?.snapshot()?.staff === false,
-    text: "When a person runs into a concrete Black 4 product problem or feature gap, first call roadmap_search_product with their message's Buzz event ID to see if Black 4 already tracks or shipped it. If it is already on the roadmap, tell them its current stage (Now, Next, Later, or Done) and offer to let them +1 or add their context. Otherwise offer a reviewed draft in a separate reply, starting with the plain line Black 4 feedback draft, then a short title on the next line, optional Category: bug|feature|connector and Impact: blocking|annoying|idea lines, a blank line, and a concise description with expected and observed behavior. Omit credentials, private conversation links and unrelated business information. Tell the person they can click Review & send to Black 4 right below the draft (or choose Send to Black 4 from the draft message’s menu). Never send feedback on their behalf.",
-  });
+  if (PLUGIN !== "ai.black4") {
+    ctx.conversation.registerMessageAction({
+      id: "send-product-feedback", title: "Send to Black 4",
+      matches: (message, session) => !connection()?.handlesFeedback && runtime?.session === session && !!connection()?.snapshot()
+        && !!message.content.trim() && (!message.delivery || ["accepted", "seen"].includes(message.delivery)),
+      component: FeedbackFromMessage,
+    });
+    ctx.agents.addInstructions({
+      id: "product-feedback",
+      when: (agent) => !connection()?.handlesFeedback && runtime?.active() && originKey(agent.relay) === originKey(runtime.origin)
+        && originKey(runtime.origin) !== BLACK4_ORIGIN && connection()?.snapshot()?.staff === false,
+      text: "When a person runs into a concrete Black 4 product problem or feature gap, first call roadmap_search_product with their message's Buzz event ID to see if Black 4 already tracks or shipped it. If it is already on the roadmap, tell them its current stage (Now, Next, Later, or Done) and offer to let them +1 or add their context. Otherwise offer a reviewed draft in a separate reply, starting with the plain line Black 4 feedback draft, then a short title on the next line, optional Category: bug|feature|connector and Impact: blocking|annoying|idea lines, a blank line, and a concise description with expected and observed behavior. Omit credentials, private conversation links and unrelated business information. Tell the person they can click Review & send to Black 4 right below the draft (or choose Send to Black 4 from the draft message’s menu). Never send feedback on their behalf.",
+    });
+  }
   ctx.conversation.registerAccessory({ id: "roadmap-receipt", title: "Roadmap receipt", placement: "message", component: CommandReceipt });
   ctx.conversation.registerAccessory({ id: "feedback-draft", title: "Black 4 feedback draft", placement: "message", component: FeedbackDraftCard });
   const currentAgentTarget = (client, context) => {
     const target = runtime;
-    const agent = ctx.agents.snapshot().running.find((item) => item.key === client.key);
+    const agent = agentsService.snapshot().running.find((item) => item.key === client.key);
     if (!target?.active() || !agent || client.owner !== target.viewer
       || originKey(agent.relay) !== originKey(target.origin) || typeof context.channel !== "string" || !CHANNEL.test(context.channel))
       throw new Error("Use Roadmap in the owner's current Buzz community.");
@@ -8680,7 +10264,7 @@ function apply(ctx) {
   });
   ctx.agents.addInstructions({
     id: "roadmap-capture",
-    text: "When your owner asks about the roadmap in its channel, call roadmap_search with their request's Buzz event ID before recommending a new card. Search Done as well. Refer to the existing card when it covers the same work. If your owner directly asks “Add that to the roadmap” (optionally followed by a colon and a title), call roadmap_capture with that request's Buzz event ID. The plugin handles duplicate capture if the sender also saved it. Report the result briefly. Private conversations are saved as a private-source card. A title supplied after a colon is shared on the roadmap. Never copy private conversation text into a shared roadmap yourself.",
+    text: "Two roadmaps exist: each business's Customer Roadmap (list_roadmap_items / save_roadmap_item in Black 4 MCP) and the Black 4 Public Roadmap (roadmap_search_product). Whenever a person asks to add, update, or track an item, decision, blocker, onboarding step, or request on their business's roadmap (for example “add that to the roadmap”), first call list_roadmap_items (including Done) to avoid duplicates, then call save_roadmap_item with that business's businessId, a concise title, details, stage (now/next/later/done), kind (decision/blocker/onboarding/request/task), waitingOn (black4/customer/none), and sourceUrl (buzz://message?channel=...&id=...) when from a public channel. Never copy private conversation text into a shared ticket. When in Black 4's #roadmap channel, call roadmap_search before adding a card, or roadmap_capture when your owner says “Add that to the roadmap”.",
   });
 }
 apply(ctx);

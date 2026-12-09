@@ -70,18 +70,34 @@ for (const plugin of plugins as { id: string; title: string; file: string }[]) {
     fibers.push(fiber);
     const deadline = Date.now() + 10_000;
     while (fiber.state !== ACTIVE && fiber.state !== FAILED && Date.now() < deadline) await new Promise((done) => setTimeout(done, 20));
-    // Parts started in their own child scope (Black 4's Reviews) register a moment later.
+    // Parts started in their own child scope (Black 4's Reviews & Roadmap) register a moment later.
     const pages = () => registered.filter((entry) => entry.plugin === plugin.id && (entry.kind === "page" || entry.kind === "panel")).length;
-    if (fiber.state === ACTIVE && typeof module.reviewsSlot === "function") await until(() => pages() >= 2, 5_000);
+    if (fiber.state === ACTIVE && typeof module.reviewsSlot === "function") await until(() => pages() >= 4, 5_000);
     current = "";
     if (fiber.state === FAILED) {
       const reason = await fiber.await().then(() => "unknown", (error: unknown) => String((error as Error)?.message ?? error));
       throw new Error(`${plugin.title} threw while starting: ${reason}`);
     }
     expect(fiber.state, `${plugin.title} did not become active in 10 s (a service it injects is missing?)`).toBe(ACTIVE);
+    // Child scopes (e.g. black4-reviews, black4-core-roadmap) must not silently fail and roll back.
+    const failedChildren: string[] = [];
+    const walk = (node: any) => {
+      for (const child of node?.children ?? []) {
+        if (child?.state === FAILED) failedChildren.push(String(child?.runtime?.name ?? child?.uid ?? "child"));
+        walk(child);
+      }
+    };
+    walk(fiber);
+    expect(failedChildren, `${plugin.title} had failed child scopes: ${failedChildren.join(", ")}`).toEqual([]);
     const contributed = registered.some((entry) => entry.plugin === plugin.id);
     if (plugin.id === "ai.black4.staff") expect(contributed, "signed-out Staff stays hidden").toBe(false);
     else expect(contributed, `${plugin.title} registered nothing`).toBe(true);
+    if (plugin.id === "ai.black4") {
+      expect(
+        registered.some((entry) => entry.plugin === "ai.black4" && entry.kind === "page" && entry.value.id === "board"),
+        "Black 4 Core registered the Roadmap board page",
+      ).toBe(true);
+    }
   });
 }
 
