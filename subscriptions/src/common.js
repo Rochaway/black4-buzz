@@ -41,7 +41,8 @@ async function command(args, timeout=30000) {
 }
 function refreshQuota(){
  if(readingQuota)return readingQuota;
- if([...runtimes.values()].some(runtime=>runtime.active.size))return Promise.resolve(null);
+ // Only Codex's read can refresh a sign-in a running turn holds; Antigravity's and Claude's readers just read.
+ if(spec.provider==='codex'&&[...runtimes.values()].some(runtime=>runtime.active.size))return Promise.resolve(null);
  readingQuota=Promise.resolve().then(async()=>{
   try{
    let next;

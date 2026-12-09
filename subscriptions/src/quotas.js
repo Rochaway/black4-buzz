@@ -33,12 +33,17 @@ async function codexQuotaData(identity, limits) {
   return providerQuota("codex", identity.account.planType, accountKey, windows);
 }
 
+// The same names agentctl gives a managed host's reading.
+const AGY_GROUPS = { "Gemini Models": "Gemini", "Claude and GPT models": "Claude and GPT" };
+const AGY_WINDOWS = { weekly: "Weekly", "5h": "5 hours" };
+
 function antigravityQuotaData(reply) {
   const groups = reply?.command?.data?.groups;
   if (!Array.isArray(groups)) return null;
   const windows = groups.flatMap(group => typeof group?.name === "string" && group.name && Array.isArray(group.buckets)
     ? group.buckets.flatMap(bucket => typeof bucket?.window === "string" && Number.isFinite(bucket.remaining_fraction)
-      ? quotaWindow(`${group.name}/${bucket.window}`, `${group.name} · ${bucket.window}`, 100 * bucket.remaining_fraction, bucket.reset_time) : []) : []);
+      ? quotaWindow(`${group.name}/${bucket.window}`, `${AGY_GROUPS[group.name] ?? group.name} · ${AGY_WINDOWS[bucket.window] ?? bucket.window}`,
+        100 * bucket.remaining_fraction, bucket.reset_time) : []) : []);
   return providerQuota("antigravity", null, null, windows);
 }
 

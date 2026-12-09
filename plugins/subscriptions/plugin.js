@@ -2205,12 +2205,17 @@ async function codexQuotaData(identity, limits) {
   return providerQuota("codex", identity.account.planType, accountKey, windows);
 }
 
+// The same names agentctl gives a managed host's reading.
+const AGY_GROUPS = { "Gemini Models": "Gemini", "Claude and GPT models": "Claude and GPT" };
+const AGY_WINDOWS = { weekly: "Weekly", "5h": "5 hours" };
+
 function antigravityQuotaData(reply) {
   const groups = reply?.command?.data?.groups;
   if (!Array.isArray(groups)) return null;
   const windows = groups.flatMap(group => typeof group?.name === "string" && group.name && Array.isArray(group.buckets)
     ? group.buckets.flatMap(bucket => typeof bucket?.window === "string" && Number.isFinite(bucket.remaining_fraction)
-      ? quotaWindow(`${group.name}/${bucket.window}`, `${group.name} · ${bucket.window}`, 100 * bucket.remaining_fraction, bucket.reset_time) : []) : []);
+      ? quotaWindow(`${group.name}/${bucket.window}`, `${AGY_GROUPS[group.name] ?? group.name} · ${AGY_WINDOWS[bucket.window] ?? bucket.window}`,
+        100 * bucket.remaining_fraction, bucket.reset_time) : []) : []);
   return providerQuota("antigravity", null, null, windows);
 }
 
@@ -2352,7 +2357,8 @@ async function command(args, timeout=30000) {
 }
 function refreshQuota(){
  if(readingQuota)return readingQuota;
- if([...runtimes.values()].some(runtime=>runtime.active.size))return Promise.resolve(null);
+ // Only Codex's read can refresh a sign-in a running turn holds; Antigravity's and Claude's readers just read.
+ if(spec.provider==='codex'&&[...runtimes.values()].some(runtime=>runtime.active.size))return Promise.resolve(null);
  readingQuota=Promise.resolve().then(async()=>{
   try{
    let next;
