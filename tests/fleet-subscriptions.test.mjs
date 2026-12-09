@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { fleetDeviceReporting, fleetHostAgent, fleetLocalSubscription, fleetSeatGroups, fleetSharedSubscriptionRows, fleetSubscriptionUsage, fleetUsageGroups } from "../plugins/staff/plugin.js";
+import { fleetDeviceReporting, fleetHostAgent, fleetLocalSubscription, fleetSeatGroups, fleetSharedSubscriptionRows, fleetSubscriptionUsage, fleetUnreportedUsage, fleetUsageGroups } from "../plugins/staff/plugin.js";
 
 const pubkey = (char) => char.repeat(64);
 const agent = (over = {}) => fleetHostAgent({
@@ -55,6 +55,25 @@ test("only known local subscription types attribute a billing mode and host API 
     ["key", true, "Cloud"], ["unknown", true, "Cloud"], ["subscription", true, "This device"], ["unknown", true, "This device"],
   ]);
   assert.equal(inventory.rows[2].owner, null);
+});
+
+test("known agents stay visible without reports and a matching report replaces the placeholder", () => {
+  const roster = [
+    { pubkey: pubkey("a"), name: "Cloud Planner", deployments: [{ communityId: "garden", member: true }] },
+    { pubkey: pubkey("b"), name: "Laptop Editor", runs: "someone-else", deployments: [{ communityId: "garden", member: true }] },
+    { pubkey: pubkey("c"), name: "Quiet Roster Agent", retired: {}, deployments: [{ communityId: "garden", member: true }] },
+    { pubkey: pubkey("d"), name: "Old Linked Key", retired: {}, deployments: [] },
+  ];
+  const communities = [{ id: "garden", business: { name: "Garden Works" } }];
+  const inventory = fleetSubscriptionUsage([host("Garden Cloud", [agent()])], device(), new Map());
+  const placeholders = fleetUnreportedUsage(roster, inventory.rows, communities);
+  assert.deepEqual(placeholders.map((row) => [row.name, row.location, row.provider, row.billing, row.turns, row.companies]), [
+    ["Laptop Editor", "Other device", null, "unknown", null, ["Garden Works"]],
+    ["Quiet Roster Agent", "Host unknown", null, "unknown", null, ["Garden Works"]],
+  ]);
+  const shared = fleetSharedSubscriptionRows([{ id: pubkey("f"), label: "Desk Mac", reportedAt: "2026-12-01T10:01:00Z",
+    agents: [{ pubkey: pubkey("b"), name: "Laptop Editor", provider: "claude" }] }], null, Date.parse("2026-12-01T10:02:00Z"));
+  assert.deepEqual(fleetUnreportedUsage(roster, [...inventory.rows, ...shared], communities).map((row) => row.name), ["Quiet Roster Agent"]);
 });
 
 test("local sharing is opt-in, waits for a readable snapshot, and retries a failed removal without republishing", async () => {

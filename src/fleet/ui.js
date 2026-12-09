@@ -458,9 +458,10 @@ function fleetScreens(React, store, bridge) {
     return store.snapshot();
   }
 
-  function SubscriptionUsage({ inventory, now, approve, busy }) {
+  function SubscriptionUsage({ inventory, agents, communities, now, approve, busy }) {
     const [query, setQuery] = React.useState("");
     const [billing, setBilling] = React.useState("all");
+    const [location, setLocation] = React.useState("all");
     const deviceReporting = bridge.deviceReporting;
     const [sharing, setSharing] = React.useState(() => deviceReporting?.snapshot());
     const [devices, setDevices] = React.useState(null);
@@ -493,16 +494,31 @@ function fleetScreens(React, store, bridge) {
       catch (error) { setSaveError(fleetText(error)); }
       finally { setSaving(false); }
     }
-    const rows = [...(inventory?.rows ?? []), ...fleetSharedSubscriptionRows(sharing?.available ? devices?.devices : [], sharing?.prefs?.id, now)];
+    const reported = [...(inventory?.rows ?? []), ...fleetSharedSubscriptionRows(sharing?.available ? devices?.devices : [], sharing?.prefs?.id, now)];
+    const unreported = fleetUnreportedUsage(agents, reported, communities);
+    const rows = [...reported, ...unreported];
+    const hosts = inventory?.hosts ?? [];
+    const locations = new Map(hosts.map((host) => [fleetUsageLocation({ locationId: host.id, location: host.label }), host.label]));
+    for (const row of rows) locations.set(fleetUsageLocation(row), row.location);
+    const locationOptions = [...locations].map(([id, label]) => ({ id, label })).sort((a, b) => a.label.localeCompare(b.label));
+    const selectedLocation = locations.has(location) ? location : "all";
     const matching = rows.filter((row) => (billing === "all" || row.billing === billing)
+      && (selectedLocation === "all" || selectedLocation === fleetUsageLocation(row))
       && fleetMatchesQuery([row.name, row.location, row.owner, fleetSlotLabel(row.provider), ...row.companies].filter(Boolean).join(" "), query.trim().toLowerCase()));
     const unavailable = inventory?.unavailableHosts ?? [];
+    const cloud = hosts.filter((host) => host.kind === "cloud");
+    const hardware = hosts.filter((host) => host.kind === "hardware");
+    const coverage = [
+      cloud.length ? `${cloud.filter((host) => host.live).length}/${cloud.length} cloud hosts` : null,
+      hardware.length ? `${hardware.filter((host) => host.live).length}/${hardware.length} managed hardware` : null,
+    ].filter(Boolean).join(" · ");
     const stale = (row) => !row.live && row.observedAt ? `Last report ${fleetAgo(fleetMs(row.observedAt), now)}` : null;
     const count = (row, field) => row.live && row[field] != null ? String(row[field]) : "—";
     const columns = [
       { key: "agent", label: "Agent", width: "32%", render: (row) => h(AvatarCell, { avatar: h(Avatar, { name: row.name, size: "tiny", shape: "squircle" }) },
         Strong(row.name), row.companies.length ? Caption(row.companies.join(" · ")) : null) },
-      { key: "runtime", label: "Runtime", render: (row) => row.running === true ? "Running" : row.running === false ? "Stopped" : stale(row) ?? "Unknown" },
+      { key: "runtime", label: "Runtime", render: (row) => row.unreported ? "Awaiting a report"
+        : row.running === true ? "Running" : row.running === false ? "Stopped" : stale(row) ?? "Unknown" },
       { key: "turns", label: "Turns (24h)", numeric: true, render: (row) => count(row, "turns") },
       { key: "tokens", label: "Tokens (24h)", numeric: true, render: (row) => row.live ? fleetTokens(row.tokens) : "—" },
       { key: "limits", label: "Rate limits (1h)", numeric: true, render: (row) => count(row, "limited") },
@@ -518,12 +534,17 @@ function fleetScreens(React, store, bridge) {
     return h(Stack, { gap: 3 },
       h(Toolbar, { label: "Subscription filters" },
         h(SearchField, { value: query, onChange: setQuery, label: "Search subscriptions", placeholder: "Search agent, provider, host, company…", width: "18rem" }),
+        h(Pill, { value: selectedLocation, onChange: setLocation, label: "Location",
+          options: [{ id: "all", label: "All locations" }, ...locationOptions] }),
         h(Pill, { value: billing, onChange: setBilling, label: "Billing", options: [
           { id: "all", label: "All billing" }, { id: "subscription", label: "Subscriptions" }, { id: "key", label: "API keys" }, { id: "unknown", label: "Unknown billing" },
         ] })),
       h(Notice, { title: "Coverage" },
-        Caption("Managed hosts and opted-in devices report the agents they can see. Separate sign-ins can share a provider account."),
-        Caption("Hosts report logged turns, tokens and rate-limit events. Local Subscriptions reports completed turns and tokens when the CLI provides them. Provider balances and reset times are unavailable."),
+        h(Stack, { gap: 1 },
+          coverage ? Strong(`Managed hosts online · ${coverage}`) : Caption("Managed host inventory is still loading or unavailable."),
+          inventory?.directoryUnavailable ? Caption("The managed host directory failed to refresh. Additional hosts may be missing.") : null,
+          Caption(`${fleetPlural(new Set(reported.map((row) => row.pubkey)).size, "agent", "agents")} in host and device reports · ${unreported.length} more known to Black 4 or Buzz`),
+          Caption("Separate sign-ins can share a provider account. Provider balances and reset times are unavailable.")),
         inventory && !inventory.deviceLive ? Caption("This device’s agent list is unavailable or still loading.") : null,
         readFailed ? Caption("Shared device reports are unavailable. Any rows already loaded may be out of date.") : null,
         devices?.truncated ? Caption("Showing the 50 most recently reported devices.") : null,
@@ -543,7 +564,7 @@ function fleetScreens(React, store, bridge) {
                 h(Button, { type: "submit", size: "sm", variant: "outline", disabled: saving || !deviceName.trim() }, "Share this device"))),
         saveError || sharing?.error ? Alert(saveError || sharing.error) : null),
       h(DataTable, { label: "Subscription usage", columns, groups, rows: [], empty: h(EmptyState, {
-        title: rows.length ? "No agents match these filters" : "No sign-ins reported yet",
+        title: rows.length ? "No agents match these filters" : "No agents found yet",
         description: rows.length ? "Try a different search or billing filter." : "Agents appear when this device or an authorized host reports them.",
         frame: "none",
       }) }));
@@ -1675,7 +1696,7 @@ function fleetScreens(React, store, bridge) {
             : h(EmptyState, { glyph: "robot", title: "No communities match", description: "Clear the filter or search to see every community.", frame: "none",
               action: hasFilters ? h(Button, { variant: "outline", size: "sm", onClick: clearFilters }, "Clear filters") : null }))
           : view === "waiting" ? waitingTable : view === "subscriptions" ? h(SubscriptionUsage, {
-            inventory: snap.subscriptions, now, busy,
+            inventory: snap.subscriptions, agents: data.snapshot?.agents ?? [], communities: snap.communities, now, busy,
             approve: () => runAction("approve", () => store.approve?.(), (ok) => {
               store.refresh?.({ remote: true });
               return ok ? "Approved. Checking the hosts again." : "Nothing is waiting for approval any more.";

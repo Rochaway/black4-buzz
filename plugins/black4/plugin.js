@@ -1667,18 +1667,38 @@ export function apply(ctx) {
     lastHostStatus = state.status;
     if (lastHostStatus !== "connected") applyHostScope();
   });
-  let hostSyncGen = 0;
+  let hostDiscovery = null;
   const syncHardware = () => {
     const account = state.account;
-    const mine = ++hostSyncGen;
+    const attempt = generation;
     applyHostScope();
-    if (state.status !== "connected" || !["staff", "customer"].includes(account?.kind)) return;
-    void fetchAgentHosts({ request: typeof ctx.host?.request === "function" ? hostRequest : undefined, session }).then((discovered) => {
-      if (stopped || mine !== hostSyncGen || state.status !== "connected" || state.account !== account) return;
+    if (state.status !== "connected" || !["staff", "customer"].includes(account?.kind)) return Promise.resolve(false);
+    if (hostDiscovery?.account === account && hostDiscovery.attempt === attempt) {
+      if (hostDiscovery.pending) return hostDiscovery.pending;
+      if (Date.now() - hostDiscovery.at < 30_000) return Promise.resolve(hostDiscovery.ok);
+    }
+    const discovery = { account, attempt, pending: null, at: 0, ok: false };
+    hostDiscovery = discovery;
+    discovery.pending = fetchAgentHosts({ request: typeof ctx.host?.request === "function" ? hostRequest : undefined, session }).then((discovered) => {
+      if (stopped || signingOut || hostDiscovery !== discovery || generation !== attempt || state.status !== "connected" || state.account !== account) return false;
+      if (hostAccount !== account) discoveredHosts = [];
       hostAccount = account;
-      discoveredHosts = discovered ?? [];
+      if (discovered) {
+        // Reuse unchanged objects so a periodic directory read does not cancel in-flight host operations.
+        const prior = new Map(discoveredHosts.map((host) => [host.id, host]));
+        discoveredHosts = discovered.map((host) => {
+          const existing = prior.get(host.id);
+          return existing && Object.keys(host).every((key) => host[key] === existing[key]) ? existing : host;
+        });
+      }
+      discovery.ok = discovered !== null;
       applyHostScope();
+      return discovery.ok;
+    }).finally(() => {
+      discovery.pending = null;
+      discovery.at = Date.now();
     });
+    return discovery.pending;
   };
   if (ctx.relay?.subscribe) ctx.effect(() => {
     let origin = relayOrigin();
@@ -2025,7 +2045,8 @@ export function apply(ctx) {
     clearTools();
     signingOut = true;
     hostAccount = null;
-    ++hostSyncGen;
+    hostDiscovery = null;
+    discoveredHosts = [];
     applyHostScope();
     try { await session.signOut(); } finally { signingOut = false; }
     hardware.withdraw();
@@ -2390,6 +2411,12 @@ export function apply(ctx) {
           return readAnswer(result);
         },
         hosts: () => allowed() ? resolvedHosts.slice() : [],
+        async refreshHosts() {
+          staffOnly();
+          const ok = await syncHardware();
+          staffOnly();
+          return ok;
+        },
         askMachine(host, req, opts = {}) {
           staffOnly();
           const target = resolvedHosts.find((entry) => entry.id === (typeof host === "string" ? host : host?.id));

@@ -19,7 +19,7 @@ function fleetSubscriptionUsage(hosts, device, businessNames) {
       const health = agent.vitals?.health;
       const businessIds = new Set([host.businessId, agent.businessId, ...(agent.communities ?? []).map((c) => c.businessId)].filter(Boolean));
       rows.push({
-        id: JSON.stringify(["host", host.id, agent.pubkey]), name: agent.name || `${agent.pubkey.slice(0, 8)}…`,
+        id: JSON.stringify(["host", host.id, agent.pubkey]), pubkey: agent.pubkey, name: agent.name || `${agent.pubkey.slice(0, 8)}…`,
         location: host.label ?? host.id, locationId: host.id, provider, owner: seat?.owner ?? null,
         billing: seat?.slot?.endsWith("-key") ? "key" : seat?.slot && seat.owner ? "subscription" : "unknown",
         companies: [...new Set([...businessIds].map((id) => businessNames.get(id)).filter(Boolean))].sort(),
@@ -33,7 +33,7 @@ function fleetSubscriptionUsage(hosts, device, businessNames) {
   for (const agent of device.device) {
     if (agent.place !== "here") continue;
     rows.push({
-      id: JSON.stringify(["device", agent.pubkey]), name: agent.name || `${agent.pubkey.slice(0, 8)}…`,
+      id: JSON.stringify(["device", agent.pubkey]), pubkey: agent.pubkey, name: agent.name || `${agent.pubkey.slice(0, 8)}…`,
       location: "This device", locationId: null, provider: agent.subscriptionProvider ?? agent.harness ?? null,
       owner: null, billing: agent.subscriptionProvider ? "subscription" : "unknown", companies: [],
       observedAt: null, live: device.state === "live",
@@ -44,12 +44,29 @@ function fleetSubscriptionUsage(hosts, device, businessNames) {
 
   return {
     rows,
+    hosts: hosts.map(({ id, label, kind, healthy }) => ({ id, label: label ?? id, kind, live: healthy === true })),
     unavailableHosts: hosts.filter((host) => host.healthy !== true).map(({ label, id, needsApproval }) => ({
       id, label: label ?? id, needsApproval: needsApproval === true,
     })),
     deviceLive: device.state === "live",
   };
 }
+
+/** Community membership and Platform Control activity identify an agent, but cannot identify its sign-in. */
+function fleetUnreportedUsage(agents, rows, communities) {
+  const reported = new Set(rows.map((row) => row.pubkey));
+  const companyByCommunity = new Map(communities.map((community) => [community.id, community.business?.name]));
+  return agents.filter((agent) => !reported.has(agent.pubkey) && (!agent.retired || agent.deployments.some((deployment) => deployment.member)))
+    .map((agent) => ({
+      id: JSON.stringify(["unreported", agent.pubkey]), pubkey: agent.pubkey, name: agent.name,
+      location: agent.runs === "someone-else" ? "Other device" : agent.runs === "hosted" ? "Buzz hosted" : "Host unknown",
+      locationId: null, provider: null, owner: null, billing: "unknown", unreported: true,
+      companies: [...new Set(agent.deployments.map((deployment) => companyByCommunity.get(deployment.communityId)).filter(Boolean))].sort(),
+      observedAt: null, live: false, running: null, turns: null, tokens: null, limited: null,
+    }));
+}
+
+const fleetUsageLocation = (row) => JSON.stringify([row.locationId, row.location]);
 
 function fleetUsageGroups(rows) {
   const groups = new Map();
@@ -196,7 +213,7 @@ function fleetSharedSubscriptionRows(devices, myDeviceId, now) {
     for (const agent of device.agents) {
       if (!FLEET_KEY.test(agent?.pubkey ?? "") || !FLEET_LOCAL_SUBSCRIPTION_PROVIDERS.has(agent.provider)) continue;
       rows.push({
-        id: JSON.stringify(["reported-device", device.id, agent.pubkey]), name: agent.name,
+        id: JSON.stringify(["reported-device", device.id, agent.pubkey]), pubkey: agent.pubkey, name: agent.name,
         location: device.label, locationId: device.id, provider: agent.provider, owner: device.owner,
         billing: "subscription", companies: [], observedAt: device.reportedAt, live, running: null,
         turns: fleetUsageCount(agent.turns), tokens: fleetUsageCount(agent.tokens), limited: null,
@@ -206,4 +223,4 @@ function fleetSharedSubscriptionRows(devices, myDeviceId, now) {
   return rows;
 }
 
-export { fleetLocalSubscription, fleetSubscriptionUsage, fleetUsageGroups, fleetDeviceReporting, fleetSharedSubscriptionRows };
+export { fleetLocalSubscription, fleetSubscriptionUsage, fleetUnreportedUsage, fleetUsageLocation, fleetUsageGroups, fleetDeviceReporting, fleetSharedSubscriptionRows };
