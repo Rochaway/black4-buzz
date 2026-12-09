@@ -95,7 +95,9 @@ function fleetQuotaAccounts({ rows, devices = [], localId, local = [], hosted = 
     const owner = entry.sources.find(source => source.owner)?.owner;
     const locations = [...new Set(entry.sources.filter(source => source.rows.length || source.quota).map(source => source.location))].sort();
     const label = entry.record?.label ?? [fleetSlotLabel(entry.provider), owner ?? first?.location].filter(Boolean).join(" · ");
-    return { ...entry, windows: [...windows.values()], label, payer: entry.record?.payer ?? null, plan: entry.quota?.plan ?? null, locations };
+    // `name` is the subscription within its provider (the sign-in email, or the saved label): the view groups by provider.
+    const name = entry.record?.label ?? owner ?? first?.location ?? fleetSlotLabel(entry.provider);
+    return { ...entry, windows: [...windows.values()], label, name, payer: entry.record?.payer ?? null, plan: entry.quota?.plan ?? null, locations };
   }).sort((a, b) => a.provider.localeCompare(b.provider) || a.label.localeCompare(b.label));
 }
 

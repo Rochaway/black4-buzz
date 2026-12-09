@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { buildFleet, fleetView, fleetScreens, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetOpenTarget, fleetDeploy, fleetDeployHost, fleetSaveHostEdit, fleetDesiredEdits, fleetRevisionReceipts, fleetEffectiveReceipts, fleetReconcilePendingEdits, fleetJoins, fleetReceipts, fleetMember, fleetPart, fleetCreateAskHandoff, fleetMatchesAskTarget, fleetPins, FLEET_PAGE, FLEET_TITLE } from "../plugins/staff/plugin.js";
+import { buildFleet, fleetView, fleetScreens, fleetIssuePlaces, fleetTileStatus, fleetTileHeadline, fleetOpenTarget, fleetDeploy, fleetDeployHost, fleetSaveHostEdit, fleetDesiredEdits, fleetRevisionReceipts, fleetEffectiveReceipts, fleetReconcilePendingEdits, fleetJoins, fleetReceipts, fleetMember, fleetPart, fleetCreateAskHandoff, fleetMatchesAskTarget, fleetPins, fleetCommunityRows, FLEET_PAGE, FLEET_TITLE } from "../plugins/staff/plugin.js";
 import { fleetReviewInput } from "../src/fleet/fixtures.js";
 
 const VIEWER = "1".repeat(64);
@@ -82,11 +82,23 @@ test("Subscriptions opens with one row per subscription and keeps access gaps vi
   const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {} };
   const { CommandCenterPage } = fleetScreens(stubReact(), store, { memory: { view: "subscriptions" } });
   const result = walkText(CommandCenterPage()).join(" ");
-  assert.match(result, /Subscription Left Resets in +Codex · staff@example.test 1 agent No reading yet —/);
+  assert.match(result, /Subscription Left Resets in +Codex 1 staff@example.test 1 agent No reading yet —/, "one section per provider, the sign-in under it");
   assert.doesNotMatch(result, /Tokens|cloud ·|Add subscription/, "the landing view is subscriptions, what is left and when it resets");
   assert.match(result, /Second cloud needs browser approval/);
   assert.doesNotMatch(result, /Planner/, "agents stay folded under their subscription until it is opened");
   assert.doesNotMatch(result, /Share this device/);
+});
+
+test("the sidebar's Communities card opens each community and says what is wrong there", () => {
+  const fleet = buildFleet(fleetReviewInput());
+  fleet.waiting = { items: [{ communityId: A, id: "w1" }, { communityId: A, id: "w2" }, { communityId: B, id: "w3" }] };
+  const rows = fleetCommunityRows(fleet, VIEWER);
+  assert.deepEqual(rows.map((row) => row.label), fleet.communities.map((c) => c.name));
+  const alpha = rows.find((row) => row.id === A);
+  assert.equal(alpha.trailing, "2 waiting");
+  assert.deepEqual(alpha.destination, { version: 1, kind: "page", pluginId: "buzz.channels", pageId: "channels", scope: { viewer: VIEWER, communityOrigin: A } });
+  assert.equal(rows.find((row) => row.id === B).trailing, "1 down", "an agent down outranks waiting");
+  assert.deepEqual(fleetCommunityRows(fleet, null), [], "no rows until Buzz says who is signed in");
 });
 
 function deployCtx({ switches = true, joinable = true, listed = true, visit = { status: "opened" } } = {}) {

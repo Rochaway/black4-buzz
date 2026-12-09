@@ -58,7 +58,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     `// ---- buzz-ui kit: stamped from kit/buzz-ui.js by \`npm run kit\`; edit it there ----\n${read("kit/buzz-ui.js").trimEnd()}\n// ---- end buzz-ui kit ----`,
     read("src/staff/entry.js").trimEnd(),
     read("src/updates/watch.js").trimEnd(),
-    moduleBody({ files: [...sharedFleet, "src/fleet/model.js", "src/fleet/quotas.js", "src/fleet/subscriptions.js", "src/fleet/data.js", "src/fleet/ui.js", "src/fleet/part.js"] }),
+    moduleBody({ files: [...sharedFleet, "src/fleet/model.js", "src/fleet/quotas.js", "src/fleet/logos.js", "src/fleet/subscriptions.js", "src/fleet/data.js", "src/fleet/ui.js", "src/fleet/part.js"] }),
     `function applyStaffRoadmap(ctx) {\n${roadmap.trimEnd()}\napply(ctx);\n}\n`,
   ].join("\n\n");
   let stale = false;

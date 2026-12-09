@@ -756,6 +756,9 @@ function fleetPart(child, bridge = {}) {
   if (typeof reg === "function") disposers.push(reg);
   else if (reg?.dispose) disposers.push(() => reg.dispose());
 
+  // Every community in the sidebar, so moving between them is one click from anywhere (Joey, 2026-12-08).
+  try { fleetCommunitiesCard(child, React, store, viewer); } catch (error) { bridge.report?.(error); }
+
   return {
     store,
     CommandCenterPage,
@@ -764,6 +767,58 @@ function fleetPart(child, bridge = {}) {
       try { store.dispose(); } catch {}
     },
   };
+}
+
+const FLEET_TILE_COLORS = ["blue", "green", "purple", "amber"];
+
+/** Rows for the sidebar's Communities card: each community Buzz has, with what is wrong in it, if anything. */
+function fleetCommunityRows(fleet, viewer) {
+  if (!viewer) return [];
+  const waiting = new Map();
+  for (const item of fleet?.waiting?.items ?? []) waiting.set(item.communityId, (waiting.get(item.communityId) ?? 0) + 1);
+  return (fleet?.communities ?? []).map((community) => {
+    const down = community.counts?.unhealthy ?? 0;
+    const asks = waiting.get(community.id) ?? 0;
+    return {
+      id: community.id, label: community.name || community.id, icon: typeof community.icon === "string" ? community.icon : null,
+      trailing: down ? `${down} down` : asks ? `${asks} waiting` : undefined,
+      destination: { version: 1, kind: "page", pluginId: "buzz.channels", pageId: "channels", scope: { viewer, communityOrigin: community.id } },
+    };
+  });
+}
+
+function fleetCommunitiesCard(child, React, store, viewer) {
+  const h = React.createElement;
+  let sections;
+  try { sections = child.reflect?.get?.("sidebarSections") ?? child.sidebarSections; } catch { sections = undefined; }
+  if (!sections) return;
+  const ui = buzzUi(React);
+  const color = (id) => FLEET_TILE_COLORS[[...String(id)].reduce((sum, ch) => (sum * 31 + ch.charCodeAt(0)) >>> 0, 7) % FLEET_TILE_COLORS.length];
+  const Mark = ({ row }) => h(ui.InitialTile, { label: row.label, src: row.icon, color: color(row.id) });
+  const useRows = () => {
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
+    return fleetCommunityRows(store.snapshot()?.snapshot, viewer());
+  };
+  const card = { id: "communities", title: "Communities", icon: ui.Glyph({ name: "route" }) };
+  if (typeof sections.registerCard === "function") {
+    sections.registerCard({ ...card, component: ({ Row }) => {
+      const rows = useRows();
+      if (!rows.length) return h(ui.CardNote, null, "Loading communities…");
+      return h(React.Fragment, null, ...rows.map((row) => h(Row, { key: row.id, label: row.label, icon: h(Mark, { row }), trailing: row.trailing, destination: row.destination })));
+    } });
+    return;
+  }
+  // Older Buzz: the host draws plain rows.
+  let last = [];
+  sections.register?.({ version: 1, ...card,
+    rows: { snapshot: () => {
+      const next = fleetCommunityRows(store.snapshot()?.snapshot, viewer()).map((row) => ({ id: row.id, label: row.label, ...(row.trailing ? { status: row.trailing } : {}) }));
+      if (JSON.stringify(next) !== JSON.stringify(last)) last = next;
+      return last;
+    }, subscribe: (listener) => store.subscribe(listener) },
+    select: (row) => fleetCommunityRows(store.snapshot()?.snapshot, viewer()).find((r) => r.id === row.id)?.destination,
+  });
 }
 
 /** Staff-gated slot for the Command Center: offered only while staff + connected. */
@@ -817,4 +872,4 @@ function fleetSlot(ctx, bridge = {}) {
   };
 }
 
-export { fleetJoins, fleetReceipts, fleetDesiredEdits, fleetEverywhere, fleetAutoAdd, fleetRevisionReceipts, fleetEffectiveReceipts, fleetReconcilePendingEdits, fleetPins, fleetDeploy, fleetDeployHost, fleetReadHostInstructions, fleetSaveHostEdit, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, FLEET_PAGE, FLEET_TITLE };
+export { fleetCommunityRows, fleetJoins, fleetReceipts, fleetDesiredEdits, fleetEverywhere, fleetAutoAdd, fleetRevisionReceipts, fleetEffectiveReceipts, fleetReconcilePendingEdits, fleetPins, fleetDeploy, fleetDeployHost, fleetReadHostInstructions, fleetSaveHostEdit, fleetMember, fleetEdit, fleetStore, fleetPart, fleetSlot, FLEET_PAGE, FLEET_TITLE };
