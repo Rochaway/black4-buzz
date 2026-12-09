@@ -150,6 +150,7 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
   const whole = () => expand(card.component());
   return {
     view,
+    services,
     teamMark,
     whole,
     types,
@@ -950,4 +951,63 @@ test("Core offers only the current customer's cloud. Staff sees all known hosts 
   black4.kind = "customer";
   await ui.clickAnywhere("Reconnect");
   assert.deepEqual(list(), []);
+});
+
+test("refreshing cloud hosts with nested capabilities preserves host scope for mounted agent screens", async (t) => {
+  const alpha = "alpha.example.test";
+  let canBuildSelf = true;
+  const rows = () => [{
+    hostId: "alpha",
+    label: "Alpha Cloud",
+    kind: "cloud",
+    transport: "vpc_proxy",
+    businessId: "business-alpha",
+    communityHost: alpha,
+    canManage: true,
+    capabilities: { canUse: true, canBuildSelf, canAssign: true, canPublishTeam: true, canManagePool: true },
+  }];
+  const black4 = server({ kind: "staff" });
+  const agentctlCalls = [];
+  const json = (body) => ({ status: 200, body: JSON.stringify(body), headers: {} });
+  const ui = await harness(t, black4, {
+    staff: false,
+    origin: `wss://${alpha}/`,
+    hostRequest(input) {
+      if (input.url === "https://api.black4.ai/v1/agent-hosts") return json({ hosts: rows() });
+      if (/^https:\/\/api\.black4\.ai\/v1\/agent-hosts\/alpha\/agentctl/.test(input.url)) {
+        agentctlCalls.push(JSON.parse(input.body));
+        return json({ ok: true, instructions: "Be helpful." });
+      }
+    },
+  });
+  await until(() => [...ui.types].some((type) => type.id === "cloud-alpha"), { what: "Alpha Cloud type" });
+  const remote = [...ui.types].find((type) => type.id === "cloud-alpha").remote;
+  const staff = ui.services.get("black4Staff");
+  const staffBridge = staff.attach({
+    hosts: [],
+    request: async () => { throw new Error("unused"); },
+  });
+  t.after(() => staffBridge.dispose());
+  assert.ok(staffBridge, "staff bridge available");
+
+  const initialHost = staffBridge.hosts().find((host) => host.id === "alpha");
+  assert.ok(initialHost, "initial host present");
+
+  // Force a second host discovery past the 30s cache TTL, as Command Center polling does.
+  const realNow = Date.now;
+  let offset = 60_000;
+  Date.now = () => realNow() + offset;
+  t.after(() => { Date.now = realNow; });
+
+  assert.equal(await staffBridge.refreshHosts(), true);
+  assert.equal(staffBridge.hosts().find((host) => host.id === "alpha"), initialHost, "unchanged host with nested capabilities keeps object identity");
+  assert.equal(await remote.instructions.get({ pubkey: "c".repeat(64) }), "Be helpful.");
+
+  // Even if capabilities change while a profile screen stays mounted, the same authorized host still resolves.
+  canBuildSelf = false;
+  offset += 60_000;
+  assert.equal(await staffBridge.refreshHosts(), true);
+  assert.equal(staffBridge.hosts().find((host) => host.id === "alpha")?.capabilities?.canBuildSelf, false);
+  assert.equal(await remote.instructions.get({ pubkey: "c".repeat(64) }), "Be helpful.");
+  assert.equal(agentctlCalls.filter((call) => call.op === "instructions.get").length, 2);
 });
