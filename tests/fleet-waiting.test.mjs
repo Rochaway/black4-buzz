@@ -268,7 +268,8 @@ test("the empty state says Nothing is waiting on you only when every community w
     return textOf(CommandCenterPage({}));
   };
   const all = screen({ items: [], notCounted: [] });
-  assert.match(all, /Waiting on you \(0\)/);
+  assert.match(all, /Waiting on you/);
+  assert.doesNotMatch(all, /Waiting on you \(0\)/, "an empty tab carries no count");
   assert.match(all, /Nothing is waiting on you/);
   assert.doesNotMatch(all, /aren't counted here/);
   const some = screen({ items: [], notCounted: [{ id: C, name: "Charlie Farms", reason: "not-connected" }, { id: D, name: "Delta Works", reason: "not-connected" }] });
