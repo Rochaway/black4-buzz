@@ -1540,17 +1540,31 @@ export function apply(ctx) {
   let resolvedHosts = [];
   let discoveredHosts = [];
   let signingOut = false;
+  const resolveScopedHost = (machine) => {
+    if (resolvedHosts.includes(machine)) return machine;
+    if (!machine || typeof machine !== "object" || !machine.id) return null;
+    return resolvedHosts.find((entry) =>
+      entry.id === machine.id &&
+      entry.kind === machine.kind &&
+      entry.transport === machine.transport &&
+      entry.door === machine.door &&
+      entry.businessId === machine.businessId &&
+      entry.communityHost === machine.communityHost
+    ) ?? null;
+  };
   const hardwareProxy = typeof ctx.host?.request !== "function" ? undefined : (machine, payload, options) => {
     const account = state.account;
     const attempt = generation;
     const extension = staffExtension;
     const assertScope = () => {
-      if (signingOut || state.status !== "connected" || state.account !== account ||
-          generation !== attempt || !resolvedHosts.includes(machine)) {
+      const current = !signingOut && state.status === "connected" && state.account === account &&
+        generation === attempt ? resolveScopedHost(machine) : null;
+      if (!current) {
         throw new Error("This host is unavailable in the current Black 4 account and community.");
       }
+      return current;
     };
-    assertScope();
+    const current = assertScope();
     const direct = account?.kind === "staff" && extension ? doorTransport({
       request: (input) => {
         assertScope();
@@ -1568,7 +1582,7 @@ export function apply(ctx) {
       onApproval: () => needApproval("hardware"),
       // Only a step the person started opens an approval.
       approve: () => approveFor("hardware"),
-    })(machine, payload, options);
+    })(current, payload, options);
   };
   // A verified staff agent can still be labelled in a customer's community.
   const teams = fleetTeamSession();
@@ -1651,6 +1665,16 @@ export function apply(ctx) {
     lastHostStatus = state.status;
     if (lastHostStatus !== "connected") applyHostScope();
   });
+  const sameHostValue = (a, b) => {
+    if (a === b) return true;
+    if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+    if (Array.isArray(a) || Array.isArray(b)) {
+      return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => sameHostValue(v, b[i]));
+    }
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length &&
+      keys.every((key) => Object.prototype.hasOwnProperty.call(b, key) && sameHostValue(a[key], b[key]));
+  };
   let hostDiscovery = null;
   const syncHardware = () => {
     const account = state.account;
@@ -1668,11 +1692,11 @@ export function apply(ctx) {
       if (hostAccount !== account) discoveredHosts = [];
       hostAccount = account;
       if (discovered) {
-        // Reuse unchanged objects so a periodic directory read does not cancel in-flight host operations.
+        // Reuse unchanged objects (including nested capabilities) so periodic refreshes do not replace active host refs.
         const prior = new Map(discoveredHosts.map((host) => [host.id, host]));
         discoveredHosts = discovered.map((host) => {
           const existing = prior.get(host.id);
-          return existing && Object.keys(host).every((key) => host[key] === existing[key]) ? existing : host;
+          return existing && sameHostValue(existing, host) ? existing : host;
         });
       }
       discovery.ok = discovered !== null;
