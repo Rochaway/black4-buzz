@@ -20,8 +20,8 @@ function fleetUntil(ts, now = Date.now()) {
   return fleetFormatAge(now - (ts - now), now);
 }
 
-// agentctl's quota.read answers for these; a host's Antigravity (agy 1.5.18) has no quota command yet.
-const FLEET_HOST_QUOTA_PROVIDERS = ["codex", "claude"];
+// agentctl's quota.read answers for these (Antigravity through the quota reader setup.sh installs beside agy).
+const FLEET_HOST_QUOTA_PROVIDERS = ["codex", "claude", "antigravity"];
 const FLEET_QUOTA_EVERY = 5 * 60_000;
 
 function fleetAgo(ts, now = Date.now()) {

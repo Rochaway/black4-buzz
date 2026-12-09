@@ -87,6 +87,28 @@
           "sha512Var": "ANTIGRAVITY_SHA512_LINUX_ARM64"
         }
       }
+    },
+    "antigravity-quota": {
+      "version": "1.5.27",
+      "versionVar": "AGY_QUOTA_VERSION",
+      "build": "1.5.27-6126849739325440",
+      "buildVar": "AGY_QUOTA_BUILD",
+      "sha512": "3a6b3b50c27d2977439518818bfedb18f76df7248be7b0a9fe8cfdc2fd70e1fdd761be1fff08ef58311f9b90484ae80cf169d00a4925ecbdd8307875423b1ff2",
+      "sha512Var": "AGY_QUOTA_SHA512",
+      "source": "https://storage.googleapis.com/antigravity-public/antigravity-cli/<build>/darwin-arm/cli_mac_arm64.tar.gz (hash from Google's darwin_arm64 manifest, 2026-12-09)",
+      "command": "agy-quota usage --json, with HOME a private scratch folder holding a copy of one sign-in's antigravity-oauth-token; never run by agents",
+      "linux": {
+        "x86_64": {
+          "source": "https://storage.googleapis.com/antigravity-public/antigravity-cli/<build>/linux-x64/cli_linux_x64.tar.gz (hash of the download, 2026-12-09)",
+          "sha512": "10e4b681c388e020d56f25e07c1838d5dee2a23a57b2cd36bc354c02a58d212b6cbc3b0b7e713c8acd697ac1e74317abbd60aeebb6351ae21c3a158c7ecef8be",
+          "sha512Var": "AGY_QUOTA_SHA512_LINUX_X64"
+        },
+        "aarch64": {
+          "source": "https://storage.googleapis.com/antigravity-public/antigravity-cli/<build>/linux-arm/cli_linux_arm64.tar.gz (hash from Google's linux_arm64 manifest, 2026-12-09)",
+          "sha512": "a3fd0c0844122e9c49471dca97064a34767291243466465be87ade0a258c2f3f36b206b3d0b3c4d281464a8541f56f8675c179952bb258b75d018b95e4d2bf23",
+          "sha512Var": "AGY_QUOTA_SHA512_LINUX_ARM64"
+        }
+      }
     }
   },
   "node": {

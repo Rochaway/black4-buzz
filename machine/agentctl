@@ -1360,12 +1360,70 @@ def claude_quota():
     return {"accountKey": key, "plan": None, "windows": windows}
 
 
+AGY_QUOTA_GROUPS = {"Gemini Models": "Gemini", "Claude and GPT models": "Claude and GPT"}
+AGY_QUOTA_WINDOWS = {"weekly": "Weekly", "5h": "5 hours"}
+
+
+def antigravity_quota_windows(reply):
+    """The meters in `agy usage --json`: per model group, a weekly and a
+    5-hour remaining fraction with their reset times."""
+    groups = (((reply or {}).get("command") or {}).get("data") or {}).get("groups")
+    windows = []
+    for group in groups if isinstance(groups, list) else []:
+        name = group.get("name") if isinstance(group, dict) else None
+        if not isinstance(name, str) or not name or not isinstance(group.get("buckets"), list): continue
+        for bucket in group["buckets"]:
+            if not isinstance(bucket, dict): continue
+            window, left = bucket.get("window"), bucket.get("remaining_fraction")
+            if not isinstance(window, str) or not isinstance(left, (int, float)) or not 0 <= left <= 1: continue
+            label = f"{AGY_QUOTA_GROUPS.get(name, name)} · {AGY_QUOTA_WINDOWS.get(window, window)}"
+            windows.append({"id": f"{name}/{window}"[:120], "label": label[:120],
+                            "remainingPercent": round(left * 100, 1), "resetsAt": quota_timestamp(bucket.get("reset_time"))})
+    return windows
+
+
+def antigravity_quota():
+    """`agy-quota usage --json` (the quota reader setup.sh installs beside the
+    agents' agy, which has no usage command) on a private copy of the stored
+    sign-in in a scratch home, removed after: the reader never writes in the
+    agents' home. No model is called. The sign-in's Google account, hashed,
+    names the subscription."""
+    cli = shutil.which("agy-quota", path=agent_path())
+    data = agy_token()
+    if not cli or not data: return None
+    scratch = Path(tempfile_dir(private_dir(CRED_RUN), "agy-quota-"))
+    try:
+        cred = scratch.joinpath(".gemini", *AGY["cred"])
+        private_dir(cred.parent)
+        write_private(cred, json.dumps(data))
+        env = base_env()
+        env.update(AGY["env"])
+        env.update({"HOME": str(scratch), "BROWSER": "/usr/bin/true"})
+        done = subprocess.run([cli, "usage", "--json"], env=env, cwd=scratch, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=25, text=True)
+        if done.returncode: return None
+        reply = json.loads(done.stdout)
+        if not isinstance(reply, dict) or reply.get("num_turns") not in (0, None): return None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    email = data.get("id_token_email")
+    key = hashlib.sha256(f"antigravity\n{email.strip().lower()}".encode()).hexdigest() if isinstance(email, str) and "@" in email else None
+    return {"accountKey": key, "plan": None, "windows": antigravity_quota_windows(reply)}
+
+
+def tempfile_dir(parent, prefix):
+    import tempfile
+    return tempfile.mkdtemp(prefix=prefix, dir=parent)
+
+
 QUOTA_FRESH = 5 * 60  # a reading this recent answers a fresh read: opening the view twice asks the provider once
 
 
 def read_subscription_quota(req):
     owner, provider = req.get("owner"), req.get("provider")
-    if not isinstance(owner, str) or not ACCOUNT_NAME.fullmatch(owner) or provider not in ("codex", "claude"):
+    if not isinstance(owner, str) or not ACCOUNT_NAME.fullmatch(owner) or provider not in ("codex", "claude", "antigravity"):
         fail("Unknown subscription sign-in")
     settings = [read_settings(d) for d in agent_dirs()]
     if not any(s.get("createdBy") == owner and s.get("harness") == provider and pays_of(s) == "subscription" for s in settings):
@@ -1378,6 +1436,7 @@ def read_subscription_quota(req):
     # configured sign-in version so a new login cannot surface the old quota.
     def quota_fingerprint():
         if provider == "codex": return device_cred("codex")
+        if provider == "antigravity": return agy_cred()
         token = claude_token()
         return token_hash(token) if token else None
 
@@ -1393,7 +1452,7 @@ def read_subscription_quota(req):
             return {"ok": True, "quota": cached.get("quota") if matching else None}
         if matching and time.time() - cached.get("at", 0) < QUOTA_FRESH:
             return {"ok": True, "quota": cached.get("quota")}
-        try: result = codex_quota() if provider == "codex" else claude_quota()
+        try: result = {"codex": codex_quota, "claude": claude_quota, "antigravity": antigravity_quota}[provider]()
         except (AttributeError, TypeError, ValueError): result = None
         current = quota_fingerprint()
         if current != fingerprint: return {"ok": True, "quota": None}

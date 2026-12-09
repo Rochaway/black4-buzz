@@ -489,6 +489,40 @@ class SubscriptionQuota(Base):
         self.assertRegex(key, r"^[0-9a-f]{64}$")
         self.assertIsNone(self.a.claude_quota_windows({"anthropic-organization-id": "not an id"})[0])
 
+    def test_antigravity_meters_come_from_its_usage_command(self):
+        reply = {"num_turns": 0, "command": {"name": "usage", "data": {"groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"window": "weekly", "remaining_fraction": 0.68, "reset_time": "2026-12-12T22:05:39Z"},
+                {"window": "5h", "remaining_fraction": 1.5, "reset_time": "2026-12-09T06:05:39Z"}]},
+            {"name": "Claude and GPT models", "buckets": [{"window": "5h", "remaining_fraction": 1, "reset_time": ""}]},
+            {"name": "", "buckets": [{"window": "weekly", "remaining_fraction": 0.1}]}]}}}
+        self.assertEqual(self.a.antigravity_quota_windows(reply), [
+            {"id": "Gemini Models/weekly", "label": "Gemini · Weekly", "remainingPercent": 68.0, "resetsAt": "2026-12-12T22:05:39Z"},
+            {"id": "Claude and GPT models/5h", "label": "Claude and GPT · 5 hours", "remainingPercent": 100, "resetsAt": None}])
+        self.assertEqual(self.a.antigravity_quota_windows({"command": None}), [])
+
+    def test_antigravity_quota_reads_a_copy_of_the_sign_in_and_leaves_no_trace(self):
+        self.a.use_account(OWNER)
+        home = self.a.HOMES / "antigravity"
+        cred = home.joinpath(*self.a.AGY["cred"])
+        self.a.private_dir(cred.parent)
+        self.a.write_private(cred, json.dumps({"token": {"refresh_token": "r1"}, "id_token_email": "Staff@Example.org"}))
+        seen = {}
+        def fake_run(argv, env, cwd, **kw):
+            copy = Path(env["HOME"]).joinpath(".gemini", *self.a.AGY["cred"])
+            seen.update(argv=argv, home=env["HOME"], copied=json.loads(copy.read_text()))
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"num_turns": 0, "command": {"data": {"groups": [
+                {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.5, "reset_time": None}]}]}}}), "")
+        with mock.patch.object(self.a.shutil, "which", lambda name, path=None: "/opt/agy-quota" if name == "agy-quota" else None), \
+             mock.patch.object(self.a.subprocess, "run", fake_run):
+            quota = self.a.antigravity_quota()
+        self.assertEqual(seen["argv"], ["/opt/agy-quota", "usage", "--json"])
+        self.assertEqual(seen["copied"]["token"]["refresh_token"], "r1")
+        self.assertNotEqual(Path(seen["home"]), home)
+        self.assertFalse(Path(seen["home"]).exists(), "the scratch copy of the sign-in is removed")
+        self.assertEqual(quota["windows"][0]["remainingPercent"], 50.0)
+        self.assertEqual(quota["accountKey"], self.a.hashlib.sha256(b"antigravity\nstaff@example.org").hexdigest())
+
 
 class PureLogic(unittest.TestCase):
     def setUp(self):
