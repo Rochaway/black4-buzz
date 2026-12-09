@@ -86,7 +86,11 @@ export function mintsPass(name, args, depth = 0) {
  * decisions and voids. Platform Control marks them app-only (MCP Apps
  * `_meta.ui.visibility: ["app"]`); these names are refused even if a server
  * ever forgot the mark. People decide; agents never do. */
-export const APP_ONLY_TOOLS = Object.freeze(["decide_review_item", "void_review", "restore_review", "shelve_review", "unshelve_review"]);
+export const APP_ONLY_TOOLS = Object.freeze([
+  "decide_review_item", "void_review", "restore_review", "shelve_review", "unshelve_review",
+  "list_staff_fleet_devices", "report_staff_fleet_device",
+  "save_staff_subscription_account",
+]);
 const DECIDE_REFUSED = "Agents cannot decide, void or restore Black 4 reviews. The person decides each item in Buzz (Reviews) or in Black 4 Reviews.";
 /** Whether a listed tool is for the app only, never the model (MCP Apps
  * visibility without "model"), or is one of APP_ONLY_TOOLS. */
@@ -1664,18 +1668,38 @@ export function apply(ctx) {
     lastHostStatus = state.status;
     if (lastHostStatus !== "connected") applyHostScope();
   });
-  let hostSyncGen = 0;
+  let hostDiscovery = null;
   const syncHardware = () => {
     const account = state.account;
-    const mine = ++hostSyncGen;
+    const attempt = generation;
     applyHostScope();
-    if (state.status !== "connected" || !["staff", "customer"].includes(account?.kind)) return;
-    void fetchAgentHosts({ request: typeof ctx.host?.request === "function" ? hostRequest : undefined, session }).then((discovered) => {
-      if (stopped || mine !== hostSyncGen || state.status !== "connected" || state.account !== account) return;
+    if (state.status !== "connected" || !["staff", "customer"].includes(account?.kind)) return Promise.resolve(false);
+    if (hostDiscovery?.account === account && hostDiscovery.attempt === attempt) {
+      if (hostDiscovery.pending) return hostDiscovery.pending;
+      if (Date.now() - hostDiscovery.at < 30_000) return Promise.resolve(hostDiscovery.ok);
+    }
+    const discovery = { account, attempt, pending: null, at: 0, ok: false };
+    hostDiscovery = discovery;
+    discovery.pending = fetchAgentHosts({ request: typeof ctx.host?.request === "function" ? hostRequest : undefined, session }).then((discovered) => {
+      if (stopped || signingOut || hostDiscovery !== discovery || generation !== attempt || state.status !== "connected" || state.account !== account) return false;
+      if (hostAccount !== account) discoveredHosts = [];
       hostAccount = account;
-      discoveredHosts = discovered ?? [];
+      if (discovered) {
+        // Reuse unchanged objects so a periodic directory read does not cancel in-flight host operations.
+        const prior = new Map(discoveredHosts.map((host) => [host.id, host]));
+        discoveredHosts = discovered.map((host) => {
+          const existing = prior.get(host.id);
+          return existing && Object.keys(host).every((key) => host[key] === existing[key]) ? existing : host;
+        });
+      }
+      discovery.ok = discovered !== null;
       applyHostScope();
+      return discovery.ok;
+    }).finally(() => {
+      discovery.pending = null;
+      discovery.at = Date.now();
     });
+    return discovery.pending;
   };
   if (ctx.relay?.subscribe) ctx.effect(() => {
     let origin = relayOrigin();
@@ -2022,7 +2046,8 @@ export function apply(ctx) {
     clearTools();
     signingOut = true;
     hostAccount = null;
-    ++hostSyncGen;
+    hostDiscovery = null;
+    discoveredHosts = [];
     applyHostScope();
     try { await session.signOut(); } finally { signingOut = false; }
     hardware.withdraw();
@@ -2370,7 +2395,30 @@ export function apply(ctx) {
           if (!["list_businesses", "list_agent_owner_keys"].includes(name)) throw new Error("That tool is unavailable in Command Center.");
           return request("tools/call", { name, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });
         },
+        deviceReportingKey() {
+          const email = state.account?.email;
+          const viewer = viewerKey();
+          return allowed() && viewer && email && listedNames.has("list_staff_fleet_devices") && listedNames.has("report_staff_fleet_device")
+            ? JSON.stringify([viewer, email.toLowerCase()]) : null;
+        },
+        canSaveSubscriptionAccount: () => allowed() && listedNames.has("save_staff_subscription_account"),
+        async deviceReporting(name, args = {}) {
+          staffOnly();
+          if (!["list_staff_fleet_devices", "report_staff_fleet_device", "save_staff_subscription_account"].includes(name) || !listedNames.has(name))
+            throw new Error("Staff device reporting is unavailable.");
+          const started = generation;
+          const result = await request("tools/call", { name, arguments: args }, { timeoutMs: CALL_TIMEOUT_MS });
+          staffOnly();
+          if (started !== generation) throw new Error("Black 4 sign-in changed. Try again.");
+          return readAnswer(result);
+        },
         hosts: () => allowed() ? resolvedHosts.slice() : [],
+        async refreshHosts() {
+          staffOnly();
+          const ok = await syncHardware();
+          staffOnly();
+          return ok;
+        },
         askMachine(host, req, opts = {}) {
           staffOnly();
           const target = resolvedHosts.find((entry) => entry.id === (typeof host === "string" ? host : host?.id));
@@ -4421,7 +4469,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     robot: ["M6 6a2 2 0 0 1 2 -2h8a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2l0 -4", "M12 2v2", "M9 12v9", "M15 12v9", "M5 16l4 -2", "M15 14l4 2", "M9 18h6", "M10 8v.01", "M14 8v.01"],
     link: ["M9 15l6 -6", "M11 6l.463 -.536a5 5 0 0 1 7.071 7.072l-.534 .464", "M13 18l-.397 .534a5.068 5.068 0 0 1 -7.127 0a4.972 4.972 0 0 1 0 -7.071l.524 -.463"],
     // chevron-up, chevron-down, currency-dollar, users, alert-triangle, minus
-    up: "M6 15l6 -6l6 6", down: "M6 9l6 6l6 -6",
+    up: "M6 15l6 -6l6 6", down: "M6 9l6 6l6 -6", right: "M9 6l6 6l-6 6",
     money: ["M16.7 8a3 3 0 0 0 -2.7 -2h-4a3 3 0 0 0 0 6h4a3 3 0 0 1 0 6h-4a3 3 0 0 1 -2.7 -2", "M12 3v3m0 12v3"],
     people: ["M5 7a4 4 0 1 0 8 0a4 4 0 1 0 -8 0", "M3 21v-2a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4v2", "M16 3.13a4 4 0 0 1 0 7.75", "M21 21v-2a4 4 0 0 0 -3 -3.85"],
     alert: ["M12 9v4", "M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636 -2.87l-8.106 -13.536a1.914 1.914 0 0 0 -3.274 0z", "M12 16h.01"],
@@ -5928,6 +5976,21 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     }, h(StatusDot, { tone, size: 7 }), children);
   };
 
+  /** A meter of what is left (`label · N% left`), or of a share when `text` names it (`muted` draws it neutral). */
+  const QuotaMeter = ({ label, percent, detail, muted = false, text = null }) => h("div", {
+    style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: 0 },
+  }, Strong(text ?? `${label} · ${Number(percent.toFixed(1))}% left`),
+  h("div", {
+    role: "meter", "aria-label": label, "aria-valuenow": percent, "aria-valuemin": 0, "aria-valuemax": 100,
+    style: { height: 4, overflow: "hidden", borderRadius: "var(--radius-pill)", background: "var(--border-standard)" },
+  }, h("div", { style: { width: `${percent}%`, height: "100%", background: muted ? "var(--text-secondary)"
+    : percent <= 15 ? "var(--text-danger)" : "var(--text-navigation-unread)" } })),
+  Caption(detail));
+
+  const QuotaMeters = ({ children }) => h("div", {
+    style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 9rem), 1fr))", gap: "var(--space-3)" },
+  }, children);
+
   /** Keycap hint (⌘K, /, ↵). */
   const Kbd = ({ children }) =>
     h("kbd", {
@@ -6315,7 +6378,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
-    StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
+    StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
     AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, glyphImage, COPIED, COPIED_FROM, AVATARS };
 }

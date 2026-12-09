@@ -32,7 +32,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     robot: ["M6 6a2 2 0 0 1 2 -2h8a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2l0 -4", "M12 2v2", "M9 12v9", "M15 12v9", "M5 16l4 -2", "M15 14l4 2", "M9 18h6", "M10 8v.01", "M14 8v.01"],
     link: ["M9 15l6 -6", "M11 6l.463 -.536a5 5 0 0 1 7.071 7.072l-.534 .464", "M13 18l-.397 .534a5.068 5.068 0 0 1 -7.127 0a4.972 4.972 0 0 1 0 -7.071l.524 -.463"],
     // chevron-up, chevron-down, currency-dollar, users, alert-triangle, minus
-    up: "M6 15l6 -6l6 6", down: "M6 9l6 6l6 -6",
+    up: "M6 15l6 -6l6 6", down: "M6 9l6 6l6 -6", right: "M9 6l6 6l-6 6",
     money: ["M16.7 8a3 3 0 0 0 -2.7 -2h-4a3 3 0 0 0 0 6h4a3 3 0 0 1 0 6h-4a3 3 0 0 1 -2.7 -2", "M12 3v3m0 12v3"],
     people: ["M5 7a4 4 0 1 0 8 0a4 4 0 1 0 -8 0", "M3 21v-2a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4v2", "M16 3.13a4 4 0 0 1 0 7.75", "M21 21v-2a4 4 0 0 0 -3 -3.85"],
     alert: ["M12 9v4", "M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636 -2.87l-8.106 -13.536a1.914 1.914 0 0 0 -3.274 0z", "M12 16h.01"],
@@ -1539,6 +1539,21 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     }, h(StatusDot, { tone, size: 7 }), children);
   };
 
+  /** A meter of what is left (`label · N% left`), or of a share when `text` names it (`muted` draws it neutral). */
+  const QuotaMeter = ({ label, percent, detail, muted = false, text = null }) => h("div", {
+    style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: 0 },
+  }, Strong(text ?? `${label} · ${Number(percent.toFixed(1))}% left`),
+  h("div", {
+    role: "meter", "aria-label": label, "aria-valuenow": percent, "aria-valuemin": 0, "aria-valuemax": 100,
+    style: { height: 4, overflow: "hidden", borderRadius: "var(--radius-pill)", background: "var(--border-standard)" },
+  }, h("div", { style: { width: `${percent}%`, height: "100%", background: muted ? "var(--text-secondary)"
+    : percent <= 15 ? "var(--text-danger)" : "var(--text-navigation-unread)" } })),
+  Caption(detail));
+
+  const QuotaMeters = ({ children }) => h("div", {
+    style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 9rem), 1fr))", gap: "var(--space-3)" },
+  }, children);
+
   /** Keycap hint (⌘K, /, ↵). */
   const Kbd = ({ children }) =>
     h("kbd", {
@@ -1926,7 +1941,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
-    StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
+    StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
     AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, glyphImage, COPIED, COPIED_FROM, AVATARS };
 }
@@ -1946,12 +1961,15 @@ export function apply(ctx) {
   let bridge;
   let unsubscribe;
   let fleet;
+  let deviceReporting;
   let roadmap;
   let closingRoadmap = Promise.resolve();
   let pendingRoadmap = false;
   let stopped = false;
   let updates;
   const lookup = (name) => { try { return ctx.reflect?.get?.(name); } catch { return undefined; } };
+  const readDevice = (viewer) => fleetDevice(ctx.agents, viewer, lookup("black4SubscriptionUsage")?.snapshot);
+  const readLocalQuotas = () => lookup("black4SubscriptionUsage")?.quotas?.() ?? [];
   const disposeRoadmap = () => {
     if (!roadmap) return;
     const scope = roadmap;
@@ -1960,6 +1978,7 @@ export function apply(ctx) {
   };
   const useRoadmap = () => !stopped && bridge?.active() && !lookup("pluginStatus")?.on?.("black4.roadmap");
   const refresh = () => {
+    deviceReporting?.sync();
     if (bridge?.active() && !stopped) {
       fleet?.offer();
       if (!updates) {
@@ -1995,6 +2014,8 @@ export function apply(ctx) {
     updates = null;
     fleet?.dispose();
     fleet = null;
+    deviceReporting?.dispose();
+    deviceReporting = null;
     disposeRoadmap();
     bridge?.dispose();
     bridge = null;
@@ -2007,7 +2028,19 @@ export function apply(ctx) {
     detach();
     if (!core) return;
     bridge = core.attach({ hosts: STAFF_HOSTS, request: (input) => ctx.host.request(input) });
-    fleet = fleetSlot(ctx, { ...bridge, report: (error) => console.warn("[black4-staff] Command Center:", error) });
+    deviceReporting = fleetDeviceReporting({
+      scope: () => bridge?.deviceReportingKey?.() ?? null,
+      call: (name, args) => bridge.deviceReporting(name, args),
+      readQuotas: () => bridge?.canSaveSubscriptionAccount?.() ? readLocalQuotas() : [],
+      readDevice: () => {
+        const viewer = bridge?.viewerKey?.();
+        const device = readDevice(viewer);
+        return { ...device, device: device.device.filter((agent) => agent.owner?.pubkey === viewer) };
+      },
+    });
+    fleet = fleetSlot(ctx, { ...bridge, readDevice, deviceReporting, readLocalQuotas,
+      readLocalProviderQuotas: (providers) => lookup("black4SubscriptionUsage")?.refreshQuotas?.(providers) ?? [],
+      report: (error) => console.warn("[black4-staff] Command Center:", error) });
     unsubscribe = bridge.subscribe(refresh);
     refresh();
   };
@@ -3206,6 +3239,348 @@ function fleetAttention(agents, hosts, communities) {
 
 export { buildFleet, fleetWaiting, fleetVitalsEvidence, FLEET_CONTEXT_WARN, FLEET_LOOP_PER_HOUR, FLEET_HEALTH, FLEET_RUNS_LABEL, FLEET_QUIET_MS, FLEET_RETIRED_MS, FLEET_STUCK_MS, FLEET_WORKING_MS };
 
+const FLEET_QUOTA_PROVIDERS = ["codex", "claude", "antigravity", "grok", "qwen", "muse"];
+const FLEET_QUOTA_FRESH_MS = 15 * 60_000;
+const fleetQuotaProvider = (provider) => provider === "gemini" ? "antigravity" : provider;
+const fleetQuotaSource = (kind, id, owner, provider) => JSON.stringify([kind, id, owner, fleetQuotaProvider(provider)]);
+/** Readings from other staff devices and the account registry arrive over the network: draw only well-formed windows. */
+const fleetQuotaWindowOk = (window) => typeof window?.id === "string" && typeof window.label === "string"
+  && Number.isFinite(window.remainingPercent) && window.remainingPercent >= 0 && window.remainingPercent <= 100
+  && (window.resetsAt == null || typeof window.resetsAt === "string");
+
+/** A provider account key proves a match. A slot, device or creator name alone never does. */
+function fleetQuotaAccounts({ rows, devices = [], localId, local = [], hosted = {}, records = [] }) {
+  const sources = new Map();
+  const accounts = new Map();
+  const aliases = new Map();
+  function source(key) {
+    if (sources.has(key)) return sources.get(key);
+    const [kind, id, owner, provider] = JSON.parse(key);
+    const entry = { key, kind, id, owner, provider, location: kind === "device" ? "This device" : id, rows: [], quota: null };
+    sources.set(key, entry);
+    return entry;
+  }
+  function account(id, provider, record) {
+    if (!accounts.has(id)) accounts.set(id, { id, provider, record, sources: [], rows: [], quota: null });
+    return accounts.get(id);
+  }
+  function observe(key, quota) {
+    const entry = source(key);
+    if (quota?.provider !== entry.provider || !Array.isArray(quota.windows) || !fleetMs(quota.observedAt)) return;
+    quota = { ...quota, windows: quota.windows.filter(fleetQuotaWindowOk) };
+    if (!quota.windows.length) return;
+    if (!entry.quota || fleetMs(quota.observedAt) >= fleetMs(entry.quota.observedAt)) entry.quota = quota;
+  }
+  for (const record of records) {
+    account(record.accountKey, record.provider, record);
+    for (const key of record.sourceKeys) aliases.set(key, record);
+  }
+  for (const row of rows) {
+    if (row.billing !== "subscription" || !FLEET_QUOTA_PROVIDERS.includes(fleetQuotaProvider(row.provider))) continue;
+    const key = row.quotaSource ?? fleetQuotaSource("device", localId, null, row.provider);
+    const entry = source(key);
+    entry.rows.push(row);
+    entry.location = row.location;
+  }
+  for (const device of devices) {
+    for (const quota of device.quotas ?? []) {
+      const key = fleetQuotaSource("device", device.id, null, quota.provider);
+      observe(key, quota);
+      source(key).location = device.label;
+    }
+  }
+  for (const quota of local) observe(fleetQuotaSource("device", localId, null, quota.provider), quota);
+  for (const [key, quota] of Object.entries(hosted)) {
+    if (sources.has(key)) observe(key, quota);
+  }
+  for (const entry of sources.values()) {
+    const canonical = FLEET_KEY.test(entry.quota?.accountKey ?? "") ? entry.quota.accountKey : null;
+    const alias = aliases.get(entry.key);
+    const id = canonical ?? (alias?.provider === entry.provider ? alias.accountKey : entry.key);
+    const target = account(id, entry.provider);
+    target.sources.push(entry);
+    target.rows.push(...entry.rows);
+    if (entry.quota && (!target.quota || fleetMs(entry.quota.observedAt) > fleetMs(target.quota.observedAt))) target.quota = entry.quota;
+  }
+  return [...accounts.values()].map((entry) => {
+    const [first] = entry.sources;
+    const windows = new Map();
+    const manual = entry.record?.manualQuota?.windows;
+    for (const window of Array.isArray(manual) ? manual.filter(fleetQuotaWindowOk) : []) {
+      windows.set(window.id, { ...window, observedAt: window.observedAt ?? entry.record.manualQuota.observedAt, manual: true });
+    }
+    for (const window of entry.quota?.windows ?? []) windows.set(window.id, { ...window, observedAt: entry.quota.observedAt });
+    const owner = entry.sources.find(source => source.owner)?.owner;
+    const locations = [...new Set(entry.sources.filter(source => source.rows.length || source.quota).map(source => source.location))].sort();
+    const label = entry.record?.label ?? [fleetSlotLabel(entry.provider), owner ?? first?.location].filter(Boolean).join(" · ");
+    return { ...entry, windows: [...windows.values()], label, payer: entry.record?.payer ?? null, plan: entry.quota?.plan ?? null, locations };
+  }).sort((a, b) => a.provider.localeCompare(b.provider) || a.label.localeCompare(b.label));
+}
+
+function fleetQuotaWindowState(window, now) {
+  const reset = fleetMs(window.resetsAt);
+  if (reset && reset <= now) return "Reset passed";
+  if (window.manual) return "Entered";
+  return now - fleetMs(window.observedAt) > FLEET_QUOTA_FRESH_MS ? "Stale" : "Provider";
+}
+
+/** The account's agents, heaviest first. A share is only given when every agent on the account reported its tokens,
+ * so an agent that didn't report can never make another look like the whole subscription. */
+function fleetAccountAgents(account) {
+  const agents = [...new Map(account.rows.map(row => [row.id, row])).values()];
+  const known = agents.filter(row => row.live && row.tokens != null);
+  const total = known.reduce((sum, row) => sum + row.tokens, 0);
+  const complete = known.length === agents.length && total > 0;
+  return {
+    tokens: known.length ? total : null,
+    complete,
+    agents: agents.map(row => ({ ...row, share: complete ? row.tokens / total : null }))
+      .sort((a, b) => ((b.live && b.tokens != null ? b.tokens : -1) - (a.live && a.tokens != null ? a.tokens : -1)) || a.name.localeCompare(b.name)),
+  };
+}
+
+/** The window closest to running out, among fresh provider readings and entered ones. */
+function fleetAccountLowest(account, now) {
+  return account.windows.filter(window => ["Provider", "Entered"].includes(fleetQuotaWindowState(window, now)))
+    .reduce((low, window) => !low || window.remainingPercent < low.remainingPercent ? window : low, null);
+}
+
+export { fleetQuotaAccounts, fleetQuotaWindowState, fleetAccountAgents, fleetAccountLowest };
+
+const FLEET_LOCAL_SUBSCRIPTION_PROVIDERS = new Set(["claude", "codex", "gemini", "grok"]);
+
+/** The subscription plugin type describes the configured billing mode. It never identifies the provider account. */
+function fleetLocalSubscription(type) {
+  if (typeof type !== "string") return null;
+  const [plugin, provider, extra] = type.split("/");
+  if (extra !== undefined || !FLEET_LOCAL_SUBSCRIPTION_PROVIDERS.has(provider)) return null;
+  return plugin === "ai.black4.subscriptions" || plugin === `black4.${provider}-subscription` ? provider : null;
+}
+
+/** Inventory is based on agent processes, not on community memberships or specialist definitions. */
+function fleetSubscriptionUsage(hosts, device, businessNames) {
+  const rows = [];
+  for (const host of hosts) {
+    const agents = new Map(host.agents?.map((agent) => [agent.pubkey, agent]));
+    for (const agent of agents.values()) {
+      const seat = agent.vitals?.seat;
+      const provider = seat?.slot?.replace(/-key$/, "") ?? agent.harness ?? null;
+      const health = agent.vitals?.health;
+      const businessIds = new Set([host.businessId, agent.businessId, ...(agent.communities ?? []).map((c) => c.businessId)].filter(Boolean));
+      rows.push({
+        id: JSON.stringify(["host", host.id, agent.pubkey]), pubkey: agent.pubkey, name: agent.name || `${agent.pubkey.slice(0, 8)}…`,
+        location: host.label ?? host.id, locationId: host.id, provider, owner: seat?.owner ?? null,
+        billing: seat?.slot?.endsWith("-key") ? "key" : seat?.slot && seat.owner ? "subscription" : "unknown",
+        quotaSource: seat?.owner && seat.slot && !seat.slot.endsWith("-key") ? fleetQuotaSource("host", host.id, seat.owner, provider) : null,
+        model: agent.model ?? null,
+        companies: [...new Set([...businessIds].map((id) => businessNames.get(id)).filter(Boolean))].sort(),
+        observedAt: host.lastReadAt ?? null, live: host.healthy === true,
+        running: host.healthy === true ? agent.running : null,
+        turns: health?.turns ?? null, tokens: health?.tokens ?? null, limited: health?.lastHour?.rateLimited ?? null,
+      });
+    }
+  }
+
+  for (const agent of device.device) {
+    if (agent.place !== "here") continue;
+    rows.push({
+      id: JSON.stringify(["device", agent.pubkey]), pubkey: agent.pubkey, name: agent.name || `${agent.pubkey.slice(0, 8)}…`,
+      location: "This device", locationId: null, provider: agent.subscriptionProvider ?? agent.harness ?? null,
+      owner: null, billing: agent.subscriptionProvider ? "subscription" : "unknown", companies: [],
+      model: agent.model ?? null,
+      observedAt: null, live: device.state === "live",
+      running: device.state === "live" && agent.configProblem ? false : null,
+      turns: fleetUsageCount(agent.usage?.turns), tokens: fleetUsageCount(agent.usage?.tokens), limited: null,
+    });
+  }
+
+  return {
+    rows,
+    hosts: hosts.map(({ id, label, kind, healthy }) => ({ id, label: label ?? id, kind, live: healthy === true })),
+    unavailableHosts: hosts.filter((host) => host.healthy !== true).map(({ label, id, needsApproval }) => ({
+      id, label: label ?? id, needsApproval: needsApproval === true,
+    })),
+    deviceLive: device.state === "live",
+  };
+}
+
+/** Community membership and Platform Control activity identify an agent, but cannot identify its sign-in. */
+function fleetUnreportedUsage(agents, rows, communities) {
+  const reported = new Set(rows.map((row) => row.pubkey));
+  const companyByCommunity = new Map(communities.map((community) => [community.id, community.business?.name]));
+  return agents.filter((agent) => !reported.has(agent.pubkey) && (!agent.retired || agent.deployments.some((deployment) => deployment.member)))
+    .map((agent) => ({
+      id: JSON.stringify(["unreported", agent.pubkey]), pubkey: agent.pubkey, name: agent.name,
+      location: agent.runs === "someone-else" ? "Other device" : agent.runs === "hosted" ? "Buzz hosted" : "Host unknown",
+      locationId: null, provider: null, owner: null, billing: "unknown", unreported: true,
+      companies: [...new Set(agent.deployments.map((deployment) => companyByCommunity.get(deployment.communityId)).filter(Boolean))].sort(),
+      observedAt: null, live: false, running: null, turns: null, tokens: null, limited: null,
+    }));
+}
+
+const fleetUsageLocation = (row) => JSON.stringify([row.locationId, row.location]);
+
+function fleetUsageGroups(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    const id = JSON.stringify([row.locationId, row.location, row.billing, row.provider, row.owner]);
+    if (!groups.has(id)) groups.set(id, { id, ...row, rows: [] });
+    groups.get(id).rows.push(row);
+  }
+  return [...groups.values()].map((group) => {
+    const counts = group.rows.reduce((totals, row) => {
+      if (row.live && row.limited != null) {
+        totals.limited += row.limited;
+        totals.reporting += 1;
+      }
+      return totals;
+    }, { limited: 0, reporting: 0 });
+    const rows = group.rows.toSorted((a, b) => a.name.localeCompare(b.name));
+    return { ...group, ...counts, rows };
+  }).sort((a, b) => b.limited - a.limited || a.location.localeCompare(b.location) || (a.provider ?? "").localeCompare(b.provider ?? ""));
+}
+
+const FLEET_REPORT_EVERY = 60_000;
+const FLEET_REPORT_STALE = 3 * FLEET_REPORT_EVERY;
+const FLEET_DEVICE_PREFS = "black4.fleet.device-reporting.v1:";
+const fleetUsageCount = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
+
+function fleetOwnSubscriptionAgents(device) {
+  if (device.state !== "live") return null;
+  return device.device.filter((agent) => agent.place === "here" && agent.subscriptionProvider).map((agent) => ({
+    pubkey: agent.pubkey, name: (agent.name?.trim() || agent.pubkey.slice(0, 8)).slice(0, 120), provider: agent.subscriptionProvider,
+    turns: fleetUsageCount(agent.usage?.turns), tokens: fleetUsageCount(agent.usage?.tokens),
+  }));
+}
+
+/** The staff member opts this device in. An opted-out device stops sending immediately, even if removal must retry. */
+function fleetDeviceReporting({ scope, call, readDevice, readQuotas = () => [], storage = () => globalThis.localStorage, makeId = () => crypto.randomUUID(),
+  repeat = setInterval, clear = clearInterval } = {}) {
+  let identity = null;
+  let prefs = null;
+  let timer = null;
+  let reporting = null;
+  let result = null;
+  const listeners = new Set();
+  const notify = () => { for (const listener of listeners) listener(); };
+  const storageKey = (who) => `${FLEET_DEVICE_PREFS}${who}`;
+  const read = (who) => {
+    if (!who) return null;
+    try {
+      const value = JSON.parse(storage()?.getItem(storageKey(who)) ?? "null");
+      if (typeof value?.id === "string" && typeof value.label === "string" && typeof value.enabled === "boolean") return value;
+    } catch {}
+    return null;
+  };
+  const save = (who, value) => {
+    const local = storage();
+    if (!local) throw new Error("Buzz can't save this device's reporting preference.");
+    if (value) local.setItem(storageKey(who), JSON.stringify(value));
+    else local.removeItem(storageKey(who));
+  };
+  function publish() {
+    if (reporting) return reporting;
+    const who = identity;
+    const config = prefs;
+    if (!who || !config || scope() !== who) return Promise.resolve();
+    const agents = config.enabled ? fleetOwnSubscriptionAgents(readDevice()) : null;
+    if (config.enabled && agents === null) return Promise.resolve();
+    const quotas = config.enabled ? readQuotas() : [];
+    const inventory = config.enabled ? { label: config.label, agents, ...(quotas.length ? { quotas } : {}) } : null;
+    reporting = (async () => {
+      try {
+        const answer = await Promise.resolve().then(() => {
+          if (identity !== who || scope() !== who || prefs !== config) return null;
+          return call("report_staff_fleet_device", { deviceId: config.id, inventory });
+        });
+        if (identity !== who || scope() !== who || prefs !== config) return;
+        if (config.enabled && !fleetMs(answer?.reportedAt)) throw new Error("Black 4 didn't confirm the device report.");
+        result = { error: null, reportedAt: answer?.reportedAt ?? null };
+        if (!config.enabled) {
+          save(who, null);
+          prefs = null;
+        }
+      } catch (error) {
+        if (identity === who && scope() === who && prefs === config) result = { error: fleetText(error), reportedAt: result?.reportedAt ?? null };
+      } finally {
+        reporting = null;
+        notify();
+      }
+    })();
+    return reporting;
+  }
+  function sync() {
+    const who = scope();
+    if (who === identity) return;
+    if (timer !== null) clear(timer);
+    timer = null;
+    identity = who;
+    prefs = read(who);
+    result = null;
+    if (who) {
+      timer = repeat(() => void publish(), FLEET_REPORT_EVERY);
+      void publish();
+    }
+    notify();
+  }
+  return {
+    sync,
+    publish,
+    snapshot: () => ({ available: !!identity, prefs, ...result, sending: !!reporting }),
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    async set(label) {
+      const who = identity;
+      if (reporting) await reporting;
+      if (!who || identity !== who || scope() !== who) throw new Error("Staff device reporting is unavailable.");
+      const name = label?.trim();
+      if (label !== null && (!name || name.length > 80)) throw new Error("Enter a device name of up to 80 characters.");
+      if (label === null && !prefs) return;
+      const next = { id: prefs?.id ?? makeId(), label: name ?? prefs?.label, enabled: label !== null };
+      save(who, next);
+      prefs = next;
+      result = null;
+      notify();
+      await publish();
+    },
+    async list() {
+      const who = identity;
+      if (!who || scope() !== who) return null;
+      const answer = await call("list_staff_fleet_devices");
+      return identity === who && scope() === who ? answer : null;
+    },
+    saveAccount: (input) => call("save_staff_subscription_account", input),
+    dispose() {
+      if (timer !== null) clear(timer);
+      timer = null;
+      identity = null;
+      listeners.clear();
+    },
+  };
+}
+
+function fleetSharedSubscriptionRows(devices, myDeviceId, now) {
+  const rows = [];
+  for (const device of devices ?? []) {
+    if (!FLEET_KEY.test(device?.id ?? "") || (myDeviceId && device.ownDeviceId === myDeviceId) || !Array.isArray(device.agents)) continue;
+    const reported = fleetMs(device.reportedAt);
+    if (!reported || reported > now + FLEET_REPORT_EVERY) continue;
+    const live = now - reported <= FLEET_REPORT_STALE;
+    for (const agent of device.agents) {
+      if (!FLEET_KEY.test(agent?.pubkey ?? "") || !FLEET_LOCAL_SUBSCRIPTION_PROVIDERS.has(agent.provider)) continue;
+      rows.push({
+        id: JSON.stringify(["reported-device", device.id, agent.pubkey]), pubkey: agent.pubkey, name: agent.name,
+        location: device.label, locationId: device.id, provider: agent.provider, owner: device.owner,
+        billing: "subscription", companies: [], observedAt: device.reportedAt, live, running: null,
+        quotaSource: fleetQuotaSource("device", device.id, null, agent.provider),
+        turns: fleetUsageCount(agent.turns), tokens: fleetUsageCount(agent.tokens), limited: null,
+      });
+    }
+  }
+  return rows;
+}
+
+export { fleetLocalSubscription, fleetSubscriptionUsage, fleetUnreportedUsage, fleetUsageLocation, fleetUsageGroups, fleetDeviceReporting, fleetSharedSubscriptionRows };
+
 // ---- Command Center: live collectors -------------------------------------------
 // Fills buildFleet's inputs from what this Buzz already holds and what Black 4
 // answers, then publishes one FleetSnapshot. Three sources, each on its own clock
@@ -3329,7 +3704,7 @@ function fleetFollowers(notify) {
 }
 
 /** This computer's own agents, as the model's `device` rows: one per identity, every community it is in. */
-function fleetDevice(agents, viewer) {
+function fleetDevice(agents, viewer, readUsage) {
   let snapshot;
   try { snapshot = agents?.snapshot?.(); } catch { snapshot = undefined; }
   if (!snapshot) return { device: [], state: "error", note: "Buzz's agents aren't readable here" };
@@ -3343,6 +3718,7 @@ function fleetDevice(agents, viewer) {
       pubkey: agent.pubkey, name: agent.name, picture: agent.picture,
       owner: agent.owner ? { pubkey: agent.owner, name: agent.owner === viewer ? "You" : undefined } : undefined,
       harness: typeof agent.type === "string" ? agent.type.split("/").pop() : undefined,
+      subscriptionProvider: fleetLocalSubscription(agent.type),
       model: typeof agent.config?.model === "string" ? agent.config.model : undefined,
       place: agent.place ?? "here", relays: [],
       editable: !!viewer && agent.owner === viewer && agent.place !== "elsewhere", joinable: joinable.has(agent.pubkey),
@@ -3350,7 +3726,12 @@ function fleetDevice(agents, viewer) {
     };
     if (agent.relay && !row.relays.includes(agent.relay)) row.relays.push(agent.relay);
     if (agent.configProblem && !row.configProblem) row.configProblem = agent.configProblem;
-    if (agent.place === "here") row.place = "here";
+    if (agent.place === "here") {
+      row.place = "here";
+      if (row.subscriptionProvider && !row.usage && viewer === agent.owner) {
+        try { row.usage = readUsage?.(agent, row.subscriptionProvider); } catch {}
+      }
+    }
     rows.set(agent.pubkey, row);
   }
   return { device: [...rows.values()], state: snapshot.status === "ready" ? "live" : snapshot.status === "error" ? "error" : "partial", note: snapshot.error };
@@ -3450,7 +3831,7 @@ const fleetHostRow = (host) => ({ id: host.id, label: host.label ?? host.id, kin
  * host's agentctl reply (bind the plugin's askMachine with its `ask` and host list); `viewerKey()` is this
  * Buzz's pubkey. Clocks are injectable for tests.
  */
-function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = null, now = () => Date.now(),
+function fleetCollector(ctx, { call, hosts = [], refreshHosts, askMachine, viewerKey, readDevice, teams = null, now = () => Date.now(),
   setTimer = setTimeout, clearTimer = clearTimeout, setRepeat = setInterval, clearRepeat = clearInterval } = {}) {
   const listeners = new Set();
   let snapshot = null;
@@ -3563,13 +3944,14 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = 
     for (const session of [...sessionOffs.keys()]) if (!seen.has(session)) unwatch(session);
     if (notOpen.length) buzz = noted(buzz, `${notOpen.length} ${notOpen.length === 1 ? "community isn't" : "communities aren't"} open on this computer`);
     if (offline.length) buzz = noted(buzz, `${offline.join(", ")} ${offline.length === 1 ? "isn't" : "aren't"} connected`);
-    const device = fleetDevice(ctx.agents, viewer);
+    const device = readDevice ? readDevice(viewer) : fleetDevice(ctx.agents, viewer);
     if (device.state !== "live") buzz = noted(buzz, device.note ?? "Buzz's agents are still loading");
-    snapshot = buildFleet({
+    snapshot = { ...buildFleet({
       now: at, viewer, communities, members, device: device.device, links: remote.links, seats: [], hosts: remote.hostRows, businessNames: remote.businessNames, owners,
       waiting: { items: waiting, notCounted },
       sources: { buzz, platform: remote.platform, hosts: remote.hostsSource },
-    });
+    }), subscriptions: { ...fleetSubscriptionUsage(remote.hostRows, device, remote.businessNames),
+      directoryUnavailable: remote.directoryUnavailable === true } };
     publish();
   };
 
@@ -3598,33 +3980,40 @@ function fleetCollector(ctx, { call, hosts = [], askMachine, viewerKey, teams = 
   };
   /** Every authorized host's `list`, in parallel; a host that fails keeps its last agents and says so. */
   const readHosts = async () => {
+    const directoryUnavailable = typeof refreshHosts === "function" && !await Promise.resolve().then(refreshHosts).catch(() => false);
     const list = hostList();
     const at = () => fleetIsoAt(now());
-    if (!list.length) return { hostRows: [], hostsSource: { state: "live", at: at(), note: "No agent machines or cloud hosts are authorized" } };
+    if (!list.length) return { hostRows: [], directoryUnavailable, hostsSource: directoryUnavailable
+      ? { state: "error", at: at(), note: "Black 4’s managed host directory is unavailable" }
+      : { state: "live", at: at(), note: "No agent machines or cloud hosts are authorized" } };
     if (typeof askMachine !== "function") {
-      return { hostRows: list.map((host) => ({ ...fleetHostRow(host), healthy: null, agents: [] })), hostsSource: { state: "signed-out", at: at(), note: "Sign in to Black 4 to reach its machines" } };
+      return { hostRows: list.map((host) => ({ ...fleetHostRow(host), healthy: null, agents: [] })), directoryUnavailable, hostsSource: { state: "signed-out", at: at(), note: "Sign in to Black 4 to reach its machines" } };
     }
     const rows = await Promise.all(list.map(async (host) => {
       const row = fleetHostRow(host);
       try {
         const reply = await askMachine(host, { op: "list" }, { timeoutMs: FLEET_HOST_TIMEOUT_MS });
         if (reply && reply.ok === false) throw new Error(reply.error || "The host refused the request.");
-        const agents = (reply?.agents ?? []).filter((entry) => FLEET_KEY.test(entry?.pubkey ?? "")).map(fleetHostAgent);
-        return { ...row, healthy: true, checkedAt: at(), agents };
+        if (!Array.isArray(reply?.agents)) throw new Error("The host didn't return its agent list.");
+        const agents = reply.agents.filter((entry) => FLEET_KEY.test(entry?.pubkey ?? "")).map(fleetHostAgent);
+        const checkedAt = at();
+        return { ...row, healthy: true, checkedAt, lastReadAt: checkedAt, agents };
       } catch (error) {
-        const prior = remote.hostRows.find((p) => p.id === row.id)?.agents ?? [];
+        const prior = remote.hostRows.find((p) => p.id === row.id);
+        const cached = { agents: prior?.agents ?? [], lastReadAt: prior?.lastReadAt ?? null };
         // Black 4 wants the person to approve this sign-in before it asks any host: nothing is known about the host yet,
         // so it is never called down. The page offers Approve in browser instead.
-        if (error?.code === "approval") return { ...row, healthy: null, needsApproval: true, checkedAt: at(), error: fleetText(error), agents: prior };
-        return { ...row, healthy: false, checkedAt: at(), error: fleetText(error), agents: prior };
+        if (error?.code === "approval") return { ...row, healthy: null, needsApproval: true, checkedAt: at(), error: fleetText(error), ...cached };
+        return { ...row, healthy: false, checkedAt: at(), error: fleetText(error), ...cached };
       }
     }));
     const down = rows.filter((row) => row.healthy === false).map((row) => row.label);
     const waiting = rows.filter((row) => row.needsApproval).map((row) => row.label);
-    const notes = [down.length ? `${down.join(", ")} didn't answer` : null, waiting.length ? `${waiting.join(", ")} ${waiting.length === 1 ? "waits" : "wait"} for your approval` : null].filter(Boolean);
+    const notes = [directoryUnavailable ? "Black 4’s managed host directory is unavailable" : null,
+      down.length ? `${down.join(", ")} didn't answer` : null, waiting.length ? `${waiting.join(", ")} ${waiting.length === 1 ? "waits" : "wait"} for your approval` : null].filter(Boolean);
     const hostsSource = !notes.length ? { state: "live", at: at() }
       : { state: down.length === rows.length ? "error" : "partial", at: at(), note: notes.join("; ") };
-    return { hostRows: rows, hostsSource };
+    return { hostRows: rows, hostsSource, directoryUnavailable };
   };
   const readRemote = () => {
     if (remote.inFlight) return remote.inFlight;
@@ -3723,6 +4112,15 @@ function fleetFormatAge(ts, now = Date.now()) {
 }
 
 /** "just now", "6m ago": an age a person reads in a sentence. */
+/** How long until a future time, in the same short units as an age ("3h", "2d"). */
+function fleetUntil(ts, now = Date.now()) {
+  return fleetFormatAge(now - (ts - now), now);
+}
+
+// agentctl's quota.read answers for these; a host's Antigravity (agy 1.5.18) has no quota command yet.
+const FLEET_HOST_QUOTA_PROVIDERS = ["codex", "claude"];
+const FLEET_QUOTA_EVERY = 5 * 60_000;
+
 function fleetAgo(ts, now = Date.now()) {
   const age = fleetFormatAge(ts, now);
   return age === "—" ? "at an unknown time" : age === "now" ? "just now" : `${age} ago`;
@@ -3817,7 +4215,7 @@ function fleetSeverityRank(agent) {
   return 0;
 }
 
-const FLEET_SLOT_LABEL = { claude: "Claude", codex: "Codex", grok: "Grok", qwen: "Qwen", antigravity: "Antigravity", gemini: "Gemini" };
+const FLEET_SLOT_LABEL = { claude: "Claude", codex: "Codex", grok: "Grok", qwen: "Qwen (Quinn)", muse: "Muse", antigravity: "Antigravity", gemini: "Gemini" };
 /** A harness slot as people say it: "claude" is Claude (its subscription), "claude-key" Claude API key. */
 function fleetSlotLabel(slot) {
   if (typeof slot !== "string" || !slot) return "Unknown sign-in";
@@ -3864,19 +4262,18 @@ function fleetVitalsLine(vitals) {
   if (!parts.length) return shared;
   return `Last 24h: ${parts.join(" · ")}${shared ? ` · ${shared}` : ""}`;
 }
-/** A seat's group id: whose sign-in and which harness slot. No owner is no known sign-in (agentctl's share_seats agrees). */
-const fleetSeatKey = (seat) => (seat?.owner && seat?.slot ? `${seat.owner}|${seat.slot}` : "unknown-seat");
+/** The credential slot is scoped to the machine that reports it. */
+const fleetSeatKey = (host, seat) => (host?.id && seat?.owner && seat?.slot ? JSON.stringify([host.id, seat.owner, seat.slot]) : "unknown-seat");
 /**
- * Agents by the subscription they run on, across every machine: agents on one sign-in share its limits. An agent
- * whose copies run on several seats is in each; each group judges only the deployments on its own seat. Load counts
- * copies (one per community deployment of a specialist), not merged rows. The unknown group always goes last.
+ * Agents by their configured host sign-in. An agent whose copies use several slots is in each group.
+ * The unknown group always goes last.
  */
 function fleetSeatGroups(agents) {
   const groups = new Map();
   for (const agent of agents) {
     const bySeat = new Map();
     for (const d of agent.deployments ?? []) {
-      const key = fleetSeatKey(d.vitals?.seat);
+      const key = fleetSeatKey(d.host, d.vitals?.seat);
       if (!bySeat.has(key)) bySeat.set(key, []);
       bySeat.get(key).push(d);
     }
@@ -3885,7 +4282,8 @@ function fleetSeatGroups(agents) {
       let g = groups.get(key);
       if (!g) {
         const seat = deployments[0]?.vitals?.seat;
-        g = { id: key, label: key === "unknown-seat" ? "Sign-in not reported" : `${fleetSlotLabel(seat.slot)} · ${seat.owner}`,
+        const host = deployments[0]?.host;
+        g = { id: key, label: key === "unknown-seat" ? "Sign-in not reported" : `${fleetSlotLabel(seat.slot)} · ${host.label ?? host.id} · ${seat.owner}`,
           agents: [], copies: new Set(), working: new Set(), limited: new Set() };
         groups.set(key, g);
       }
@@ -4151,7 +4549,7 @@ function fleetScreens(React, store, bridge) {
     Page, PanelHeader, PanelBody, Subview, Toolbar, SearchField, Pill, Button, IconButton, Badge,
     Group, Row, Stack, Actions, CountBadge, ChipRow, Avatar, Notice, Failure, Input, TextField,
     EmptyState, Skeleton, Lines, Line, Strong, Caption, Value, Alert,
-    StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow,
+    StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow,
     AvatarStack, CommunityTile, TileGrid, Tabs, AvatarCell, SwitchRow,
   } = ui;
 
@@ -4164,6 +4562,318 @@ function fleetScreens(React, store, bridge) {
     const [, setTick] = React.useState(0);
     React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
     return store.snapshot();
+  }
+
+  function QuotaWindows({ windows, now, compact = false }) {
+    return h(QuotaMeters, null, ...windows.map(window => {
+      const state = fleetQuotaWindowState(window, now);
+      const resetMs = fleetMs(window.resetsAt);
+      const reset = !resetMs ? "Reset unavailable" : resetMs <= now ? "Reset since reading"
+        : compact ? (fleetUntil(resetMs, now) === "now" ? "Resets now" : `Resets in ${fleetUntil(resetMs, now)}`) : `Resets ${new Date(resetMs).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}`;
+      const source = state === "Provider" ? (compact ? null : `Read ${fleetAgo(fleetMs(window.observedAt), now)}`)
+        : state === "Reset passed" ? null : `${state} ${fleetAgo(fleetMs(window.observedAt), now)}`;
+      return h(QuotaMeter, { key: window.id, label: window.label, percent: window.remainingPercent, muted: state !== "Provider",
+        detail: [reset, source].filter(Boolean).join(" · ") });
+    }));
+  }
+
+  function SubscriptionAccountPanel({ account, linkable, now, canSave, close, onSave, knownAgents, openAgent }) {
+    const [provider, setProvider] = React.useState(account?.provider ?? "codex");
+    const [label, setLabel] = React.useState(account?.record?.label ?? "");
+    const [payer, setPayer] = React.useState(account?.payer ?? "");
+    const [sourceKeys, setSourceKeys] = React.useState(account?.record?.sourceKeys ?? []);
+    const [windowId, setWindowId] = React.useState("");
+    const [windowLabel, setWindowLabel] = React.useState("");
+    const [percent, setPercent] = React.useState("");
+    const [reset, setReset] = React.useState("");
+    const [pending, setPending] = React.useState(false);
+    const [error, setError] = React.useState(null);
+    const record = account?.record;
+    const ownSources = (account?.sources ?? []).filter(source => source.id !== "this-device" && !source.quota?.accountKey);
+    const needsSharedId = account?.sources.some(source => source.id === "this-device") && !FLEET_KEY.test(account.id);
+    const sources = [...new Map([...ownSources, ...linkable].map(source => [source.key, source])).values()].filter(source => source.provider === provider);
+    const manualWindows = record?.manualQuota?.windows ?? [];
+    const editingWindow = Boolean(windowLabel.trim() || percent !== "" || reset);
+    function selectWindow(id) {
+      const previous = manualWindows.find(window => window.id === id);
+      setWindowId(id);
+      setWindowLabel(previous?.label ?? "");
+      setPercent(previous ? String(previous.remainingPercent) : "");
+      const date = previous?.resetsAt && new Date(previous.resetsAt);
+      setReset(date ? new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16) : "");
+    }
+    async function submit(event) {
+      event.preventDefault();
+      if (!label.trim() || pending) return;
+      const value = Number(percent);
+      const resetTime = reset ? Date.parse(reset) : null;
+      if (editingWindow && (!windowLabel.trim() || !percent.trim() || !Number.isFinite(value) || value < 0 || value > 100 || (reset && !Number.isFinite(resetTime)))) {
+        setError("Enter a window name, a percent from 0 to 100 and a valid reset time.");
+        return;
+      }
+      if (editingWindow && !windowId && manualWindows.length >= 24) { setError("Select an existing window to update."); return; }
+      const accountKey = FLEET_KEY.test(account?.id ?? "") ? account.id
+        : Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("");
+      const observedAt = new Date().toISOString();
+      const id = windowId || `manual/${crypto.randomUUID()}`;
+      const manualQuota = editingWindow ? { observedAt, windows: [
+        ...manualWindows.filter(window => window.id !== id).map(window => ({ ...window, observedAt: window.observedAt ?? record.manualQuota.observedAt })),
+        { id, label: windowLabel.trim(), remainingPercent: value, resetsAt: resetTime === null ? null : new Date(resetTime).toISOString(), observedAt },
+      ] } : record?.manualQuota ?? null;
+      setPending(true);
+      setError(null);
+      try { await onSave({ accountKey, provider, label: label.trim(), payer: payer.trim() || null,
+        sourceKeys: [...new Set([...sourceKeys, ...(!record ? ownSources.map(source => source.key) : [])])], manualQuota }); }
+      catch (cause) { setError(fleetText(cause)); }
+      finally { setPending(false); }
+    }
+    return h(Subview, { header: h(PanelHeader, {
+      title: account?.label ?? "Add subscription",
+      actions: h(IconButton, { label: "Close subscription", glyph: "x", onClick: close }),
+    }) }, h(PanelBody, null,
+      account?.windows.length ? h(QuotaWindows, { windows: account.windows, now }) : account ? Caption("Quota unavailable") : null,
+      account?.rows.length ? h(Group, null, ...account.rows.map(row => h(Row, { key: row.id,
+        title: row.name, description: [row.location, row.model, ...row.companies].filter(Boolean).join(" · "),
+        trailing: h(Actions, null,
+          Caption(row.live ? [row.turns == null ? null : `${row.turns} turns`, row.tokens == null ? null : `${fleetTokens(row.tokens)} tokens`].filter(Boolean).join(" · ") || "Usage unavailable" : "Awaiting a report"),
+          knownAgents.has(row.pubkey) ? h(IconButton, { label: `Open ${row.name}`, glyph: "external", onClick: () => openAgent(row.pubkey) }) : null),
+      }))) : null,
+      needsSharedId && canSave ? Caption("Share this device to link this sign-in to a fleet subscription.") : null,
+      canSave && !needsSharedId ? h(Stack, { as: "form", gap: 2, onSubmit: submit },
+        !account ? h(Pill, { value: provider, onChange: setProvider, label: "Provider", options: FLEET_QUOTA_PROVIDERS.map(id => ({ id, label: fleetSlotLabel(id) })) }) : null,
+        h(Input, { value: label, onChange: event => setLabel(event.target.value), maxLength: 80, "aria-label": "Subscription name", placeholder: "Subscription name", required: true }),
+        h(Input, { value: payer, onChange: event => setPayer(event.target.value), maxLength: 80, "aria-label": "Paying company", placeholder: "Paying company" }),
+        sources.length ? h(Group, null, ...sources.map(source => h(Row, { key: source.key, title: source.location, description: source.owner,
+          trailing: h(Button, { type: "button", size: "sm", variant: "outline", disabled: !record && ownSources.includes(source),
+            onClick: () => setSourceKeys(keys => keys.includes(source.key) ? keys.filter(key => key !== source.key) : [...keys, source.key]) },
+          sourceKeys.includes(source.key) || (!record && ownSources.includes(source)) ? "Linked" : "Link sign-in"),
+        }))) : null,
+        h(Pill, { value: windowId, onChange: selectWindow, label: "Manual quota window",
+          options: [{ id: "", label: "Add manual quota window" }, ...manualWindows.map(window => ({ id: window.id, label: window.label }))] }),
+        h(Input, { value: windowLabel, onChange: event => setWindowLabel(event.target.value), maxLength: 120, "aria-label": "Window name", placeholder: "Window name, e.g. Weekly" }),
+        h(Input, { value: percent, onChange: event => setPercent(event.target.value), type: "number", min: 0, max: 100, step: "any", "aria-label": "Percent remaining", placeholder: "Percent remaining" }),
+        Caption("Reset time in your device’s time zone"),
+        h(Input, { value: reset, onChange: event => setReset(event.target.value), type: "datetime-local", "aria-label": "Reset time" }),
+        error ? Alert(error) : null,
+        h(Actions, null, h(Button, { type: "submit", size: "sm", variant: "prominent", disabled: pending || !label.trim() }, "Save subscription"))) : null));
+  }
+
+  function useSubscriptionUsage({ active, inventory, agents, communities, now, approve, busy, viewTabs, openAgent }) {
+    const [query, setQuery] = React.useState("");
+    const [deviceOpen, setDeviceOpen] = React.useState(false);
+    const [selected, setSelected] = React.useState(null);
+    const [expanded, setExpanded] = React.useState(() => new Set());
+    const [hostQuotas, setHostQuotas] = React.useState({});
+    const [refreshingQuotas, setRefreshingQuotas] = React.useState(false);
+    const [quotaRead, setQuotaRead] = React.useState(null);
+    const refreshNow = React.useRef(null);
+    const deviceReporting = bridge.deviceReporting;
+    const [sharing, setSharing] = React.useState(() => deviceReporting?.snapshot());
+    const [devices, setDevices] = React.useState(null);
+    const [readFailed, setReadFailed] = React.useState(false);
+    const [deviceName, setDeviceName] = React.useState("");
+    const [saving, setSaving] = React.useState(false);
+    const [saveError, setSaveError] = React.useState(null);
+    React.useEffect(() => deviceReporting?.subscribe(() => setSharing(deviceReporting.snapshot())), [deviceReporting]);
+    React.useEffect(() => {
+      if (!active || !sharing?.available) return;
+      let mounted = true;
+      let pending = false;
+      async function read() {
+        if (pending) return;
+        pending = true;
+        try {
+          const result = await deviceReporting.list();
+          if (mounted) { setDevices(result); setReadFailed(!result); }
+        } catch { if (mounted) setReadFailed(true); }
+        finally { pending = false; }
+      }
+      void read();
+      const timer = setInterval(read, FLEET_SLOW_MS);
+      return () => { mounted = false; clearInterval(timer); };
+    }, [active, deviceReporting, sharing?.available, sharing?.prefs?.id, sharing?.prefs?.enabled]);
+    const online = new Set((inventory?.hosts ?? []).filter(host => host.live).map(host => host.id));
+    const readKeys = [...new Set((inventory?.rows ?? [])
+      .filter(row => row.quotaSource && online.has(row.locationId) && FLEET_HOST_QUOTA_PROVIDERS.includes(row.provider))
+      .map(row => row.quotaSource))].sort();
+    const readSignature = JSON.stringify(readKeys);
+    // Opening the tab is the person's request for quota: show what the hosts last read at once, then ask the providers
+    // (each host answers from its own reading when it is under five minutes old), and again every few minutes while open.
+    React.useEffect(() => {
+      if (!active) return;
+      let mounted = true;
+      const cachedSources = JSON.parse(readSignature);
+      async function readCached() {
+        if (!bridge.readHostQuota) return;
+        for (let index = 0; mounted && index < cachedSources.length; index += 4) {
+          const batch = await Promise.allSettled(cachedSources.slice(index, index + 4).map(async key => {
+            const [, id, owner, provider] = JSON.parse(key);
+            return [key, (await bridge.readHostQuota(id, owner, provider, true))?.quota ?? null];
+          }));
+          if (!mounted) return;
+          setHostQuotas(previous => {
+            const next = { ...previous };
+            for (const result of batch) {
+              if (result.status !== "fulfilled") continue;
+              const [key, quota] = result.value;
+              if (quota && fleetMs(quota.observedAt) > fleetMs(next[key]?.observedAt)) next[key] = quota;
+            }
+            return next;
+          });
+        }
+      }
+      void readCached().then(() => { if (mounted) void refreshNow.current?.(); });
+      const timer = setInterval(() => void refreshNow.current?.(), FLEET_QUOTA_EVERY);
+      return () => { mounted = false; clearInterval(timer); };
+    }, [active, readSignature]);
+    if (!active) return null;
+    async function changeSharing(label) {
+      setSaving(true);
+      setSaveError(null);
+      try { await deviceReporting.set(label); }
+      catch (error) { setSaveError(fleetText(error)); }
+      finally { setSaving(false); }
+    }
+    const rows = [...(inventory?.rows ?? []), ...fleetSharedSubscriptionRows(sharing?.available ? devices?.devices : [], sharing?.prefs?.id, now)];
+    const knownAgents = new Set(agents.map(agent => agent.pubkey));
+    const hosts = inventory?.hosts ?? [];
+    const localId = sharing?.prefs?.enabled
+      ? devices?.devices?.find(device => device.ownDeviceId === sharing.prefs.id)?.id ?? "this-device" : "this-device";
+    const accounts = fleetQuotaAccounts({ rows, devices: devices?.devices, localId, local: bridge.readLocalQuotas?.(), hosted: hostQuotas, records: devices?.accounts });
+    const selectedAccount = accounts.find(account => account.id === selected);
+    const canSaveAccounts = Boolean(bridge.canSaveSubscriptionAccount?.());
+    async function refreshQuotas() {
+      if (refreshNow.busy) return;
+      refreshNow.busy = true;
+      setRefreshingQuotas(true);
+      const local = [...new Set(accounts.flatMap(account => account.sources)
+        .filter(source => source.kind === "device" && source.id === localId).map(source => source.provider))];
+      const checks = readKeys.map(key => async () => {
+        const [, id, owner, provider] = JSON.parse(key);
+        const reply = await bridge.readHostQuota?.(id, owner, provider, false);
+        if (!reply?.quota) return 0;
+        setHostQuotas(previous => ({ ...previous, [key]: reply.quota }));
+        return 1;
+      });
+      try {
+        const eligible = local.filter(provider => ["codex", "claude", "antigravity"].includes(provider));
+        const localCheck = Promise.resolve().then(() => eligible.length ? bridge.refreshLocalQuotas?.(eligible) : []).catch(() => []);
+        for (let index = 0; index < checks.length; index += 4) await Promise.allSettled(checks.slice(index, index + 4).map(check => check()));
+        await localCheck;
+        setQuotaRead(Date.now());
+      } finally { refreshNow.busy = false; setRefreshingQuotas(false); }
+    }
+    refreshNow.current = refreshQuotas;
+    async function saveAccount(input) {
+      const saved = await bridge.saveSubscriptionAccount(input);
+      if (!saved?.accountKey) throw new Error("Black 4 didn’t confirm the subscription.");
+      setDevices(previous => ({ ...previous, accounts: [...(previous?.accounts ?? []).filter(record => record.accountKey !== saved.accountKey), saved] }));
+      setSelected(saved.accountKey);
+    }
+    const toggle = id => setExpanded(previous => {
+      const next = new Set(previous);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+    const openDetails = id => { setDeviceOpen(false); setSelected(id); };
+    const search = query.trim().toLowerCase();
+    const visible = accounts.map(account => ({ account, usage: fleetAccountAgents(account), lowest: fleetAccountLowest(account, now) }))
+      .filter(({ account }) => fleetMatchesQuery([account.label, account.payer, account.plan, fleetSlotLabel(account.provider), ...account.locations,
+        ...account.rows.map(row => row.name)].filter(Boolean).join(" "), search))
+      .sort((a, b) => (a.lowest?.remainingPercent ?? 101) - (b.lowest?.remainingPercent ?? 101)
+        || b.usage.agents.length - a.usage.agents.length || a.account.label.localeCompare(b.account.label));
+    const tableRows = visible.flatMap(({ account, usage, lowest }) => [
+      { id: account.id, kind: "account", account, usage, lowest },
+      ...(expanded.has(account.id) ? usage.agents.map(agent => ({ id: JSON.stringify([account.id, agent.id]), kind: "agent", account, agent })) : []),
+    ]);
+    const noReading = account => ["grok", "qwen", "muse"].includes(account.provider) ? "No automatic meter. Enter a reading in details."
+      : account.sources.every(source => source.kind === "host") && !FLEET_HOST_QUOTA_PROVIDERS.includes(account.provider)
+        ? `This machine’s ${fleetSlotLabel(account.provider)} can’t report quota yet`
+        : refreshingQuotas ? "Reading quota…" : "No quota reading";
+    const columns = [
+      { key: "subscription", label: "Subscription", width: "36%", wrap: true, render: row => row.kind === "account"
+        ? h(AvatarCell, { avatar: h(IconButton, { label: `${expanded.has(row.id) ? "Hide" : "Show"} agents on ${row.account.label}`,
+          glyph: expanded.has(row.id) ? "down" : "right", "aria-expanded": expanded.has(row.id),
+          onClick: event => { event.stopPropagation(); toggle(row.id); } }) },
+          Strong(row.account.label),
+          Caption([row.account.plan, fleetPlural(row.usage.agents.length, "agent", "agents"), row.account.locations.join(", "),
+            row.account.payer ? `Paid by ${row.account.payer}` : null].filter(Boolean).join(" · ")))
+        : h(AvatarCell, { avatar: h(Avatar, { name: row.agent.name, size: "tiny", shape: "squircle" }) },
+          Strong(row.agent.name), Caption([row.agent.location, row.agent.model, ...row.agent.companies].filter(Boolean).join(" · "))) },
+      { key: "quota", label: "Quota left", wrap: true, render: row => row.kind === "account"
+        ? row.account.windows.length ? h(QuotaWindows, { compact: true, now,
+          windows: row.account.windows.toSorted((a, b) => a.remainingPercent - b.remainingPercent).slice(0, 3) })
+          : Caption(noReading(row.account))
+        : row.agent.share != null ? h(QuotaMeters, null, h(QuotaMeter, { label: "Share of use", percent: row.agent.share * 100, muted: true,
+          text: `${Math.round(row.agent.share * 100)}% of this subscription’s use`, detail: "Tokens, last 24 hours" }))
+          : Caption(row.agent.live ? "" : row.agent.observedAt ? `Last report ${fleetAgo(fleetMs(row.agent.observedAt), now)}` : "Not reporting") },
+      { key: "tokens", label: "Tokens (24h)", width: "12%", numeric: true, render: row => row.kind === "account"
+        ? (row.usage.tokens == null ? "—" : `${row.usage.complete ? "" : "≥ "}${fleetTokens(row.usage.tokens)}`)
+        : row.agent.live && row.agent.tokens != null ? fleetTokens(row.agent.tokens) : "—" },
+      { key: "open", label: "", width: "3rem", render: row => row.kind === "account"
+        ? h(IconButton, { label: `Details for ${row.account.label}`, glyph: "dots", onClick: event => { event.stopPropagation(); openDetails(row.id); } })
+        : knownAgents.has(row.agent.pubkey) ? h(IconButton, { label: `Open ${row.agent.name}`, glyph: "external",
+          onClick: event => { event.stopPropagation(); openAgent(row.agent.pubkey); } }) : null },
+    ];
+    const unavailable = inventory?.unavailableHosts ?? [];
+    const cloud = hosts.filter((host) => host.kind === "cloud");
+    const hardware = hosts.filter((host) => host.kind === "hardware");
+    const coverage = [
+      cloud.length ? `${cloud.filter((host) => host.live).length}/${cloud.length} cloud` : null,
+      hardware.length ? `${hardware.filter((host) => host.live).length}/${hardware.length} hardware` : null,
+    ].filter(Boolean).join(" · ");
+    const sharingError = saveError || (sharing?.error ? "Couldn’t send the device report. Buzz will retry." : null);
+    const needsApproval = unavailable.some((host) => host.needsApproval);
+    const sourceNotes = [
+      inventory?.directoryUnavailable ? "Host directory unavailable" : null,
+      inventory && !inventory.deviceLive ? "Local agent list unavailable" : null,
+      readFailed ? "Shared device reports unavailable" : null,
+      devices?.truncated ? "Showing the 50 latest devices" : null,
+      ...unavailable.map((host) => `${host.label} ${host.needsApproval ? "needs browser approval" : "is unavailable"}`),
+    ].filter(Boolean);
+    const header = h(Fragment, null,
+      h(Toolbar, { trailing: [
+        h(IconButton, { key: "refresh", label: refreshingQuotas ? "Reading quotas…" : "Read quotas now", glyph: refreshingQuotas ? "loader" : "refresh",
+          disabled: refreshingQuotas, onClick: () => void refreshQuotas() }),
+        canSaveAccounts ? h(Button, { key: "add", size: "sm", variant: "outline", onClick: () => openDetails("new") }, "Add subscription") : null,
+        h(Button, { key: "device", size: "sm", variant: deviceOpen ? "outline" : "ghost", "aria-expanded": deviceOpen,
+          onClick: () => { setSelected(null); setDeviceOpen(!deviceOpen); } }, sharingError ? h(StatusDot, { tone: "down", label: "Report failed", size: 6 }) : null, "Device sharing"),
+      ].filter(Boolean) },
+        viewTabs,
+        h(SearchField, { value: query, onChange: setQuery, label: "Search subscriptions", placeholder: "Search subscriptions or agents…", width: "14rem" })),
+      h(Toolbar, { transparent: true, trailing: Caption(refreshingQuotas ? "Reading quotas…" : quotaRead ? `Quotas read ${fleetAgo(quotaRead, now)}` : "") },
+        h(StatusBadge, { tone: sourceNotes.length ? "warning" : coverage ? "ok" : "unknown", title: "Managed hosts online" }, coverage || "Checking hosts"),
+        Caption(fleetPlural(accounts.length, "subscription", "subscriptions")),
+        ...sourceNotes.map((note) => h(Fragment, { key: note }, Caption(note))),
+        needsApproval ? h(Button, { size: "sm", variant: "outline", disabled: !!busy, onClick: approve }, "Approve in browser") : null));
+    const drawer = deviceOpen ? h(Subview, {
+      header: h(PanelHeader, { title: "Device sharing", actions: h(IconButton, { label: "Close device sharing", glyph: "x", onClick: () => setDeviceOpen(false) }) }),
+    }, h(PanelBody, null,
+      Caption("This Mac’s usage is visible here. Sharing makes it available on other devices signed in as Black 4 staff."),
+      !sharing?.available ? Caption("Device sharing is unavailable for this connection.")
+        : sharing.prefs ? h(Group, null, h(Row, {
+          title: sharing.prefs.label,
+          description: !sharing.prefs.enabled ? "Removal pending" : sharingError ? "Report failed" : sharing.reportedAt
+            ? `Last report ${fleetAgo(fleetMs(sharing.reportedAt), now)}` : "Waiting for its first report",
+          trailing: h(Button, { size: "sm", variant: "outline", disabled: saving, onClick: () => void changeSharing(null) },
+            sharing.prefs.enabled ? "Stop sharing" : "Retry removal"),
+        })) : h(Stack, { as: "form", gap: 2, onSubmit: (event) => { event.preventDefault(); if (deviceName.trim() && !saving) void changeSharing(deviceName); } },
+          h(Input, { value: deviceName, onChange: (event) => setDeviceName(event.target.value), maxLength: 80, "aria-label": "Device name", placeholder: "Device name" }),
+          h(Actions, null, h(Button, { type: "submit", size: "sm", variant: "prominent", disabled: saving || !deviceName.trim() }, "Share this device"))),
+      sharingError ? Alert(sharingError) : null,
+      Caption("Shares agent activity and provider quota readings with signed-in staff.")))
+      : selected === "new" || selectedAccount ? h(SubscriptionAccountPanel, {
+        key: selected, account: selectedAccount, now, canSave: canSaveAccounts, close: () => setSelected(null), onSave: saveAccount,
+        knownAgents, openAgent,
+        linkable: accounts.filter(account => !account.record && !FLEET_KEY.test(account.id) && account !== selectedAccount)
+          .flatMap(account => account.sources).filter(source => source.id !== "this-device"),
+      }) : null;
+    return { header, drawer, drawerLabel: deviceOpen ? "Device sharing" : "Subscription details",
+      table: h(DataTable, { label: "Subscriptions", columns, rows: tableRows, selectedId: selected,
+        onSelect: row => { if (row.kind === "account") toggle(row.id); else if (knownAgents.has(row.agent.pubkey)) openAgent(row.agent.pubkey); },
+        empty: h(EmptyState, { title: accounts.length ? "No subscriptions match" : "No subscriptions found yet",
+          description: accounts.length ? "Try another search." : "Subscriptions appear when this device or a managed host reports an agent signed in to one.", frame: "none" }),
+      }) };
   }
 
   function CommandCenterPage() {
@@ -5047,7 +5757,7 @@ function fleetScreens(React, store, bridge) {
       h(IconButton, {
         key: "refresh", label: "Refresh fleet", glyph: "refresh", large: true,
         disabled: data.loading,
-        onClick: () => store.refresh?.(),
+        onClick: () => store.refresh?.(view === "subscriptions" ? { remote: true } : undefined),
       }),
     ];
 
@@ -5064,7 +5774,7 @@ function fleetScreens(React, store, bridge) {
     }, [allAgents]);
     const viewTabs = h(Tabs, { key: "view", label: "View", value: view, onChange: setView,
       items: [{ value: "communities", label: `Communities (${snap?.communities?.length ?? 0})` }, { value: "agents", label: `Agents (${allAgents.length})` },
-        { value: "waiting", label: `Waiting on you (${waiting.items.length})` }] });
+        { value: "waiting", label: `Waiting on you (${waiting.items.length})` }, { value: "subscriptions", label: "Subscriptions" }] });
     const tileFor = (c) => {
       const rows = byCommunity.get(c.id) ?? [];
       const status = fleetTileStatus(c, rows);
@@ -5134,7 +5844,16 @@ function fleetScreens(React, store, bridge) {
           { id: "other", label: "Marked unread" },
         ],
       }));
-    const mainHeader = view === "communities" ? communitiesHeader : view === "waiting" ? waitingHeader : h(Toolbar, {
+    const subscriptions = useSubscriptionUsage({
+      active: view === "subscriptions" && !!snap, inventory: snap?.subscriptions, agents: data.snapshot?.agents ?? [], communities: snap?.communities ?? [], now, busy, viewTabs,
+      openAgent: pubkey => { setView("agents"); setSelectedCommunity(null); setSelectedPubkey(pubkey); setFocusCommunity(null); },
+      approve: () => runAction("approve", () => store.approve?.(), (ok) => {
+        store.refresh?.({ remote: true });
+        return ok ? "Approved. Checking the hosts again." : "Nothing is waiting for approval any more.";
+      }),
+    });
+    const mainHeader = view === "subscriptions" ? subscriptions?.header
+      : view === "communities" ? communitiesHeader : view === "waiting" ? waitingHeader : h(Toolbar, {
       trailing: [
         h(Fragment, { key: "count" }, Caption(`Showing ${sortedAgents.length} of ${scopeAgents.length}${scopeName ? ` in ${scopeName}` : ""}${issueFocus ? ` · ${issueFocus.label}` : ""}`)),
         retiredToggle,
@@ -5151,7 +5870,7 @@ function fleetScreens(React, store, bridge) {
           { id: "community", label: "Group: Community" },
           { id: "owner", label: "Group: Owner" },
           { id: "host", label: "Group: Runs on" },
-          { id: "seat", label: "Group: Subscription" },
+          { id: "seat", label: "Group: Host sign-in" },
         ],
       }),
       h(Pill, {
@@ -5283,16 +6002,17 @@ function fleetScreens(React, store, bridge) {
       content = h(CommandWorkspace, {
         label: "Command Center",
         strip,
-        lane,
+        lane: view === "subscriptions" ? null : lane,
         rail: view === "agents" || view === "waiting" ? rail : null,
         railHeader: view === "agents" || view === "waiting" ? railHeader : null,
         main: view === "communities"
           ? (tileCommunities.length ? h(TileGrid, { label: "Communities" }, ...tileCommunities.map(tileFor))
             : h(EmptyState, { glyph: "robot", title: "No communities match", description: "Clear the filter or search to see every community.", frame: "none",
               action: hasFilters ? h(Button, { variant: "outline", size: "sm", onClick: clearFilters }, "Clear filters") : null }))
-          : view === "waiting" ? waitingTable : table,
+          : view === "waiting" ? waitingTable : view === "subscriptions" ? subscriptions?.table : table,
         mainHeader,
-        drawer,
+        drawer: view === "subscriptions" ? subscriptions?.drawer : drawer,
+        drawerLabel: view === "subscriptions" ? subscriptions?.drawerLabel : "Agent details",
       });
     }
 
@@ -5980,7 +6700,8 @@ function fleetPart(child, bridge = {}) {
   const ctx = bridge.ctx ?? child; // data and navigation from the plugin; only the page lives in the child scope
   const React = child.react;
   const ui = buzzUi(React);
-  const collector = fleetCollector(ctx, { call: bridge.call, hosts: bridge.hosts ?? [], askMachine: bridge.askMachine, viewerKey: bridge.viewerKey, teams: bridge.teams ?? null });
+  const collector = fleetCollector(ctx, { call: bridge.call, hosts: bridge.hosts ?? [], refreshHosts: bridge.refreshHosts, askMachine: bridge.askMachine, viewerKey: bridge.viewerKey,
+    readDevice: bridge.readDevice, teams: bridge.teams ?? null });
   const joins = bridge.joins ?? fleetJoins();
   const receipts = bridge.receipts ?? fleetReceipts();
   const viewer = () => fleetViewer(ctx, bridge.viewerKey);
@@ -6012,6 +6733,16 @@ function fleetPart(child, bridge = {}) {
   const memory = bridge.memory ?? { selectedPubkey: null, focusCommunity: null };
   const screens = fleetScreens(React, store, {
     memory,
+    deviceReporting: bridge.deviceReporting,
+    readLocalQuotas: bridge.readLocalQuotas,
+    async refreshLocalQuotas(providers) {
+      const result = await bridge.readLocalProviderQuotas?.(providers);
+      void bridge.deviceReporting?.publish?.();
+      return result ?? [];
+    },
+    canSaveSubscriptionAccount: bridge.canSaveSubscriptionAccount,
+    saveSubscriptionAccount: (input) => bridge.deviceReporting?.saveAccount(input),
+    readHostQuota: (hostId, owner, provider, cached) => bridge.askMachine?.(hostId, { op: "quota.read", owner, provider, cached }, { timeoutMs: 22_000 }),
     pins: bridge.pins ?? fleetPins(viewer),
     openTarget: (target) => fleetOpen(ctx, fleetOpenTarget(target, viewer())),
     editAgent: (agent, communityId) => fleetEdit(ctx, bridge, agent, communityId),

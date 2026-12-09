@@ -32,7 +32,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     robot: ["M6 6a2 2 0 0 1 2 -2h8a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2l0 -4", "M12 2v2", "M9 12v9", "M15 12v9", "M5 16l4 -2", "M15 14l4 2", "M9 18h6", "M10 8v.01", "M14 8v.01"],
     link: ["M9 15l6 -6", "M11 6l.463 -.536a5 5 0 0 1 7.071 7.072l-.534 .464", "M13 18l-.397 .534a5.068 5.068 0 0 1 -7.127 0a4.972 4.972 0 0 1 0 -7.071l.524 -.463"],
     // chevron-up, chevron-down, currency-dollar, users, alert-triangle, minus
-    up: "M6 15l6 -6l6 6", down: "M6 9l6 6l6 -6",
+    up: "M6 15l6 -6l6 6", down: "M6 9l6 6l6 -6", right: "M9 6l6 6l-6 6",
     money: ["M16.7 8a3 3 0 0 0 -2.7 -2h-4a3 3 0 0 0 0 6h4a3 3 0 0 1 0 6h-4a3 3 0 0 1 -2.7 -2", "M12 3v3m0 12v3"],
     people: ["M5 7a4 4 0 1 0 8 0a4 4 0 1 0 -8 0", "M3 21v-2a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4v2", "M16 3.13a4 4 0 0 1 0 7.75", "M21 21v-2a4 4 0 0 0 -3 -3.85"],
     alert: ["M12 9v4", "M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636 -2.87l-8.106 -13.536a1.914 1.914 0 0 0 -3.274 0z", "M12 16h.01"],
@@ -1539,6 +1539,21 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     }, h(StatusDot, { tone, size: 7 }), children);
   };
 
+  /** A meter of what is left (`label · N% left`), or of a share when `text` names it (`muted` draws it neutral). */
+  const QuotaMeter = ({ label, percent, detail, muted = false, text = null }) => h("div", {
+    style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: 0 },
+  }, Strong(text ?? `${label} · ${Number(percent.toFixed(1))}% left`),
+  h("div", {
+    role: "meter", "aria-label": label, "aria-valuenow": percent, "aria-valuemin": 0, "aria-valuemax": 100,
+    style: { height: 4, overflow: "hidden", borderRadius: "var(--radius-pill)", background: "var(--border-standard)" },
+  }, h("div", { style: { width: `${percent}%`, height: "100%", background: muted ? "var(--text-secondary)"
+    : percent <= 15 ? "var(--text-danger)" : "var(--text-navigation-unread)" } })),
+  Caption(detail));
+
+  const QuotaMeters = ({ children }) => h("div", {
+    style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 9rem), 1fr))", gap: "var(--space-3)" },
+  }, children);
+
   /** Keycap hint (⌘K, /, ↵). */
   const Kbd = ({ children }) =>
     h("kbd", {
@@ -1926,7 +1941,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
-    StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
+    StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
     AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, glyphImage, COPIED, COPIED_FROM, AVATARS };
 }
@@ -2101,6 +2116,164 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
     install,
   };
 }
+// Counts from completed Buzz turns only. Provider quota, billing and account identity live outside these counters.
+const LOCAL_USAGE_HOUR = 3600_000;
+const LOCAL_USAGE_HOURS = 24;
+const LOCAL_USAGE_PREFIX = "black4.subscriptions.usage.v1:";
+const localUsageCount = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
+
+function localUsageTokens(provider, usage) {
+  if (provider === "claude" || provider === "codex") {
+    const input = localUsageCount(usage?.input_tokens);
+    const output = localUsageCount(usage?.output_tokens);
+    if (input === null || output === null) return null;
+    // Claude reports uncached, cache reads and cache writes separately. Codex includes cached input in input_tokens.
+    const cache = provider === "claude" ? (localUsageCount(usage?.cache_read_input_tokens) ?? 0) + (localUsageCount(usage?.cache_creation_input_tokens) ?? 0) : 0;
+    return localUsageCount(input + cache + output);
+  }
+  return localUsageCount(usage?.totalTokens);
+}
+
+function subscriptionUsageStore({ storage = () => globalThis.localStorage, now = () => Date.now() } = {}) {
+  const key = (agent, provider) => /^[0-9a-f]{64}$/.test(agent?.owner ?? "") && /^[0-9a-f]{64}$/.test(agent?.pubkey ?? "")
+    && ["claude", "codex", "gemini", "grok"].includes(provider) ? `${LOCAL_USAGE_PREFIX}${agent.owner}:${agent.pubkey}:${provider}` : null;
+  const currentHour = () => Math.floor(now() / LOCAL_USAGE_HOUR);
+  function read(id, hour) {
+    const bins = JSON.parse(storage()?.getItem(id) ?? "{}");
+    return Object.fromEntries(Object.entries(bins).filter(([h, bin]) => Number.isInteger(Number(h)) && Number(h) > hour - LOCAL_USAGE_HOURS && Number(h) <= hour
+      && localUsageCount(bin?.turns) !== null && localUsageCount(bin?.tokens) !== null && localUsageCount(bin?.counted) !== null && bin.counted <= bin.turns));
+  }
+  return {
+    record(agent, provider, usage) {
+      const id = key(agent, provider);
+      if (!id) return;
+      try {
+        const hour = currentHour();
+        const bins = read(id, hour);
+        const bin = bins[hour] ?? { turns: 0, tokens: 0, counted: 0 };
+        const tokens = localUsageTokens(provider, usage);
+        bin.turns += 1;
+        if (tokens !== null) { bin.tokens += tokens; bin.counted += 1; }
+        storage()?.setItem(id, JSON.stringify({ ...bins, [hour]: bin }));
+      } catch { /* Telemetry never affects agent turns. */ }
+    },
+    snapshot(agent, provider) {
+      const id = key(agent, provider);
+      if (!id) return null;
+      try {
+        const bins = Object.values(read(id, currentHour()));
+        if (!bins.length) return null;
+        const totals = bins.reduce((sum, bin) => ({ turns: sum.turns + bin.turns, tokens: sum.tokens + bin.tokens, counted: sum.counted + bin.counted }),
+          { turns: 0, tokens: 0, counted: 0 });
+        return { turns: totals.turns, tokens: totals.turns === totals.counted ? totals.tokens : null };
+      } catch { return null; }
+    },
+  };
+}
+function quotaDate(value) {
+  const time = typeof value === "number" ? value * 1000 : typeof value === "string" ? Date.parse(value) : NaN;
+  return Number.isFinite(time) && time >= Date.UTC(2000, 0, 1) && time < Date.UTC(2200, 0, 1) ? new Date(time).toISOString() : null;
+}
+
+function providerQuota(provider, plan, accountKey, windows) {
+  return windows.length ? { provider, plan: typeof plan === "string" ? plan.slice(0, 80) : null, accountKey,
+    observedAt: new Date().toISOString(), windows: windows.slice(0, 24) } : null;
+}
+
+function quotaWindow(id, label, remainingPercent, reset) {
+  return Number.isFinite(remainingPercent) && remainingPercent >= 0 && remainingPercent <= 100
+    ? [{ id: id.slice(0, 120), label: label.slice(0, 120), remainingPercent, resetsAt: quotaDate(reset) }]
+    : [];
+}
+
+async function codexQuotaData(identity, limits) {
+  if (identity?.account?.type !== "chatgpt" || !limits) return null;
+  const workspace = limits.accountId || identity.workspaceRouting?.chatgptAccountId;
+  let accountKey = null;
+  if (typeof workspace === "string" && typeof identity.userId === "string") {
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`codex\n${workspace}\n${identity.userId}`));
+    accountKey = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+  const groups = Object.entries(limits.rateLimitsByLimitId ?? { codex: limits.rateLimits });
+  const windows = groups.flatMap(([pool, group]) => ["primary", "secondary"].flatMap(slot => {
+    const window = group?.[slot];
+    if (!window || !Number.isFinite(window.usedPercent)) return [];
+    const minutes = window.windowDurationMins;
+    const period = minutes === 300 ? "5 hours" : minutes === 10080 ? "Weekly" : minutes ? `${minutes} minutes` : slot;
+    return quotaWindow(`${pool}/${slot}`, groups.length > 1 ? `${group.limitName || pool} · ${period}` : period, 100 - window.usedPercent, window.resetsAt);
+  }));
+  return providerQuota("codex", identity.account.planType, accountKey, windows);
+}
+
+function antigravityQuotaData(reply) {
+  const groups = reply?.command?.data?.groups;
+  if (!Array.isArray(groups)) return null;
+  const windows = groups.flatMap(group => typeof group?.name === "string" && group.name && Array.isArray(group.buckets)
+    ? group.buckets.flatMap(bucket => typeof bucket?.window === "string" && Number.isFinite(bucket.remaining_fraction)
+      ? quotaWindow(`${group.name}/${bucket.window}`, `${group.name} · ${bucket.window}`, 100 * bucket.remaining_fraction, bucket.reset_time) : []) : []);
+  return providerQuota("antigravity", null, null, windows);
+}
+
+function claudeQuotaData(report, plan) {
+  const limits = report?.rate_limits?.limits;
+  if (!Array.isArray(limits)) return null;
+  const windows = limits.flatMap((row, index) => {
+    if (typeof row?.kind !== "string" || !Number.isFinite(row.percent)) return [];
+    const scope = row.scope?.model?.display_name || row.scope?.surface?.display_name;
+    const period = row.group === "weekly" ? "Weekly" : row.group === "session" ? "Session" : row.kind;
+    return quotaWindow(`${row.kind}/${scope || index}`, scope ? `${scope} · ${period}` : period, 100 - row.percent, row.resets_at);
+  });
+  return providerQuota("claude", plan, null, windows);
+}
+
+/** OpenAI's local control protocol, with no model turn and no login action. */
+async function readCodexQuota(spawn) {
+  let proc;
+  let buffer = "";
+  let next = 0;
+  const replies = new Map();
+  const rejectAll = error => {
+    for (const reply of replies.values()) reply.reject(error);
+    replies.clear();
+  };
+  const timer = setTimeout(() => {
+    rejectAll(new Error("Quota read timed out"));
+    void proc?.kill();
+  }, 12_000);
+  try {
+    proc = await spawn(["app-server", "--listen", "stdio://"], { onStdout(chunk) {
+      buffer += chunk;
+      if (buffer.length > 128_000) { rejectAll(new Error("Quota reply too large")); void proc?.kill(); return; }
+      for (let end = buffer.indexOf("\n"); end >= 0; end = buffer.indexOf("\n")) {
+        const line = buffer.slice(0, end);
+        buffer = buffer.slice(end + 1);
+        try {
+          const message = JSON.parse(line);
+          const reply = replies.get(message.id);
+          if (!reply) continue;
+          replies.delete(message.id);
+          if (message.error) reply.reject(new Error("Codex quota unavailable"));
+          else reply.resolve(message.result);
+        } catch { /* CLI diagnostics are not protocol replies. */ }
+      }
+    } });
+    void proc.exited.then(() => rejectAll(new Error("Codex quota unavailable")), rejectAll);
+    const request = (method, params) => new Promise((resolve, reject) => {
+      const id = ++next;
+      replies.set(id, { resolve, reject });
+      proc.write(JSON.stringify({ id, method, params }) + "\n").catch(reject);
+    });
+    await request("initialize", { clientInfo: { name: "black4-subscriptions", version: "1" } });
+    await proc.write('{"method":"initialized"}\n');
+    const identity = await request("account/read", { refreshToken: false });
+    if (identity?.account?.type !== "chatgpt") return null;
+    return await codexQuotaData(identity, await request("account/rateLimits/read", {}));
+  } finally {
+    clearTimeout(timer);
+    await proc?.kill();
+  }
+}
+export { subscriptionUsageStore, codexQuotaData, antigravityQuotaData, claudeQuotaData };
 const providers = [
   {
     "provider": "claude",
@@ -2135,7 +2308,7 @@ const providers = [
     "installWindowsId": "codex-install-windows"
   }
 ];
-function registerSubscription(ctx, spec) {
+function registerSubscription(ctx, spec, usageStore) {
 const {agents, host, react: R} = ctx, h = R.createElement, kit = agents.harness;
 if (!kit || !host.spawn || !host.serveMcp) throw new Error('Update Buzz desktop to use subscription agents.');
 const processes = new Set(), runtimes = new Map(), listeners = new Set();
@@ -2144,6 +2317,7 @@ const providerName={claude:'Claude',grok:'Grok',gemini:'Gemini',codex:'Codex'}[s
 // Windows has neither bash nor npm's shims for Buzz to start, so a provider may install there with PowerShell instead.
 const windows=/^Win/i.test(globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.platform ?? '');
 let account = {state:'unchecked', message:'Check your subscription account on this computer.'};
+let observedQuota = null, readingQuota = null;
 let choices = spec.provider === 'claude' ? ['opus','sonnet','fable'].map(id=>({id,label:id,efforts:['low','medium','high','xhigh','max']})) : [];
 // The model the account runs when an agent names none: Antigravity's own pick
 // for it (its session's current model), known once the account is checked.
@@ -2175,6 +2349,30 @@ async function command(args, timeout=30000) {
  let out=''; const p=await spawn(args,{onStdout:s=>{out+=s;if(out.length>1000000)void p.kill();}});
  const timer=setTimeout(()=>void p.kill(),timeout);
  try {await p.end();const code=await p.exited;if(code!==0)throw new Error('Account check failed. Sign in or retry.');return out;}finally{clearTimeout(timer);await p.kill();}
+}
+function refreshQuota(){
+ if(readingQuota)return readingQuota;
+ if([...runtimes.values()].some(runtime=>runtime.active.size))return Promise.resolve(null);
+ readingQuota=Promise.resolve().then(async()=>{
+  try{
+   let next;
+   if(spec.provider==='codex') next=await readCodexQuota(spawn);
+   if(spec.provider==='gemini') next=antigravityQuotaData(JSON.parse(await command(['usage','--json'],12000)));
+   if(spec.provider==='claude'){
+    const version=(await command(['--version'],5000)).match(/^(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number);
+    if(!version||version[0]<2||(version[0]===2&&(version[1]<1||(version[1]===1&&version[2]<337))))return null;
+    const status=JSON.parse(await command(['auth','status','--json'],5000));
+    if(!status.loggedIn||status.authMethod!=='claude.ai')return null;
+    const output=await command(['-p','--output-format','stream-json','--verbose','--no-session-persistence','--strict-mcp-config',
+     '--mcp-config','{"mcpServers":{}}','--tools','','--setting-sources','','/usage'],15000);
+    const report=output.split('\n').filter(Boolean).map(line=>JSON.parse(line)).find(row=>row.usage_report)?.usage_report;
+    next=claudeQuotaData(report,status.subscriptionType);
+   }
+   if(next&&!disposed)observedQuota=next;
+   return next??null;
+  }catch{return null;}finally{readingQuota=null;}
+ });
+ return readingQuota;
 }
 // Buzz caps registered agent type timeoutMs at 1,800,000 ms (30 min).
 const TURN_TIMEOUT_MS = 1800000;
@@ -2293,6 +2491,7 @@ async function submitCode(code){
 async function login(){
  if(loginProcess||account.state==='signing-in')return;
  publish({state:'signing-in',message:spec.provider==='gemini'?'Getting a Google sign-in link…':'Finish signing in in your browser, then return here.'});
+ observedQuota=null;
  let timer;loginOutput='';
  try{
   // agy writes the link to one stream and its errors to the other: both are read.
@@ -2668,6 +2867,7 @@ register(async(delivery,conversation,runtime,settings)=>{
   delivery.acknowledged?.();await process.end(input);consumed=true;
   const code=await process.exited;if(stopped)return;if(code!==0||protocolError)throw new Error('Claude could not finish. Check your subscription connection in Settings.');
   const result=stream?stream.result():JSON.parse(stdout);if(!result||result.is_error||!result.session_id)throw new Error('Claude did not complete successfully.');
+  usageStore.record(delivery.agent, spec.provider, result.usage);
   if (!delivery.signal.aborted && delivery.current()) c.remember(result.session_id);
   if(!c.finalSent()&&delivery.current()&&!delivery.signal.aborted&&result.result?.trim())await kit.reply(delivery.agent,conversation,result.result);
  }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}
@@ -2707,6 +2907,7 @@ register(async(delivery,conversation,runtime,settings)=>{
   const result=await client.request('session/prompt',{sessionId:id,prompt:[{type:'text',text:c.system+'\n\n'+c.prompt.text}]},PROMPT_TIMEOUT);
   if(stopped||delivery.signal.aborted||!delivery.current())return;
   if(result.stopReason!=='end_turn')throw new Error('Grok stopped: '+result.stopReason);
+  usageStore.record(delivery.agent, spec.provider, result.usage);
   c.remember(id);
   if(!c.finalSent()&&text.trim())await kit.reply(delivery.agent,conversation,text);
  }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}
@@ -2749,6 +2950,7 @@ register(async(delivery,conversation,runtime,settings)=>{
   const result=await client.request('session/prompt',{sessionId:id,prompt:[{type:'text',text:c.system+'\n\n'+c.prompt.text}]},PROMPT_TIMEOUT);
   if(stopped||delivery.signal.aborted||!delivery.current())return;
   if(result.stopReason!=='end_turn')throw new Error('Antigravity stopped: '+result.stopReason);
+  usageStore.record(delivery.agent, spec.provider, result.usage);
   c.remember(id);
   if(!c.finalSent()&&text.trim())await kit.reply(delivery.agent,conversation,text);
  }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}
@@ -2777,10 +2979,11 @@ register(async(delivery,conversation,runtime,settings)=>{
    '-c','mcp_servers.buzz.http_headers={'+c.server.headers.map(h=>toml(h.name)+'='+toml(h.value)).join(',')+'}'];
   if(model)args.push('-m',model);if(effort)args.push('-c','model_reasoning_effort='+toml(effort));
   if(c.previous)args.push(c.previous.id);args.push('-');
-  let buffer='',thread='',text='',failure='';
+  let buffer='',thread='',text='',failure='',usage;
   const line=l=>{let e;try{e=JSON.parse(l);}catch{return;}
    if(e.type==='thread.started'&&e.thread_id)thread=e.thread_id;
    else if(e.type==='item.completed'&&e.item?.type==='agent_message'&&typeof e.item.text==='string')text=e.item.text;
+   else if(e.type==='turn.completed')usage=e.usage;
    else if(e.type==='turn.failed')failure=e.error?.message||'the turn failed';
    else if(e.type==='error'&&e.message)failure=e.message;};
   process=await spawn(args,{cwd:c.cwd,onStdout:s=>{buffer+=s;if(buffer.length>8000000){void stop();return;}let i;while((i=buffer.indexOf('\n'))>=0){const l=buffer.slice(0,i);buffer=buffer.slice(i+1);if(l.trim())line(l);}}});
@@ -2789,6 +2992,7 @@ register(async(delivery,conversation,runtime,settings)=>{
   const code=await process.exited;if(stopped)return;if(buffer.trim())line(buffer);
   if(failure||code!==0)throw new Error(/401|unauthori[sz]ed|sign in|log ?in/i.test(failure)?'Codex is not signed in. Sign in with ChatGPT in this agent’s Settings.':'Codex could not finish'+(failure?': '+failure.slice(0,300):'. Check your ChatGPT sign-in in Settings.'));
   if(!thread)throw new Error('Codex did not start a session.');
+  usageStore.record(delivery.agent, spec.provider, usage);
   if(!delivery.signal.aborted&&delivery.current())c.remember(thread);
   if(!c.finalSent()&&delivery.current()&&!delivery.signal.aborted&&text.trim())await kit.reply(delivery.agent,conversation,text);
  }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}
@@ -2797,14 +3001,23 @@ register(async(delivery,conversation,runtime,settings)=>{
 break;
 }
 }
-return { providerName, SignInRow };
+return { providerName, provider: spec.provider, SignInRow, refreshQuota, quota: () => observedQuota };
 }
 // One place to install a local provider or connect its subscription.
 export function apply(ctx) {
   const React = ctx.react;
   const h = React.createElement;
   const windows = /^Win/i.test(globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.platform ?? "");
-  const active = providers.filter((spec) => !windows || spec.windowsInstall).map((spec) => registerSubscription(ctx, spec));
+  const usage = subscriptionUsageStore();
+  const active = providers.filter((spec) => !windows || spec.windowsInstall).map((spec) => registerSubscription(ctx, spec, usage));
+  ctx.provide?.("black4SubscriptionUsage", Object.freeze({
+    snapshot: usage.snapshot,
+    quotas: () => active.map((entry) => entry.quota()).filter(Boolean),
+    async refreshQuotas(providers) {
+      return (await Promise.all(active.filter((entry) => providers.includes(entry.provider === "gemini" ? "antigravity" : entry.provider))
+        .map((entry) => entry.refreshQuota()))).filter(Boolean);
+    },
+  }));
   const ui = buzzUi(React);
   const lookup = (name) => { try { return ctx.reflect?.get?.(name); } catch { return undefined; } };
   const updates = createUpdateWatch({

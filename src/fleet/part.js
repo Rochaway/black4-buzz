@@ -658,7 +658,8 @@ function fleetPart(child, bridge = {}) {
   const ctx = bridge.ctx ?? child; // data and navigation from the plugin; only the page lives in the child scope
   const React = child.react;
   const ui = buzzUi(React);
-  const collector = fleetCollector(ctx, { call: bridge.call, hosts: bridge.hosts ?? [], askMachine: bridge.askMachine, viewerKey: bridge.viewerKey, teams: bridge.teams ?? null });
+  const collector = fleetCollector(ctx, { call: bridge.call, hosts: bridge.hosts ?? [], refreshHosts: bridge.refreshHosts, askMachine: bridge.askMachine, viewerKey: bridge.viewerKey,
+    readDevice: bridge.readDevice, teams: bridge.teams ?? null });
   const joins = bridge.joins ?? fleetJoins();
   const receipts = bridge.receipts ?? fleetReceipts();
   const viewer = () => fleetViewer(ctx, bridge.viewerKey);
@@ -690,6 +691,16 @@ function fleetPart(child, bridge = {}) {
   const memory = bridge.memory ?? { selectedPubkey: null, focusCommunity: null };
   const screens = fleetScreens(React, store, {
     memory,
+    deviceReporting: bridge.deviceReporting,
+    readLocalQuotas: bridge.readLocalQuotas,
+    async refreshLocalQuotas(providers) {
+      const result = await bridge.readLocalProviderQuotas?.(providers);
+      void bridge.deviceReporting?.publish?.();
+      return result ?? [];
+    },
+    canSaveSubscriptionAccount: bridge.canSaveSubscriptionAccount,
+    saveSubscriptionAccount: (input) => bridge.deviceReporting?.saveAccount(input),
+    readHostQuota: (hostId, owner, provider, cached) => bridge.askMachine?.(hostId, { op: "quota.read", owner, provider, cached }, { timeoutMs: 22_000 }),
     pins: bridge.pins ?? fleetPins(viewer),
     openTarget: (target) => fleetOpen(ctx, fleetOpenTarget(target, viewer())),
     editAgent: (agent, communityId) => fleetEdit(ctx, bridge, agent, communityId),

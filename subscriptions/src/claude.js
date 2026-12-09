@@ -60,6 +60,7 @@ register(async(delivery,conversation,runtime,settings)=>{
   delivery.acknowledged?.();await process.end(input);consumed=true;
   const code=await process.exited;if(stopped)return;if(code!==0||protocolError)throw new Error('Claude could not finish. Check your subscription connection in Settings.');
   const result=stream?stream.result():JSON.parse(stdout);if(!result||result.is_error||!result.session_id)throw new Error('Claude did not complete successfully.');
+  usageStore.record(delivery.agent, spec.provider, result.usage);
   if (!delivery.signal.aborted && delivery.current()) c.remember(result.session_id);
   if(!c.finalSent()&&delivery.current()&&!delivery.signal.aborted&&result.result?.trim())await kit.reply(delivery.agent,conversation,result.result);
  }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}

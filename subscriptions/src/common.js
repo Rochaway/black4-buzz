@@ -6,6 +6,7 @@ const providerName={claude:'Claude',grok:'Grok',gemini:'Gemini',codex:'Codex'}[s
 // Windows has neither bash nor npm's shims for Buzz to start, so a provider may install there with PowerShell instead.
 const windows=/^Win/i.test(globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.platform ?? '');
 let account = {state:'unchecked', message:'Check your subscription account on this computer.'};
+let observedQuota = null, readingQuota = null;
 let choices = spec.provider === 'claude' ? ['opus','sonnet','fable'].map(id=>({id,label:id,efforts:['low','medium','high','xhigh','max']})) : [];
 // The model the account runs when an agent names none: Antigravity's own pick
 // for it (its session's current model), known once the account is checked.
@@ -37,6 +38,30 @@ async function command(args, timeout=30000) {
  let out=''; const p=await spawn(args,{onStdout:s=>{out+=s;if(out.length>1000000)void p.kill();}});
  const timer=setTimeout(()=>void p.kill(),timeout);
  try {await p.end();const code=await p.exited;if(code!==0)throw new Error('Account check failed. Sign in or retry.');return out;}finally{clearTimeout(timer);await p.kill();}
+}
+function refreshQuota(){
+ if(readingQuota)return readingQuota;
+ if([...runtimes.values()].some(runtime=>runtime.active.size))return Promise.resolve(null);
+ readingQuota=Promise.resolve().then(async()=>{
+  try{
+   let next;
+   if(spec.provider==='codex') next=await readCodexQuota(spawn);
+   if(spec.provider==='gemini') next=antigravityQuotaData(JSON.parse(await command(['usage','--json'],12000)));
+   if(spec.provider==='claude'){
+    const version=(await command(['--version'],5000)).match(/^(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number);
+    if(!version||version[0]<2||(version[0]===2&&(version[1]<1||(version[1]===1&&version[2]<337))))return null;
+    const status=JSON.parse(await command(['auth','status','--json'],5000));
+    if(!status.loggedIn||status.authMethod!=='claude.ai')return null;
+    const output=await command(['-p','--output-format','stream-json','--verbose','--no-session-persistence','--strict-mcp-config',
+     '--mcp-config','{"mcpServers":{}}','--tools','','--setting-sources','','/usage'],15000);
+    const report=output.split('\n').filter(Boolean).map(line=>JSON.parse(line)).find(row=>row.usage_report)?.usage_report;
+    next=claudeQuotaData(report,status.subscriptionType);
+   }
+   if(next&&!disposed)observedQuota=next;
+   return next??null;
+  }catch{return null;}finally{readingQuota=null;}
+ });
+ return readingQuota;
 }
 // Buzz caps registered agent type timeoutMs at 1,800,000 ms (30 min).
 const TURN_TIMEOUT_MS = 1800000;
@@ -155,6 +180,7 @@ async function submitCode(code){
 async function login(){
  if(loginProcess||account.state==='signing-in')return;
  publish({state:'signing-in',message:spec.provider==='gemini'?'Getting a Google sign-in link…':'Finish signing in in your browser, then return here.'});
+ observedQuota=null;
  let timer;loginOutput='';
  try{
   // agy writes the link to one stream and its errors to the other: both are read.
@@ -212,7 +238,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     robot: ["M6 6a2 2 0 0 1 2 -2h8a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2l0 -4", "M12 2v2", "M9 12v9", "M15 12v9", "M5 16l4 -2", "M15 14l4 2", "M9 18h6", "M10 8v.01", "M14 8v.01"],
     link: ["M9 15l6 -6", "M11 6l.463 -.536a5 5 0 0 1 7.071 7.072l-.534 .464", "M13 18l-.397 .534a5.068 5.068 0 0 1 -7.127 0a4.972 4.972 0 0 1 0 -7.071l.524 -.463"],
     // chevron-up, chevron-down, currency-dollar, users, alert-triangle, minus
-    up: "M6 15l6 -6l6 6", down: "M6 9l6 6l6 -6",
+    up: "M6 15l6 -6l6 6", down: "M6 9l6 6l6 -6", right: "M9 6l6 6l-6 6",
     money: ["M16.7 8a3 3 0 0 0 -2.7 -2h-4a3 3 0 0 0 0 6h4a3 3 0 0 1 0 6h-4a3 3 0 0 1 -2.7 -2", "M12 3v3m0 12v3"],
     people: ["M5 7a4 4 0 1 0 8 0a4 4 0 1 0 -8 0", "M3 21v-2a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4v2", "M16 3.13a4 4 0 0 1 0 7.75", "M21 21v-2a4 4 0 0 0 -3 -3.85"],
     alert: ["M12 9v4", "M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636 -2.87l-8.106 -13.536a1.914 1.914 0 0 0 -3.274 0z", "M12 16h.01"],
@@ -1719,6 +1745,21 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     }, h(StatusDot, { tone, size: 7 }), children);
   };
 
+  /** A meter of what is left (`label · N% left`), or of a share when `text` names it (`muted` draws it neutral). */
+  const QuotaMeter = ({ label, percent, detail, muted = false, text = null }) => h("div", {
+    style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: 0 },
+  }, Strong(text ?? `${label} · ${Number(percent.toFixed(1))}% left`),
+  h("div", {
+    role: "meter", "aria-label": label, "aria-valuenow": percent, "aria-valuemin": 0, "aria-valuemax": 100,
+    style: { height: 4, overflow: "hidden", borderRadius: "var(--radius-pill)", background: "var(--border-standard)" },
+  }, h("div", { style: { width: `${percent}%`, height: "100%", background: muted ? "var(--text-secondary)"
+    : percent <= 15 ? "var(--text-danger)" : "var(--text-navigation-unread)" } })),
+  Caption(detail));
+
+  const QuotaMeters = ({ children }) => h("div", {
+    style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 9rem), 1fr))", gap: "var(--space-3)" },
+  }, children);
+
   /** Keycap hint (⌘K, /, ↵). */
   const Kbd = ({ children }) =>
     h("kbd", {
@@ -2106,7 +2147,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
-    StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
+    StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
     AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, glyphImage, COPIED, COPIED_FROM, AVATARS };
 }

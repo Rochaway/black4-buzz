@@ -313,3 +313,26 @@ test("a host Black 4 won't ask until the person approves is waiting, not down, a
   assert.equal(await fleet.approve(), false, "nothing left to approve");
   off(); fleet.dispose();
 });
+
+test("refresh discovers new cloud hosts and shows directory errors alongside existing host reports", async () => {
+  const time = clock();
+  const f = fixture();
+  let online = true;
+  const fleet = fleetCollector(f.ctx, { ...f, viewerKey: () => VIEWER, ...time,
+    hosts: () => f.hosts,
+    async refreshHosts() {
+      if (online && !f.hosts.some((host) => host.id === "new-cloud")) {
+        f.hosts.push({ id: "new-cloud", kind: "cloud", label: "New Cloud" });
+      }
+      return online;
+    },
+  });
+  const off = fleet.subscribe(() => {});
+  await time.advance(0);
+  assert.ok(fleet.snapshot().subscriptions.hosts.some((host) => host.id === "new-cloud" && host.live));
+  online = false;
+  await fleet.refresh({ remote: true });
+  assert.equal(fleet.snapshot().subscriptions.directoryUnavailable, true);
+  assert.ok(fleet.snapshot().subscriptions.rows.some((row) => row.locationId === "new-cloud"));
+  off(); fleet.dispose();
+});

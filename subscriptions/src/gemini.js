@@ -32,6 +32,7 @@ register(async(delivery,conversation,runtime,settings)=>{
   const result=await client.request('session/prompt',{sessionId:id,prompt:[{type:'text',text:c.system+'\n\n'+c.prompt.text}]},PROMPT_TIMEOUT);
   if(stopped||delivery.signal.aborted||!delivery.current())return;
   if(result.stopReason!=='end_turn')throw new Error('Antigravity stopped: '+result.stopReason);
+  usageStore.record(delivery.agent, spec.provider, result.usage);
   c.remember(id);
   if(!c.finalSent()&&text.trim())await kit.reply(delivery.agent,conversation,text);
  }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}
