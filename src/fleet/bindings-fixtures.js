@@ -12,7 +12,7 @@ const ago = (minutes) => new Date(AT - minutes * 60000).toISOString();
 function larkfieldFixture({ policy = "black4" } = {}) {
   const business = { id: "biz_larkfield", name: "Larkfield" };
   // Maya also runs a second company, so "acts as Maya everywhere Maya works" means more than Larkfield.
-  const second = { id: "biz_harborlane", name: "Harbor Lane" };
+  const second = { id: "biz_oakline", name: "Oakline Timber" };
   const people = [
     { email: "maya@larkfield.example", name: "Maya Okafor", role: "Admin", businessIds: [business.id, second.id] },
     { email: "dana@larkfield.example", name: "Dana Reyes", role: "Reviewer", businessIds: [business.id] },
@@ -22,11 +22,11 @@ function larkfieldFixture({ policy = "black4" } = {}) {
     { id: "shopify", name: "Shopify", description: "Orders, products and customers" },
     { id: "ga", name: "Google Analytics", description: "Traffic and conversions" },
     { id: "klaviyo", name: "Klaviyo", description: "Email campaigns and flows" },
-    { id: "quickbooks", name: "QuickBooks", description: "Invoices and expenses" },
+    { id: "google-marketing", name: "Google Marketing", description: "Ads, Search Console and Merchant Center" },
     { id: "gmail", name: "Gmail", personal: true },
     { id: "calendar", name: "Google Calendar", personal: true },
   ];
-  const seatTools = ["shopify", "ga", "klaviyo", "quickbooks"];
+  const seatTools = ["shopify", "ga", "klaviyo", "google-marketing"];
   const agents = {
     [KEY(0x11)]: { key: KEY(0x11), name: "Front Desk", avatar: "gloopies-3" },
     [KEY(0x12)]: { key: KEY(0x12), name: "Dana's assistant", avatar: "fuzzies-1" },

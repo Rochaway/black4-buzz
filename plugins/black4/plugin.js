@@ -10451,7 +10451,7 @@ function bindingWorksFor(binding, { people = [], businesses = [] } = {}) {
 }
 
 const BINDING_TOOL_NAMES = Object.freeze({
-  shopify: "Shopify", ga: "Google Analytics", gmail: "Gmail", calendar: "Google Calendar", klaviyo: "Klaviyo", quickbooks: "QuickBooks", linear: "Linear", hubspot: "HubSpot",
+  shopify: "Shopify", ga: "Google Analytics", gmail: "Gmail", calendar: "Google Calendar", klaviyo: "Klaviyo", quickbooks: "QuickBooks", "google-marketing": "Google Marketing", linear: "Linear", hubspot: "HubSpot",
 });
 
 /** One tool as a word: "Shopify (read)". */
