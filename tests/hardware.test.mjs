@@ -155,6 +155,31 @@ test("summary reads like 'Claude Code · Commerce Mac', from what it knows", () 
   assert.equal(summaryOf({ pubkey: "e".repeat(64) }, directory), "Commerce Mac");
 });
 
+test("an unlisted agent is never guessed onto the Commerce Mac while a host is refusing", async () => {
+  const cloud = { id: "acme-cloud", label: "Acme Cloud", kind: "cloud", transport: "vpc_proxy" };
+  const hosts = [MACHINES[0], cloud];
+  let refusing = true;
+  const asked = [];
+  const ask = async (target, request) => {
+    asked.push(`${target.id}:${request.op}`);
+    if (target.id === "acme-cloud" && refusing) throw Object.assign(new Error("needs approval"), { code: "approval" });
+    if (request.op === "list") return { ok: true, agents: target.id === "acme-cloud" ? [{ pubkey: PUBKEY, harness: "claude" }] : [] };
+    return { ok: true };
+  };
+  const directory = agentDirectory(ask, hosts);
+  await directory.refresh();
+  // The card names the cloud type's own host and asks for the approval.
+  assert.equal(summaryOf({ pubkey: PUBKEY }, directory, hosts, cloud), "Acme Cloud · Approve your Black 4 sign-in (Settings → Black 4)");
+  const remote = hardwareProvider(ask, () => "r", directory, hosts);
+  asked.length = 0;
+  await assert.rejects(remote.remove({ pubkey: PUBKEY }), (error) => error.code === "approval");
+  assert.ok(!asked.includes("commerce:remove"), "nothing is sent to the Commerce Mac");
+  refusing = false;
+  await remote.remove({ pubkey: PUBKEY });
+  assert.ok(asked.includes("acme-cloud:remove"));
+  assert.equal(summaryOf({ pubkey: PUBKEY }, directory, hosts, cloud), "Claude Code · Acme Cloud");
+});
+
 test("status is read once, shared, cached briefly and turned into a kind", async () => {
   let clock = 0;
   const box = machine(() => ({ ok: true, machine: "commerce", harnesses: harnesses() }));

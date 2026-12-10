@@ -1540,17 +1540,31 @@ export function apply(ctx) {
   let resolvedHosts = [];
   let discoveredHosts = [];
   let signingOut = false;
+  const resolveScopedHost = (machine) => {
+    if (resolvedHosts.includes(machine)) return machine;
+    if (!machine || typeof machine !== "object" || !machine.id) return null;
+    return resolvedHosts.find((entry) =>
+      entry.id === machine.id &&
+      entry.kind === machine.kind &&
+      entry.transport === machine.transport &&
+      entry.door === machine.door &&
+      entry.businessId === machine.businessId &&
+      entry.communityHost === machine.communityHost
+    ) ?? null;
+  };
   const hardwareProxy = typeof ctx.host?.request !== "function" ? undefined : (machine, payload, options) => {
     const account = state.account;
     const attempt = generation;
     const extension = staffExtension;
     const assertScope = () => {
-      if (signingOut || state.status !== "connected" || state.account !== account ||
-          generation !== attempt || !resolvedHosts.includes(machine)) {
+      const current = !signingOut && state.status === "connected" && state.account === account &&
+        generation === attempt ? resolveScopedHost(machine) : null;
+      if (!current) {
         throw new Error("This host is unavailable in the current Black 4 account and community.");
       }
+      return current;
     };
-    assertScope();
+    const current = assertScope();
     const direct = account?.kind === "staff" && extension ? doorTransport({
       request: (input) => {
         assertScope();
@@ -1568,7 +1582,7 @@ export function apply(ctx) {
       onApproval: () => needApproval("hardware"),
       // Only a step the person started opens an approval.
       approve: () => approveFor("hardware"),
-    })(machine, payload, options);
+    })(current, payload, options);
   };
   // A verified staff agent can still be labelled in a customer's community.
   const teams = fleetTeamSession();
@@ -1651,6 +1665,16 @@ export function apply(ctx) {
     lastHostStatus = state.status;
     if (lastHostStatus !== "connected") applyHostScope();
   });
+  const sameHostValue = (a, b) => {
+    if (a === b) return true;
+    if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+    if (Array.isArray(a) || Array.isArray(b)) {
+      return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => sameHostValue(v, b[i]));
+    }
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length &&
+      keys.every((key) => Object.prototype.hasOwnProperty.call(b, key) && sameHostValue(a[key], b[key]));
+  };
   let hostDiscovery = null;
   const syncHardware = () => {
     const account = state.account;
@@ -1668,11 +1692,11 @@ export function apply(ctx) {
       if (hostAccount !== account) discoveredHosts = [];
       hostAccount = account;
       if (discovered) {
-        // Reuse unchanged objects so a periodic directory read does not cancel in-flight host operations.
+        // Reuse unchanged objects (including nested capabilities) so periodic refreshes do not replace active host refs.
         const prior = new Map(discoveredHosts.map((host) => [host.id, host]));
         discoveredHosts = discovered.map((host) => {
           const existing = prior.get(host.id);
-          return existing && Object.keys(host).every((key) => host[key] === existing[key]) ? existing : host;
+          return existing && sameHostValue(existing, host) ? existing : host;
         });
       }
       discovery.ok = discovered !== null;
@@ -4239,22 +4263,33 @@ export function agentDirectory(ask, hosts = MACHINES) {
     known.set(pubkey, { ...(known.get(pubkey) ?? {}), ...row });
     notify();
   };
+  // Hosts whose last list failed, with why: an agent no host has answered
+  // for is never guessed onto the default machine while one is unheard.
+  const failed = new Map(); // machine id -> error code ("approval", "door", ...)
   const refresh = () => {
     scan ??= Promise.all(list.map((machine) =>
       askMachine(ask, machine, { op: "list" }, { timeoutMs: STATUS_TIMEOUT_MS, hosts: list })
         .then((reply) => {
+          failed.delete(machine.id);
           for (const row of reply.agents ?? []) {
             if (row?.pubkey) known.set(row.pubkey, { machine: machine.id, harness: row.harness, respondTo: audienceValue(row.respondTo, row.audience?.businessId),
               owner: typeof row.owner === "string" ? row.owner : undefined, signin: row.signin && typeof row.signin === "object" ? row.signin : undefined });
           }
         })
-        .catch(() => {})))
+        .catch((error) => { failed.set(machine.id, typeof error?.code === "string" ? error.code : "door"); })))
       .then(() => { notify(); })
       .finally(() => { scan = null; });
     return scan;
   };
+  /** Why some host could not list its agents: "approval" when the person's
+   * Black 4 sign-in needs approving again, else another code; null when all answered. */
+  const unheard = () => {
+    const codes = [...failed.values()];
+    return codes.length ? (codes.includes("approval") ? "approval" : codes[0]) : null;
+  };
   return {
     remember,
+    unheard,
     peek: (pubkey) => known.get(pubkey),
     /** Every agent seen, as [pubkey, { machine, owner, signin, … }]. */
     entries: () => [...known.entries()],
@@ -4263,6 +4298,11 @@ export function agentDirectory(ask, hosts = MACHINES) {
     async machine(pubkey) {
       if (known.has(pubkey)) return machineOf(known.get(pubkey).machine, list);
       if (list.length > 1) await refresh();
+      if (!known.has(pubkey) && list.length > 1) {
+        const why = unheard();
+        if (why === "approval") throw Object.assign(new Error(APPROVAL_TEXT), { code: "approval" });
+        if (why) throw Object.assign(new Error("Black 4 could not find which machine holds this agent: a machine did not answer. Try again shortly."), { code: why });
+      }
       return machineOf(known.get(pubkey)?.machine, list);
     },
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
@@ -4270,11 +4310,14 @@ export function agentDirectory(ask, hosts = MACHINES) {
 }
 
 /** One short line under the agent's name: "Claude Code · Commerce Mac". */
-export function summaryOf(agent, directory, hosts = MACHINES) {
+export function summaryOf(agent, directory, hosts = MACHINES, home = null) {
   const seen = directory?.peek?.(agent?.pubkey);
-  const machine = machineOf(agent?.config?.machine ?? seen?.machine, hosts);
+  const named = agent?.config?.machine ?? seen?.machine;
+  // An agent of a cloud host's own type lives on that host, even before any host has listed it.
+  const machine = named === undefined && home ? home : machineOf(named, hosts);
   const harness = harnessLabel(agent?.config?.harness ?? seen?.harness);
   const line = harness ? `${harness} · ${machine.label}` : machine.label;
+  if (!seen && directory?.unheard?.() === "approval") return `${line} · Approve your Black 4 sign-in (Settings → Black 4)`;
   return signinNeed(seen?.signin) === "connect" ? `${line} · Needs Builderlab sign-in` : line;
 }
 
@@ -8396,11 +8439,19 @@ const INLINE_REVIEW_COLLAPSE_THRESHOLD = 3;
 /** The page's route: { business?, asset?, item? } (a sidebar row, a notification). */
 const REVIEWS_ROUTE = Object.freeze({ version: 1, validate: (params) => !!params && typeof params === "object" && !Array.isArray(params)
   && Object.entries(params).every(([key, value]) => ["business", "asset", "item"].includes(key) && typeof value === "string" && value.length <= 200) });
-/** Review links in a message's text, in order, once each. */
-function reviewLinksIn(text) {
+/** A link can open Reviews without presenting an inline card. */
+function reviewCardLink(target) {
+  const safe = reviewUrl(target);
+  if (!safe) return null;
+  const url = new URL(safe);
+  return url.pathname.startsWith("/r/") && url.searchParams.get("card") === "1" ? safe : null;
+}
+
+/** Review links explicitly presented as cards, in message order, once each. */
+function reviewCardLinksIn(text) {
   const out = [];
   for (const match of String(text ?? "").matchAll(/https:\/\/app\.black4\.ai\/r\/[A-Za-z0-9_-]+(?:\?[^\s<>()\[\]"'`]*)?/g)) {
-    const url = reviewUrl(match[0].replace(/[.,;:!?]+$/, ""));
+    const url = reviewCardLink(match[0].replace(/[.,;:!?]+$/, ""));
     if (url && !out.includes(url) && out.length < 12) out.push(url);
   }
   return out;
@@ -8725,6 +8776,16 @@ function reviewsPart(ctx, bridge, services = {}) {
     matches: (url) => Boolean(reviewUrl(url)),
     component: function ReviewLink() { return h(ui.LinkChip, { label: "Black 4 review" }); },
   });
+  // Review links already have a chip. Claim their preview slot ahead of the
+  // generic web renderer. Buzz excludes checking previews from its fold count.
+  ctx.conversation.registerLinkPreview?.({
+    id: "review-reference", title: "Black 4 review", order: 0,
+    matches: (url) => Boolean(reviewUrl(url)),
+    status: () => "checking",
+    subscribe: () => () => {},
+    settings: "connection",
+    component: () => null,
+  });
   /** Opens the full Reviews dock page focused on this review, falling back to
    * Buzz's side panel when navigation isn't available or declines the open. */
   const openFullView = (url, fallback, review = null, item = null) => {
@@ -8765,12 +8826,12 @@ function reviewsPart(ctx, bridge, services = {}) {
       openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
     });
   }
-  /** Buzz-native decision cards for every review link in a message: 1–2 pending
+  /** Buzz-native decision cards for links presented as cards: 1–2 pending
    * cards start expanded, 3+ (and already-decided cards) start collapsed with
    * inline Expand/Collapse and Full view → Reviews dock page. */
   function ReviewMessageCard({ message, open }) {
     const link = useConnection();
-    const urls = reviewLinksIn(message?.content);
+    const urls = reviewCardLinksIn(message?.content);
     // Where each review was posted, so deciding it wakes the agent that posted it.
     React.useEffect(() => {
       for (const url of urls) waker.note(reviewLocator(url)?.assetId, message);
@@ -8793,7 +8854,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     // An older Buzz: one compact card per link.
     ctx.conversation.registerLinkPreview?.({
       id: "review-preview", title: "Black 4 decision", order: -10,
-      matches: (url) => Boolean(reviewUrl(url)) && /\/r\//.test(new URL(url).pathname),
+      matches: (url) => Boolean(reviewCardLink(url)),
       component: ReviewPreview,
     });
   }
@@ -15049,7 +15110,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       }),
       adopt: (carry, saved) => ({ ...saved, instructions: carry.instructions ?? saved.instructions }),
       summary: (agent) => {
-        try { return summaryOf(agent, directory, activeHosts); } catch (error) { report(error); return host.label; }
+        try { return summaryOf(agent, directory, activeHosts, host); } catch (error) { report(error); return host.label; }
       },
       Create: guarded(Create, "instructions"),
       CreateConfiguration: guarded(CloudConfiguration, "form"),

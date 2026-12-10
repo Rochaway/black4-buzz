@@ -14,11 +14,19 @@ const INLINE_REVIEW_COLLAPSE_THRESHOLD = 3;
 /** The page's route: { business?, asset?, item? } (a sidebar row, a notification). */
 const REVIEWS_ROUTE = Object.freeze({ version: 1, validate: (params) => !!params && typeof params === "object" && !Array.isArray(params)
   && Object.entries(params).every(([key, value]) => ["business", "asset", "item"].includes(key) && typeof value === "string" && value.length <= 200) });
-/** Review links in a message's text, in order, once each. */
-function reviewLinksIn(text) {
+/** A link can open Reviews without presenting an inline card. */
+function reviewCardLink(target) {
+  const safe = reviewUrl(target);
+  if (!safe) return null;
+  const url = new URL(safe);
+  return url.pathname.startsWith("/r/") && url.searchParams.get("card") === "1" ? safe : null;
+}
+
+/** Review links explicitly presented as cards, in message order, once each. */
+function reviewCardLinksIn(text) {
   const out = [];
   for (const match of String(text ?? "").matchAll(/https:\/\/app\.black4\.ai\/r\/[A-Za-z0-9_-]+(?:\?[^\s<>()\[\]"'`]*)?/g)) {
-    const url = reviewUrl(match[0].replace(/[.,;:!?]+$/, ""));
+    const url = reviewCardLink(match[0].replace(/[.,;:!?]+$/, ""));
     if (url && !out.includes(url) && out.length < 12) out.push(url);
   }
   return out;
@@ -343,6 +351,16 @@ function reviewsPart(ctx, bridge, services = {}) {
     matches: (url) => Boolean(reviewUrl(url)),
     component: function ReviewLink() { return h(ui.LinkChip, { label: "Black 4 review" }); },
   });
+  // Review links already have a chip. Claim their preview slot ahead of the
+  // generic web renderer. Buzz excludes checking previews from its fold count.
+  ctx.conversation.registerLinkPreview?.({
+    id: "review-reference", title: "Black 4 review", order: 0,
+    matches: (url) => Boolean(reviewUrl(url)),
+    status: () => "checking",
+    subscribe: () => () => {},
+    settings: "connection",
+    component: () => null,
+  });
   /** Opens the full Reviews dock page focused on this review, falling back to
    * Buzz's side panel when navigation isn't available or declines the open. */
   const openFullView = (url, fallback, review = null, item = null) => {
@@ -383,12 +401,12 @@ function reviewsPart(ctx, bridge, services = {}) {
       openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
     });
   }
-  /** Buzz-native decision cards for every review link in a message: 1–2 pending
+  /** Buzz-native decision cards for links presented as cards: 1–2 pending
    * cards start expanded, 3+ (and already-decided cards) start collapsed with
    * inline Expand/Collapse and Full view → Reviews dock page. */
   function ReviewMessageCard({ message, open }) {
     const link = useConnection();
-    const urls = reviewLinksIn(message?.content);
+    const urls = reviewCardLinksIn(message?.content);
     // Where each review was posted, so deciding it wakes the agent that posted it.
     React.useEffect(() => {
       for (const url of urls) waker.note(reviewLocator(url)?.assetId, message);
@@ -411,7 +429,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     // An older Buzz: one compact card per link.
     ctx.conversation.registerLinkPreview?.({
       id: "review-preview", title: "Black 4 decision", order: -10,
-      matches: (url) => Boolean(reviewUrl(url)) && /\/r\//.test(new URL(url).pathname),
+      matches: (url) => Boolean(reviewCardLink(url)),
       component: ReviewPreview,
     });
   }

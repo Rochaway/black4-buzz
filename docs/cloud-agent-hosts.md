@@ -19,13 +19,13 @@ Each customer on Black 4 Cloud runs on its own isolated GCP Linux VM inside Plat
 
 ```sh
 chmod +x machine/provision-gcp-cloud-host.sh
-machine/provision-gcp-cloud-host.sh <slug> --static-ip
+machine/provision-gcp-cloud-host.sh <slug> --business-id <businessId> --static-ip
 ```
 
 The script is idempotent and reconciles:
 1. Subnet `pc-production-agents-us-west1`, VPC firewall rules, and the 7-day daily snapshot schedule.
 2. Ubuntu 24.04 LTS `e2-standard-2` (or `--machine-type e2-medium`) VM with shielded boot and optional dedicated static outbound IP for customer ERP/firewall allowlists.
-3. `~/workforce/door.json` pinned to the VM's private VPC IP.
+3. `~/workforce/door.json` pinned to the VM's private VPC IP and `~/workforce/runner.json` (mode `0600`) pinned to `{"profile":"customer-vm","businessId":"<businessId>","allowedBusinessIds":["<businessId>"]}`.
 4. Full `machine/setup.sh` install over IAP SSH (Node, `buzz-acp`, pinned CLIs/adapters, Playwright Chromium, `systemd --user` + linger, `door.mjs`, `agentctl doctor`).
 5. Live `/health` verification on `http://<internal-ip>:8410/health`.
 
@@ -33,7 +33,8 @@ Then register the host in Platform Control (`POST /api/v1/agent-hosts`) with `la
 
 ## Day-2 Fleet Management
 
-- **Runtime upgrades:** Re-run `machine/provision-gcp-cloud-host.sh <slug>` (or pipe `machine/deploy.sh` over IAP SSH). Roll to a staging/canary host first, confirm `/health` and `agentctl doctor`, then roll to production customer VMs.
+- **`runner.json` backfill (pins the host allowlist):** `agentctl` falls back to each agent's own business when a `customer-vm` host's `~/workforce/runner.json` lacks `businessId`/`allowedBusinessIds`, so old VMs keep running. To pin the host allowlist on an existing customer VM that was provisioned with only `{"profile":"customer-vm"}`, atomically stamp `~/workforce/runner.json` (mode `0600`) with `{"profile":"customer-vm","businessId":"<businessId>","allowedBusinessIds":["<businessId>"]}` and read it back over IAP SSH to confirm before restarting agents.
+- **Runtime upgrades:** Re-run `machine/provision-gcp-cloud-host.sh <slug> --business-id <businessId>` (or pipe `machine/deploy.sh` over IAP SSH). Roll to a staging/canary host first, confirm `/health`, `agentctl doctor`, and clean restarts, then roll to production customer VMs.
 - **OS patching:** Ubuntu `unattended-upgrades` applies security patches automatically without unscheduled reboots. Kernel reboots run in a maintenance window; `loginctl enable-linger` and `@reboot` cron restore `door.mjs` and all activated agents within 60 seconds.
 - **Health checks & capacity:** Probe `POST /api/v1/agent-hosts/:hostId/health` from Platform Control. Each host ships with a 4 GB swapfile (`vm.swappiness=10`), metrics-only `google-cloud-ops-agent`, and `BUZZ_ACP_IDLE_POOL_SLEEP=1800` (non-heartbeat agents release idle child processes after 30 minutes). `machine/autoscale-gcp-cloud-hosts.py` (run every 15 minutes as the `agent-host-autoscale` Cloud Run Job) automatically resizes disks online (+25 GB, capped at 200 GB) above 80% usage and steps up machine type (`e2-medium` → `e2-standard-2` → `e2-standard-4` → `e2-standard-8`) above 80% sustained 30-minute RAM.
 - **API keys & spend caps:** Shared customer agents run on metered API keys (`pays: "key"`) with hard monthly provider caps (managed by Black 4 or customer BYOK).

@@ -499,13 +499,16 @@ shareable card and publish it.
 
 ## Reviews
 
-Reviews is native in Buzz: the dock page, the side panel, a card under each
-message that links reviews, a **Decisions** section in the Team sidebar and two
+Reviews is native in Buzz: the dock page, the side panel, cards for Reviews
+explicitly presented in chat, a **Decisions** section in the Team sidebar and two
 notification switches (a decision waiting; approved work blocked). It never
 opens the Black 4 Reviews website. Its source is `src/reviews/`, stamped into
 `plugins/black4/plugin.js` by `npm run build`, and it starts in its own child
 scope, so a fault there is one line in **Settings → Black 4** and never stops the
 MCP connection or the agent tools.
+
+An ordinary Review link opens the item on click. A presentation link from
+`open_review` or a targeted `review_queue` also renders the work in chat.
 
 - **Work first.** The question, the stake and facts as chips, then the change
   itself (fields as Now and After, text as a word diff, a list, before and
