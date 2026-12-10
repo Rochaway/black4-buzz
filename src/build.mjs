@@ -13,7 +13,7 @@ export const MODULES = [
   { name: "updates", files: ["src/updates/watch.js", "src/updates/stock.js"] },
   { name: "guide", files: ["src/guide/agent-guide.js"] },
   { name: "welcome", files: ["src/welcome/welcome.js"] },
-  { name: "fleet", files: [...sharedFleet, "src/fleet/team-directory.js"] },
+  { name: "fleet", files: [...sharedFleet, "src/fleet/bindings.js", "src/fleet/builder.js", "src/fleet/team-directory.js"] },
 ];
 export const TARGET = "plugins/black4/plugin.js";
 export const begin = (name) => `// ---- ${name}: stamped from src/${name}/ by \`npm run build\`; edit it there ----`;

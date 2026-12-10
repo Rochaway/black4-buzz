@@ -1637,6 +1637,8 @@ export function apply(ctx) {
     },
     // The businesses an agent can answer (its Audience), as the signed-in person sees them.
     businesses: () => callBlack4("list_businesses", {}),
+    call: callBlack4,
+    openProfile: () => openInBrowser(`${BLACK4_APP_URL}/profile`),
     teams,
     // Whose Builderlab sign-in an agent's grant comes from: this Buzz identity's.
     builderlab: { viewerKey: () => viewerKey(), open: openInBrowser },
@@ -1765,7 +1767,12 @@ export function apply(ctx) {
           : typeof me?.displayName === "string" && me.displayName.trim()
             ? me.displayName.trim()
             : undefined;
-        account = { kind: me?.kind, email: me?.email, ...(whoName ? { name: whoName } : {}) };
+        account = {
+          kind: me?.kind,
+          email: me?.email,
+          ...(whoName ? { name: whoName } : {}),
+          ...(Array.isArray(me?.businesses) ? { businesses: me.businesses } : {}),
+        };
       } catch {}
       if (attempt !== generation || stopped) return;
       retry = 0;
@@ -4826,10 +4833,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** A panel's whole surface (a Subview's frame), which knows when it has focus. */
   const Surface = ({ label, onFocus, onBlur, children }) =>
     h("div", { "data-buzz-ui": "", role: "region", "aria-label": label, onFocus, onBlur, style: { display: "flex", flexDirection: "column", height: "100%", minHeight: 0 } }, ...each(children));
-  /** A side panel's body: Buzz leaves the inset to the panel (as GitHub's). */
-  const PanelBody = ({ fit = false, children }) =>
+  /** A side panel's body: Buzz leaves the inset to the panel (as GitHub's). `narrow`: the content sits in a
+   * reading column, as each tab's content does on Buzz's Agents page (AgentsPage.module.css `.content`: 48rem, centred). */
+  const PanelBody = ({ fit = false, narrow = false, children }) =>
     h("div", { "data-buzz-ui": "", style: { padding: "var(--space-panel-inset)", overflowY: fit ? "hidden" : "auto", minHeight: 0, flex: 1, display: "flex", flexDirection: "column", gap: "var(--space-4)", color: "var(--text-standard)" } },
-      ...each(children));
+      ...(narrow ? [h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-4)", width: "100%", maxWidth: "48rem", marginInline: "auto" } }, ...each(children))] : each(children)));
 
   /** A child that fills the rest of a `fill` page (an embedded browser). */
   const Fill = ({ children }) => h("div", { style: { flex: 1, minHeight: 0, display: "flex" } }, ...each(children));
@@ -5240,6 +5248,32 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       ? [0, 1, 2, 3].map((n) => h("span", { key: n, style: { display: "grid", gap: "var(--space-2)", padding: "var(--space-2) var(--space-control-inset)" } }, bar("40%", "var(--space-3)", "a"), bar(n % 2 ? "70%" : "85%", "var(--space-4)", "b")))
       : [bar("30%", "var(--space-3)", "a"), bar("80%", "var(--space-6)", "b"), h("span", { key: "c", className: "flex flex-wrap items-center gap-2" }, bar("6rem", "var(--space-5)", "c1"), bar("4rem", "var(--space-5)", "c2"), bar("5rem", "var(--space-5)", "c3")), bar("100%", "8rem", "d")];
     return h("div", { "data-buzz-ui": "", "aria-busy": true, style: { display: "grid", gap: "var(--space-4)" } }, h("span", { className: "sr-only", role: "status" }, "Loading"), ...rows);
+  };
+
+  /** RadioGroup.tsx and Radio (variant "card" or "default"): one choice among
+   * a few. Each option is a card (`title`, one-line `description`); the
+   * chosen one takes Buzz's selected tint. The label activates the radio, as
+   * Buzz's does, so the whole card is the hit target. */
+  const ChoiceCards = ({ label, value, onChange, options = [], disabled = false, variant = "card", size = "md" }) => {
+    const base = React.useId();
+    const kind = variant === "default" ? "default" : "card";
+    const dim = size === "sm" ? "sm" : "md";
+    return h("div", { "data-buzz-ui": "", role: "radiogroup", "aria-label": label, className: "buzz-radio-group", "data-size": dim },
+      ...options.map((option, index) => {
+        const checked = option.id === value;
+        const off = disabled || !!option.disabled;
+        const controlId = `${base}-${index}`;
+        return h("label", { key: option.id, className: "buzz-choice", "data-variant": kind, "data-size": dim, htmlFor: controlId },
+          h("button", { type: "button", id: controlId, role: "radio", "aria-checked": checked, "aria-labelledby": `${controlId}-label`,
+              "aria-describedby": option.description ? `${controlId}-description` : undefined, disabled: off,
+              "data-buzz-ui": "", className: "buzz-radio", "data-variant": kind, "data-size": dim,
+              "data-checked": checked ? "" : undefined, "data-disabled": off ? "" : undefined,
+              onClick: () => { if (!off && !checked) onChange?.(option.id); } },
+            checked ? h("span", { className: "buzz-radio-indicator" }) : null),
+          h("span", null,
+            h("span", { id: `${controlId}-label`, className: "buzz-choice-label" }, option.title),
+            option.description ? h("span", { id: `${controlId}-description`, className: "buzz-choice-description" }, option.description) : null));
+      }));
   };
 
   /** Checkbox.tsx (Base UI Checkbox.Root) without its label: the row names it. */
@@ -6457,7 +6491,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   return { LeftMeter, LogoTile, InitialTile, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
-    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
@@ -10417,6 +10451,799 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
 
 export { fleetOpenTarget, fleetOpen, fleetMatchesAskTarget, fleetCreateAskHandoff };
 
+// ---- Who an agent works for: the read model and the Black 4 calls -----------
+// Platform Control records, for each agent key, who it works for: the team at a
+// business (through the seat), one person (their own tools, narrowed by a
+// cap), or Black 4 staff. This file turns a recorded binding into the words the
+// screens show (Works for, what it can use, its status) and wraps the four
+// Platform Control operations behind one small client, so the screens never see
+// the operation names. On screen the words are always "works for", "can use",
+// "waiting for Dana to accept": never binding, principal, seat or key.
+
+/** The Platform Control operations (retail-edge #1924). `call(name, args)` is the Black 4 MCP. */
+const BINDING_OPERATIONS = Object.freeze({
+  set: "set_agent_binding",
+  list: "list_agent_bindings",
+  revoke: "revoke_agent_binding",
+  restore: "restore_agent_binding",
+});
+
+/** Every call the screens make, as Platform Control takes it. */
+function bindingsClient(call) {
+  if (typeof call !== "function") throw new Error("bindingsClient needs the Black 4 call(name, args) function.");
+  const list = async (args = {}) => {
+    const result = await call(BINDING_OPERATIONS.list, args);
+    return Array.isArray(result?.bindings) ? result.bindings : [];
+  };
+  return {
+    /** Agents bound in one business, for one person, or one agent. */
+    list,
+    /** The whole directory a staff member sees, revoked ones included. */
+    listAll: (args = {}) => list({ ...args, includeRevoked: true }),
+    /** Creates (or changes) who an agent works for. `draft` is bindingDraftToOperation()'s result. */
+    set: (draft) => call(BINDING_OPERATIONS.set, draft),
+    /** One agent's current record, revoked or not; null when Platform Control no longer has it. */
+    one: async (agentKey) => (await list({ agentKey, includeRevoked: true }))[0] ?? null,
+    /** The person's own Accept of a delegated agent: exactly what they saw (`revision` is the record's edit counter,
+     * bumped on every change; `updatedAt` is only for display).
+     * Platform Control answers 409 agent_binding_changed when it changed underneath them; that reads as one sentence
+     * and the screen fetches it again. Personal accounts are a separate step in their profile. */
+    accept: async (binding) => {
+      try {
+        return await call(BINDING_OPERATIONS.set, { agentKey: binding.agentKey, worksFor: "person", accept: true, revision: binding.revision });
+      } catch (failure) {
+        if (bindingChanged(failure)) throw Object.assign(new Error(BINDING_CHANGED_MESSAGE), { code: "agent_binding_changed", changed: true });
+        throw failure;
+      }
+    },
+    revoke: (agentKey) => call(BINDING_OPERATIONS.revoke, { agentKey }),
+    /** Staff only. */
+    restore: (agentKey) => call(BINDING_OPERATIONS.restore, { agentKey }),
+  };
+}
+
+const BINDING_CHANGED_MESSAGE = "This assistant changed since you opened it. Review it again.";
+const bindingChanged = (failure) => failure?.code === "agent_binding_changed" || failure?.serverCode === "agent_binding_changed"
+  || failure?.changed === true || failure?.data?.error?.code === "agent_binding_changed"
+  || /agent_binding_changed/.test(String(failure?.message ?? ""));
+const bindingUnavailable = (failure) => failure?.code === "unavailable"
+  || failure?.serverCode === "unknown_tool" || failure?.serverCode === "tool_not_found"
+  || /unknown tool|tool_not_found/i.test(String(failure?.message ?? ""));
+
+/** Strips Platform Control actor-ref prefixes ("black4-mcp:", "agent-host:") and trailing
+ * "|<client>|<agent>" metadata so live builtBy matches people and viewer emails. */
+function bindingActorEmail(ref) {
+  if (!ref) return null;
+  const cleaned = String(ref).replace(/^(?:black4-mcp|agent-host|platform-control|workos|user):/i, "").split("|")[0].trim();
+  return cleaned || null;
+}
+
+const bindingFirstName = (person) => {
+  const name = person?.name?.trim();
+  if (name) return name.split(/\s+/)[0];
+  const email = bindingActorEmail(person?.email) ?? "";
+  return email ? email.split("@")[0] : "them";
+};
+
+/** The person behind an email or actor ref, from the people the screen knows; the bare email otherwise. */
+function bindingPerson(email, people = []) {
+  const clean = bindingActorEmail(email);
+  if (!clean) return null;
+  const key = clean.toLowerCase();
+  return people.find((p) => String(p.email ?? "").toLowerCase() === key) ?? { email: clean, name: null };
+}
+
+/** One person as the viewer reads them: "you" / "your" when it is the viewer, else their first name. */
+function bindingWho(email, { people = [], viewerEmail = null, displayName = null } = {}) {
+  const clean = bindingActorEmail(email);
+  const person = bindingPerson(clean, people);
+  const resolved = displayName && !person?.name ? { ...(person ?? { email: clean }), name: displayName } : person;
+  const you = !!clean && !!viewerEmail && clean.toLowerCase() === String(viewerEmail).toLowerCase();
+  const first = bindingFirstName(resolved);
+  return { you, person: resolved, first, name: you ? "you" : first, Name: you ? "You" : first, poss: you ? "your" : `${first}'s`, Poss: you ? "Your" : `${first}'s`,
+    works: you ? "you work" : `${first} works`, can: you ? "you can" : `${first} can` };
+}
+
+/** Who the agent works for, in words: { kind, chip, sentence }. */
+function bindingWorksFor(binding, { people = [], businesses = [], viewerEmail = null } = {}) {
+  const businessName = (id) => businesses.find((b) => b.id === id)?.name ?? null;
+  const places = (binding.businessIds ?? []).map(businessName).filter(Boolean);
+  const at = places.length === 1 ? ` at ${places[0]}` : places.length > 1 ? ` at ${places.length} businesses` : "";
+  if (binding.worksFor === "staff") return { kind: "staff", chip: "Black 4 staff", sentence: "Works for Black 4 staff", places };
+  if (binding.worksFor === "person") {
+    const who = bindingWho(binding.principal?.email, { people, viewerEmail });
+    return { kind: "person", chip: who.Name, sentence: `Works for ${who.name}${at}`, person: who.person, you: who.you, places };
+  }
+  return { kind: "team", chip: "The team", sentence: `Works for the team${at}`, places };
+}
+
+const BINDING_TOOL_NAMES = Object.freeze({
+  shopify: "Shopify", ga: "Google Analytics", gmail: "Gmail", calendar: "Google Calendar", klaviyo: "Klaviyo", quickbooks: "QuickBooks", "google-marketing": "Google Marketing", linear: "Linear", hubspot: "HubSpot",
+});
+
+/** One tool as a word: "Shopify (read)". */
+function bindingToolLabel(id, { readOnly = false, names = BINDING_TOOL_NAMES } = {}) {
+  const name = names[id] ?? id;
+  return readOnly ? `${name} (read)` : name;
+}
+
+/** What the agent can use, as one line and as chips: team = its seat's tools; person = that
+ * person's own tools, narrowed by the cap; staff = answers Black 4 staff only. */
+function bindingCanUse(binding, { people = [], names = BINDING_TOOL_NAMES, seatTools = null, viewerEmail = null } = {}) {
+  if (binding.worksFor === "staff") return { line: "Answers Black 4 staff only.", chips: [] };
+  if (binding.worksFor === "team") {
+    const chips = (seatTools ?? []).map((id) => bindingToolLabel(id, { names }));
+    return { line: chips.length ? `Uses the team's tools: ${chips.join(", ")}` : "Uses the team's tools", chips };
+  }
+  const who = bindingWho(binding.principal?.email, { people, viewerEmail });
+  const tools = binding.tools;
+  if (!tools || tools.all) return { line: `Everything ${who.can} use`, chips: [], readOnly: false };
+  const readOnly = Array.isArray(tools.readOnly) ? tools.readOnly : [];
+  const chips = (tools.allowed ?? []).map((id) => bindingToolLabel(id, { readOnly: readOnly.includes(id), names }));
+  return { line: chips.length ? `Within ${who.poss} access: ${chips.join(", ")}` : `Within ${who.poss} access`, chips,
+    readOnly: chips.length > 0 && (tools.allowed ?? []).every((id) => readOnly.includes(id)) };
+}
+
+/** The agent's status, in Buzz's words. `tone` is a kit StatusBadge tone; a wait is never a warning colour.
+ *  working — in effect. waiting — delegated, the person hasn't accepted. later — recorded but not in effect yet
+ *  (Platform Control keeps a person's or staff agent inert until the new permissions are enabled): `detail` is the
+ *  one line under the badge, `more` says what is true until then and after. revoked — refused from its next request. */
+function bindingStatus(binding, { people = [], businesses = [], viewerEmail = null } = {}) {
+  const none = { detail: null, more: null, rowNote: null };
+  if (binding.revokedAt) return { ...none, id: "revoked", label: "Revoked", tone: "stopped", detail: "Refused from its next request." };
+  if (binding.worksFor === "person" && binding.delegated && !binding.acceptedAt) {
+    const who = bindingWho(binding.principal?.email, { people, viewerEmail });
+    return { ...none, id: "waiting", label: `Waiting for ${who.name} to accept`, tone: "unknown" };
+  }
+  if (binding.inEffect === false) {
+    const builder = bindingWho(binding.builtBy, { people, viewerEmail, displayName: binding.builtByName ?? null });
+    const person = binding.worksFor === "person" ? bindingWho(binding.principal?.email, { people, viewerEmail }) : builder;
+    const places = (binding.businessIds ?? []).map((id) => businesses.find((b) => b.id === id)?.name).filter(Boolean);
+    const only = places.length === 1 ? `only ${places[0]}` : places.length > 1 ? `only ${places.join(" and ")}` : "only where it was set up";
+    const until = binding.worksFor === "staff" ? `Until then: acts as ${builder.name}.` : `Until then: acts as ${builder.name} everywhere ${builder.works}. After: ${only}, only what ${person.name} chose.`;
+    return { id: "later", label: "Starts after the pilot", tone: "unknown",
+      detail: "Recorded, starts when the new permissions are enabled.", more: until,
+      rowNote: binding.worksFor === "staff" ? `until the pilot ends, it acts as ${builder.name}` : `until the pilot ends, it acts as ${builder.name} everywhere ${builder.works}` };
+  }
+  return { ...none, id: "working", label: "Working", tone: "ok", detail: "In effect." };
+}
+
+/** The person's own accounts (Gmail, Calendar): a separate step from accepting the agent, approved in My profile → AI apps.
+ *  Platform Control sends `personalAccess: null` to anyone other than the person (and before acceptance), so null
+ *  never means "not approved": for the person themselves it is omitted; for Admins/staff it says only the person sees it. */
+function bindingPersonalAccess(binding, { people = [], you = false } = {}) {
+  if (binding.worksFor !== "person") return null;
+  const first = bindingFirstName(bindingPerson(binding.principal?.email, people));
+  const own = you ? "Your" : `${first}'s`;
+  if (binding.personalAccess == null) {
+    if (you) return null;
+    return { id: "private", status: "private", line: `${own} own accounts: only ${first} sees or approves these`,
+      manage: `${first} manages them in their profile.`, you: false };
+  }
+  const status = binding.personalAccess === "allowed" ? "approved"
+    : binding.personalAccess === "pending" ? `waiting for ${you ? "you" : first} to approve`
+    : binding.personalAccess === "revoked" ? "closed" : null;
+  if (!status) return null;
+  return { id: binding.personalAccess, status, line: `${own} own accounts: ${status}`,
+    manage: you ? "Manage in your profile" : `${first} manages them in their profile.`, you };
+}
+
+/** Everything one row or card shows about an agent, from its binding. */
+function bindingView(binding, context = {}) {
+  const names = {
+    ...BINDING_TOOL_NAMES,
+    ...(context.names ?? {}),
+    ...(binding.toolLabels && typeof binding.toolLabels === "object" ? binding.toolLabels : {}),
+  };
+  const worksFor = bindingWorksFor(binding, context);
+  const status = bindingStatus(binding, context);
+  const canUse = bindingCanUse(binding, { ...context, names, seatTools: context.seatToolsOf?.(binding) ?? context.seatTools ?? null });
+  const builtByPerson = bindingPerson(binding.builtBy, context.people);
+  const builtByDisplay = binding.builtByName || builtByPerson?.name || builtByPerson?.email || null;
+  const builtByFirst = binding.builtByName ? bindingFirstName({ name: binding.builtByName }) : builtByPerson ? bindingFirstName(builtByPerson) : null;
+  return {
+    agentKey: binding.agentKey,
+    label: binding.label,
+    worksFor,
+    status,
+    canUse,
+    builtBy: builtByDisplay ? `Built by ${builtByDisplay}` : null,
+    by: builtByFirst ? `by ${builtByFirst}` : null,
+    personal: bindingPersonalAccess(binding, { people: context.people, you: context.viewerEmail && binding.principal?.email && context.viewerEmail.toLowerCase() === binding.principal.email.toLowerCase() }),
+    delegated: !!binding.delegated,
+    revoked: !!binding.revokedAt,
+    accepted: !!binding.acceptedAt,
+    inEffect: binding.inEffect !== false && !binding.revokedAt,
+  };
+}
+
+/** Which "works for" choices this viewer may make, the team first: an agent that belongs to the business is the
+ * normal case. A person's own assistant is the special case. A customer Admin never sees the staff choice. */
+function bindingWorksForChoices({ staff = false, admin = false, businessName = "your business" } = {}) {
+  if (!staff && !admin) return [{ id: "person", title: "Your own assistant", description: "Works for you, within your access. Nobody needs to accept it, and it ends when you leave the company." }];
+  const choices = [
+    { id: "team", title: `The team at ${businessName}`, description: `Belongs to ${businessName} and stays when people leave. Everyone there can ask it, and it uses the team's tools.` },
+    { id: "person", title: "A person's own assistant", description: "For an assistant that really is theirs. They accept it, you choose what it can use within their access, and it ends when they leave the company." },
+  ];
+  if (staff) choices.push({ id: "staff", title: "Me — Black 4 staff only", description: "Answers Black 4 staff only. Never a customer." });
+  return choices;
+}
+
+/** For a team agent: what it uses when someone on the team asks it for something. Phase 1 stores the
+ * team-tools mode only (per-asker narrowing returns in Phase 2 once the server persists answers_as
+ * and trusted asker delivery lands). A person's own assistant always intersects with the asker. */
+function bindingAskedByChoices(businessName = "the business") {
+  return [
+    { id: "team", title: `Use ${businessName}'s tools for anyone on the team`, description: "Anyone who can talk to it can see what those tools can see; changes that matter still need approval in Reviews." },
+  ];
+}
+const bindingAskedByLine = (draft, businessName = "the business") => draft.worksFor === "team"
+  ? `When someone on the team asks, it uses ${businessName}'s tools: anyone who can talk to it can see what those tools can see. Changes that matter still need approval in Reviews.`
+  : draft.worksFor === "person" ? (() => { const who = bindingWho(draft.personEmail, { people: draft.people ?? [], viewerEmail: draft.viewerEmail ?? null });
+    return `When anyone other than ${who.name} asks, it only uses what both of ${who.you ? "you" : "them"} can use.`; })() : null;
+
+/** Who in a shared channel may ask a team agent to use the team's tools: the agent's Audience in Buzz (not a field
+ * of set_agent_binding). The business's own people is the default; Everyone is only for an agent holding no business data. */
+function bindingAudienceOptions(business) {
+  return [
+    { id: business?.id ? `business:${business.id}` : "business", label: `People at ${business?.name ?? "the business"}` },
+    { id: "anyone", label: "Everyone in the channel", detail: "Only for an agent that holds no business data" },
+    { id: "staff", label: "Black 4 staff" },
+  ];
+}
+const bindingAudienceLine = (draft, business) => draft.worksFor !== "team" ? null
+  : draft.audience === "anyone" ? "Everyone in the channel can ask it, including guests."
+  : draft.audience === "staff" ? "Only Black 4 staff can ask it."
+  : `People at ${business?.name ?? "the business"} can ask it in the channel; nobody else.`;
+
+/** How a business runs agents: everyone on their own model subscription, Black 4 running them on a monthly
+ * invoice, or a mix the builder asks about. Not part of who the agent works for: it is the agent's "Pays with" in
+ * Buzz, so set_agent_binding never carries it. Accepting an agent never moves anyone's model sign-in. */
+const BINDING_POLICIES = Object.freeze({
+  byo: { id: "byo", label: "Everyone brings their own Claude" },
+  black4: { id: "black4", label: "Black 4 runs agents and invoices monthly" },
+  mix: { id: "mix", label: "A mix" },
+});
+
+/** Whose subscription the agent runs on, as one line, and the choice to make under a mix.
+ * `draft.runsOn` ("own" | "black4") is that choice. */
+function bindingRunsOn(draft, policy = "black4", { people = [], businesses = [], viewerEmail = null } = {}) {
+  const business = businesses.find((b) => b.id === draft.businessId)?.name ?? "the business";
+  const ownLabel = draft.worksFor === "person" ? `${bindingWho(draft.personEmail, { people, viewerEmail }).poss} own Claude subscription`
+    : draft.worksFor === "staff" ? "your own Claude subscription" : `${business}'s Claude subscription`;
+  const own = { id: "own", title: ownLabel[0].toUpperCase() + ownLabel.slice(1), line: `Runs on ${ownLabel}` };
+  const black4 = { id: "black4", title: `Black 4, on ${business}'s monthly invoice`, line: `Runs on Black 4, on ${business}'s monthly invoice` };
+  if (policy === "byo") return { choice: null, chosen: own, line: own.line };
+  if (policy === "mix") {
+    const chosen = draft.runsOn === "own" ? own : draft.runsOn === "black4" ? black4 : null;
+    return { choice: [own, black4], chosen, line: chosen?.line ?? "Choose whose subscription it runs on" };
+  }
+  return { choice: null, chosen: black4, line: black4.line };
+}
+
+/** The draft the builder keeps, as set_agent_binding takes it. Throws a plain sentence when a step was skipped. */
+function bindingDraftToOperation(draft) {
+  const label = String(draft.label ?? "").trim();
+  if (!label) throw new Error("Give the agent a name.");
+  if (!draft.agentKey) throw new Error("The agent needs its key first.");
+  if (draft.worksFor === "staff") return { agentKey: draft.agentKey, worksFor: "staff", label };
+  if (!draft.businessId) throw new Error("Choose a business.");
+  if (draft.worksFor === "team") return { agentKey: draft.agentKey, worksFor: "team", businessId: draft.businessId, label };
+  if (draft.worksFor === "person") {
+    if (!draft.personEmail) throw new Error("Choose who it works for.");
+    if (draft.allTools === true) {
+      return { agentKey: draft.agentKey, worksFor: "person", businessId: draft.businessId, personEmail: draft.personEmail, label, tools: { all: true } };
+    }
+    const allowed = [...new Set(draft.tools ?? [])];
+    if (!allowed.length) throw new Error("Choose at least one thing it can use.");
+    const readOnlyIds = Array.isArray(draft.readOnlyIds)
+      ? draft.readOnlyIds.filter((id) => allowed.includes(id))
+      : draft.readOnly ? allowed : [];
+    return { agentKey: draft.agentKey, worksFor: "person", businessId: draft.businessId, personEmail: draft.personEmail, label,
+      tools: { all: false, allowed, ...(readOnlyIds.length ? { readOnly: readOnlyIds } : {}) } };
+  }
+  throw new Error("Choose who it works for.");
+}
+
+/** What happens next, in plain words, for the confirmation step. */
+function bindingNextSteps(draft, { people = [], businesses = [], viewerEmail = null } = {}) {
+  const business = businesses.find((b) => b.id === draft.businessId)?.name ?? "the business";
+  if (draft.worksFor === "staff") return [
+    `${draft.label || "It"} answers Black 4 staff only and never a customer.`,
+    "It starts after the pilot. Until then it acts as you.",
+  ];
+  if (draft.worksFor === "team") return [
+    `${draft.label || "It"} joins the team at ${business} and uses the team's tools.`,
+    "Everyone there can ask it. It starts working right away.",
+  ];
+  const who = bindingWho(draft.personEmail, { people, viewerEmail });
+  const first = who.first;
+  const toolNames = { ...BINDING_TOOL_NAMES, ...(draft.toolNames ?? {}) };
+  const tools = draft.allTools === true ? [] : (draft.tools ?? []).map((id) => bindingToolLabel(id, { readOnly: !!draft.readOnly, names: toolNames }));
+  if (who.you) return [
+    "It's yours: nobody needs to accept it.",
+    draft.allTools === true ? "It can use everything you can use, starting when the new permissions are enabled."
+      : tools.length ? `It can use ${tools.join(" and ")} within your access, starting when the new permissions are enabled.` : "It works within your access, starting when the new permissions are enabled.",
+    "Your own email and calendar stay closed until you approve them in your profile.",
+  ];
+  return [
+    `${first} gets a request to accept.`,
+    draft.allTools === true ? `Once ${first} accepts, it can use everything ${first} can use.`
+      : tools.length ? `Once ${first} accepts, it can use ${tools.join(" and ")} within ${first}'s access.` : `Once ${first} accepts, it works within ${first}'s access.`,
+    `${first}'s own email and calendar stay closed until ${first} approves them in their profile.`,
+  ];
+}
+
+/** Human label for a connector slug from discover_business_tools (e.g. "google-marketing" -> "Google Marketing"). */
+function bindingConnectorLabel(slug) {
+  if (!slug) return null;
+  const key = String(slug).trim().toLowerCase();
+  if (!key) return null;
+  if (BINDING_TOOL_NAMES[key]) return BINDING_TOOL_NAMES[key];
+  return key.split(/[-_\s]+/).filter(Boolean).map((part) => part[0].toUpperCase() + part.slice(1)).join(" ");
+}
+
+const BINDING_ROLE_LABELS = Object.freeze({
+  "business-admin": "Admin",
+  "business-reviewer": "Reviewer",
+  "business-teammate": "Teammate",
+  "business-viewer": "Viewer",
+});
+
+/** Derives the viewer role and build-agent permission from `whoami` (`account`) for one business.
+ * When `businessId` is given and absent from `account.businesses`, never falls back to Admin in another business. */
+function bindingViewerOf(account, businessId = null) {
+  if (!account?.kind) return null;
+  const staff = account.kind === "staff";
+  const rows = Array.isArray(account.businesses) ? account.businesses : [];
+  const isAdminRow = (row) => Boolean(row && (row.admin === true || (Array.isArray(row.permissions) && row.permissions.includes("users:manage"))));
+  const canBuildRow = (row) => Boolean(row && (isAdminRow(row) || row.buildAgents === true));
+  if (staff) return { email: account.email ?? null, name: account.name ?? null, staff: true, admin: true, canBuild: true };
+  if (businessId) {
+    const active = rows.find((b) => b.businessId === businessId) ?? null;
+    return { email: account.email ?? null, name: account.name ?? null, staff: false, admin: isAdminRow(active), canBuild: canBuildRow(active) };
+  }
+  return { email: account.email ?? null, name: account.name ?? null, staff: false, admin: rows.some(isAdminRow), canBuild: rows.some(canBuildRow) };
+}
+
+/** Delegated assistants waiting on this viewer to accept. */
+function pendingBindingsFor(bindings = [], viewerEmail = null) {
+  if (!viewerEmail || !Array.isArray(bindings)) return [];
+  const me = String(viewerEmail).toLowerCase();
+  return bindings.filter((b) => b && b.worksFor === "person" && b.delegated && !b.acceptedAt && !b.revokedAt
+    && String(b.principal?.email ?? "").toLowerCase() === me);
+}
+
+/** Reads live bindings plus best-effort people & tool labels from Platform Control.
+ * Returns `{ supported: false, ... }` quietly against a server that has not shipped #1924 yet. */
+async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
+  const empty = { supported: false, bindings: [], people: [], tools: [], seatTools: [], names: {} };
+  if (typeof call !== "function" || !viewer) return empty;
+  const client = bindingsClient(call);
+  let bindings = [];
+  try {
+    if (viewer.staff) {
+      bindings = await client.listAll(businessId ? { businessId } : {});
+    } else {
+      const queries = [client.list({})];
+      if (businessId) queries.push(client.list({ businessId }).catch(() => []));
+      const lists = await Promise.all(queries);
+      const seen = new Map();
+      for (const rows of lists) {
+        for (const row of rows) {
+          if (row?.agentKey) seen.set(String(row.agentKey).toLowerCase(), row);
+        }
+      }
+      bindings = [...seen.values()];
+    }
+  } catch (failure) {
+    if (bindingUnavailable(failure)) return empty;
+    throw failure;
+  }
+
+  const names = {};
+  for (const b of bindings) {
+    if (b?.toolLabels && typeof b.toolLabels === "object") Object.assign(names, b.toolLabels);
+  }
+  const peopleByEmail = new Map();
+  if (viewer.email) {
+    peopleByEmail.set(viewer.email.toLowerCase(), { email: viewer.email, name: viewer.name ?? null, staff: !!viewer.staff });
+  }
+  const toolsById = new Map();
+  const seatTools = [];
+
+  if (businessId) {
+    const reads = [];
+    if (viewer.staff || viewer.admin) {
+      // list_customer_access contract: { memberships[], toolAccess: { tools: [{ connectionId, label, provider }] }, staff[] }.
+      reads.push(call("list_customer_access", { businessId }).then((data) => {
+        const memberships = Array.isArray(data?.memberships) ? data.memberships : [];
+        for (const member of memberships) {
+          if (!member?.email || member.agent || member.status === "inactive" || member.status === "removal_pending") continue;
+          const key = String(member.email).toLowerCase();
+          peopleByEmail.set(key, {
+            email: member.email,
+            name: member.name || null,
+            role: BINDING_ROLE_LABELS[member.roleSlug] ?? member.roleSlug ?? undefined,
+            staff: false,
+            buildAgents: member.buildAgents === true,
+          });
+        }
+        const staffRows = Array.isArray(data?.staff) ? data.staff : [];
+        for (const member of staffRows) {
+          if (!member?.email) continue;
+          const key = String(member.email).toLowerCase();
+          if (!peopleByEmail.has(key)) peopleByEmail.set(key, { email: member.email, name: member.name || null, staff: true });
+        }
+        const accessTools = Array.isArray(data?.toolAccess?.tools) ? data.toolAccess.tools : [];
+        for (const conn of accessTools) {
+          const id = conn?.connectionId;
+          if (!id) continue;
+          const label = conn.label || bindingConnectorLabel(conn.provider) || id;
+          names[id] = label;
+          toolsById.set(id, { id, name: label, description: bindingConnectorLabel(conn.provider) ?? undefined });
+          if (!seatTools.includes(id)) seatTools.push(id);
+        }
+      }, () => {}));
+    }
+    // discover_business_tools contract: { tools: [{ connectionId, connector, catalogId, ... }] }.
+    reads.push(call("discover_business_tools", { businessId }).then((data) => {
+      const discovered = Array.isArray(data?.tools) ? data.tools : [];
+      for (const conn of discovered) {
+        const id = conn?.connectionId;
+        if (!id) continue;
+        const fallbackLabel = bindingConnectorLabel(conn.connector) ?? bindingConnectorLabel(conn.catalogId) ?? id;
+        if (!names[id]) names[id] = fallbackLabel;
+        if (!toolsById.has(id)) toolsById.set(id, { id, name: names[id], description: conn.brand ?? undefined });
+        if (!seatTools.includes(id)) seatTools.push(id);
+      }
+    }, () => {}));
+    await Promise.all(reads);
+  }
+
+  return {
+    supported: true,
+    bindings,
+    people: [...peopleByEmail.values()],
+    tools: [...toolsById.values()],
+    seatTools,
+    names,
+  };
+}
+
+/** True when `next` should replace `prev` in a card's local state: different key, strictly higher revision,
+ * or on an equal revision anything that does not roll back acceptedAt/revokedAt (so personalAccess and lastUsedAt
+ * updates from /profile or refreshes still flow through). */
+function bindingShouldUpdate(prev, next) {
+  if (!next) return false;
+  if (!prev || prev.agentKey !== next.agentKey) return true;
+  const prevRev = Number(prev.revision ?? 0);
+  const nextRev = Number(next.revision ?? 0);
+  if (nextRev !== prevRev) return nextRev > prevRev;
+  if (prev.acceptedAt && !next.acceptedAt) return false;
+  if (prev.revokedAt && !next.revokedAt) return false;
+  return true;
+}
+
+export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, BINDING_CHANGED_MESSAGE, bindingsClient, bindingChanged, bindingUnavailable, bindingActorEmail, bindingPerson, bindingFirstName, bindingWho, bindingWorksFor, bindingAudienceOptions, bindingAudienceLine, bindingToolLabel, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps, bindingViewerOf, pendingBindingsFor, loadLiveBindings, bindingShouldUpdate };
+
+// ---- Who an agent works for: the screens -------------------------------------
+// Drawn only with the Buzz UI kit (kit/buzz-ui.js). Four screens around one
+// agent: the builder (who it works for, which business and what it can use,
+// what happens next), the person's request card (Accept / Not now), the agent's
+// Works for card on its profile, and the list of agents with Works for + status.
+// Everything reads from src/fleet/bindings.js; the screens never see an
+// operation name or a field like inEffect.
+
+/**
+ * `source`: object or `() => object` returning { client (bindingsClient), viewer {email, name, staff, admin},
+ *   people, businesses, tools, seatTools, names, policy ("byo" | "black4" | "mix"),
+ *   agentOf(agentKey) → {name, picture}, openProfile(email) }.
+ * Passing a getter lets callers build the screen components once and keep React state across re-renders.
+ */
+function agentBuilderScreens(React, sourceInput) {
+  const readSource = typeof sourceInput === "function" ? sourceInput : () => sourceInput;
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const {
+    PanelHeader, PanelBody, Subview, IconButton, Button, Group, Row, Pill, SwitchRow, Checkbox, ChoiceCards, Stack, Actions, SectionTitle,
+    InfoCard, Chip, ChipRow, Avatar, Lines, Line, Strong, Caption, Heading, QuietLine, DecisionBar, DecisionCard, Byline, StatusBadge,
+    AgentGrid, AgentCard, EmptyState, Alert,
+  } = ui;
+  const people = () => readSource()?.people ?? [];
+  const businesses = () => readSource()?.businesses ?? [];
+  const companyTools = () => (readSource()?.tools ?? []).filter((t) => !t.personal);
+  const personalTools = () => (readSource()?.tools ?? []).filter((t) => t.personal);
+  const names = () => ({ ...(readSource()?.names ?? {}), ...Object.fromEntries((readSource()?.tools ?? []).map((t) => [t.id, t.name])) });
+  const context = () => ({ people: people(), businesses: businesses(), seatTools: readSource()?.seatTools ?? null, viewerEmail: readSource()?.viewer?.email ?? null, names: names() });
+  const agentOf = (key) => readSource()?.agentOf?.(key) ?? { name: "Agent", picture: undefined };
+  const isYou = (email) => { const clean = bindingActorEmail(email); return !!clean && !!readSource()?.viewer?.email && clean.toLowerCase() === readSource().viewer.email.toLowerCase(); };
+  const whoIs = (email) => bindingWho(email, context());
+  /** Platform Control said the record changed underneath the viewer: say so, and read it again. */
+  const refetch = async (agentKey) => { try { return await readSource()?.client?.one(agentKey); } catch { return null; } };
+
+  /** An agent's identity line: its portrait, name and where it was made. */
+  const Identity = ({ agent, under, badge }) => h(ChipRow, null,
+    h(Avatar, { name: agent.name, picture: agent.picture, size: "compact", shape: "squircle" }),
+    Lines(badge ? h(ChipRow, null, Strong(agent.name), badge) : Strong(agent.name), under ? Caption(under) : null));
+
+  const STEPS = ["Who it works for", "What it can use", "What happens next"];
+
+  /** The builder: three steps, then the agent as the list will show it. `initial` lets a caller open it at a step
+   * with a draft already filled in; `onDone(binding)` and `onClose()` return to the list. */
+  const AgentBuilder = ({ agent, initial = {}, onDone, onClose }) => {
+    const src = readSource() ?? {};
+    const staff = !!src.viewer?.staff;
+    const admin = !!src.viewer?.admin;
+    // Admins and staff choose who it works for. Anyone else only ever makes their own assistant: the builder opens on what it can use.
+    const canChoose = staff || admin;
+    const firstStep = canChoose ? 1 : 2;
+    const [step, setStep] = React.useState(initial.step ?? firstStep);
+    const [draft, setDraft] = React.useState(() => ({
+      agentKey: agent.key, label: agent.name, worksFor: canChoose ? "team" : "person", businessId: businesses()[0]?.id ?? null, personEmail: canChoose ? null : src.viewer?.email ?? null,
+      allTools: companyTools().length === 0, tools: companyTools().map((t) => t.id), readOnly: true, runsOn: null, askedBy: "team", audience: businesses()[0]?.id ? `business:${businesses()[0].id}` : "business", ...(initial.draft ?? {}),
+    }));
+    const [busy, setBusy] = React.useState(false);
+    const [error, setError] = React.useState(null);
+    const [made, setMade] = React.useState(initial.made ?? null);
+    const patch = (next) => setDraft((cur) => ({ ...cur, ...next }));
+    const choices = bindingWorksForChoices({ staff, admin, businessName: businesses().find((b) => b.id === draft.businessId)?.name ?? businesses()[0]?.name ?? "your business" });
+    const business = businesses().find((b) => b.id === draft.businessId) ?? null;
+    const runsOn = bindingRunsOn(draft, src.policy ?? "black4", context());
+    const who = draft.worksFor === "person" ? whoIs(draft.personEmail) : null;
+    const first = who?.first ?? null;
+    const self = !!who?.you;
+    const delegated = draft.worksFor === "person" && !self;
+    const stepNumber = step === "done" ? null : `Step ${step - firstStep + 1} of ${4 - firstStep}`;
+
+    const ready = step === 1 ? !!draft.worksFor
+      : step === 2 ? (draft.worksFor === "staff" || (!!draft.businessId && (draft.worksFor === "team" || (!!draft.personEmail && (draft.allTools === true || draft.tools.length > 0)))))
+      : step === 3 ? !runsOn.choice || !!runsOn.chosen
+      : true;
+
+    const create = async () => {
+      setBusy(true); setError(null);
+      try {
+        const operation = bindingDraftToOperation(draft);
+        const result = await src.client.set(operation);
+        // What Platform Control recorded is what the done screen shows: it decides delegated, accepted and in effect.
+        const made = result?.binding ?? { ...operation, principal: operation.personEmail ? { email: operation.personEmail } : null, businessIds: operation.businessId ? [operation.businessId] : [], delegated, acceptedAt: delegated ? null : new Date().toISOString() };
+        setMade(made);
+        setStep("done");
+        onDone?.(made);
+      } catch (failure) { setError(String(failure?.message ?? failure)); }
+      finally { setBusy(false); }
+    };
+
+    const stepOne = h(Stack, { gap: 4 },
+      Heading("Who does it work for?"),
+      h(ChoiceCards, { label: "Who it works for", value: draft.worksFor, options: choices, disabled: busy,
+        onChange: (worksFor) => patch({ worksFor, ...(worksFor === "person" && !draft.personEmail ? { personEmail: people().find((p) => !p.staff && !isYou(p.email))?.email ?? null } : {}) }) }));
+
+    const toolRows = companyTools().map((tool) => h(Row, { key: tool.id, title: tool.name, description: tool.description,
+      trailing: h(Checkbox, { label: tool.name, checked: draft.tools.includes(tool.id), disabled: busy,
+        onCheckedChange: (on) => patch({ tools: on ? [...new Set([...draft.tools, tool.id])] : draft.tools.filter((id) => id !== tool.id) }) }) }));
+    const stepTwo = h(Stack, { gap: 4 },
+      Heading(draft.worksFor === "staff" ? "Where it works" : "Which business, and what it can use"),
+      draft.worksFor === "staff"
+        ? h(InfoCard, { glyph: "lock", tone: "blue", title: "Answers Black 4 staff only", lead: "It never answers a customer, in any community." },
+            Caption("No business to choose: it works across Black 4 for staff."))
+        : h(Group, null,
+            h(Row, { title: "Business", trailing: h(Pill, { label: "Business", value: draft.businessId ?? "", disabled: busy,
+              options: businesses().map((b) => ({ id: b.id, label: b.name })), onChange: (businessId) => patch({ businessId }) }) }),
+            draft.worksFor === "person" ? h(Row, { title: "Works for", description: self ? "Your own assistant. Nobody needs to accept it." : "They get a request to accept it.",
+              trailing: canChoose ? h(Pill, { label: "Works for", value: draft.personEmail ?? "", disabled: busy,
+                options: people().filter((p) => !p.staff).map((p) => ({ id: p.email, label: isYou(p.email) ? `${p.name ?? p.email} (you)` : p.name ?? p.email, detail: p.role })), onChange: (personEmail) => patch({ personEmail }) })
+                : Caption("You") }) : null),
+      draft.worksFor === "team" ? h(InfoCard, { glyph: "people", tone: "green", title: "Uses the team's tools", lead: business ? `Everything the team at ${business.name} has connected.` : "Everything the team has connected." },
+        h(ChipRow, null, ...(src.seatTools ?? []).map((id) => h(Chip, { key: id, label: names()[id] ?? id })))) : null,
+      draft.worksFor === "team" ? h(Stack, { gap: 2 },
+        h(SectionTitle, { title: "Who can ask it" }),
+        h(Group, null, h(Row, { title: "Who can ask it", description: "In a shared channel, who may ask it to use those tools.",
+          trailing: h(Pill, { label: "Who can ask it", value: draft.audience ?? "", disabled: busy, options: bindingAudienceOptions(business), onChange: (audience) => patch({ audience }) }) })),
+        h(QuietLine, { glyph: "people" }, bindingAskedByLine({ ...draft, worksFor: "team" }, business?.name ?? "the business"))) : null,
+      draft.worksFor === "person" ? h(Stack, { gap: 2 },
+        h(SectionTitle, { title: `What it can use, within ${who?.poss ?? "their"} access`, subtitle: self ? "Only company tools you already can use. Nothing it does reaches past you." : `Only company tools ${first ?? "they"} already can use. Nothing it does reaches past ${first ?? "them"}.` }),
+        h(Group, null,
+          h(SwitchRow, {
+            label: self ? "All of your tools" : `All of ${first ?? "their"}'s tools`,
+            description: self ? "Matches your company tools automatically as your access changes." : `Matches ${first ?? "their"}'s company tools automatically as their access changes.`,
+            checked: draft.allTools === true,
+            disabled: busy || companyTools().length === 0,
+            onCheckedChange: (allTools) => patch({ allTools, ...(!allTools && !draft.tools.length ? { tools: companyTools().map((t) => t.id) } : {}) }),
+          }),
+          ...(draft.allTools === true ? [] : [
+            ...toolRows,
+            h(SwitchRow, { label: "Read only", description: "It can look things up, never change them.", checked: !!draft.readOnly, disabled: busy, onCheckedChange: (readOnly) => patch({ readOnly }) }),
+          ])),
+        h(QuietLine, { glyph: "people" }, bindingAskedByLine({ ...draft, people: people(), viewerEmail: src.viewer?.email ?? null })),
+        h(QuietLine, { glyph: "lock" }, self
+          ? `Your own accounts (${personalTools().map((t) => t.name).join(", ") || "email, calendar"}) are a separate step. You approve each one in your profile if it ever asks.`
+          : `${first ?? "Their"}'s own accounts (${personalTools().map((t) => t.name).join(", ") || "email, calendar"}) are a separate step. ${first ?? "They"} approves each one in their profile if it ever asks.`)) : null);
+
+    const summaryChips = draft.worksFor === "person"
+      ? (draft.allTools === true ? [] : draft.tools.map((id) => bindingToolLabel(id, { readOnly: !!draft.readOnly, names: names() })))
+      : draft.worksFor === "team" ? (src.seatTools ?? []).map((id) => names()[id] ?? id) : [];
+    const worksForLine = draft.worksFor === "staff" ? "Works for Black 4 staff"
+      : draft.worksFor === "person" ? `Works for ${who?.name ?? first}${business ? ` at ${business.name}` : ""}` : `Works for the team${business ? ` at ${business.name}` : ""}`;
+    const askedLine = bindingAskedByLine({ ...draft, people: people(), viewerEmail: src.viewer?.email ?? null }, business?.name);
+    const audienceLine = bindingAudienceLine(draft, business);
+    const stepThree = h(Stack, { gap: 4 },
+      Heading("What happens next"),
+      h(InfoCard, null,
+        h(Identity, { agent, under: worksForLine, badge: delegated ? h(Chip, { label: `Waiting for ${first} to accept`, glyph: "clock" }) : null }),
+        summaryChips.length ? h(ChipRow, null, ...summaryChips.map((label) => h(Chip, { key: label, label }))) : Caption(bindingCanUse({ worksFor: draft.worksFor, principal: draft.personEmail ? { email: draft.personEmail } : null, tools: draft.allTools === true ? { all: true } : null }, context()).line),
+        Caption(runsOn.line)),
+      h(Stack, { gap: 2 }, ...bindingNextSteps({ ...draft, toolNames: names() }, context()).map((text, i) => Line(text, { key: i })),
+        audienceLine ? Line(audienceLine, { key: "audience" }) : null,
+        askedLine ? Line(askedLine, { key: "asked" }) : null),
+      runsOn.choice ? h(Stack, { gap: 2 },
+        h(SectionTitle, { title: "Whose subscription it runs on" }),
+        h(ChoiceCards, { label: "Whose subscription it runs on", variant: "default", value: draft.runsOn ?? "", disabled: busy,
+          options: runsOn.choice.map((option) => ({ id: option.id, title: option.title })), onChange: (runsOn) => patch({ runsOn }) })) : null,
+      h(QuietLine, { glyph: "key" }, "Accepting an agent never moves anyone's model sign-in."),
+      error ? Alert(error) : null);
+
+    const done = made ? (() => {
+      // The record as Platform Control returned it; nothing about its state is assumed here.
+      const view = bindingView(made, context());
+      return h(Stack, { gap: 4 },
+        h(AgentGrid, { label: "The new agent", rows: true }, h(WorksForRow, { agent, view })),
+        view.status.detail ? Caption(view.status.detail) : null,
+        h(Stack, { gap: 2 }, ...bindingNextSteps({ ...draft, toolNames: names() }, context()).map((text, i) => Line(text, { key: i }))),
+        h(Actions, null, h(Button, { variant: "prominent", size: "sm", onClick: onClose }, "Done"),
+          view.worksFor.kind === "person" && src.openProfile ? h(Button, { variant: "outline", size: "sm", onClick: () => src.openProfile(made.principal?.email) }, view.worksFor.you ? "Open my profile" : `Open ${first}'s profile`) : null));
+    })() : null;
+
+    const body = step === 1 ? stepOne : step === 2 ? stepTwo : step === 3 ? stepThree : done;
+    const header = h(PanelHeader, {
+      title: step === "done" ? `${agent.name} is set up` : "New agent",
+      meta: step === "done" ? null : Caption(`${stepNumber} · ${STEPS[step - 1]}`),
+      navigation: h(IconButton, { glyph: "back", label: step === firstStep || step === "done" ? "Back to agents" : "Previous step", disabled: busy,
+        onClick: () => (step === firstStep || step === "done" ? onClose?.() : setStep(step - 1)) }),
+    });
+    const footer = step === "done" ? null : h(DecisionBar, { status: Caption(step === 1 ? "Pick one. You can stop it later from the agent's profile." : step === 2 ? worksForLine : runsOn.line) },
+      step > firstStep ? h(Button, { variant: "outline", size: "sm", disabled: busy, onClick: () => setStep(step - 1) }, "Back") : h(Button, { variant: "outline", size: "sm", disabled: busy, onClick: onClose }, "Cancel"),
+      step < 3 ? h(Button, { variant: "prominent", size: "sm", disabled: !ready || busy, onClick: () => setStep(step + 1) }, "Continue")
+        : h(Button, { variant: "prominent", size: "sm", disabled: !ready, loading: busy, onClick: create }, delegated ? `Send to ${first}` : "Create"));
+    return h(Subview, { header, footer }, h(PanelBody, { narrow: true }, h(Stack, { gap: 4 },
+      step === "done" ? null : h(Identity, { agent, under: agent.madeIn ? `Made in Buzz · ${agent.madeIn}` : "Made in Buzz" }), body)));
+  };
+
+  /** The request the person gets: who set it up, what it can use, Accept or Not now. The card shows the record as
+   * Platform Control returns it; after Accept that record says whether it is in effect yet. `state` may force
+   * "declined" (or "accepted" for a record that already carries acceptedAt). */
+  const AgentRequestCard = ({ binding, state: given, onAccepted, onDeclined }) => {
+    const src = readSource() ?? {};
+    const [current, setCurrent] = React.useState(binding);
+    React.useEffect(() => {
+      setCurrent((prev) => (bindingShouldUpdate(prev, binding) ? binding : prev));
+    }, [binding]);
+    const [declined, setDeclined] = React.useState(given === "declined");
+    const [busy, setBusy] = React.useState(false);
+    const [error, setError] = React.useState(null);
+    const agent = agentOf(current.agentKey);
+    const view = bindingView(current, context());
+    const state = declined ? "declined" : view.accepted || given === "accepted" ? "accepted" : "waiting";
+    const builder = bindingPerson(current.builtBy, people());
+    const builderName = current.builtByName || builder?.name || builder?.email || "Someone";
+    const business = view.worksFor.places[0] ?? null;
+    const run = async (action) => {
+      setBusy(true); setError(null);
+      try {
+        if (action === "accept") {
+          const result = await src.client.accept(current);
+          if (result?.binding) setCurrent(result.binding);
+          onAccepted?.(result?.binding ?? current);
+        } else { setDeclined(true); onDeclined?.(); }
+      } catch (failure) {
+        setError(String(failure?.message ?? failure));
+        if (bindingChanged(failure)) { const fresh = await refetch(current.agentKey); if (fresh) setCurrent(fresh); }
+      } finally { setBusy(false); }
+    };
+    const header = [h(Byline, { key: "by", avatar: h(Avatar, { name: builderName, picture: builder?.picture, size: "tiny" }), name: builderName,
+      detail: state === "accepted" ? "set up an assistant for you · you accepted" : state === "declined" ? "set up an assistant for you · not now" : "set up an assistant for you" })];
+    const footer = state === "waiting" ? h(DecisionBar, { status: error ? Alert(error) : Caption("Accept the assistant. It can use the company tools shown here when the new permissions are enabled. Your personal accounts stay locked until you approve them separately.") },
+      h(Button, { variant: "prominent", size: "sm", loading: busy, onClick: () => run("accept") }, "Accept"),
+      h(Button, { variant: "outline", size: "sm", disabled: busy, onClick: () => run("decline") }, "Not now"))
+      : h(DecisionBar, { status: state === "accepted"
+        ? h(ChipRow, null, h(StatusBadge, { tone: view.status.tone }, view.status.label),
+            Caption(view.inEffect ? `In effect: ${agent.name} works for you${business ? ` at ${business}` : ""}.` : "Recorded, starts when the new permissions are enabled."))
+        : Caption("Hidden for now. It stays in Team Agents until you accept.") });
+    return h(DecisionCard, { label: `${agent.name}: a request to accept`, header, footer },
+      h(Identity, { agent, under: state === "accepted" ? `Works for you${business ? ` at ${business}` : ""}` : `Would work for you${business ? ` at ${business}` : ""}` }),
+      h(Stack, { gap: 2 },
+        Heading("What it can use"),
+        view.canUse.chips.length ? h(ChipRow, null, ...view.canUse.chips.map((label) => h(Chip, { key: label, label }))) : Caption(view.canUse.line),
+        Caption(view.canUse.readOnly ? "Read only: it can look things up, never change them." : "Within your access, nothing more.")),
+      state === "accepted" ? h(QuietLine, { glyph: "lock" }, `Your own accounts (${personalTools().map((t) => t.name).join(", ") || "email, calendar"}) are still locked to it. If it ever asks, you approve each one in your profile.`) : null,
+      state === "accepted" && src.openProfile ? h(Actions, null, h(Button, { variant: "link", size: "text", onClick: () => src.openProfile(src.viewer?.email) }, "Open my profile")) : null);
+  };
+
+  /** One agent in the list: name, who it works for, its status and what it can use. The status reads once, in the
+   * badge; a status with more to say ("acts as Maya until then") adds it to the line under the name. */
+  const WorksForRow = ({ agent, view, selected = false, onSelect, onOpen, action }) => {
+    const status = view.status;
+    const summary = status.rowNote ? `${view.worksFor.sentence} · ${status.rowNote}` : view.worksFor.sentence;
+    const uses = view.canUse.chips.length ? view.canUse.chips.join(", ") : view.canUse.line?.replace(/\.$/, "");
+    return h(AgentCard, { name: agent.name ?? view.label, picture: agent.picture, compact: true, selected, unavailable: view.revoked,
+      badge: h(Chip, { label: view.worksFor.chip, glyph: view.worksFor.kind === "team" ? "people" : view.worksFor.kind === "staff" ? "lock" : "user" }),
+      summary, detail: [uses, view.by].filter(Boolean).join(" · "),
+      action: action ?? h(StatusBadge, { tone: status.tone }, status.label),
+      onSelect, onOpen });
+  };
+
+  /** The agents, each with Works for + status. `bindings` are what list_agent_bindings returned. */
+  const AgentsWorksForList = ({ bindings, selectedKey = null, onSelect, onRestore }) => {
+    const staff = !!readSource()?.viewer?.staff;
+    const rows = bindings.map((binding) => ({ binding, view: bindingView(binding, context()), agent: agentOf(binding.agentKey) }));
+    const live = rows.filter((r) => !r.view.revoked);
+    const revoked = rows.filter((r) => r.view.revoked);
+    const row = (r) => h(WorksForRow, { key: r.binding.agentKey, agent: r.agent, view: r.view, selected: r.binding.agentKey === selectedKey,
+      onSelect: () => onSelect?.(r.binding.agentKey), onOpen: () => onSelect?.(r.binding.agentKey),
+      action: r.view.revoked && staff && onRestore ? h(Button, { size: "sm", variant: "outline", onClick: () => onRestore(r.binding) }, "Restore") : undefined });
+    if (!rows.length) return h(EmptyState, { glyph: "robot", title: "No agents yet", description: "New agent sets one up and says who it works for." });
+    return h(Stack, { gap: 4 },
+      h(AgentGrid, { label: "Agents", rows: true }, ...live.map(row)),
+      revoked.length ? h(Stack, { gap: 2 }, h(SectionTitle, { title: "Revoked", subtitle: "Refused from their next request. They never fall back to anyone's access." }),
+        h(AgentGrid, { label: "Revoked agents", rows: true }, ...revoked.map(row))) : null);
+  };
+
+  /** The agent's Works for card, on its profile: who it works for, its status, what it can use, personal accounts,
+   * and the one action the viewer may take (Accept, Revoke, or staff's Restore). */
+  const AgentWorksForCard = ({ binding, onChanged }) => {
+    const src = readSource() ?? {};
+    const [current, setCurrent] = React.useState(binding);
+    React.useEffect(() => {
+      setCurrent((prev) => (bindingShouldUpdate(prev, binding) ? binding : prev));
+    }, [binding]);
+    const [busy, setBusy] = React.useState(null);
+    const [error, setError] = React.useState(null);
+    const view = bindingView(current, context());
+    const you = isYou(current.principal?.email);
+    const staff = !!src.viewer?.staff;
+    const admin = !!src.viewer?.admin;
+    // Every action shows the record Platform Control returns; a 409 (it changed underneath the viewer) reads it again.
+    const act = async (name, run, fallback) => {
+      setBusy(name); setError(null);
+      try { const result = await run(); const changed = result?.binding ?? fallback(); setCurrent(changed); onChanged?.(changed); }
+      catch (failure) {
+        setError(String(failure?.message ?? failure));
+        if (bindingChanged(failure)) { const fresh = await refetch(current.agentKey); if (fresh) { setCurrent(fresh); onChanged?.(fresh); } }
+      } finally { setBusy(null); }
+    };
+    const canStop = !view.revoked && (staff || admin || isYou(current.builtBy) || you);
+    const accept = view.status.id === "waiting" && you ? h(Button, { key: "accept", variant: "prominent", size: "sm", loading: busy === "accept", disabled: !!busy && busy !== "accept",
+      onClick: () => act("accept", () => src.client.accept(current), () => ({ ...current, acceptedAt: new Date().toISOString() })) }, "Accept") : null;
+    const stop = canStop ? h(Button, { key: "stop", variant: "outline", size: "sm", loading: busy === "stop", disabled: !!busy && busy !== "stop",
+      onClick: () => act("stop", () => src.client.revoke(current.agentKey), () => ({ ...current, revokedAt: new Date().toISOString(), inEffect: false })) }, "Stop this agent") : null;
+    const canRestore = view.revoked && staff && !(view.worksFor.kind === "team" && current.seatEnded === true);
+    const restore = canRestore ? h(Button, { key: "restore", variant: "outline", size: "sm", loading: busy === "restore",
+      onClick: () => act("restore", () => src.client.restore(current.agentKey), () => ({ ...current, revokedAt: null })) }, "Restore") : null;
+    const consequence = view.revoked ? (staff ? "Stopped. Restoring lets it answer again from its next request." : "Stopped. Black 4 staff can restore it.")
+      : accept ? "Accept the assistant. It can use the company tools shown here when the new permissions are enabled. Stopping refuses it from its next request; Black 4 staff can restore it."
+      : "It's refused from its next request. Black 4 staff can restore it.";
+    const footer = canStop || view.revoked ? h(DecisionBar, { status: error ? Alert(error) : Caption(consequence) }, accept, stop, restore) : null;
+    const title = view.worksFor.kind === "staff" ? "Black 4 staff" : view.worksFor.kind === "team" ? `The team${view.worksFor.places[0] ? ` at ${view.worksFor.places[0]}` : ""}`
+      : `${you ? "You" : view.worksFor.person?.name ?? view.worksFor.chip}${view.worksFor.places[0] ? ` at ${view.worksFor.places[0]}` : ""}`;
+    return h(Stack, { gap: 4 },
+      h(InfoCard, { glyph: view.worksFor.kind === "team" ? "people" : view.worksFor.kind === "staff" ? "lock" : "user", tone: view.revoked ? undefined : view.worksFor.kind === "team" ? "green" : view.worksFor.kind === "staff" ? "blue" : "purple",
+        eyebrow: "Works for", title, badge: h(StatusBadge, { tone: view.status.tone }, view.status.label), lead: view.status.detail ?? undefined },
+        view.status.more ? Caption(view.status.more) : null,
+        view.canUse.chips.length ? h(ChipRow, null, ...view.canUse.chips.map((label) => h(Chip, { key: label, label }))) : Caption(view.canUse.line),
+        view.builtBy ? Caption(view.builtBy) : null),
+      // Personal accounts only matter once the agent is accepted: nothing to manage while it waits.
+      view.personal && view.status.id !== "waiting" ? h(QuietLine, { glyph: "lock" }, view.personal.line, " · ",
+        view.personal.you && src.openProfile ? h(Button, { variant: "link", size: "text", onClick: () => src.openProfile(src.viewer?.email) }, `${view.personal.manage} →`) : view.personal.manage) : null,
+      error && !footer ? Alert(error) : null,
+      footer);
+  };
+
+  return { AgentBuilder, AgentRequestCard, AgentWorksForCard, AgentsWorksForList, WorksForRow };
+}
+
+export { agentBuilderScreens };
+
 // ---- Team directory: the evidence fleetTeam needs, for any signed-in person --------
 // The customer's Agents page, the mention picker and message bylines label agents
 // for people who have no Command Center: a customer signed in to Black 4 included.
@@ -13969,7 +14796,7 @@ export const controlValue = (row, schema, id) => (id === "" ? null : Array.isArr
  * `sign` mints a door pass (the MCP's `sign_hardware_request`);
  * `access` is the Agent access link (`use()` reads it in a component, `link()`
  * asks for it), so the form can offer the one step it needs. */
-export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, teams = null, hosts, account, builderlab, openGuide, guide, hostCtx, askHandoff } = {}) {
+export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, call, openProfile, teams = null, hosts, account, builderlab, openGuide, guide, hostCtx, askHandoff } = {}) {
   const React = ctx.react;
   const h = React.createElement;
   const activeHosts = Array.isArray(hosts) ? hosts : account?.kind === "customer" ? [] : MACHINES;
@@ -14051,7 +14878,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
   // muted line on the left and its control on the right.
   const { SectionTitle, Group, Row, Button, Input, SwitchRow, Pill, TextField, Stack, Actions, ErrorLine, Spinner, Status, Value, Alert, Code,
     Page, PanelHeader, IconButton, SearchField, EmptyState, Notice, Failure, Tabs, AgentBrowse, AgentGrid, AgentCard, CardMark, AgentPanel, AgentProfile, NameInput, NameActions,
-    Menu, AvatarChoices, Caption, Line, Picture, Glyph, StatusBadge } = buzzUi(React, { nativeSelect: NATIVE_SELECT });
+    Menu, AvatarChoices, Caption, Line, Picture, Glyph, StatusBadge, InfoCard, Chip } = buzzUi(React, { nativeSelect: NATIVE_SELECT });
   // An unsaved edit per agent, kept across Buzz mounting the Identity and
   // Settings tabs apart (each tab mounts the component anew).
   const drafts = new Map();
@@ -14726,9 +15553,35 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
 
   const teamBadge = (agent) => h(StatusBadge, { tone: fleetTeamTone(agent.team), title: agent.team.why }, fleetTeamLabel(agent.team));
 
+  const liveBindingClient = typeof call === "function" ? bindingsClient(call) : null;
+  const liveBindingSource = {
+    current: {
+      client: liveBindingClient,
+      viewer: null,
+      people: [],
+      businesses: [],
+      tools: [],
+      seatTools: [],
+      names: {},
+      policy: "black4",
+      agentOf: (key) => ({ key, name: String(key ?? "").slice(0, 8) }),
+      openProfile,
+    },
+  };
+  // Built once per hardware mount so AgentBuilder, AgentRequestCard and AgentWorksForCard
+  // keep stable React component identity and never remount on refresh or unrelated renders.
+  const liveBindingScreens = agentBuilderScreens(React, () => liveBindingSource.current);
+
+  const UnboundWorksForCard = ({ onSetWorksFor }) => h(InfoCard, {
+    glyph: "people",
+    eyebrow: "Works for",
+    title: "Not set yet",
+    lead: "Choose whether this agent works for the team, for one person, or for Black 4 staff.",
+  }, h(Actions, null, h(Button, { size: "sm", variant: "prominent", onClick: onSetWorksFor }, "Set who it works for")));
+
   /** Read-only panel for a community agent the customer does not manage:
    * shows its name, avatar, job, status, and "Ask in #channel" with no Edit/Settings. */
-  const CommunityAgent = ({ agent, communityOrigin, onAsk, onClose }) => {
+  const CommunityAgent = ({ agent, communityOrigin, onAsk, onClose, binding, screens, onBindingChanged, onSetWorksFor }) => {
     const name = agent.name || agent.pubkey.slice(0, 8);
     const meta = [
       agent.owner?.name ? `By ${agent.owner.name}` : null,
@@ -14738,13 +15591,15 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       h(AgentProfile, { name, picture: agent.picture, under: h(Stack, { gap: 1 }, teamBadge(agent), meta ? Caption(meta) : null) },
         h(Stack, null,
           agent.about ? Line(agent.about) : null,
-          h(AskChannelActions, { agent, communityOrigin, onAsk }))));
+          h(AskChannelActions, { agent, communityOrigin, onAsk }),
+          binding && screens ? h(screens.AgentWorksForCard, { key: binding.agentKey, binding, onChanged: onBindingChanged }) : null,
+          !binding && onSetWorksFor ? h(UnboundWorksForCard, { onSetWorksFor }) : null)));
   };
 
   /** One open agent: Buzz's profile (picture, name, who made it, Change
    * avatar and Change name), then its Identity and Settings, the same ones
    * its maker sees in Buzz. */
-  const TeamAgent = ({ agent, communityOrigin, onAsk, onClose, onChanged }) => {
+  const TeamAgent = ({ agent, communityOrigin, onAsk, onClose, onChanged, binding, screens, onSetWorksFor }) => {
     const [tab, setTab] = React.useState("identity");
     const [naming, setNaming] = React.useState(null); // { draft, saving, error }
     const [picking, setPicking] = React.useState(null); // { picture, saving, error }
@@ -14805,6 +15660,8 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           agent.about ? Line(agent.about) : null,
           h(AskChannelActions, { agent, communityOrigin, onAsk }),
           agentSetupSummaryView(React, { summary: setupSummary, onOpenGuide: openGuide }),
+          binding && screens ? h(screens.AgentWorksForCard, { key: binding.agentKey, binding, onChanged }) : null,
+          !binding && onSetWorksFor ? h(UnboundWorksForCard, { onSetWorksFor }) : null,
           h(Tabs, { label: `${name} sections`, value: tab, onChange: setTab,
             items: [{ value: "identity", label: "Identity" }, { value: "settings", label: "Settings" }] }),
           h(GuardedSettings, { key: `${agent.pubkey}:${tab}`, agent: { pubkey: agent.pubkey }, settingsSection: tab === "identity" ? "identity" : "runtime", showSummary: false }))));
@@ -14825,6 +15682,9 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     const [rosterTick, setRosterTick] = React.useState(0);
     const [askError, setAskError] = React.useState(null);
     const [askNotice, setAskNotice] = React.useState(null);
+    const [liveBindings, setLiveBindings] = React.useState({ supported: false, bindings: [], people: [], tools: [], seatTools: [], names: {} });
+    const [dismissedRequests, setDismissedRequests] = React.useState(() => new Set());
+    const [building, setBuilding] = React.useState(null);
     // Whose team each agent is on: re-render as the team directory learns more.
     const [, setTeamTick] = React.useState(0);
     React.useEffect(() => teams?.subscribe?.(() => setTeamTick((n) => n + 1)), []);
@@ -14933,6 +15793,67 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     const showApproval = needsApproval && ApprovalPrompt && waitingForApproval.length > 0;
     const customerCloudOnly = isCustomer && cloudHosts.length > 0 && hardwareHosts.length === 0;
     const primaryCloud = cloudHosts.length === 1 ? cloudHosts[0] : null;
+    const accountBusinesses = Array.isArray(account?.businesses)
+      ? account.businesses.map((b) => ({ id: b.businessId, name: b.name }))
+      : [];
+    const bindingBusinesses = (businessList?.length ? businessList : accountBusinesses)
+      .map((b) => ({ id: b.id ?? b.businessId, name: b.name }))
+      .filter((b) => b.id);
+    const activeBusinessId = primaryCloud?.businessId ?? bindingBusinesses[0]?.id ?? null;
+    const viewer = bindingViewerOf(account, activeBusinessId);
+    const bindingClient = liveBindingClient;
+
+    React.useEffect(() => {
+      if (!reachable || typeof call !== "function" || !viewer) return undefined;
+      let live = true;
+      void loadLiveBindings(call, { viewer, businessId: activeBusinessId }).then(
+        (result) => { if (live) setLiveBindings(result); },
+        () => { if (live) setLiveBindings((cur) => cur.supported ? cur : { supported: false, bindings: [], people: [], tools: [], seatTools: [], names: {} }); },
+      );
+      return () => { live = false; };
+    }, [reachable, epoch, revision, activeBusinessId]);
+
+    const bindingByKey = new Map();
+    for (const b of liveBindings.bindings) {
+      if (b?.agentKey) bindingByKey.set(String(b.agentKey).toLowerCase(), b);
+    }
+    const bindingContext = {
+      people: liveBindings.people,
+      businesses: bindingBusinesses,
+      seatTools: liveBindings.seatTools,
+      names: liveBindings.names,
+      viewerEmail: viewer?.email ?? null,
+    };
+    const knownAgentByKey = new Map();
+    for (const a of all) knownAgentByKey.set(String(a.pubkey).toLowerCase(), a);
+    liveBindingSource.current = {
+      client: bindingClient,
+      viewer,
+      people: liveBindings.people,
+      businesses: bindingBusinesses,
+      tools: liveBindings.tools,
+      seatTools: liveBindings.seatTools,
+      names: liveBindings.names,
+      policy: "black4",
+      agentOf: (key) => {
+        const found = knownAgentByKey.get(String(key ?? "").toLowerCase());
+        const b = bindingByKey.get(String(key ?? "").toLowerCase());
+        return { key, name: found?.name || b?.label || String(key ?? "").slice(0, 8), picture: found?.picture };
+      },
+      openProfile,
+    };
+    const bindingScreens = bindingClient && viewer && liveBindings.supported ? liveBindingScreens : null;
+    const pendingRequests = pendingBindingsFor(liveBindings.bindings, viewer?.email)
+      .filter((b) => !dismissedRequests.has(String(b.agentKey).toLowerCase()));
+    const extraBindings = liveBindings.bindings.filter((b) => b?.agentKey && !knownAgentByKey.has(String(b.agentKey).toLowerCase()));
+    const canBindAgent = (agent) => Boolean(liveBindings.supported && bindingScreens && viewer
+      && (viewer.staff || viewer.admin || (viewer.canBuild && agent?.yours)));
+    const startBindingFor = (agent) => setBuilding({
+      key: agent.pubkey,
+      name: agent.name || agent.pubkey.slice(0, 8),
+      picture: agent.picture,
+      madeIn: agent.machine?.label,
+    });
     const label = isCustomer && community.name
       ? `Agents in ${community.name}`
       : customerCloudOnly
@@ -14992,29 +15913,39 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     };
     const renderCard = (agent) => {
       const firstChannel = community.origin && agent.answerChannels?.[0]?.id ? agent.answerChannels[0] : null;
+      const binding = bindingByKey.get(String(agent.pubkey).toLowerCase()) ?? null;
+      const bView = binding ? bindingView(binding, bindingContext) : null;
       const menuItems = [
         ...(!isCustomer && firstChannel ? [{ label: `Ask in #${String(firstChannel.name || firstChannel.id).replace(/^#/, "")}`, onSelect: () => void runAsk(agent, firstChannel).catch(() => {}) }] : []),
         ...(agent.isCloud ? [{ label: "Open settings", onSelect: () => setSelected(agent.pubkey) }] : []),
+        ...(!binding && canBindAgent(agent) ? [{ label: "Set who it works for", onSelect: () => startBindingFor(agent) }] : []),
         { label: "Copy public key", onSelect: () => void globalThis.navigator?.clipboard?.writeText?.(agent.pubkey) },
       ];
+      const worksForSummary = bView
+        ? (bView.status.rowNote ? `${bView.worksFor.sentence} · ${bView.status.rowNote}` : bView.worksFor.sentence)
+        : null;
       return h(AgentCard, {
         key: agent.pubkey,
         name: agent.name || agent.pubkey.slice(0, 8),
         picture: agent.picture,
         selected: agent.pubkey === selected,
-        unavailable: agent.isCloud ? !agent.activated : false,
+        unavailable: bView?.revoked ? true : (agent.isCloud ? !agent.activated : false),
         compact: isCustomer,
-        summary: isCustomer ? agent.about || agent.status : undefined,
-        detail: isCustomer ? agent.machine?.label || undefined
-          : [fleetTeamLabel(agent.team), agent.machine?.label, detailOf(agent)].filter(Boolean).join(" · "),
-        action: isCustomer && firstChannel ? h(Button, { size: "sm", variant: "outline",
+        summary: isCustomer ? (worksForSummary || agent.about || agent.status) : (worksForSummary ?? undefined),
+        detail: isCustomer
+          ? [bView?.status?.label, agent.machine?.label].filter(Boolean).join(" · ") || undefined
+          : [bView ? `${bView.worksFor.chip} · ${bView.status.label}` : fleetTeamLabel(agent.team), agent.machine?.label, detailOf(agent)].filter(Boolean).join(" · "),
+        action: isCustomer && firstChannel && !bView?.revoked ? h(Button, { size: "sm", variant: "outline",
           onClick: agent.answerChannels.length === 1
             ? () => void runAsk(agent, firstChannel).catch(() => {})
             : () => setSelected(agent.pubkey) },
-          agent.answerChannels.length === 1 ? `Ask in #${firstChannel.name.replace(/^#/, "")}` : "Choose a channel") : undefined,
+          agent.answerChannels.length === 1 ? `Ask in #${firstChannel.name.replace(/^#/, "")}` : "Choose a channel")
+          : bView ? h(StatusBadge, { tone: bView.status.tone }, bView.status.label) : undefined,
         art: robot(),
-        badge: isCustomer ? teamBadge(agent) : h(CardMark, agent.team.kind === "staff" ? { art: Mark(16), label: "Black 4 staff", color: BLACK4_BLUE }
-          : { label: fleetTeamLabel(agent.team), color: agent.team.kind === "customer" ? "var(--affordance-success)" : "var(--text-secondary)" }),
+        badge: bView
+          ? h(Chip, { label: bView.worksFor.chip, glyph: bView.worksFor.kind === "team" ? "people" : bView.worksFor.kind === "staff" ? "lock" : "user" })
+          : isCustomer ? teamBadge(agent) : h(CardMark, agent.team.kind === "staff" ? { art: Mark(16), label: "Black 4 staff", color: BLACK4_BLUE }
+            : { label: fleetTeamLabel(agent.team), color: agent.team.kind === "customer" ? "var(--affordance-success)" : "var(--text-secondary)" }),
         menu: h(Menu, { label: `Actions for ${agent.name || "agent"}`, items: menuItems }),
         onSelect: () => setSelected((value) => (value === agent.pubkey ? null : agent.pubkey)),
         onOpen: () => setSelected(agent.pubkey),
@@ -15035,6 +15966,18 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       : isCustomer && community.status === "unavailable" && !all.length && !failures.length
         ? h(EmptyState, { title: "Community agents unavailable", description: "Open or reconnect this community to see the agents here." })
       : h(Stack, null,
+        bindingScreens && pendingRequests.length > 0
+          ? h(Stack, { gap: 3 }, ...pendingRequests.map((binding) => h(bindingScreens.AgentRequestCard, {
+              key: binding.agentKey,
+              binding,
+              onAccepted: refresh,
+              onDeclined: () => setDismissedRequests((cur) => {
+                const next = new Set(cur);
+                next.add(String(binding.agentKey).toLowerCase());
+                return next;
+              }),
+            })))
+          : null,
         isCustomer && all.length > 0 ? h(SearchField, { label: "Find an agent", placeholder: "Search by job, name, team or channel", value: query, onChange: setQuery, width: "100%" }) : null,
         isCustomer && community.status === "loading" && all.length
           ? Status("Loading community agents…")
@@ -15062,12 +16005,45 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
               h(SectionTitle, { title: cloudDirectoryTitle }),
               Caption("These agents run on your cloud. Add them to this community to ask them here."),
               h(AgentGrid, { rows: true, label: cloudDirectoryTitle, busy: rows.loading }, ...cloudDirectoryShown.map(renderCard)))
+          : null,
+        bindingScreens && extraBindings.length > 0
+          ? h(Stack, { gap: 2 },
+              h(SectionTitle, { title: "Other assistants" }),
+              h(bindingScreens.AgentsWorksForList, {
+                bindings: extraBindings,
+                selectedKey: selected,
+                onSelect: (key) => setSelected((cur) => (cur === key ? null : key)),
+                onRestore: viewer?.staff && bindingClient
+                  ? async (b) => { try { await bindingClient.restore(b.agentKey); refresh(); } catch (err) { setAskError(String(err?.message ?? err)); } }
+                  : undefined,
+              }))
           : null);
-    const side = !open
-      ? null
-      : open.isCloud
-        ? h(TeamAgent, { key: open.pubkey, agent: open, communityOrigin: community.origin, onAsk: runAsk, onClose: () => setSelected(null), onChanged: refresh })
-        : h(CommunityAgent, { key: open.pubkey, agent: open, communityOrigin: community.origin, onAsk: runAsk, onClose: () => setSelected(null) });
+    const openBinding = selected ? bindingByKey.get(String(selected).toLowerCase()) ?? null : null;
+    const side = open
+      ? (open.isCloud
+          ? h(TeamAgent, {
+              key: open.pubkey, agent: open, communityOrigin: community.origin, onAsk: runAsk, onClose: () => setSelected(null), onChanged: refresh,
+              binding: openBinding, screens: bindingScreens,
+              onSetWorksFor: !openBinding && canBindAgent(open) ? () => startBindingFor(open) : undefined,
+            })
+          : h(CommunityAgent, {
+              key: open.pubkey, agent: open, communityOrigin: community.origin, onAsk: runAsk, onClose: () => setSelected(null),
+              binding: openBinding, screens: bindingScreens, onBindingChanged: refresh,
+              onSetWorksFor: !openBinding && canBindAgent(open) ? () => startBindingFor(open) : undefined,
+            }))
+      : openBinding && bindingScreens
+        ? (() => {
+            const bView = bindingView(openBinding, bindingContext);
+            const name = openBinding.label || openBinding.agentKey.slice(0, 8);
+            return h(AgentPanel, { name, onClose: () => setSelected(null) },
+              h(AgentProfile, { name, under: bView.worksFor.sentence },
+                h(bindingScreens.AgentWorksForCard, { key: openBinding.agentKey, binding: openBinding, onChanged: refresh })));
+          })()
+        : null;
+    if (building && bindingScreens) {
+      return h(Page, { label, fill: true },
+        h(bindingScreens.AgentBuilder, { agent: building, onClose: () => { setBuilding(null); refresh(); }, onDone: () => refresh() }));
+    }
     return h(AgentBrowse, { label, art: Mark(16),
       action: openGuide ? h(Button, { size: "sm", variant: "subtle", onClick: openGuide }, "How Agents Work") : undefined,
       side }, body);
@@ -15232,7 +16208,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
  * to remove a registered agent type, but a registration lasts as long as the
  * scope that made it, so the types live in their own child scope (`ctx.plugin`),
  * disposed to withdraw or re-register when the authorized host list changes. */
-export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, teams, builderlab, openGuide, guide, register = applyHardware, onChange } = {}) {
+export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, call, openProfile, teams, builderlab, openGuide, guide, register = applyHardware, onChange } = {}) {
   let scope = null;
   let failed = false;
   let signature = null;
@@ -15246,7 +16222,7 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, tea
       if (typeof ctx.plugin !== "function") {
         // An older host: the type stays until the plugin stops.
         scope = { dispose() {} };
-        register(ctx, { report, access, sign, proxy, businesses, teams, hosts, account, builderlab, openGuide, guide, hostCtx: ctx });
+        register(ctx, { report, access, sign, proxy, businesses, call, openProfile, teams, hosts, account, builderlab, openGuide, guide, hostCtx: ctx });
         onChange?.();
         return;
       }
@@ -15254,7 +16230,7 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, tea
         name: "black4-hardware",
         inject: ["react", "host", "agents", "pages"],
         apply: (child) => {
-          try { register(child, { report, access, sign, proxy, businesses, teams, hosts, account, builderlab, openGuide, guide, hostCtx: ctx }); } catch (error) { fail(error); }
+          try { register(child, { report, access, sign, proxy, businesses, call, openProfile, teams, hosts, account, builderlab, openGuide, guide, hostCtx: ctx }); } catch (error) { fail(error); }
         },
       });
       onChange?.();

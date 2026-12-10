@@ -57,7 +57,7 @@ export function collect() {
     for (const level of variants.Header.level) parts.push(h(ui.Header, { title: "T", subtitle: "S", eyebrow: "E", actions: "a", level }));
     parts.push(h(ui.IconButton, { label: "L", glyph: "back", large: true, disabled: true }), h(ui.IconButton, { label: "L", glyph: "refresh" }));
     parts.push(h(ui.PanelHeader, { title: "T", navigation: "n", actions: ["a"] }), h(ui.PanelHeader, { title: "T", glyph: "decisions" }), h(ui.Page, { label: "P", header: "h" }, "x"), h(ui.Page, { label: "P", fill: true }, "x"),
-      h(ui.PanelBody, null, "x"), h(ui.Subview, { header: "h" }, "x"), h(ui.Fill, null, "x"), h(ui.Toolbar, { trailing: "t" }, "x"), h(ui.EmptyState, { glyph: "inbox", title: "T", description: "D", action: "a" }),
+      h(ui.PanelBody, null, "x"), h(ui.PanelBody, { narrow: true }, "x"), h(ui.Subview, { header: "h" }, "x"), h(ui.Fill, null, "x"), h(ui.Toolbar, { trailing: "t" }, "x"), h(ui.EmptyState, { glyph: "inbox", title: "T", description: "D", action: "a" }),
       ...variants.Badge.tone.map((tone) => h(ui.Badge, { tone }, "B")),
       h(ui.SearchField, { value: "q", onChange() {} }), h(ui.SearchField, { value: "", onChange() {}, width: "12rem", shortcut: "/" }),
       h(ui.BoardWorkspace, { label: "B", board: h(ui.BoardColumns, { label: "C" },
@@ -89,6 +89,8 @@ export function collect() {
       h(ui.MediaPair, { before: "data:image/png;base64,", after: "data:image/png;base64," }), h(ui.MediaPair, { after: null, loading: true }),
       h(ui.DecisionBar, { status: "s" }, "x"), h(ui.DecisionBar, { stacked: true }, "x"), h(ui.DecisionBar, null),
       h(ui.Skeleton, { layout: "item" }), h(ui.Skeleton, { layout: "list" }), h(ui.Skeleton, { layout: "board" }),
+      h(ui.ChoiceCards, { label: "L", value: "a", options: [{ id: "a", title: "A", description: "d" }, { id: "b", title: "B", disabled: true }], onChange() {} }),
+      h(ui.ChoiceCards, { label: "L", value: "a", variant: "default", size: "sm", options: [{ id: "a", title: "A" }] }),
       h(ui.Checkbox, { checked: true, label: "L", onCheckedChange() {} }), h(ui.Checkbox, { checked: false, size: "sm", disabled: true, label: "L", onCheckedChange() {} }),
       h(ui.ListGroup, { label: "L", count: 2 }, h(ui.SelectRow, { title: "T", subtitle: "S", meta: "2h", selected: true, picked: true, onPick() {}, onOpen() {} }),
         h(ui.SelectRow, { title: "T", quiet: true, onOpen() {} })),
