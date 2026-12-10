@@ -795,7 +795,8 @@ function fleetScoutLabTemplate() {
 
 /** True when Black 4 refused a reply for exceeding its answer-size cap. */
 function fleetScoutTooLarge(message) {
-  return /at most [\d,]+/i.test(String(message ?? "")) && /characters/i.test(String(message ?? ""));
+  const text = String(message ?? "");
+  return /result_too_large/i.test(text) || (/at most [\d,]+/i.test(text) && /characters/i.test(text));
 }
 
 /**

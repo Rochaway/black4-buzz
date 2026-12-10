@@ -381,6 +381,7 @@ test("Command Center Scout Room tab renders Action Plan, Jobs drawer, Recipe Lab
 
 test("fleet view merges per-customer job lists when the whole fleet is over the answer cap", () => {
   assert.equal(fleetScoutTooLarge("list_standing_work answered with 120,874 characters of text; it may send at most 100,000, so nothing was sent."), true);
+  assert.equal(fleetScoutTooLarge("result_too_large"), true);
   assert.equal(fleetScoutTooLarge("Black 4 refused the request."), false);
   const shared = { id: "sw_shared", name: "Weekly SEO check", status: "active", lastRun: null, week: { runs: 1, failed: 0, reviews: 0, costUsd: null, costUnreported: 1 } };
   const merged = fleetScoutMergeBusinessLists([
