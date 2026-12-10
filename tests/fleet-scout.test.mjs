@@ -12,6 +12,8 @@ import {
   fleetScoutFormatUsd,
   fleetScoutModelOrg,
   fleetScoutBuildSnapshot,
+  fleetScoutMergeBusinessLists,
+  fleetScoutTooLarge,
   fleetScoutSummarizeReviews,
   fleetScoutSummarize,
   fleetScoutCompareExperiment,
@@ -375,4 +377,21 @@ test("Command Center Scout Room tab renders Action Plan, Jobs drawer, Recipe Lab
   const largeText = walkText(TooLargePage()).join(" ");
   assert.match(largeText, /Choose a customer to see their recurring jobs/);
   assert.doesNotMatch(largeText, /No failing jobs this week/);
+});
+
+test("fleet view merges per-customer job lists when the whole fleet is over the answer cap", () => {
+  assert.equal(fleetScoutTooLarge("list_standing_work answered with 120,874 characters of text; it may send at most 100,000, so nothing was sent."), true);
+  assert.equal(fleetScoutTooLarge("Black 4 refused the request."), false);
+  const shared = { id: "sw_shared", name: "Weekly SEO check", status: "active", lastRun: null, week: { runs: 1, failed: 0, reviews: 0, costUsd: null, costUnreported: 1 } };
+  const merged = fleetScoutMergeBusinessLists([
+    { businessId: "biz_lark", name: "Larkfield Outfitters", data: { jobs: [shared, { id: "sw_lark", name: "Lark ads" }] } },
+    { businessId: "biz_moss", name: "Mossgate Bakery", data: { jobs: [shared] } },
+    { businessId: "biz_bad", data: null },
+  ]);
+  assert.deepEqual(merged.jobs.map((j) => j.id).sort(), ["sw_lark", "sw_shared"]);
+  assert.deepEqual(merged.jobs.find((j) => j.id === "sw_shared").businessIds, ["biz_lark", "biz_moss"]);
+  const snap = fleetScoutBuildSnapshot({ standingWork: merged, businessId: "all" });
+  const job = snap.jobs.find((j) => j.id === "sw_shared");
+  assert.deepEqual(job.businessNames, ["Larkfield Outfitters", "Mossgate Bakery"]);
+  assert.equal(fleetScoutSummarize(snap, { businessId: "biz_moss" }).jobs?.length ?? snap.jobs.filter((j) => j.businessIds.includes("biz_moss")).length, 1);
 });

@@ -793,6 +793,43 @@ function fleetScoutLabTemplate() {
   };
 }
 
+/** True when Black 4 refused a reply for exceeding its answer-size cap. */
+function fleetScoutTooLarge(message) {
+  return /at most [\d,]+/i.test(String(message ?? "")) && /characters/i.test(String(message ?? ""));
+}
+
+/**
+ * Merge per-customer list_standing_work answers into one fleet list. Each job is kept once,
+ * with the ids of every customer whose list included it, so the fleet view can still label
+ * and filter jobs by customer even though the lean list omits business ids.
+ */
+function fleetScoutMergeBusinessLists(lists = []) {
+  const jobs = new Map();
+  const businesses = new Map();
+  for (const entry of lists) {
+    const bid = fleetScoutText(entry?.businessId);
+    const data = entry?.data;
+    if (!bid || !Array.isArray(data?.jobs)) continue;
+    if (entry?.name) businesses.set(bid, { id: bid, name: fleetScoutText(entry.name) || bid });
+    for (const b of Array.isArray(data.businesses) ? data.businesses : []) {
+      const id = fleetScoutText(b?.id ?? b?.businessId);
+      if (id && !businesses.has(id)) businesses.set(id, { id, name: fleetScoutText(b?.name) || id });
+    }
+    for (const job of data.jobs) {
+      const id = fleetScoutText(job?.id);
+      if (!id) continue;
+      const prev = jobs.get(id);
+      if (prev) {
+        if (!prev.businessIds.includes(bid)) prev.businessIds.push(bid);
+      } else {
+        const own = Array.isArray(job.businessIds) ? job.businessIds.map((b) => fleetScoutText(b)).filter(Boolean) : [];
+        jobs.set(id, { ...job, businessIds: [...new Set([...own, bid])] });
+      }
+    }
+  }
+  return { jobs: [...jobs.values()], businesses: [...businesses.values()] };
+}
+
 export {
   SCOUT_SLOW_SECONDS,
   SCOUT_CHEAT_SHEET,
@@ -802,6 +839,8 @@ export {
   fleetScoutModelOrg,
   fleetScoutInstructionBucket,
   fleetScoutBuildSnapshot,
+  fleetScoutMergeBusinessLists,
+  fleetScoutTooLarge,
   fleetScoutSummarizeReviews,
   fleetScoutSummarize,
   fleetScoutCompareExperiment,
