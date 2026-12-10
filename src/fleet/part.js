@@ -694,6 +694,7 @@ function fleetPart(child, bridge = {}) {
   const screens = fleetScreens(React, store, {
     memory,
     viewRequests,
+    callPlatform: bridge.call,
     deviceReporting: bridge.deviceReporting,
     readLocalQuotas: bridge.readLocalQuotas,
     async refreshLocalQuotas(providers) {

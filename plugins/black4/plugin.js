@@ -2230,8 +2230,11 @@ export function apply(ctx) {
         },
         call(name, args) {
           staffOnly();
-          if (!["list_businesses", "list_agent_owner_keys"].includes(name)) throw new Error("That tool is unavailable in Command Center.");
-          return request("tools/call", { name, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });
+          if (!["list_businesses", "list_agent_owner_keys", "list_standing_work", "get_standing_work", "list_reviews", "review_feedback", "list_standing_work_labels"].includes(name))
+            throw new Error("That tool is unavailable in Command Center.");
+          if (listedNames.has(name) || !listedNames.has("call_tool"))
+            return request("tools/call", { name, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });
+          return request("tools/call", { name: "call_tool", arguments: { name, arguments: args } }, { timeoutMs: LINK_TIMEOUT_MS });
         },
         deviceReportingKey() {
           const email = state.account?.email;
