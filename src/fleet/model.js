@@ -284,6 +284,7 @@ function buildFleet(input) {
     at: fleetIso(now),
     sources: input.sources ?? {},
     communities: [...communities.values()],
+    businesses: [...names].map(([id, name]) => ({ id, name })),
     hosts: (input.hosts ?? []).map((h) => ({ id: h.id, label: h.label ?? h.id, kind: h.kind === "cloud" ? "cloud" : "hardware", healthy: h.healthy ?? null })),
     agents: out,
     attention: fleetAttention(out, input.hosts ?? [], [...communities.values()]),
