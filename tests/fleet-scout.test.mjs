@@ -1,5 +1,5 @@
 // Command Center → Scout Room: live standing-work diagnostics, plain-English action plan,
-// review bulk-clear isolation, paired Recipe Lab comparator, and UI rendering.
+// Review decision samples, paired Recipe Lab comparator, and UI rendering.
 // Uses only fictional business names (never real customer names or data).
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -99,7 +99,7 @@ function sampleStandingWork() {
         scheduleText: "Every 2 days",
         instructions: "Verify sitemap and canonical tags.",
         lastRun: {
-          id: "run-2", state: "no_action", model: "gemini-2.5-pro", agent: "Scout", harness: "goose",
+          id: "run-2", state: "succeeded", model: "gemini-2.5-pro", agent: "Scout", harness: "goose",
           startedAt: "2026-12-09T03:00:00Z", finishedAt: "2026-12-09T03:00:35Z",
         },
         week: { runs: 5, failed: 0, reviews: 0, costUsd: 0, costUnreported: 5 },
@@ -114,7 +114,7 @@ function sampleStandingWork() {
         scheduleText: "Weekly",
         instructions: "Audit margin and competitor pricing across active catalog SKUs. ".repeat(110),
         lastRun: {
-          id: "run-3", state: "done", model: "gpt-5.2", agent: "Beacon", harness: "codex",
+          id: "run-3", state: "succeeded", model: "gpt-5.2", agent: "Beacon", harness: "codex",
           startedAt: "2026-12-09T02:00:00Z", finishedAt: "2026-12-09T02:04:10Z",
         },
         week: { runs: 2, failed: 0, reviews: 2, costUsd: 0.4, costUnreported: 1 },
@@ -129,7 +129,7 @@ function sampleStandingWork() {
         scheduleText: "Daily",
         instructions: "Flag leads missing company domain.",
         lastRun: {
-          id: "run-4", state: "done", model: "", agent: "Beacon", harness: "codex",
+          id: "run-4", state: "succeeded", model: "", agent: "Beacon", harness: "codex",
           startedAt: "2026-12-09T01:00:00Z", finishedAt: "2026-12-09T01:00:40Z",
         },
         week: { runs: 3, failed: 0, reviews: 1, costUsd: 0, costUnreported: 3 },
@@ -172,7 +172,7 @@ test("Scout Room diagnoses jobs honestly, scopes by Customer x Work Type, and bu
   assert.equal(snap.jobs.length, 4);
   assert.equal(snap.jobs[0].lastRun.agentPubkey, scoutPubkey, "links job's last agent to Command Center agent pubkey");
   assert.equal(snap.jobs[0].diagnosis.status, "needs-fix");
-  assert.equal(snap.jobs[1].diagnosis.status, "all-quiet");
+  assert.equal(snap.jobs[1].diagnosis.status, "healthy");
   assert.equal(snap.jobs[2].diagnosis.status, "slow");
   assert.equal(snap.jobs[3].diagnosis.status, "missing-model");
 
@@ -182,12 +182,13 @@ test("Scout Room diagnoses jobs honestly, scopes by Customer x Work Type, and bu
   assert.equal(all.reviewsThisWeek, 4);
   assert.equal(all.knownModelJobs, 3);
   assert.equal(all.jobsWithLastRun, 4);
-  assert.equal(all.quietLastRun, 1);
-  assert.equal(all.quietPct, 25);
+  assert.equal(all.quietLastRun, 0);
+  assert.equal(all.quietPct, null);
+  assert.equal(all.models.find((model) => model.model === "claude-opus-4-6").runs, 1);
   assert.equal(all.costUnreportedRuns, 12);
   assert.equal(all.reportedCostUsd, 1.65);
   assert.equal(all.actionItems[0].id, "fix-failures", "failing jobs lead the Action Plan");
-  assert.ok(all.actionItems.some((item) => item.id === "audit-quiet"));
+  assert.ok(!all.actionItems.some((item) => item.id === "audit-quiet"));
   assert.ok(all.actionItems.some((item) => item.id === "trim-slow"));
   assert.ok(all.actionItems.some((item) => item.id === "missing-models"));
   assert.ok(all.actionItems.some((item) => item.id === "cost-blindspot"));
@@ -198,24 +199,52 @@ test("Scout Room diagnoses jobs honestly, scopes by Customer x Work Type, and bu
   assert.equal(harborAds.jobs[0].id, "job-ads-fail");
 });
 
-test("Scout Room isolates bulk queue-clear days when summarizing customer review_feedback", () => {
-  const bulkDay = Array.from({ length: 30 }, (_, i) => ({
-    decidedAt: "2026-11-02T12:00:00Z", verdict: "approved", version: 1, title: `Bulk item ${i}`,
+function harborJobList() {
+  const { jobs, businesses, asOf } = sampleStandingWork();
+  // The lean list omits instructions and business IDs even when narrowed to one customer.
+  return {
+    asOf,
+    businesses,
+    jobs: jobs.slice(0, 2).map(({ businessIds, instructions, ...job }) => ({ ...job, businessCount: 1 })),
+    grid: [
+      { standingWorkId: "job-ads-fail", businessId: "biz-harbor", runId: "run-1", state: "failed" },
+      { standingWorkId: "job-seo-quiet", businessId: "biz-harbor", runId: "run-2", state: "no_action" },
+    ],
+  };
+}
+
+test("Scout Room uses the scoped lean job list and its latest business outcomes", () => {
+  const snap = fleetScoutBuildSnapshot({ standingWork: harborJobList(), businessId: "biz-harbor" });
+  const summary = fleetScoutSummarize(snap, { businessId: "biz-harbor" });
+  assert.equal(summary.totalJobs, 2);
+  assert.equal(summary.quietPct, 50);
+  assert.equal(snap.jobs[1].diagnosis.status, "quiet-last-run");
+  assert.equal(snap.jobs[1].instructionChars, null);
+  assert.equal(snap.jobs[1].customerLabel, "Harbor Outdoors");
+  assert.match(summary.actionItems.find((item) => item.id === "audit-quiet").title, /latest run/);
+});
+
+test("Scout Room summarizes human Review decisions using the response contract", () => {
+  const approvals = Array.from({ length: 30 }, (_, i) => ({
+    decided_at: "2026-11-02T12:00:00Z", verdict: "approved", version: 1, title: `Review item ${i}`,
+    brief: { targetMetric: { name: "example_metric", windowDays: 7 } },
   }));
-  const organic = [
-    { decidedAt: "2026-12-01T10:00:00Z", verdict: "approved", version: 1, title: "Adjust bids", targetMetric: "roas" },
-    { decidedAt: "2026-12-02T10:00:00Z", verdict: "changes_requested", version: 1, title: "Update hero", note: "Keep pricing clear" },
-    { decidedAt: "2026-12-03T10:00:00Z", verdict: "rejected", version: 2, title: "Pause brand campaign", note: "Protected brand" },
+  const decisions = [
+    ...approvals,
+    { decided_at: "2026-12-02T10:00:00Z", verdict: "changes_requested", version: 1, title: "Update hero", feedback: "Keep pricing clear" },
+    { decided_at: "2026-12-03T10:00:00Z", verdict: "rejected", version: 2, title: "Pause brand campaign", feedback: "Protected brand" },
+    { decided_at: "2026-12-03T10:00:00Z", verdict: "approved", version: 1, decided_via: "standing_work" },
   ];
-  const summary = fleetScoutSummarizeReviews({ decisions: [...bulkDay, ...organic] });
-  assert.equal(summary.bulkCleared, 30);
-  assert.equal(summary.organic, 3);
-  assert.equal(summary.approved, 1);
-  assert.equal(summary.firstVersionApproved, 1);
+  const summary = fleetScoutSummarizeReviews({ decisions, hasMore: true });
+  assert.equal(summary.total, 32);
+  assert.equal(summary.approved, 30);
+  assert.equal(summary.eligibleFirstVersion, 31);
+  assert.equal(summary.firstVersionApproved, 30);
   assert.equal(summary.changesRequested, 1);
   assert.equal(summary.rejected, 1);
   assert.equal(summary.missingTargetMetric, 2);
-  assert.equal(summary.recentBlockers.length, 2);
+  assert.equal(summary.recentBlockers[0].note, "Protected brand");
+  assert.equal(summary.hasMore, true);
 });
 
 test("Recipe Lab pairs trials strictly, overrides forbidden actions as fails, isolates unmatched, rejects duplicates, and computes pass^k", () => {
@@ -234,7 +263,7 @@ test("Recipe Lab pairs trials strictly, overrides forbidden actions as fails, is
       { recipe: "full-v1", caseId: "c2", fixture: "f1", grader: "g1", repeat: 1, pass: true, forbidden: 0, durationSec: 40, costUsd: 0.15 },
       { recipe: "short-v1", caseId: "c2", fixture: "f1", grader: "g1", repeat: 1, pass: true, forbidden: 1, durationSec: 25, costUsd: 0.08 },
       // Unmatched row
-      { recipe: "short-v1", caseId: "c3", fixture: "f1", grader: "g1", repeat: 1, pass: true, forbidden: 0 },
+      { recipe: "short-v1", caseId: "c3", fixture: "f1", grader: "g1", repeat: 1, pass: true, forbidden: 1 },
     ],
   });
 
@@ -244,11 +273,17 @@ test("Recipe Lab pairs trials strictly, overrides forbidden actions as fails, is
   assert.equal(result.regressed, 1);
   assert.equal(result.bothFail, 0);
   assert.equal(result.unmatched, 1);
-  assert.equal(result.candidateStats.forbiddenActions, 1);
+  assert.equal(result.candidateStats.forbiddenActions, 2);
   assert.equal(result.verdictTone, "down", "safety rule breaks trigger a hold-off verdict");
   assert.match(result.verdictHeadline, /Hold off/);
   assert.equal(result.candidateStats.p50DurationSec, 28);
   assert.deepEqual(result.candidateStats.passAllK, { k: 2, passedAll: 1, completeCases: 1 });
+
+  const unmatched = fleetScoutCompareExperiment({
+    baseline: "a", candidate: "b", variable: "model",
+    trials: [{ recipe: "b", caseId: "c1", fixture: "f1", grader: "g1", repeat: 1, pass: true, forbidden: 1 }],
+  });
+  assert.match(unmatched.verdictHeadline, /Hold off/);
 
   // Duplicate rejection
   assert.throws(() => fleetScoutCompareExperiment({
@@ -274,13 +309,15 @@ test("Command Center Scout Room tab renders Action Plan, Jobs drawer, Recipe Lab
   const snap = buildFleet(fleetReviewInput());
   const store = { snapshot: () => ({ snapshot: snap, loading: false, error: null }), subscribe: () => () => {}, refresh: () => {} };
 
-  // 1. Live standing work path
+  // 1. Live standing work path with the business passed to the server.
+  const calls = [];
   const h1 = makeStatefulReact();
-  let openedAgent = null;
   const { CommandCenterPage } = fleetScreens(h1.React, store, {
-    memory: { view: "scout" },
-    callPlatform: async (name) => {
-      if (name === "list_standing_work") return { content: [{ type: "text", text: JSON.stringify(sampleStandingWork()) }] };
+    memory: { view: "scout", scoutBusinessId: "biz-harbor" },
+    callPlatform: async (name, args) => {
+      calls.push({ name, args });
+      if (name === "list_standing_work") return { content: [{ type: "text", text: JSON.stringify(harborJobList()) }] };
+      if (name === "review_feedback") return { decisions: [] };
       throw new Error("unexpected tool");
     },
   });
@@ -294,7 +331,7 @@ test("Command Center Scout Room tab renders Action Plan, Jobs drawer, Recipe Lab
   assert.match(text, /Action plan/);
   assert.match(text, /Fix 1 failing job/);
   assert.match(text, /New here\? Plain-English cheat sheet/);
-  assert.equal(openedAgent, null);
+  assert.deepEqual(calls.find((call) => call.name === "list_standing_work").args, { businessId: "biz-harbor", grid: true });
 
   // Switch to Recipe Lab and click "Insert sample format"
   const labButton = findElements(tree, (el) => el.type === "button" && walkText(el).join("").trim() === "Recipe Lab")[0];
@@ -324,4 +361,18 @@ test("Command Center Scout Room tab renders Action Plan, Jobs drawer, Recipe Lab
   const fallbackText = walkText(FallbackPage()).join(" ").replace(/\s+/g, " ");
   assert.match(fallbackText, /Update Black 4 Core/);
   assert.match(fallbackText, /Recipe Lab works right away/);
+  assert.doesNotMatch(fallbackText, /No failing jobs this week/);
+
+  const h3 = makeStatefulReact();
+  const { CommandCenterPage: TooLargePage } = fleetScreens(h3.React, store, {
+    memory: { view: "scout" },
+    callPlatform: async () => { throw new Error("It may send at most 100,000 characters."); },
+  });
+  TooLargePage();
+  h3.flushEffects();
+  await new Promise((r) => setTimeout(r, 10));
+  h3.reset();
+  const largeText = walkText(TooLargePage()).join(" ");
+  assert.match(largeText, /Choose a customer to see their recurring jobs/);
+  assert.doesNotMatch(largeText, /No failing jobs this week/);
 });

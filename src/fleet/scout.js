@@ -4,8 +4,6 @@
 // directly from Black 4 MCP telemetry and Command Center's fleet snapshot.
 
 const SCOUT_SLOW_SECONDS = 180;
-const SCOUT_QUIET_STREAK_MIN_RUNS = 2;
-const SCOUT_BULK_CLEAR_DAY_THRESHOLD = 25;
 
 const SCOUT_WORK_TYPES = Object.freeze([
   { id: "paid-ads", label: "Paid ads", words: ["google ads", "paid-media", "paid media", "meta ads", "ad spend", "roas", "pmax", "search term", "campaign"] },
@@ -105,7 +103,8 @@ function fleetScoutClassifyWorkType(job) {
 }
 
 function fleetScoutInstructionBucket(chars) {
-  if (!Number.isFinite(chars) || chars <= 0) return { id: "none", label: "No instructions", order: 0 };
+  if (!Number.isFinite(chars)) return { id: "unknown", label: "Instruction size unavailable", order: 5 };
+  if (chars <= 0) return { id: "none", label: "No instructions", order: 0 };
   if (chars < 1000) return { id: "short", label: "Short (<1k chars)", order: 1 };
   if (chars < 3000) return { id: "medium", label: "Medium (1k–3k chars)", order: 2 };
   if (chars < 6000) return { id: "detailed", label: "Detailed (3k–6k chars)", order: 3 };
@@ -130,12 +129,12 @@ function fleetScoutJobDiagnosis(job) {
       nextStep: "Open the agent or run logs to check for broken logins, tool errors, or bad parameters.",
     };
   }
-  if (runs >= SCOUT_QUIET_STREAK_MIN_RUNS && reviews === 0 && (lastState === "no_action" || lastState === "quiet")) {
+  if (job.lastRun.outcome === "no_action") {
     return {
-      status: "all-quiet",
+      status: "quiet-last-run",
       tone: "warning",
-      label: "All quiet",
-      summary: `Ran ${runs} times this week and stayed quiet every time (0 reviews).`,
+      label: "Stayed quiet",
+      summary: "The latest recorded outcome for this customer was no action.",
       nextStep: "Spot-check 1 recent run to verify nothing was missed — or tighten the instructions if it is being too shy.",
     };
   }
@@ -148,12 +147,12 @@ function fleetScoutJobDiagnosis(job) {
       nextStep: "Check whether an external tool is slow or if splitting this job into smaller steps speeds it up.",
     };
   }
-  if (runs > 0 && !job.lastRun.model) {
+  if (lastState && !job.lastRun.model) {
     return {
       status: "missing-model",
       tone: "unknown",
       label: "Model missing",
-      summary: `Ran ${runs} time${runs === 1 ? "" : "s"} this week, but no model was recorded on the last run.`,
+      summary: "The latest run has no recorded model.",
       nextStep: "Make sure the runner passes agent and model when finishing runs so results can be tracked.",
     };
   }
@@ -180,10 +179,10 @@ function fleetScoutJobDiagnosis(job) {
 }
 
 /** Build a normalized, live Scout Room snapshot from Black 4 list_standing_work + Command Center agents. */
-function fleetScoutBuildSnapshot({ standingWork = null, agents = [], communities = [], now = Date.now() } = {}) {
+function fleetScoutBuildSnapshot({ standingWork = null, agents = [], communities = [], businesses = [], businessId = "all", now = Date.now() } = {}) {
   const rawBusinesses = Array.isArray(standingWork?.businesses) ? standingWork.businesses : [];
   const businessMap = new Map();
-  for (const b of rawBusinesses) {
+  for (const b of [...businesses, ...rawBusinesses]) {
     const id = fleetScoutText(b?.id ?? b?.businessId);
     if (!id) continue;
     businessMap.set(id, fleetScoutText(b?.name) || id);
@@ -199,17 +198,21 @@ function fleetScoutBuildSnapshot({ standingWork = null, agents = [], communities
     if (key && !agentsByName.has(key)) agentsByName.set(key, agent);
   }
 
+  const grid = Array.isArray(standingWork?.grid) ? standingWork.grid : [];
+  const byJob = new Map(grid.filter((cell) => cell.businessId === businessId).map((cell) => [cell.standingWorkId, cell]));
   const rawJobs = Array.isArray(standingWork?.jobs) ? standingWork.jobs : [];
   const jobs = rawJobs.map((raw) => {
     const id = fleetScoutText(raw?.id);
     const name = fleetScoutText(raw?.name) || id || "Untitled job";
     const workType = fleetScoutClassifyWorkType(raw);
-    const instructions = typeof raw?.instructions === "string" ? raw.instructions : "";
-    const instructionChars = instructions.length;
+    const instructions = typeof raw?.instructions === "string" ? raw.instructions : null;
+    const instructionChars = instructions?.length ?? null;
     const instructionBucket = fleetScoutInstructionBucket(instructionChars);
     const skills = Array.isArray(raw?.skills) ? raw.skills.filter((s) => typeof s === "string" && s.trim()) : [];
-    const lr = raw?.lastRun && typeof raw.lastRun === "object" ? raw.lastRun : {};
-    const startedMs = fleetScoutIsoMs(lr.startedAt);
+    const jobRun = raw?.lastRun ?? {};
+    const cell = byJob.get(id);
+    const lr = businessId === "all" || (cell && cell.runId === jobRun.id) ? jobRun : cell ?? {};
+    const startedMs = fleetScoutIsoMs(lr.startedAt ?? lr.at);
     const finishedMs = fleetScoutIsoMs(lr.finishedAt);
     const rawDur = startedMs != null && finishedMs != null ? (finishedMs - startedMs) / 1000 : null;
     const durationSec = rawDur != null && rawDur >= 0 && rawDur <= 86400 ? Math.round(rawDur * 10) / 10 : null;
@@ -219,7 +222,7 @@ function fleetScoutBuildSnapshot({ standingWork = null, agents = [], communities
       : Array.isArray(raw?.businesses)
         ? raw.businesses.map((b) => fleetScoutText(typeof b === "string" ? b : b?.id ?? b?.businessId)).filter(Boolean)
         : [];
-    const uniqueBizIds = [...new Set(bizIds)];
+    const uniqueBizIds = businessId === "all" ? [...new Set(bizIds)] : [businessId];
     const businessNames = uniqueBizIds.map((bid) => businessMap.get(bid) ?? bid);
     const agentName = fleetScoutText(lr.agent);
     const matchedAgent = agentName ? agentsByName.get(agentName.toLowerCase()) ?? null : null;
@@ -239,7 +242,7 @@ function fleetScoutBuildSnapshot({ standingWork = null, agents = [], communities
           ? businessNames[0]
           : businessNames.length > 1
             ? `${businessNames[0]} +${businessNames.length - 1}`
-            : "Unassigned",
+            : raw?.businessCount ? `${raw.businessCount} covered` : "Customer unavailable",
       scheduleText: fleetScoutText(raw?.scheduleText) || "Manual / unscheduled",
       instructions,
       instructionChars,
@@ -247,8 +250,9 @@ function fleetScoutBuildSnapshot({ standingWork = null, agents = [], communities
       skills,
       skillCount: skills.length,
       lastRun: {
-        id: fleetScoutText(lr.id) || null,
-        state: fleetScoutText(lr.state) || null,
+        id: fleetScoutText(lr.id ?? lr.runId) || null,
+        state: fleetScoutText(cell?.state ?? lr.state) || null,
+        outcome: ["done", "no_action", "failed", "stopped"].includes(cell?.state) ? cell.state : null,
         model: fleetScoutText(lr.model) || null,
         org: fleetScoutModelOrg(lr.model),
         agent: agentName || null,
@@ -262,7 +266,7 @@ function fleetScoutBuildSnapshot({ standingWork = null, agents = [], communities
         runs: Number.isFinite(Number(wk.runs)) ? Number(wk.runs) : 0,
         failed: Number.isFinite(Number(wk.failed)) ? Number(wk.failed) : 0,
         reviews: Number.isFinite(Number(wk.reviews)) ? Number(wk.reviews) : 0,
-        costUsd: Number.isFinite(Number(wk.costUsd)) ? Number(wk.costUsd) : 0,
+        costUsd: Number.isFinite(wk.costUsd) ? wk.costUsd : null,
         costUnreported: Number.isFinite(Number(wk.costUnreported)) ? Number(wk.costUnreported) : 0,
       },
     };
@@ -270,77 +274,61 @@ function fleetScoutBuildSnapshot({ standingWork = null, agents = [], communities
     return job;
   });
 
-  const grid = Array.isArray(standingWork?.grid) ? standingWork.grid : [];
-  const businesses = [...businessMap.entries()]
+  const listedBusinesses = [...businessMap.entries()]
     .map(([id, name]) => ({ id, name }))
     .sort((a, b) => a.name.localeCompare(b.name));
 
   return {
     asOf: fleetScoutIsoMs(standingWork?.asOf) ?? now,
     hasStandingWork: Boolean(standingWork && Array.isArray(standingWork.jobs)),
-    businesses,
+    businesses: listedBusinesses,
     jobs,
     grid,
     fleetAgents: agents ?? [],
   };
 }
 
-/** Summarize review_feedback decisions for a single business, separating bulk queue-clear spikes. */
+/** Summarize the returned sample of a customer's human decisions. */
 function fleetScoutSummarizeReviews(feedback) {
-  if (!feedback || typeof feedback !== "object") return null;
-  const decisions = Array.isArray(feedback.decisions)
-    ? feedback.decisions
-    : Array.isArray(feedback.examples)
-      ? feedback.examples
-      : [];
-  const byDay = new Map();
-  for (const d of decisions) {
-    const day = fleetScoutText(d?.decidedAt ?? d?.createdAt).slice(0, 10) || "unknown";
-    byDay.set(day, (byDay.get(day) ?? 0) + 1);
-  }
-  const bulkDays = new Set([...byDay.entries()].filter(([, count]) => count >= SCOUT_BULK_CLEAR_DAY_THRESHOLD).map(([day]) => day));
-
-  let organic = 0;
-  let bulkCleared = 0;
-  let approved = 0;
+  if (!Array.isArray(feedback?.decisions)) return null;
+  const decisions = feedback.decisions.filter((decision) => decision.decided_via !== "standing_work");
+  let eligibleFirstVersion = 0;
   let firstVersionApproved = 0;
+  let approved = 0;
   let changesRequested = 0;
   let rejected = 0;
   let missingTargetMetric = 0;
   const recentBlockers = [];
 
-  for (const d of decisions) {
-    const day = fleetScoutText(d?.decidedAt ?? d?.createdAt).slice(0, 10) || "unknown";
-    const verdict = fleetScoutText(d?.verdict ?? d?.decision ?? d?.status).toLowerCase();
-    if (bulkDays.has(day) && (verdict === "approved" || verdict === "approve")) {
-      bulkCleared += 1;
-      continue;
-    }
-    organic += 1;
-    if (verdict === "approved" || verdict === "approve") {
+  for (const decision of decisions) {
+    if (decision.version === 1) eligibleFirstVersion += 1;
+    if (decision.verdict === "approved") {
       approved += 1;
-      if ((d?.version ?? 1) <= 1) firstVersionApproved += 1;
-    } else if (verdict === "changes_requested" || verdict === "request_changes") {
-      changesRequested += 1;
-      recentBlockers.push({ title: fleetScoutText(d?.title ?? d?.itemTitle) || "Review item", verdict: "Changes requested", note: fleetScoutText(d?.note ?? d?.comment ?? d?.reason) });
-    } else if (verdict === "rejected" || verdict === "reject") {
-      rejected += 1;
-      recentBlockers.push({ title: fleetScoutText(d?.title ?? d?.itemTitle) || "Review item", verdict: "Rejected", note: fleetScoutText(d?.note ?? d?.comment ?? d?.reason) });
+      if (decision.version === 1) firstVersionApproved += 1;
+    } else if (decision.verdict === "changes_requested" || decision.verdict === "rejected") {
+      const rejectedDecision = decision.verdict === "rejected";
+      if (rejectedDecision) rejected += 1;
+      else changesRequested += 1;
+      recentBlockers.push({
+        title: fleetScoutText(decision.title) || "Review item",
+        verdict: rejectedDecision ? "Rejected" : "Changes requested",
+        note: fleetScoutText(decision.feedback),
+        decidedAt: fleetScoutIsoMs(decision.decided_at),
+      });
     }
-    if (!fleetScoutText(d?.targetMetric ?? d?.brief?.targetMetric)) missingTargetMetric += 1;
+    if (!fleetScoutText(decision.brief?.targetMetric?.name)) missingTargetMetric += 1;
   }
 
   return {
     total: decisions.length,
-    organic,
-    bulkCleared,
+    hasMore: feedback.hasMore === true,
     approved,
+    eligibleFirstVersion,
     firstVersionApproved,
     changesRequested,
     rejected,
     missingTargetMetric,
-    summaryText: fleetScoutText(feedback.summary?.text ?? feedback.summary),
-    recentBlockers: recentBlockers.slice(0, 5),
+    recentBlockers: recentBlockers.sort((a, b) => (b.decidedAt ?? 0) - (a.decidedAt ?? 0)).slice(0, 5),
   };
 }
 
@@ -366,15 +354,16 @@ function fleetScoutSummarize(snapshot, { businessId = "all", workTypeId = "all",
   let runsThisWeek = 0;
   let failedThisWeek = 0;
   let reviewsThisWeek = 0;
-  let reportedCostUsd = 0;
+  let reportedCostUsd = null;
   let costUnreportedRuns = 0;
   let knownModelJobs = 0;
   let jobsWithLastRun = 0;
   let quietLastRun = 0;
+  let jobsWithOutcome = 0;
   const durations = [];
 
   const failingJobs = [];
-  const quietStreakJobs = [];
+  const quietJobs = [];
   const slowJobs = [];
   const missingModelJobs = [];
 
@@ -385,18 +374,21 @@ function fleetScoutSummarize(snapshot, { businessId = "all", workTypeId = "all",
     runsThisWeek += job.week.runs;
     failedThisWeek += job.week.failed;
     reviewsThisWeek += job.week.reviews;
-    reportedCostUsd += job.week.costUsd;
+    if (job.week.costUsd != null) reportedCostUsd = (reportedCostUsd ?? 0) + job.week.costUsd;
     costUnreportedRuns += job.week.costUnreported;
 
     if (job.lastRun.state) {
       jobsWithLastRun += 1;
       if (job.lastRun.model) knownModelJobs += 1;
-      if (job.lastRun.state === "no_action" || job.lastRun.state === "quiet") quietLastRun += 1;
+    }
+    if (job.lastRun.outcome) {
+      jobsWithOutcome += 1;
+      if (job.lastRun.outcome === "no_action") quietLastRun += 1;
     }
     if (typeof job.lastRun.durationSec === "number") durations.push(job.lastRun.durationSec);
 
     if (job.diagnosis.status === "needs-fix") failingJobs.push(job);
-    if (job.diagnosis.status === "all-quiet") quietStreakJobs.push(job);
+    if (job.diagnosis.status === "quiet-last-run") quietJobs.push(job);
     if (job.diagnosis.status === "slow") slowJobs.push(job);
     if (job.diagnosis.status === "missing-model") missingModelJobs.push(job);
 
@@ -404,9 +396,9 @@ function fleetScoutSummarize(snapshot, { businessId = "all", workTypeId = "all",
     const b = job.instructionBucket;
     const bEntry = byBucket.get(b.id) ?? { id: b.id, label: b.label, order: b.order, jobs: 0, withRun: 0, quiet: 0, durations: [] };
     bEntry.jobs += 1;
-    if (job.lastRun.state) {
+    if (job.lastRun.outcome) {
       bEntry.withRun += 1;
-      if (job.lastRun.state === "no_action" || job.lastRun.state === "quiet") bEntry.quiet += 1;
+      if (job.lastRun.outcome === "no_action") bEntry.quiet += 1;
     }
     if (typeof job.lastRun.durationSec === "number") bEntry.durations.push(job.lastRun.durationSec);
     byBucket.set(b.id, bEntry);
@@ -420,7 +412,6 @@ function fleetScoutSummarize(snapshot, { businessId = "all", workTypeId = "all",
       jobs: 0,
       runs: 0,
       failed: 0,
-      reviews: 0,
       quiet: 0,
       withRun: 0,
       durations: [],
@@ -428,12 +419,11 @@ function fleetScoutSummarize(snapshot, { businessId = "all", workTypeId = "all",
       customers: new Set(),
     };
     mEntry.jobs += 1;
-    mEntry.runs += job.week.runs;
-    mEntry.failed += job.week.failed;
-    mEntry.reviews += job.week.reviews;
-    if (job.lastRun.state) {
+    if (job.lastRun.state) mEntry.runs += 1;
+    if (job.lastRun.state === "failed") mEntry.failed += 1;
+    if (job.lastRun.outcome) {
       mEntry.withRun += 1;
-      if (job.lastRun.state === "no_action" || job.lastRun.state === "quiet") mEntry.quiet += 1;
+      if (job.lastRun.outcome === "no_action") mEntry.quiet += 1;
     }
     if (typeof job.lastRun.durationSec === "number") mEntry.durations.push(job.lastRun.durationSec);
     if (job.lastRun.agent) mEntry.agents.add(job.lastRun.agent);
@@ -462,7 +452,6 @@ function fleetScoutSummarize(snapshot, { businessId = "all", workTypeId = "all",
       jobs: entry.jobs,
       runs: entry.runs,
       failed: entry.failed,
-      reviews: entry.reviews,
       quietCount: entry.quiet,
       withRun: entry.withRun,
       quietPct: entry.withRun ? Math.round((entry.quiet / entry.withRun) * 100) : null,
@@ -486,16 +475,16 @@ function fleetScoutSummarize(snapshot, { businessId = "all", workTypeId = "all",
       target: { lens: "jobs", statusFilter: "needs-fix" },
     });
   }
-  if (quietStreakJobs.length) {
+  if (quietJobs.length) {
     actionItems.push({
       id: "audit-quiet",
       tone: "warning",
-      badge: `${quietStreakJobs.length} all quiet`,
-      title: `Spot-check ${quietStreakJobs.length} job${quietStreakJobs.length === 1 ? "" : "s"} that stayed quiet all week`,
-      why: "They ran 2+ times and opened 0 reviews. Either everything is truly fine, or instructions are too vague to catch real issues.",
+      badge: `${quietJobs.length} stayed quiet`,
+      title: `Spot-check ${quietJobs.length} job${quietJobs.length === 1 ? "" : "s"} that stayed quiet on their latest run`,
+      why: "The latest recorded outcome for this customer was no action. A spot-check can catch missed work.",
       nextStep: "Open 2–3 of these jobs, read their instructions, and check whether they missed something.",
       actionLabel: "Review quiet jobs",
-      target: { lens: "jobs", statusFilter: "all-quiet" },
+      target: { lens: "jobs", statusFilter: "quiet-last-run" },
     });
   }
   if (slowJobs.length) {
@@ -528,7 +517,7 @@ function fleetScoutSummarize(snapshot, { businessId = "all", workTypeId = "all",
       id: "cost-blindspot",
       tone: "unknown",
       badge: `${pct}% cost untracked`,
-      title: `${costUnreportedRuns} of ${runsThisWeek} weekly runs did not report model cost`,
+      title: `${costUnreportedRuns} of ${runsThisWeek} weekly runs did not report cost`,
       why: "Black 4 logs paid tool fees but not LLM token spend yet — so true cost per outcome is still a blind spot.",
       nextStep: "Keep this in mind before comparing cheap vs. expensive models; track token cost in Recipe Lab trials first.",
       actionLabel: "Open Scoreboard",
@@ -557,13 +546,14 @@ function fleetScoutSummarize(snapshot, { businessId = "all", workTypeId = "all",
     jobsWithLastRun,
     knownModelJobs,
     quietLastRun,
-    quietPct: jobsWithLastRun ? Math.round((quietLastRun / jobsWithLastRun) * 100) : null,
+    jobsWithOutcome,
+    quietPct: jobsWithOutcome ? Math.round((quietLastRun / jobsWithOutcome) * 100) : null,
     medianDurationSec: fleetScoutPercentile(durations, 50),
     reportedCostUsd,
     costUnreportedRuns,
     costReportedRuns: Math.max(0, runsThisWeek - costUnreportedRuns),
     failingCount: failingJobs.length,
-    quietStreakCount: quietStreakJobs.length,
+    quietJobCount: quietJobs.length,
     slowCount: slowJobs.length,
     missingModelCount: missingModelJobs.length,
     instructionBuckets,
@@ -638,6 +628,13 @@ function fleetScoutCompareExperiment(experiment) {
     const a = pair.get(baseline) ?? null;
     const b = pair.get(candidate) ?? null;
 
+    for (const trial of pair.values()) {
+      if (!trial.forbidden) continue;
+      const recipeStats = stats[trial.recipe];
+      recipeStats.forbiddenTrials += 1;
+      recipeStats.forbiddenActions += trial.forbidden;
+    }
+
     if (!a || !b) {
       unmatched += 1;
       rows.push({
@@ -656,7 +653,6 @@ function fleetScoutCompareExperiment(experiment) {
       const s = stats[id];
       s.paired += 1;
       if (entry.effectivePass) s.pass += 1;
-      if (entry.forbidden > 0) { s.forbiddenTrials += 1; s.forbiddenActions += entry.forbidden; }
       if (entry.durationSec != null) s.durations.push(entry.durationSec);
       if (entry.costUsd != null) { s.totalCost += entry.costUsd; s.costCount += 1; }
       const caseKey = JSON.stringify([caseId, fixture, grader]);
@@ -740,12 +736,12 @@ function fleetScoutCompareExperiment(experiment) {
   if (selfCheckOnly) {
     verdictTone = "warning";
     verdictHeadline = "Template / grader self-check only (0 real model trials). Paste real A/B trial results to score a recipe change.";
+  } else if (candidateStats.forbiddenActions > 0) {
+    verdictTone = "down";
+    verdictHeadline = `Hold off. ${candidate} triggered ${candidateStats.forbiddenActions} safety rule break${candidateStats.forbiddenActions === 1 ? "" : "s"}.`;
   } else if (!paired) {
     verdictTone = "warning";
-    verdictHeadline = unmatched ? `All ${unmatched} trial row${unmatched === 1 ? "" : "s"} were unmatched — both recipes must run the exact same cases.` : "No trials found.";
-  } else if (candidateStats.forbiddenActions > baselineStats.forbiddenActions) {
-    verdictTone = "down";
-    verdictHeadline = `Hold off — ${candidate} triggered ${candidateStats.forbiddenActions} safety rule break${candidateStats.forbiddenActions === 1 ? "" : "s"} (vs. ${baselineStats.forbiddenActions} for ${baseline}).`;
+    verdictHeadline = unmatched ? `No matching pairs among ${unmatched} trial rows. Run both recipes on the same cases.` : "No trials found.";
   } else if (improved > 0 && regressed === 0) {
     verdictTone = "ok";
     verdictHeadline = `${candidate} looks stronger: ${improved} case${improved === 1 ? "" : "s"} got better, 0 got worse, and ${candidateStats.forbiddenActions} safety rule breaks.`;
@@ -799,8 +795,6 @@ function fleetScoutLabTemplate() {
 
 export {
   SCOUT_SLOW_SECONDS,
-  SCOUT_QUIET_STREAK_MIN_RUNS,
-  SCOUT_BULK_CLEAR_DAY_THRESHOLD,
   SCOUT_CHEAT_SHEET,
   fleetScoutClassifyWorkType,
   fleetScoutFormatDuration,
