@@ -4525,6 +4525,30 @@ function fleetScoutTooLarge(message) {
   return /result_too_large/i.test(text) || (/at most [\d,]+/i.test(text) && /characters/i.test(text));
 }
 
+/** Fold one customer's view of a shared job into the merged job. Business-scoped lists report
+ * per-customer week counters; shared sweeps overlap across customers, so runs/reviews take the
+ * highest seen (a lower bound), while failures add up so no customer's failures are hidden. */
+function fleetScoutMergeJobStats(target, job) {
+  const a = target.week && typeof target.week === "object" ? target.week : null;
+  const b = job?.week && typeof job.week === "object" ? job.week : null;
+  if (b) {
+    const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+    const max = (x, y) => (num(x) == null ? num(y) : num(y) == null ? num(x) : Math.max(x, y));
+    const sum = (x, y) => (num(x) == null && num(y) == null ? null : (num(x) ?? 0) + (num(y) ?? 0));
+    target.week = {
+      ...(a ?? {}),
+      runs: max(a?.runs, b.runs) ?? 0,
+      reviews: max(a?.reviews, b.reviews) ?? 0,
+      costUnreported: max(a?.costUnreported, b.costUnreported) ?? 0,
+      costUsd: max(a?.costUsd, b.costUsd),
+      failed: sum(a?.failed, b.failed) ?? 0,
+    };
+  }
+  const when = (run) => fleetScoutIsoMs(run?.finishedAt) ?? fleetScoutIsoMs(run?.startedAt) ?? -Infinity;
+  if (job?.lastRun && (!target.lastRun || when(job.lastRun) > when(target.lastRun))) target.lastRun = job.lastRun;
+  if (job?.health === "failing") target.health = "failing";
+}
+
 /**
  * Merge per-customer list_standing_work answers into one fleet list. Each job is kept once,
  * with the ids of every customer whose list included it, so the fleet view can still label
@@ -4548,9 +4572,10 @@ function fleetScoutMergeBusinessLists(lists = []) {
       const prev = jobs.get(id);
       if (prev) {
         if (!prev.businessIds.includes(bid)) prev.businessIds.push(bid);
+        fleetScoutMergeJobStats(prev, job);
       } else {
         const own = Array.isArray(job.businessIds) ? job.businessIds.map((b) => fleetScoutText(b)).filter(Boolean) : [];
-        jobs.set(id, { ...job, businessIds: [...new Set([...own, bid])] });
+        jobs.set(id, { ...job, week: job.week && typeof job.week === "object" ? { ...job.week } : job.week, businessIds: [...new Set([...own, bid])] });
       }
     }
   }
@@ -5961,7 +5986,11 @@ function fleetScreens(React, store, bridge) {
       if (bridge.memory) bridge.memory.scoutBusinessId = id;
       setBusinessId(id);
     };
-    const fanoutKey = businessId === "all" ? (businesses?.length ?? 0) : 0;
+    const businessesRef = React.useRef(businesses);
+    businessesRef.current = businesses;
+    const fanoutKey = businessId === "all"
+      ? [...new Set((businesses ?? []).map((b) => fleetScoutText(b?.id ?? b?.businessId)).filter(Boolean))].sort().join(",")
+      : "";
     const list = jobList?.businessId === businessId && jobList?.refreshCount === refreshCount && jobList?.fanoutKey === fanoutKey ? jobList : null;
     const standingWork = list?.data ?? null;
     const loadError = list?.error
@@ -5991,14 +6020,16 @@ function fleetScreens(React, store, bridge) {
               data = fleetAnswer(await callPlatform("list_standing_work", { businessId }));
             } else {
               // The whole fleet is over Black 4's answer cap: load one customer at a time and merge.
-              const ids = [...new Map((businesses ?? []).map((b) => [fleetScoutText(b?.id ?? b?.businessId), b])).entries()].filter(([id]) => id);
+              const ids = [...new Map((businessesRef.current ?? []).map((b) => [fleetScoutText(b?.id ?? b?.businessId), b])).entries()].filter(([id]) => id);
               if (!ids.length) throw error;
               const lists = [];
               let failures = 0;
               for (let i = 0; i < ids.length; i += 4) {
                 const batch = await Promise.all(ids.slice(i, i + 4).map(async ([id, b]) => {
                   try {
-                    return { businessId: id, name: b?.name, data: fleetAnswer(await callPlatform("list_standing_work", { businessId: id })) };
+                    const one = fleetAnswer(await callPlatform("list_standing_work", { businessId: id }));
+                    if (!Array.isArray(one?.jobs)) throw new Error("Black 4 did not return a job list.");
+                    return { businessId: id, name: b?.name, data: one };
                   } catch {
                     failures += 1;
                     return null;
@@ -6022,7 +6053,7 @@ function fleetScreens(React, store, bridge) {
         }
       })();
       return () => { current = false; };
-    }, [active, businessId, businesses, fanoutKey, callPlatform, refreshCount, list]);
+    }, [active, businessId, fanoutKey, callPlatform, refreshCount, list]);
 
     React.useEffect(() => {
       if (!active || !selectedJobId || typeof callPlatform !== "function") return;

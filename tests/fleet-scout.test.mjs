@@ -396,3 +396,19 @@ test("fleet view merges per-customer job lists when the whole fleet is over the 
   assert.deepEqual(job.businessNames, ["Larkfield Outfitters", "Mossgate Bakery"]);
   assert.equal(fleetScoutSummarize(snap, { businessId: "biz_moss" }).jobs?.length ?? snap.jobs.filter((j) => j.businessIds.includes("biz_moss")).length, 1);
 });
+
+test("merging a shared job keeps every customer's failures and the newest run", () => {
+  const base = { id: "sw_follow", name: "Review follow-through", allActive: true, status: "active" };
+  const merged = fleetScoutMergeBusinessLists([
+    { businessId: "biz_lark", name: "Larkfield Outfitters", data: { jobs: [{ ...base, health: "on_time", week: { runs: 60, failed: 0, reviews: 28, costUsd: null, costUnreported: 60 }, lastRun: { id: "r1", state: "succeeded", startedAt: "2026-12-09T10:00:00Z", finishedAt: "2026-12-09T10:01:00Z", model: "m-a" } }] } },
+    { businessId: "biz_moss", name: "Mossgate Bakery", data: { jobs: [{ ...base, health: "failing", week: { runs: 54, failed: 3, reviews: 27, costUsd: null, costUnreported: 54 }, lastRun: { id: "r2", state: "failed", startedAt: "2026-12-09T12:00:00Z", finishedAt: "2026-12-09T12:02:00Z", model: "m-b" } }] } },
+  ]);
+  assert.equal(merged.jobs.length, 1);
+  const job = merged.jobs[0];
+  assert.equal(job.week.failed, 3);
+  assert.equal(job.week.runs, 60);
+  assert.equal(job.week.reviews, 28);
+  assert.equal(job.lastRun.id, "r2");
+  assert.equal(job.health, "failing");
+  assert.deepEqual(job.businessIds, ["biz_lark", "biz_moss"]);
+});

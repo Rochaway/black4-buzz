@@ -871,7 +871,11 @@ function fleetScreens(React, store, bridge) {
       if (bridge.memory) bridge.memory.scoutBusinessId = id;
       setBusinessId(id);
     };
-    const fanoutKey = businessId === "all" ? (businesses?.length ?? 0) : 0;
+    const businessesRef = React.useRef(businesses);
+    businessesRef.current = businesses;
+    const fanoutKey = businessId === "all"
+      ? [...new Set((businesses ?? []).map((b) => fleetScoutText(b?.id ?? b?.businessId)).filter(Boolean))].sort().join(",")
+      : "";
     const list = jobList?.businessId === businessId && jobList?.refreshCount === refreshCount && jobList?.fanoutKey === fanoutKey ? jobList : null;
     const standingWork = list?.data ?? null;
     const loadError = list?.error
@@ -901,14 +905,16 @@ function fleetScreens(React, store, bridge) {
               data = fleetAnswer(await callPlatform("list_standing_work", { businessId }));
             } else {
               // The whole fleet is over Black 4's answer cap: load one customer at a time and merge.
-              const ids = [...new Map((businesses ?? []).map((b) => [fleetScoutText(b?.id ?? b?.businessId), b])).entries()].filter(([id]) => id);
+              const ids = [...new Map((businessesRef.current ?? []).map((b) => [fleetScoutText(b?.id ?? b?.businessId), b])).entries()].filter(([id]) => id);
               if (!ids.length) throw error;
               const lists = [];
               let failures = 0;
               for (let i = 0; i < ids.length; i += 4) {
                 const batch = await Promise.all(ids.slice(i, i + 4).map(async ([id, b]) => {
                   try {
-                    return { businessId: id, name: b?.name, data: fleetAnswer(await callPlatform("list_standing_work", { businessId: id })) };
+                    const one = fleetAnswer(await callPlatform("list_standing_work", { businessId: id }));
+                    if (!Array.isArray(one?.jobs)) throw new Error("Black 4 did not return a job list.");
+                    return { businessId: id, name: b?.name, data: one };
                   } catch {
                     failures += 1;
                     return null;
@@ -932,7 +938,7 @@ function fleetScreens(React, store, bridge) {
         }
       })();
       return () => { current = false; };
-    }, [active, businessId, businesses, fanoutKey, callPlatform, refreshCount, list]);
+    }, [active, businessId, fanoutKey, callPlatform, refreshCount, list]);
 
     React.useEffect(() => {
       if (!active || !selectedJobId || typeof callPlatform !== "function") return;
